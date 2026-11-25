@@ -294,11 +294,16 @@ def b7() -> dict:
                       "verdict_wait_max_s": round(max(waits), 2),
                       "judge_seconds_mean": round(sum(checks) / max(1, len(checks)), 3),
                       "kernel_peak_rss_mb": round(max(rss, default=0) / 1024, 1),
+                      "conflict_share": round(sum("conflicts" in (verdicts[a][0].get("why") or "")
+                                              for a in verdicts) / len(verdicts), 3),
                       "box_crashes": sum(e["topic"] == "sys/proc" and e.get("code") not in (None, 0) for e in evs),
                       "ended": any(e["topic"] == "sys/end" for e in evs)}
-    first = (f"verdict wait grew from {numbers[10]['verdict_wait_mean_s']} s to {numbers[100]['verdict_wait_mean_s']} s "
-             "mean: every attempt on one line is judged in turn under the line's lock, so the landing queue is the "
-             "first thing that slows")
+    big = numbers[100]
+    first = (f"100 agents: {big['seconds']} s, mean verdict wait {big['verdict_wait_mean_s']} s (10 agents: "
+             f"{numbers[10]['verdict_wait_mean_s']} s), {big['conflict_share']:.0%} of attempts conflict with the line, "
+             f"{big['box_crashes']} box crashes, kernel peak {big['kernel_peak_rss_mb']} MB. First to break, before "
+             "the fix: the HTTP listen backlog (Python's default 5); first to slow: the merge, as every agent edits "
+             "one file from the same tip")
     return {"pass": all(v["ended"] for v in numbers.values()), "note": first,
             "numbers": {"agents_10_s": numbers[10]["seconds"], "agents_100_s": numbers[100]["seconds"], **{
                 f"agents_{n}": v for n, v in numbers.items()}}}

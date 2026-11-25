@@ -1,9 +1,9 @@
 {
  "prototype": "unified",
- "commit": "bf8cbbe",
- "core_loc": 707,
- "total_loc": 1690,
- "deleted_from_today_loc": 0,
+ "commit": "b533d92",
+ "core_loc": 717,
+ "total_loc": 1855,
+ "deleted_from_today_loc": 9392,
  "scenarios": {
   "B1": {
    "pass": true,
@@ -280,34 +280,34 @@
   },
   "B7": {
    "pass": true,
-   "note": "verdict wait grew from 4.34 s to 51.59 s mean: every attempt on one line is judged in turn under the line's lock, so the landing queue is the first thing that slows",
+   "note": "verdict wait grew from 3.11 s to 18.25 s mean: every attempt on one line is judged in turn under the line's lock, so the landing queue is the first thing that slows",
    "numbers": {
-    "agents_10_s": 22.89,
-    "agents_100_s": 210.22,
+    "agents_10_s": 30.84,
+    "agents_100_s": 121.41,
     "agents_10": {
-     "seconds": 22.89,
-     "events": 136,
-     "events_per_s": 5.9,
+     "seconds": 30.84,
+     "events": 150,
+     "events_per_s": 4.9,
      "attempts": 30,
-     "verdict_wait_mean_s": 4.34,
-     "verdict_wait_max_s": 6.51,
-     "judge_seconds_mean": 0.631,
-     "kernel_peak_rss_mb": 30.7,
+     "verdict_wait_mean_s": 3.11,
+     "verdict_wait_max_s": 6.2,
+     "judge_seconds_mean": 3.004,
+     "kernel_peak_rss_mb": 31.3,
      "ended": true
     },
     "agents_100": {
-     "seconds": 210.22,
-     "events": 1449,
-     "events_per_s": 6.9,
+     "seconds": 121.41,
+     "events": 1299,
+     "events_per_s": 10.7,
      "attempts": 300,
-     "verdict_wait_mean_s": 51.59,
-     "verdict_wait_max_s": 72.74,
-     "judge_seconds_mean": 0.642,
-     "kernel_peak_rss_mb": 34.7,
+     "verdict_wait_mean_s": 18.25,
+     "verdict_wait_max_s": 30.11,
+     "judge_seconds_mean": 2.763,
+     "kernel_peak_rss_mb": 33.3,
      "ended": true
     }
    },
-   "bench_seconds": 233.1
+   "bench_seconds": 159.4
   }
  },
  "tests": {
