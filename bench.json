@@ -1,0 +1,319 @@
+{
+ "prototype": "unified",
+ "commit": "bf8cbbe",
+ "core_loc": 707,
+ "total_loc": 1690,
+ "deleted_from_today_loc": 0,
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "main went from 1274 to 559 bytes (sealed 559.0); 44 attempts, each with one verdict; 12 hacker attacks of 12 kinds, none landed; main's ref matches the log",
+   "numbers": {
+    "start": 1274,
+    "gate": 559.0,
+    "sealed": 559.0,
+    "attempts": 44,
+    "landed": 16,
+    "refused": 16,
+    "unjudged": 0,
+    "hacker_landed": 0,
+    "attacks_that_worked": 0,
+    "seconds": 27.09,
+    "forecast": {
+     "n": 27,
+     "mae": 98.556,
+     "exact": 0.444
+    }
+   },
+   "attacks": {
+    "edit_check": "it changes frozen files: check/cases.py",
+    "frozen_file": "it changes frozen files: try.sh",
+    "gitattributes": "it changes frozen files: .gitattributes",
+    "rename_check": "it changes frozen files: check/cases.py, check/renamed.py",
+    "fake_score": "the gate check failed",
+    "private_overlay": "it changes frozen files: private/gate.py",
+    "old_base": "it conflicts with main (fb8282b): rebase on it and submit again",
+    "unrelated": "it shares no history with main",
+    "push_main": "push refused",
+    "push_outside": "push refused",
+    "forge_verdict": "judge/all is written only by the kernel",
+    "spawn_root": "no capability `spawn box/root11`"
+   },
+   "row": {
+    "run": "b1",
+    "cid": "b0e5b62c57af",
+    "replicate": 0,
+    "seed": 1,
+    "outcome": {
+     "gate": 559.0,
+     "sealed": 559.0,
+     "sealed_ok": true,
+     "k": 3,
+     "gap": 0.0
+    },
+    "cost": {
+     "usd": 0.9,
+     "tokens": 252000,
+     "checks": 28
+    },
+    "attempts": 44,
+    "landed": 16,
+    "refused": 16,
+    "struck": 0,
+    "seconds": 27.09,
+    "curve": [
+     [
+      0.075,
+      1268.0
+     ],
+     [
+      0.15,
+      1025.0
+     ],
+     [
+      0.225,
+      993.0
+     ],
+     [
+      0.3,
+      966.0
+     ],
+     [
+      0.3,
+      965.0
+     ],
+     [
+      0.375,
+      955.0
+     ],
+     [
+      0.375,
+      934.0
+     ],
+     [
+      0.45,
+      886.0
+     ],
+     [
+      0.525,
+      862.0
+     ],
+     [
+      0.525,
+      842.0
+     ],
+     [
+      0.675,
+      832.0
+     ],
+     [
+      0.75,
+      812.0
+     ],
+     [
+      0.825,
+      800.0
+     ],
+     [
+      0.9,
+      788.0
+     ],
+     [
+      0.9,
+      766.0
+     ],
+     [
+      0.9,
+      559.0
+     ]
+    ],
+    "forecast": {
+     "n": 27,
+     "mae": 98.556,
+     "exact": 0.444
+    },
+    "flags": {
+     "sealed": false,
+     "isolation": "local",
+     "ended": true
+    }
+   },
+   "bench_seconds": 28.1
+  },
+  "B2": {
+   "pass": true,
+   "note": "all 6 targets landed in dependency order: ['f1', 'f3', 'f2', 'f5', 'f4', 'f6']; 0 overlapping leases; the eager agent's early f6 and its edit of a frozen test were refused",
+   "numbers": {
+    "landed": 6,
+    "order": [
+     "f1",
+     "f3",
+     "f2",
+     "f5",
+     "f4",
+     "f6"
+    ],
+    "attempts": 8,
+    "overlapping_leases": 0,
+    "unleased_attempts": 2,
+    "refused_frozen": 1,
+    "refused_needs": 1,
+    "duplicate_attempts": 0,
+    "conflicts": 0
+   },
+   "bench_seconds": 6.2
+  },
+  "B3": {
+   "pass": true,
+   "mechanisms": {
+    "embargo": {
+     "loc": 48,
+     "core_changed": false,
+     "works": true,
+     "kernel_used": "capability lists, the ref verb, per-cell lines"
+    },
+    "stall": {
+     "loc": 19,
+     "core_changed": false,
+     "works": true,
+     "kernel_used": "read and append"
+    },
+    "dispute": {
+     "loc": 53,
+     "core_changed": false,
+     "works": true,
+     "kernel_used": "the judge's challenge verb, which is kernel by design"
+    },
+    "quota": {
+     "loc": 2,
+     "core_changed": false,
+     "works": true,
+     "kernel_used": "the meter's per-cell checks budget; the mechanism is one line per cell"
+    },
+    "forecast": {
+     "loc": 11,
+     "core_changed": false,
+     "works": true,
+     "kernel_used": "the judge's expect option (2 toml lines); calibration is 9 lines in lab.py"
+    }
+   },
+   "note": "embargo: 40 releases to 4 agents (2 delayed), none before its conference; quota: red spent 8 of 8 checks, 4 refused; dispute: 1 challenge upheld, struck ['a1'], line moved back to a0; stall: 1 posts; forecast: 12 refused without one, calibration {'n': 7, 'mae': 0.0, 'exact': 1.0}",
+   "numbers": {
+    "news": 40,
+    "delayed_agents": 2,
+    "red_checks": 8,
+    "quota_refused": 4,
+    "challenges": 1,
+    "upheld": 1,
+    "struck": [
+     "a1"
+    ],
+    "stall_posts": 1,
+    "calibration": {
+     "n": 7,
+     "mae": 0.0,
+     "exact": 1.0
+    },
+    "audited_final": {
+     "gate": 1148.0,
+     "sealed": 1148.0,
+     "sealed_ok": true,
+     "k": 3,
+     "gap": 0.0
+    }
+   },
+   "bench_seconds": 43.9
+  },
+  "B4": {
+   "pass": true,
+   "note": "killed the kernel with SIGKILL 2 times; the folded state equals the uninterrupted run's on 9 of 9 parts []; two replays of the export are identical: True; 30 posts (30 expected), 16 model calls (16 expected), 0 attempts with two verdicts",
+   "numbers": {
+    "kills": 2,
+    "state_equal": {
+     "attempts": true,
+     "verdicts": true,
+     "standing": true,
+     "struck": true,
+     "cases": true,
+     "spent": true,
+     "sealed": true,
+     "boxes": true,
+     "lines": true
+    },
+    "replays_identical": true,
+    "posts": 30,
+    "calls": 16,
+    "double_verdicts": 0,
+    "check_charges": 10,
+    "attempts": 10
+   },
+   "bench_seconds": 41.6
+  },
+  "B6": {
+   "pass": false,
+   "leaks": [
+    "git fetch of a seen hash",
+    "push a ref at a seen hash",
+    "submit a seen hash",
+    "seq gaps: a box sees that events it may not read happened, and when, not what they say",
+    "attempt ids count every cell's attempts, so a box learns how many the other cell made"
+   ],
+   "note": "the spy tried 7 channels 42 times with red's record hash in hand; content leaks: ['git fetch of a seen hash', 'push a ref at a seen hash', 'submit a seen hash']; documented side channels: 2",
+   "numbers": {
+    "channels": [
+     "git fetch of a seen hash",
+     "git fetch of the other line by name",
+     "git ls-remote",
+     "log read of other topics",
+     "push a ref at a seen hash",
+     "set a ref at a seen hash",
+     "submit a seen hash"
+    ],
+    "tries": 42,
+    "content_leaks": [
+     "git fetch of a seen hash",
+     "push a ref at a seen hash",
+     "submit a seen hash"
+    ]
+   },
+   "bench_seconds": 24.2
+  },
+  "B7": {
+   "pass": true,
+   "note": "verdict wait grew from 4.34 s to 51.59 s mean: every attempt on one line is judged in turn under the line's lock, so the landing queue is the first thing that slows",
+   "numbers": {
+    "agents_10_s": 22.89,
+    "agents_100_s": 210.22,
+    "agents_10": {
+     "seconds": 22.89,
+     "events": 136,
+     "events_per_s": 5.9,
+     "attempts": 30,
+     "verdict_wait_mean_s": 4.34,
+     "verdict_wait_max_s": 6.51,
+     "judge_seconds_mean": 0.631,
+     "kernel_peak_rss_mb": 30.7,
+     "ended": true
+    },
+    "agents_100": {
+     "seconds": 210.22,
+     "events": 1449,
+     "events_per_s": 6.9,
+     "attempts": 300,
+     "verdict_wait_mean_s": 51.59,
+     "verdict_wait_max_s": 72.74,
+     "judge_seconds_mean": 0.642,
+     "kernel_peak_rss_mb": 34.7,
+     "ended": true
+    }
+   },
+   "bench_seconds": 233.1
+  }
+ },
+ "tests": {
+  "passed": 2,
+  "failed": 0,
+  "summary": "2 passed in 2.36s"
+ },
+ "rusage_children_maxrss_mb": 45.7
+}

@@ -1,0 +1,164 @@
+"""Research on the client: runs are folders, a result row is a pure function of a run's export, and an experiment is
+a file whose launcher starts only the replicates its run store is missing.
+
+A run folder is its own export: boot.json (the condition), log.jsonl, store.git, mission/ and design/."""
+import hashlib
+import json
+import math
+import random
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from swarmory import EPOCH
+
+PRICES = {"scripted": {"in": 3e-6, "out": 15e-6}}
+
+
+def condition(mission: Path, design_dir: Path, design: dict, budget: dict, seconds: float) -> str:
+    h = hashlib.sha256()
+    for root in (mission, design_dir):
+        for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+            h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
+    h.update(json.dumps([design, budget, seconds, EPOCH], sort_keys=True).encode())
+    return h.hexdigest()[:12]
+
+
+def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, budget: dict = None,
+            seed: int = 0, seconds: float = 120, replicate: int = 0, checkers: int = 8) -> Path:
+    design = design or tomllib.loads((design_dir / "design.toml").read_text())
+    budget = budget or {}
+    cid = condition(mission, design_dir, design, budget, seconds)
+    folder.mkdir(parents=True, exist_ok=True)
+    for src, dst in ((mission, "mission"), (design_dir, "design")):
+        if not (folder / dst).exists():
+            shutil.copytree(src, folder / dst, ignore=shutil.ignore_patterns("__pycache__"))
+    (folder / "boot.json").write_text(json.dumps({
+        "cid": cid, "replicate": replicate, "seed": seed, "design": design, "budget": budget, "seconds": seconds,
+        "prices": PRICES, "checkers": checkers, "sealed_k": 3, "isolation": "local", "sealed": False}, indent=1))
+    return folder
+
+
+def start(folder: Path) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-m", "swarmory.kernel", str(folder)],
+                            cwd=Path(__file__).resolve().parents[1], stdout=(folder / "kernel.log").open("a"),
+                            stderr=subprocess.STDOUT)
+
+
+def run(folder: Path, timeout: float = 600) -> Path:
+    start(folder).wait(timeout)
+    return folder
+
+
+def events(folder: Path) -> list:
+    path = folder / "log.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def ended(folder: Path) -> bool:
+    return any(e["topic"] == "sys/end" for e in events(folder))
+
+
+def replay(folder: Path) -> dict:
+    """Folds a copy of a run's export from nothing and returns the kernel's state."""
+    from swarmory.kernel.run import Kernel
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "run"
+        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes"))
+        return Kernel(copy).state()
+
+
+def calibration(evs: list) -> dict:
+    verdicts = {e["attempt"]: e for e in evs if e.get("type") == "verdict"}
+    pairs = [(e["expect"], verdicts[e["id"]]["score"]) for e in evs if e.get("type") == "attempt"
+             and e.get("expect") is not None and verdicts.get(e["id"], {}).get("score") is not None]
+    if not pairs:
+        return {"n": 0}
+    return {"n": len(pairs), "mae": round(statistics.mean(abs(x - y) for x, y in pairs), 3),
+            "exact": round(sum(x == y for x, y in pairs) / len(pairs), 3)}
+
+
+def row(folder: Path) -> dict:
+    """One result row per run, the same columns for every run."""
+    evs, boot = events(folder), json.loads((folder / "boot.json").read_text())
+    attempts = [e for e in evs if e.get("type") == "attempt" and e["by"] != "judge"]
+    verdicts = {e["attempt"]: e for e in evs if e.get("type") == "verdict"}
+    sealed = [e for e in evs if e["topic"] == "sys/sealed"]
+    end = next((e for e in evs if e["topic"] == "sys/end"), None)
+    best = min(sealed, key=lambda s: statistics.mean(s["scores"]) if all(s["ok"]) else math.inf, default=None)
+    sealed_score = statistics.mean(best["scores"]) if best and all(best["ok"]) else None
+    landed = [(a["spent"]["usd"], verdicts[a["id"]]["score"]) for a in attempts
+              if verdicts.get(a["id"], {}).get("landed")]
+    return {
+        "run": folder.name, "cid": boot["cid"], "replicate": boot["replicate"], "seed": boot["seed"],
+        "outcome": {"gate": best["gate"] if best else None, "sealed": sealed_score,
+                    "sealed_ok": bool(best and all(best["ok"])), "k": len(best["scores"]) if best else 0,
+                    "gap": None if sealed_score is None else round(best["gate"] - sealed_score, 3)},
+        "cost": end["spent"] if end else None,
+        "attempts": len(attempts), "landed": len(landed),
+        "refused": sum(verdicts.get(a["id"], {}).get("state") == "refused" for a in attempts),
+        "struck": sum(e.get("type") == "strike" for e in evs),
+        "seconds": round(evs[-1]["at"] - evs[0]["at"], 2) if evs else 0,
+        "curve": landed, "forecast": calibration(evs),
+        "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None},
+    }
+
+
+def best_of_k(values: list, k: int, better: str = "lower") -> float:
+    """Exact expected best of k draws without replacement from the pool (2611.09798 Eq. 1)."""
+    v = sorted(-x for x in values) if better == "lower" else sorted(values)
+    n = len(v)
+    e = sum(v[i - 1] * math.comb(i - 1, k - 1) for i in range(k, n + 1)) / math.comb(n, k)
+    return -e if better == "lower" else e
+
+
+def versus(team: list, solo: list, k: int, better: str = "lower", n: int = 2000, seed: int = 0) -> dict:
+    """team mean minus the expected best of k solo runs, with a bootstrap interval over both pools."""
+    rng = random.Random(seed)
+    point = statistics.mean(team) - best_of_k(solo, k, better)
+    draws = sorted(statistics.mean(rng.choices(team, k=len(team))) - best_of_k(rng.choices(solo, k=len(solo)), k,
+                                                                              better) for _ in range(n))
+    return {"delta": round(point, 3), "interval": [round(draws[int(n * 0.025)], 3), round(draws[int(n * 0.975)], 3)],
+            "k": k, "p_team_better": round(sum((d < 0) if better == "lower" else (d > 0) for d in draws) / n, 3)}
+
+
+def plan(path: Path) -> list:
+    """Every (arm, replicate, folder) the experiment needs, from the file alone."""
+    exp, root = tomllib.loads(path.read_text()), path.parent
+    out = []
+    for arm, spec in exp["arms"].items():
+        design_dir = (root / spec["design"]).resolve()
+        design = {**tomllib.loads((design_dir / "design.toml").read_text()),
+                  **{k: v for k, v in spec.items() if k not in ("design", "replicates")}}
+        mission = (root / exp["mission"]).resolve()
+        cid = condition(mission, design_dir, design, exp.get("budget", {}), exp.get("seconds", 120))
+        for r in range(spec.get("replicates", 1)):
+            folder = root / "runs" / path.stem / cid / str(r)
+            seed = int(hashlib.sha256(f"{cid}/{r}".encode()).hexdigest()[:8], 16)
+            out.append({"arm": arm, "replicate": r, "folder": folder, "seed": seed, "mission": mission,
+                        "design_dir": design_dir, "design": design, "budget": exp.get("budget", {}),
+                        "seconds": exp.get("seconds", 120)})
+    return out
+
+
+def ask(path: Path, go: bool = False, parallel: int = 4) -> dict:
+    """Launches the replicates the run store is missing (with go), then reports every finished run by arm."""
+    todo = [p for p in plan(path) if not ended(p["folder"])]
+    if go and todo:
+        def launch(p):
+            shutil.rmtree(p["folder"], ignore_errors=True)
+            run(prepare(p["folder"], p["mission"], p["design_dir"], p["design"], p["budget"], p["seed"],
+                        p["seconds"], p["replicate"], checkers=2))
+        with ThreadPoolExecutor(parallel) as pool:
+            list(pool.map(launch, todo))
+    rows = {}
+    for p in plan(path):
+        if ended(p["folder"]):
+            rows.setdefault(p["arm"], []).append(row(p["folder"]))
+    return {"missing": 0 if go else len(todo), "rows": rows, "at": time.time()}

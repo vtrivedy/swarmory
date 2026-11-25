@@ -14,3 +14,5 @@ output/
 runs/
 !skills/eval-factory/templates/task/tests/cases/*/output/
 uv.lock
+bench-runs/
+experiments/runs/

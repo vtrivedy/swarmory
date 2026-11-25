@@ -1,0 +1,18 @@
+question = "Does a team of four scripted agents beat the best of k solo climbers at equal cost on golf?"
+predict = "team < best of 4 solo, in sealed bytes"
+mission = "../missions/golf"
+seconds = 120
+
+[arms.solo]
+design = "../designs/flat"
+replicates = 20
+seat = [{name = "climber", role = "agent", cmd = ["{python}", "-m", "bench.agents", "climber"], args = {steps = 12}}]
+
+[arms.team]
+design = "../designs/flat"
+replicates = 5
+
+[primary]
+outcome = "sealed"
+contrast = ["team", "solo"]
+better = "lower"

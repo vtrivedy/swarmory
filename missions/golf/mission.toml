@@ -1,0 +1,13 @@
+[[target]]
+id = "golf"
+says = "solution.py defines primes, roman and fizz, passes every case, and is as few bytes as possible."
+better = "lower"
+delta = 0
+frozen = ["check", "try.sh", "BRIEF.md"]
+
+[target.check]
+try = "sh try.sh"
+gate = "python3 -I private/gate.py gate"
+holdout = "python3 -I private/gate.py holdout"
+says = "score"
+seconds = 30
