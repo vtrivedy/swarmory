@@ -300,7 +300,8 @@ def b7() -> dict:
                       "ended": any(e["topic"] == "sys/end" for e in evs)}
     big = numbers[100]
     first = (f"100 agents: {big['seconds']} s, mean verdict wait {big['verdict_wait_mean_s']} s (10 agents: "
-             f"{numbers[10]['verdict_wait_mean_s']} s), {big['conflict_share']:.0%} of attempts conflict with the line, "
+             f"{numbers[10]['verdict_wait_mean_s']} s), {big['conflict_share']:.0%} of attempts conflict with the "
+             "line, "
              f"{big['box_crashes']} box crashes, kernel peak {big['kernel_peak_rss_mb']} MB. First to break, before "
              "the fix: the HTTP listen backlog (Python's default 5); first to slow: the merge, as every agent edits "
              "one file from the same tip")

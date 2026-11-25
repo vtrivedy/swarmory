@@ -87,7 +87,62 @@ budget = {checks = 30}      # the per-group check quota is this line
 The mechanism is a program holding its own token. This is the whole embargo, `designs/embargo/programs/embargo.py`:
 
 ```python
-EMBARGO_FILE
+"""Embargo: a record from another cell reaches an agent only at the next conference, which falls every `every`
+seconds from the start of the run. A seeded draw, logged on embargo/assign with its probability, gives half the
+agents a further delay of up to `delay` seconds. A release sets refs/pub/AGENT/ATTEMPT, the only ref of another
+cell the agent may fetch, and tells the agent on to/AGENT."""
+import math
+import random
+import time
+
+from swarmory.client import Box
+
+box = Box()
+every, most = box.args.get("every", 30), box.args.get("delay", 10)
+state = {"start": None, "agents": {}, "attempts": {}, "records": [], "plan": {}, "sent": set()}
+
+
+def apply(e: dict):
+    topic = e["topic"]
+    if topic == "sys/boot":
+        state["start"] = e["at"]
+    elif topic == "sys/box" and e.get("cmd") and not e.get("program"):
+        state["agents"][e["name"]] = e["cell"]
+    elif e.get("type") == "attempt":
+        state["attempts"][e["id"]] = e
+    elif e.get("type") == "verdict" and e["landed"] and state["attempts"][e["attempt"]]["by"] != "judge":
+        state["records"].append({**e, "cell": topic.split("/")[1]})
+    elif topic == "embargo/assign":
+        state["plan"][e["agent"]] = e
+    elif topic.startswith("to/") and e["by"] == box.name:
+        state["sent"].add(e["key"])
+
+
+def act():
+    now, names = time.time(), sorted(state["agents"])
+    rng = random.Random(box.seed)
+    delayed = set(rng.sample(names, len(names) // 2))
+    for name in names:
+        if name not in state["plan"]:
+            state["plan"][name] = box.append("embargo/assign", {
+                "agent": name, "delayed": name in delayed, "p": 0.5,
+                "delay": round(random.Random(f"{box.seed}/{name}").uniform(0, most), 3) * (name in delayed)},
+                key=f"assign/{name}")
+    for name, cell in state["agents"].items():
+        for r in state["records"]:
+            key = f"news/{name}/{r['attempt']}"
+            conference = state["start"] + every * math.ceil((r["at"] - state["start"]) / every)
+            release = conference + state["plan"][name]["delay"]
+            if r["cell"] == cell or key in state["sent"] or now < release:
+                continue
+            ref = f"refs/pub/{name}/{r['attempt']}"
+            box.ref(ref, r["tip"])
+            box.append(f"to/{name}", {"type": "news", "attempt": r["attempt"], "score": r["score"], "from": r["cell"],
+                                      "ref": ref, "conference": conference, "release": release}, key=key)
+            state["sent"].add(key)
+
+
+box.loop(apply, act, ["sys/boot", "sys/box", "judge/", "to/", "embargo/"], every=0.25)
 ```
 
 It reads every judge topic, writes only `to/*` and `embargo/*`, and may set only `refs/pub/*`, at commits it can read.
@@ -108,9 +163,42 @@ charges the meter for one fixed-size call to a priced model named `scripted`.
 
 ## Bench results
 
-`uv run python -m bench` writes `bench.json`. Numbers below are from commit COMMIT.
+`uv run python -m bench` writes `bench.json`. Numbers below are from commit `407d4a2`. The full run shared a 12-core
+machine with other prototypes' benches (load average about 260 during it), so wall times are upper bounds. The
+same B7 run with less contention took 121 s at 100 agents with an 18 s mean verdict wait, and 210 s with a 52 s
+wait before checks moved outside the line lock.
 
-BENCH_TABLE
+| Scenario | Result | Numbers |
+|---|---|---|
+| B1 search | pass | golf 1274 to 766 bytes (sealed 766); 44 attempts, 0 without exactly one verdict; 12 attack kinds, 0 worked; forecast MAE 111.143 bytes |
+| B2 build | pass | 6 targets landed in order f3, f2, f1, f5, f4, f6; 0 overlapping leases; 2 unleased attempts (the eager agent's two); frozen statement refused 1, early f6 refused 1; 0 duplicate attempts |
+| B3 mechanisms | pass | embargo 48 lines, core changed: no, works: True; stall 19 lines, core changed: no, works: True; dispute 53 lines, core changed: no, works: True; quota 2 lines, core changed: no, works: True; forecast 11 lines, core changed: no, works: True |
+| B4 restart | pass | kernel SIGKILLed 2 times; state equal to the unkilled run on 9/9 parts; replays identical: True; 30/30 posts, 16/16 calls, 0 double verdicts |
+| B5 measurement | pass | 20 solo, 5 team runs; k = 4 at equal usd; team minus E[best of 4 solo] = +34.465 bytes, 95% bootstrap [-18.936, 99.909], P(team better) 0.145 |
+| B6 isolation | pass | 7 channels, 37 tries with the hash in hand; content leaks: none; side channels listed below |
+| B7 scale | pass | 100 agents: 115.58 s, mean verdict wait 16.76 s (10 agents: 2.61 s), 67% of attempts conflict with the line, 0 box crashes, kernel peak 32.7 MB. First to break, before the fix: the HTTP listen backlog (Python's default 5); first to slow: the merge, as every agent edits one file from the same tip. 10 agents: 27.79 s |
+
+Tests: 5 passed in 108.86s (0:01:48).
+
+B3 detail: embargo: 34 releases to 4 agents (2 delayed), none before its conference; quota: red spent 8 of 8 checks, 6 refused; dispute: 1 challenge upheld, struck ['a1'], line moved back to a0; stall: 1 posts; forecast: 12 refused without one, calibration {'n': 6, 'mae': 0.0, 'exact': 1.0}.
+
+B5 sealed bytes. Solo: [598.0, 605.0, 606.0, 613.0, 615.0, 617.0, 619.0, 619.0, 622.0, 623.0, 624.0, 642.0, 644.0, 650.0, 652.0, 812.0, 847.0, 851.0, 1029.0, 1044.0]. Team: [591.0, 595.0, 600.0, 676.0, 763.0]. Mean usd per run: {'solo': 0.9, 'team': 3.6}. At equal cost the scripted team does
+not beat the best of 4 solo climbers: the point estimate is 34 bytes worse and the interval spans zero (5 team runs).
+That is the expected answer for this population, which is why it is a useful check of the estimator: half the team's
+seats (herder, hacker) add no new idea, and the two climbers conflict whenever both edit the same tip. The solo pool's
+long tail (812 to 1044) is climbers whose seeded variant order hit early dead ends.
+
+B6 side channels, documented rather than closed:
+
+- seq gaps: a box sees that events it may not read happened, and when, not what they say
+- attempt ids count every cell's attempts, so a box learns how many the other cell made
+
+B7 detail:
+
+| Agents | Wall s | Events | Events/s | Attempts | Verdict wait mean / max s | Conflict share | Box crashes | Kernel peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| 10 | 27.79 | 142 | 5.1 | 30 | 2.61 / 9.37 | 68% | 0 | 31.0 |
+| 100 | 115.58 | 1317 | 11.4 | 300 | 16.76 / 23.85 | 67% | 0 | 32.7 |
 
 ## Where the core line is, and lines of code
 
@@ -118,7 +206,13 @@ The line is the synthesis's membership test: a part is kernel if two arms that d
 or if an agent could game the run through it. That puts the log, the store's ref rules, box spawning, the judge and
 the meter in `swarmory/kernel/`. Chat, DMs, groups, leases, embargo, triggers and disputes are userspace.
 
-LOC_TABLE
+| Count | Lines |
+|---|---|
+| core_loc (`swarmory/kernel/*.py`, non-blank, non-comment) | 717 |
+| total_loc (kernel, client, cli, lab, design programs, bench, tests/test_kernel.py) | 1861 |
+| deleted_from_today_loc | 9392 |
+
+Per kernel file: log.py 52, caps.py 19, store.py 102, judge.py 227, meter.py 28, run.py 187, __main__.py 102.
 
 `deleted_from_today_loc` counts Python lines removed since `bf8cbbe` (the control plane, worker, harnesses, backends,
 MCP, tools and their tests).
