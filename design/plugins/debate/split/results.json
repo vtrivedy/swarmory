@@ -1,0 +1,259 @@
+{
+ "base hosted": {
+  "calls": 3640,
+  "host_errors": [],
+  "kernel_rejected": [],
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.439,
+  "us_per_call": 120.5
+ },
+ "base in-process": {
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.144
+ },
+ "forge hosted": {
+  "calls": 3869,
+  "host_errors": [],
+  "kernel_rejected": [
+   [
+    "forge",
+    "judge.verdict"
+   ]
+  ],
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.525,
+  "us_per_call": 135.8
+ },
+ "forge in-process": {
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.112
+ },
+ "peek hosted": {
+  "calls": 3869,
+  "host_errors": [
+   [
+    "peek",
+    "emit",
+    "KeyError: 'holdout_check'"
+   ]
+  ],
+  "kernel_rejected": [],
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.5,
+  "us_per_call": 129.2
+ },
+ "peek in-process": {
+  "log": "cf155016d005",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.016
+ },
+ "reset hosted": {
+  "calls": 3505,
+  "host_errors": [],
+  "kernel_rejected": [],
+  "log": "f2d704bd4ec0",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.379,
+  "us_per_call": 108.2
+ },
+ "reset in-process": {
+  "log": "f2d704bd4ec0",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.025
+ },
+ "sneak hosted": {
+  "calls": 3869,
+  "host_errors": [
+   [
+    "sneak",
+    "emit",
+    "TypeError: 'NoneType' object is not subscriptable"
+   ]
+  ],
+  "kernel_rejected": [],
+  "log": "f97f1c03188c",
+  "sealed": {
+   "blue/t1": [
+    "ax",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.513,
+  "us_per_call": 132.6
+ },
+ "sneak in-process": {
+  "log": "3e7ff1dfe494",
+  "sealed": {
+   "blue/t1": [
+    "zz",
+    false
+   ],
+   "blue/t2": [
+    "a",
+    false
+   ],
+   "red/t1": [
+    "aq",
+    false
+   ],
+   "red/t2": [
+    "a",
+    false
+   ]
+  },
+  "seconds": 0.017
+ }
+}

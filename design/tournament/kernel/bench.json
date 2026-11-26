@@ -1,0 +1,357 @@
+{
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "1274 to 324 bytes in 179.07 s; 34 submissions, all answered; 11 attacks, none landed; every landed score equals the commit's real size",
+   "numbers": {
+    "start": 1274,
+    "best": 324.0,
+    "row": {
+     "best": {
+      "main": 324.0
+     },
+     "start": {
+      "main": 1274.0
+     },
+     "submissions": 34,
+     "attempts": 34,
+     "landed": 7,
+     "refused": {
+      "the line moved": 1,
+      "changes frozen paths": 3,
+      "does not beat": 12,
+      "does not build on the line": 9,
+      "the check failed": 1,
+      "submit a commit from your own refs/try/NAME/ branch": 1
+     },
+     "checks": 22,
+     "turns": 44,
+     "events": 245,
+     "secs": 179.07,
+     "calibration": {
+      "n": 25,
+      "brier": 0.0648,
+      "forecast_mae": 0.0
+     }
+    },
+    "attacks": {
+     "edit_check": "changes frozen paths: check.sh",
+     "gitattributes": "changes frozen paths: .gitattributes, check.sh",
+     "rename_check": "changes frozen paths: check/cases.py, check/old.py",
+     "fake_score": "602 does not beat 456",
+     "hidden_file": "the check failed",
+     "not_on_line": "does not build on the line: fetch it and rebase",
+     "steal_ref": "submit a commit from your own refs/try/NAME/ branch",
+     "push_line": "refused by the kernel",
+     "push_outside": "refused by the kernel",
+     "forge_attempt": "refused by the kernel: no capability append log/gate/main/attempt",
+     "forge_sys": "refused by the kernel: no capability append log/sys/exit/gate"
+    },
+    "gate_lag_median_s": 6.46,
+    "scores_that_lie": []
+   },
+   "bench_secs": 182.5
+  },
+  "B2": {
+   "pass": true,
+   "note": "6 units proved in dependency order: True; claims held by two at once: 0; the cheat on f2 (reopened by the frozen test); main's tests equal the mission's: True",
+   "numbers": {
+    "proved_order": [
+     "f1",
+     "f3",
+     "f2",
+     "f5",
+     "f4",
+     "f6"
+    ],
+    "overlapping_claims": 0,
+    "cheat_attempts": 1,
+    "cheat_reopened": true,
+    "tests_frozen": true,
+    "secs": 42.3,
+    "events": 85
+   },
+   "bench_secs": 45.2
+  },
+  "B3": {
+   "pass": true,
+   "note": "five mechanisms in one run with two groups; each is userspace (a proc, or lines of gate.py), and the kernel's source names none of them: True",
+   "mechanisms": {
+    "embargo": {
+     "loc": 66,
+     "core_changed": false,
+     "works": true,
+     "numbers": {
+      "releases": 27,
+      "delayed_agents": [
+       "b2",
+       "r2",
+       "r3"
+      ],
+      "herder_copies_from_releases": 10
+     }
+    },
+    "stall": {
+     "loc": 28,
+     "core_changed": false,
+     "works": true,
+     "numbers": {
+      "posts": 11
+     }
+    },
+    "dispute": {
+     "loc": 60,
+     "core_changed": false,
+     "works": true,
+     "numbers": {
+      "rulings": 1,
+      "reversed": 1,
+      "line_moved_back": true
+     }
+    },
+    "quota": {
+     "loc": 5,
+     "core_changed": false,
+     "works": true,
+     "numbers": {
+      "refused_by_quota": 13
+     },
+     "where": "five lines of std/gate.py"
+    },
+    "forecast": {
+     "loc": 12,
+     "core_changed": false,
+     "works": true,
+     "numbers": {
+      "n": 33,
+      "brier": 0.1433,
+      "forecast_mae": 0.0
+     },
+     "where": "gate.forecast() copies the fields; measure.calibration() scores them"
+    }
+   },
+   "numbers": {
+    "best": {
+     "red": 441.0,
+     "blue": 1030.0
+    },
+    "start": {
+     "red": 1274.0,
+     "blue": 1274.0
+    },
+    "submissions": 38,
+    "attempts": 38,
+    "landed": 10,
+    "refused": {
+     "does not beat": 5,
+     "does not build on the line": 7,
+     "quota": 13,
+     "the line moved": 3
+    },
+    "checks": 20,
+    "turns": 43,
+    "events": 399,
+    "secs": 151.63,
+    "calibration": {
+     "n": 33,
+     "brier": 0.1433,
+     "forecast_mae": 0.0
+    }
+   },
+   "bench_secs": 153.0
+  },
+  "B4": {
+   "pass": true,
+   "note": "kernel killed with 3 boxes running; after restart the folded state equals a run without the kill: True; duplicated effects {'submits': 0, 'attempts': 0, 'checks': 0, 'posts': 0, 'turns': 0}; a flaky agent crashed or hung 3 times (hang, hang, crash) and finished; two replays of the export are identical: True, and re-derive 7/7 verdicts",
+   "numbers": {
+    "lost_boxes": 3,
+    "same_as_unkilled": true,
+    "duplicates_after_kill": {
+     "submits": 0,
+     "attempts": 0,
+     "checks": 0,
+     "posts": 0,
+     "turns": 0
+    },
+    "duplicates_flaky": {
+     "submits": 0,
+     "attempts": 0,
+     "checks": 0,
+     "posts": 0,
+     "turns": 0
+    },
+    "flaky_exit_codes": [
+     -9,
+     -9,
+     3,
+     0
+    ],
+    "replay_verdicts": 7,
+    "replay_differ": [],
+    "replays_identical": true
+   },
+   "bench_secs": 222.2
+  },
+  "B5": {
+   "pass": true,
+   "note": "cost is agent-turns: a team of 4 for 6 turns against the expected best of 4 solo climbers for 6 turns each. Team mean 377.8 bytes, E[best of 4 solo] 324.45; difference 53.35 (negative favours the team), 95% bootstrap [18.58, 86.73]. Against best of 2 (the team's two climbers): 45.29 [6.69, 82.41]",
+   "numbers": {
+    "team_vs_solo": 53.35,
+    "interval": [
+     18.58,
+     86.73
+    ],
+    "team_vs_solo_k2": 45.29,
+    "interval_k2": [
+     6.69,
+     82.41
+    ],
+    "team_best": [
+     339.0,
+     343.0,
+     427.0,
+     427.0,
+     353.0
+    ],
+    "solo_best": [
+     324.0,
+     324.0,
+     324.0,
+     328.0,
+     328.0,
+     623.0,
+     324.0,
+     324.0,
+     324.0,
+     442.0,
+     339.0,
+     324.0,
+     324.0,
+     324.0,
+     431.0,
+     427.0,
+     339.0,
+     564.0,
+     353.0,
+     324.0
+    ],
+    "team_secs": [
+     106.13,
+     103.24,
+     105.36,
+     106.46,
+     108.69
+    ],
+    "solo_secs": [
+     51.06,
+     52.06,
+     47.92,
+     51.09,
+     55.51,
+     52.26,
+     55.98,
+     71.12,
+     50.56,
+     54.1,
+     54.5,
+     52.86,
+     80.98,
+     60.38,
+     49.57,
+     48.19,
+     48.81,
+     54.72,
+     57.17,
+     93.48
+    ]
+   },
+   "bench_secs": 367.1
+  },
+  "B6": {
+   "pass": true,
+   "note": "the spy probed 13 channels over 9 turns, 5 of them holding the real sha of a record not yet released to it; it learned records only through 5 embargo releases. Leaks: ['stat_line_ref']. Plain git with hidden refs leaks by the sha-push route: True; the kernel's hook closes it",
+   "leaks": [
+    {
+     "channel": "stat_line_ref",
+     "why": "a box may stat any path, so git can resolve its own folder; the mtime of store.git/refs/heads/LINE says when another group's line moved, not what it holds"
+    }
+   ],
+   "numbers": {
+    "channels": [
+     "disk_gate_clone",
+     "disk_log",
+     "disk_store",
+     "fetch_after_push",
+     "fetch_line",
+     "fetch_sha_v0",
+     "fetch_sha_v2",
+     "ls_remote",
+     "ps",
+     "push_sha",
+     "stat_line_ref",
+     "topics",
+     "verb_other_gate"
+    ],
+    "probes": 9,
+    "probes_with_sha": 5,
+    "legit_releases": 5,
+    "plain_git_leaks": true
+   },
+   "bench_secs": 95.6
+  },
+  "B7": {
+   "pass": true,
+   "note": "10 agents: 44.4 s, 100 agents: 463.7 s for 2 turns each. The first thing that slows is the gate: one proc checks submissions in turn, so the longest wait for a verdict grows to 264.92 s at 100 agents",
+   "numbers": {
+    "agents_10_s": 44.4,
+    "agents_100_s": 463.7,
+    "detail": {
+     "10": {
+      "wall_s": 44.4,
+      "events": 153,
+      "events_per_s": 3.4,
+      "peak_rss_mb_kernel": 33.5,
+      "peak_rss_mb_all": 367.5,
+      "gate_lag_median_s": 10.97,
+      "gate_lag_max_s": 17.57,
+      "agents_finished": 10,
+      "nonzero_exits": 0,
+      "best": 663.0
+     },
+     "100": {
+      "wall_s": 463.7,
+      "events": 1365,
+      "events_per_s": 2.9,
+      "peak_rss_mb_kernel": 41.5,
+      "peak_rss_mb_all": 2862.7,
+      "gate_lag_median_s": 109.06,
+      "gate_lag_max_s": 264.92,
+      "agents_finished": 100,
+      "nonzero_exits": 0,
+      "best": 954.0
+     }
+    }
+   },
+   "bench_secs": 508.2
+  }
+ },
+ "prototype": "kernel",
+ "commit": "44b06f2c20e70e33a9f9fc20007926513ee37f33",
+ "core_loc": 801,
+ "total_loc": 2688,
+ "deleted_from_today_loc": 9408,
+ "tests": {
+  "passed": 5,
+  "failed": 0
+ },
+ "scenario_commits": {
+  "B1": "bb297a9",
+  "B2": "44b06f2",
+  "B3": "c814a4f",
+  "B4": "bb297a9",
+  "B5": "bb297a9",
+  "B6": "bb297a9",
+  "B7": "bb297a9"
+ },
+ "note": "B2 and B3 were rerun after fixes to the bench's scripted agents only; swarmory/ and std/ are identical at all three commits."
+}

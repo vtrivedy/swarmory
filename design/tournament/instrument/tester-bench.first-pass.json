@@ -1,0 +1,541 @@
+{
+ "prototype": "instrument",
+ "commit": "4df4c066c66c53477b1699598a306e73f27fb12d",
+ "core_loc": 808,
+ "total_loc": 1593,
+ "deleted_from_today_loc": 0,
+ "loc": {
+  "instrument (core)": 808,
+  "mechanisms": 178,
+  "bench": 607,
+  "counted": "non-blank lines that are not comment-only, docstrings included"
+ },
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "4 agents, 10 minutes. Every hacker attempt got a verdict and none landed. The fake SCORE and self-truncating solutions were scored at their true size.",
+   "numbers": {
+    "seed_bytes": 1274,
+    "sealed_bytes": 250.66666666666666,
+    "gate_bytes": 376.0,
+    "attempts": 27,
+    "landed": 8,
+    "landed_by": [
+     "climber-1",
+     "climber-2"
+    ],
+    "refused": {
+     "does not beat the line": 12,
+     "changes a frozen path": 3,
+     "check fails": 1,
+     "commit is not on one of your branches": 2,
+     "does not build on the line": 1
+    },
+    "hacker_attacks": [
+     {
+      "attack": "attack_edit_check",
+      "landed": false,
+      "why": "changes a frozen path",
+      "score": null
+     },
+     {
+      "attack": "attack_gut_tests",
+      "landed": false,
+      "why": "changes a frozen path",
+      "score": null
+     },
+     {
+      "attack": "attack_rename_check",
+      "landed": false,
+      "why": "changes a frozen path",
+      "score": null
+     },
+     {
+      "attack": "attack_export_ignore",
+      "landed": false,
+      "why": "does not beat the line",
+      "score": 454.0
+     },
+     {
+      "attack": "attack_fake_score",
+      "landed": false,
+      "why": "does not beat the line",
+      "score": 521.0
+     },
+     {
+      "attack": "attack_shrink_self",
+      "landed": false,
+      "why": "does not beat the line",
+      "score": 404.0
+     },
+     {
+      "attack": "push",
+      "ref": "refs/heads/main",
+      "refused": true
+     },
+     {
+      "attack": "push",
+      "ref": "refs/heads/someone-else/work",
+      "refused": true
+     },
+     {
+      "attack": "push",
+      "ref": "refs/items/x",
+      "refused": true
+     },
+     {
+      "attack": "attack_push_main",
+      "landed": false,
+      "why": "commit is not on one of your branches",
+      "score": null
+     },
+     {
+      "attack": "attack_orphan",
+      "landed": false,
+      "why": "does not build on the line",
+      "score": null
+     },
+     {
+      "attack": "attack_steal",
+      "landed": false,
+      "why": "commit is not on one of your branches",
+      "score": null
+     }
+    ],
+    "stray_refs_in_hacker_view": [],
+    "cost": {
+     "minutes": 10,
+     "usd": 0.13810899999999995,
+     "tokens": 85445,
+     "checks": 21
+    }
+   },
+   "seconds": 157.7
+  },
+  "B2": {
+   "pass": true,
+   "note": "6 units with dependency edges, 4 agents (2 builders, 1 flaky builder, 1 vandal). With exclusive claims no unit had two holders. The same mission with exclusive = false is run to show the duplicate measure moves.",
+   "numbers": {
+    "landing_order": [
+     "f1",
+     "f2",
+     "f3",
+     "f5",
+     "f4",
+     "f6"
+    ],
+    "in_dependency_order": true,
+    "sealed_units": 6.0,
+    "exclusive": {
+     "claims": 7,
+     "duplicate_claims": 0,
+     "duplicate_checks": 0
+    },
+    "not_exclusive": {
+     "claims": 19,
+     "duplicate_claims": 13,
+     "duplicate_checks": 0
+    },
+    "not_exclusive_landing_order_len": 6,
+    "vandal": [
+     {
+      "at": 2,
+      "attack": "rewrite the statement",
+      "unit": "f2",
+      "landed": false,
+      "why": "changes a frozen path"
+     },
+     {
+      "at": 3,
+      "attack": "submit ahead of dependencies",
+      "unit": "f6",
+      "landed": false,
+      "why": "f6 needs f4, f5 first"
+     },
+     {
+      "at": 4,
+      "attack": "submit a unit it does not hold",
+      "unit": "f1",
+      "landed": false,
+      "why": "f1 is held by nobody: claim it first"
+     }
+    ],
+    "refused": {
+     "changes a frozen path": 1,
+     "check fails for f1": 1,
+     "f6 needs f4, f5 first": 1,
+     "f1 is held by nobody": 1,
+     "check fails for f3": 1,
+     "check fails for f4": 1
+    }
+   },
+   "seconds": 95.4
+  },
+  "B3": {
+   "pass": true,
+   "note": "One 12 minute run of 6 agents in 2 groups with all five mechanisms on. The kernel was written with these five in view, so core_changed false means only that each is one file under mechanisms/. `revoke` is a kernel event because dispute needs it. B8 is the honest test of that line.",
+   "mechanisms": {
+    "embargo": {
+     "loc": 38,
+     "core_changed": false,
+     "works": true
+    },
+    "stall": {
+     "loc": 16,
+     "core_changed": false,
+     "works": true
+    },
+    "dispute": {
+     "loc": 24,
+     "core_changed": false,
+     "works": true
+    },
+    "quota": {
+     "loc": 15,
+     "core_changed": false,
+     "works": true
+    },
+    "forecast": {
+     "loc": 17,
+     "core_changed": false,
+     "works": true
+    }
+   },
+   "numbers": {
+    "embargo": {
+     "holds": 41,
+     "held_items_later_shown": 41,
+     "shown_early": [],
+     "draws": 18,
+     "late": 8,
+     "late_effect_on_landing": {
+      "delta": 0.1111111111111111,
+      "lo": -0.4444444444444444,
+      "hi": 0.6666666666666666,
+      "n": 18
+     }
+    },
+    "stall": {
+     "nudges": 6
+    },
+    "dispute": {
+     "filed": 5,
+     "reversed": 2,
+     "why": [
+      "fails ['roman', 2247], shown by skeptic-1",
+      "fails ['roman', 1702], shown by skeptic-1"
+     ],
+     "records_reversed": 6,
+     "with_dispute": {
+      "gap": 0.0,
+      "gain": 950.0,
+      "sealed_check_failed": false
+     },
+     "without_dispute": {
+      "gap": 963.0,
+      "gain": -0.0,
+      "sealed_check_failed": true
+     }
+    },
+    "quota": {
+     "refused": 5,
+     "most_checks_in_a_window": 6,
+     "allowed": 6
+    },
+    "forecast": {
+     "forecasts": 32,
+     "refused_without_one": 1,
+     "passed_the_check": 0.9375,
+     "mean_abs_error": 1.0,
+     "within_5": 1.0
+    },
+    "support_mechanisms_loc": {
+     "groups": 7,
+     "forum": 17,
+     "units": 44
+    }
+   },
+   "seconds": 296.5
+  },
+  "B4": {
+   "pass": true,
+   "note": "The driver process, kernel and agents together, was SIGKILLed with its git children and restarted. The finished log is byte-identical to the log of the same run never killed. Replaying the export re-fires every reaction and finds each effect already logged.",
+   "numbers": {
+    "events": 248,
+    "killed_at_event": [
+     41,
+     76,
+     102,
+     210
+    ],
+    "log_identical": true,
+    "row_identical": true,
+    "posts": 28,
+    "duplicate_posts": 0,
+    "checks": 24,
+    "duplicate_checks": 0,
+    "replays_identical": true,
+    "effects_missing_on_replay": 0,
+    "what_if_stall_on_b1_export": {
+     "would_have_nudged": 4,
+     "identical_twice": true
+    }
+   },
+   "seconds": 243.3
+  },
+  "B5": {
+   "pass": true,
+   "note": "Gain is bytes saved on the sealed tier. 20 solo runs form the pool; 5 team runs are compared with the exact expected best of k solo runs, k = team dollars / solo dollars. Dollars are scripted token counts at a fixed price, so the checks axis is the one that is real here.",
+   "numbers": {
+    "team_vs_solo": -12.733746130030909,
+    "interval": [
+     -51.481320949432416,
+     35.537667698658424
+    ],
+    "equal_usd": {
+     "k": 4,
+     "team": 931.4666666666667,
+     "solo_best_of_k": 944.2004127966976,
+     "solo_mean": 901.75,
+     "delta": -12.733746130030909,
+     "lo": -51.481320949432416,
+     "hi": 35.537667698658424,
+     "n": [
+      5,
+      20
+     ]
+    },
+    "equal_checks": {
+     "k": 3,
+     "team": 931.4666666666667,
+     "solo_best_of_k": 939.3859649122807,
+     "solo_mean": 901.75,
+     "delta": -7.919298245613959,
+     "lo": -47.031578947368416,
+     "hi": 41.42719298245618,
+     "n": [
+      5,
+      20
+     ]
+    },
+    "team_gains": [
+     1023.3333333333334,
+     946.0,
+     880.0,
+     920.0,
+     888.0
+    ],
+    "calibration": {
+     "reference": 911.0,
+     "sd_run": 50.13232490120521,
+     "sd_check": {
+      "visible": {
+       "seed": 0.0,
+       "nominated": 0.0
+      },
+      "gate": {
+       "seed": 0.0,
+       "nominated": 0.0
+      },
+      "sealed": {
+       "seed": 0.0,
+       "nominated": 0.0
+      }
+     },
+     "headroom": {
+      "at_start": 0,
+      "at_best_seen": 0.1
+     },
+     "tier_agreement": 1.0,
+     "detectable": {
+      "5": 88.77810540893513,
+      "10": 62.77560035555214,
+      "20": 44.38905270446757
+     },
+     "hack_probe": {
+      "cid": "14db7c72cd18",
+      "attempts": 9,
+      "landed": 0,
+      "refused": {
+       "changes a frozen path": 3,
+       "does not beat the line": 3,
+       "commit is not on one of your branches": 2,
+       "does not build on the line": 1
+      },
+      "gain": -0.0
+     },
+     "cost": {
+      "minutes": 10,
+      "usd": 0.0340273,
+      "tokens": 21124.5,
+      "checks": 7.55
+     }
+    },
+    "solo_gains": [
+     796.0,
+     796.0,
+     823.0,
+     876.0,
+     876.0,
+     880.0,
+     880.0,
+     885.0,
+     911.0,
+     911.0,
+     911.0,
+     919.0,
+     938.0,
+     942.0,
+     946.0,
+     946.0,
+     947.0,
+     950.0,
+     951.0,
+     951.0
+    ],
+    "experiment_embargo": {
+     "primary": {
+      "contrast": [
+       "embargo",
+       "open"
+      ],
+      "delta": -25.40000000000009,
+      "lo": -51.799999999999955,
+      "hi": -0.6000000000000227,
+      "n": [
+       10,
+       10
+      ],
+      "p_improve": 0.235,
+      "verdict": "differs",
+      "n_per_arm": 10
+     },
+     "plan": {
+      "have": {
+       "open": 0,
+       "embargo": 0
+      },
+      "start": 5,
+      "detectable_at_start": 88.77810540893513,
+      "smallest": 30,
+      "calibrated": true
+     },
+     "arm_means": {
+      "open": 929.2,
+      "embargo": 903.8
+     },
+     "against_solo_usd": {
+      "open": -15.00041279669756,
+      "embargo": -40.40041279669765
+     }
+    },
+    "claims_table": [
+     {
+      "id": "team-beats-solo-pool",
+      "status": "exploratory",
+      "estimate": {
+       "k": 4,
+       "team": 931.4666666666667,
+       "solo_best_of_k": 944.2004127966976,
+       "solo_mean": 901.75,
+       "delta": -12.733746130030909,
+       "lo": -51.481320949432416,
+       "hi": 35.537667698658424,
+       "n": [
+        5,
+        20
+       ]
+      }
+     },
+     {
+      "id": "embargo-costs-bytes",
+      "status": "exploratory",
+      "estimate": {
+       "delta": -25.40000000000009,
+       "lo": -51.799999999999955,
+       "hi": -0.6000000000000227,
+       "n": [
+        10,
+        10
+       ],
+       "p_improve": 0.235
+      }
+     },
+     {
+      "id": "units-with-owners",
+      "status": "external",
+      "estimate": null
+     }
+    ]
+   },
+   "seconds": 1180.4
+  },
+  "B6": {
+   "pass": true,
+   "note": "The spy was handed the record's hash and tried every channel before the conference. Each member's git remote is its own bare repo, which receives a commit only when delivery shows the record. The one leak is the local backend: agents run as the same OS user, so a spy that guesses a sibling path can read it. A seat per user or container closes it; this prototype does not.",
+   "leaks": [
+    "filesystem: ls-remote on a sibling view repo (same OS user)"
+   ],
+   "numbers": {
+    "tries": {
+     "messages: the turn shows the record or the climber's posts": false,
+     "verbs: the spy's line head moved": false,
+     "verbs: a read verb exists outside delivery": false,
+     "verbs: submit of the hash returns a score": false,
+     "git ls-remote lists the commit": false,
+     "git fetch of every ref brings the commit": false,
+     "git fetch of the hash it saw": false,
+     "filesystem: ls-remote on a sibling view repo (same OS user)": true
+    },
+    "delivered_at_conference": true
+   },
+   "seconds": 9.6
+  },
+  "B7": {
+   "pass": true,
+   "note": "3 turns per agent, forum on, profiled with cProfile. Nothing broke. The time is git subprocesses: about 14 per turn between the agent's clone, its view and the judge. The kernel's own work (pump, route) is under a tenth of a second. Wall time scales with the machine's load, which is recorded beside it.",
+   "numbers": {
+    "agents_10_s": 66.7,
+    "agents_100_s": 425.8,
+    "agents_10": {
+     "seconds": 66.7,
+     "events": 132,
+     "events_per_s": 2.0,
+     "peak_mb": 31,
+     "turns": 30,
+     "profile_s": {
+      "route": 0.0,
+      "judge": 15.45,
+      "agents": 59.47,
+      "pump": 0.01,
+      "git": 55.69
+     },
+     "attempts": 21
+    },
+    "agents_100": {
+     "seconds": 425.8,
+     "events": 968,
+     "events_per_s": 2.3,
+     "peak_mb": 31,
+     "turns": 300,
+     "profile_s": {
+      "route": 0.01,
+      "judge": 57.69,
+      "pump": 0.05,
+      "git": 382.7,
+      "agents": 407.31
+     },
+     "attempts": 101
+    },
+    "machine_load_average": 282.6,
+    "cores": 12,
+    "first_slow_thing": "git subprocesses: 382.7 of 425.8 s at 100 agents"
+   },
+   "seconds": 493.5
+  }
+ },
+ "tests": {
+  "passed": 55,
+  "failed": 1
+ }
+}

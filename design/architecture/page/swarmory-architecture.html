@@ -1,0 +1,913 @@
+<title>Swarmory Architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column, wide tables scroll inside their own frames; verdict first, evidence after. */
+:root{
+  --bg:#f5f6f8; --panel:#ffffff; --fg:#151a22; --muted:#5a6372; --line:#dce0e6;
+  --accent:#2a55b8; --accent-soft:#e6ecf8; --good:#1d7a4c; --good-soft:#e3f2ea; --bad:#b0412c; --bad-soft:#f8e7e3;
+  --sans:"Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0f1218; --panel:#161b23; --fg:#e6e9ee; --muted:#9aa3b2; --line:#2a313c;
+  --accent:#7fa2f0; --accent-soft:#1c2740; --good:#5cc08c; --good-soft:#15291f; --bad:#ec8a73; --bad-soft:#33201b; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0f1218; --panel:#161b23; --fg:#e6e9ee; --muted:#9aa3b2; --line:#2a313c;
+  --accent:#7fa2f0; --accent-soft:#1c2740; --good:#5cc08c; --good-soft:#15291f; --bad:#ec8a73; --bad-soft:#33201b; color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:16px/1.6 var(--sans);padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+main{max-width:860px;margin:0 auto;padding-block:48px 80px;display:grid;gap:48px}
+section{display:grid;gap:16px;min-width:0}
+h1{font-size:2.1rem;line-height:1.15;margin:0;text-wrap:balance;letter-spacing:-.01em}
+h2{font-size:1.4rem;line-height:1.25;margin:0;text-wrap:balance}
+h3{font-size:1.05rem;margin:0}
+p{margin:0;max-width:68ch}
+.eyebrow{font:500 .72rem/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.lede{font-size:1.1rem;color:var(--muted)}
+code,.mono{font-family:var(--mono);font-size:.86em}
+a{color:var(--accent)}
+.verdict{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px 22px;display:grid;gap:12px}
+.verdict ul{margin:0;padding-left:1.1em;display:grid;gap:8px}
+.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+table{border-collapse:collapse;width:100%;min-width:640px;font-size:.9rem}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font:600 .72rem/1.3 var(--mono);letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+tr:last-child td{border-bottom:0}
+td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.tag{display:inline-block;font:500 .7rem/1.6 var(--mono);padding:0 7px;border-radius:999px;white-space:nowrap}
+.tag.keep{background:var(--good-soft);color:var(--good)}
+.tag.add{background:var(--accent-soft);color:var(--accent)}
+.tag.no{background:var(--bad-soft);color:var(--bad)}
+pre{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto;font:13px/1.55 var(--mono)}
+.chart{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto}
+.chart svg{display:block;width:100%;min-width:560px;height:auto}
+.chart text{font-family:var(--mono);font-size:11px;fill:var(--muted)}
+.chart .lbl{fill:var(--fg);font-family:var(--sans);font-size:12px}
+.note{font-size:.88rem;color:var(--muted)}
+ol.steps{margin:0;padding-left:1.3em;display:grid;gap:10px}
+.sources{font-size:.85rem;columns:2 300px;gap:24px}
+.sources a{word-break:break-all}
+</style>
+<style>
+.toc{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:.88rem}
+.toc a{text-decoration:none}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;display:grid;gap:2px}
+.stat b{font:600 1.45rem/1.2 var(--sans);color:var(--fg)}
+.stat span{font-size:.82rem;color:var(--muted)}
+.tag.core{background:var(--accent-soft);color:var(--accent)}
+.tag.trusted{background:var(--bad-soft);color:var(--bad)}
+.tag.out{background:var(--bg);color:var(--muted);border:1px solid var(--line)}
+details{background:var(--panel);border:1px solid var(--line);border-radius:10px;min-width:0}
+details>summary{cursor:pointer;padding:12px 16px;font-weight:600}
+details>.wrap{border:0;border-top:1px solid var(--line);border-radius:0 0 10px 10px}
+details>p{padding:0 16px 14px}
+h3{margin-top:8px}
+.chart .h{font-family:var(--sans);font-size:12px;font-weight:600;fill:var(--fg)}
+.chart .r{font-family:var(--sans);font-size:12px;font-weight:600;fill:var(--muted)}
+.chart .rk{fill:var(--accent)}
+.chart .d{font-size:10.5px;fill:var(--muted)}
+.chart .m{font-size:11px;fill:var(--fg)}
+.chart .em{fill:var(--accent);font-weight:500}
+.chart .bn{font-size:10px;font-weight:600;fill:var(--fg)}
+.chart .core{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.2}
+.chart .tr{fill:var(--bad-soft);stroke:var(--bad);stroke-width:1.2}
+.chart .out{fill:var(--bg);stroke:var(--muted);stroke-width:1.1}
+.chart .st{fill:var(--good-soft);stroke:var(--good);stroke-width:1.2}
+.chart .lab{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.1}
+.chart .in{fill:var(--good-soft);stroke:var(--good);stroke-width:1.1}
+.chart .fact{fill:var(--bg);stroke:var(--muted);stroke-width:1.1}
+.chart .dash{stroke-dasharray:5 3}
+.chart .outbar{fill:var(--line);stroke:var(--muted);stroke-width:1.1}
+.src{display:block;margin-top:4px;font-size:.8rem;color:var(--muted)}
+.chart .rg{fill:none;stroke:var(--muted);stroke-width:1.3;stroke-dasharray:6 4}
+.chart .rg-k{fill:none;stroke:var(--accent);stroke-width:1.4;stroke-dasharray:6 4}
+.chart .ln{fill:none;stroke:var(--muted);stroke-width:1.4}
+.chart .ahd{fill:var(--muted);stroke:none}
+.chart .bdg{fill:var(--panel);stroke:var(--fg);stroke-width:1.1}
+.chart .band{fill:var(--bg);stroke:none}
+.chart .life{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:2 4}
+.chart .ln-log{fill:none;stroke:var(--accent);stroke-width:1.6}
+.chart .sep{fill:none;stroke:var(--accent);stroke-width:1.2;stroke-dasharray:6 4}
+.chart .ref{fill:none;stroke:var(--fg);stroke-width:1.2;stroke-dasharray:4 3}
+.chart .optc{fill:var(--panel);stroke:var(--muted);stroke-width:1.3}
+#data .chart svg{min-width:680px}
+#flows .chart svg,#system .chart svg{min-width:680px}
+</style>
+
+<main>
+<header style="display:grid;gap:12px">
+<span class="eyebrow">Architecture of record</span>
+<h1>Swarmory architecture</h1>
+<p class="lede">The tournament picked proto/unified with twelve grafts. This page compares that pick with legion and
+msgboard, keeps swarmory's own goals in view, and shows what we build. Every number comes from ARCH.md.</p>
+<nav class="toc"><a href="#decision">Decision</a><a href="#compare">legion and msgboard</a><a href="#system">System</a>
+<a href="#components">Components</a><a href="#data">Data shapes</a><a href="#flows">Flows</a>
+<a href="#extend">Extension</a><a href="#deleted">Deleted</a><a href="#plan">Build plan</a>
+<a href="#experiments">Experiments</a><a href="#open">Open decisions</a></nav>
+</header>
+<section id="decision"><h2>The decision</h2>
+<div class="verdict"><span class="eyebrow">In five sentences</span><ul>
+<li><b>Build the tournament's base</b>, proto/unified with the twelve grafts, deletions first. Neither legion nor msgboard
+has a gate during the run, a condition identity, a holdout, a replayable log or a mechanism seam, and those five things are
+swarmory's center.</li>
+<li><b>The center</b> is one fsynced, locked, keyed log of facts, a judge that runs each candidate in a no-network box and
+compares answers in its own process, four pure researcher hooks (<code>sees</code>, <code>wakes</code>, <code>refuse</code>,
+<code>emit</code>) on a kernel tick, and a lab that hashes conditions and compares a team with solo best-of-k at equal
+spend.</li>
+<li><b>Real work comes back</b> by porting main's harness drivers, turn loop, gateway, box backends and viewer onto that
+kernel. A thin Claude Code slice on the subscription comes right after the judge step.</li>
+<li><b>legion and msgboard contribute 28 ideas</b>, each reimplemented in a few lines, and nothing as code or as a
+dependency.</li>
+<li><b>Two reuse proposals are rejected.</b> Harbor is not the box layer and msgboard is not the human board. Steering is
+<code>op.*</code> facts through the one verb table. The box seam is a port of main's backends with a fail-closed network
+rule.</li>
+</ul></div>
+<div class="stats">
+<div class="stat"><b>890</b><span>core lines, eight files in <code>kernel/</code></span></div>
+<div class="stat"><b>650</b><span>trusted tier lines, about 850 after step 9</span></div>
+<div class="stat"><b>833</b><span>unified's kernel today, seven files</span></div>
+<div class="stat"><b>4</b><span>researcher hooks on a kernel tick</span></div>
+<div class="stat"><b>11</b><span>build steps, each with a check</span></div>
+</div>
+<h3>Swarmory's goals, which legion and msgboard do not share</h3>
+<div class="wrap"><table><thead><tr><th>#</th><th>Goal</th><th>What it demands of the design</th></tr></thead><tbody><tr><td>1</td><td>A research instrument for swarm designs</td><td>Two runs that differ in one design choice are comparable. Condition hash, replicates, solo best-of-k at equal cost, sealed holdout, cost vector.</td></tr><tr><td>2</td><td>A sound gate</td><td>Scores come from a judge the agents cannot influence. A forged record poisons the run.</td></tr><tr><td>3</td><td>A product that gets real work done</td><td>A mission is BRIEF.md plus a check. Run locally or on Modal, watch and steer in a viewer.</td></tr><tr><td>4</td><td>Any harness</td><td>Claude Code, Codex, pi, Deep Agents and others. Claude subscription first.</td></tr><tr><td>5</td><td>Small, editable core</td><td>A researcher adds a mechanism in a few dozen lines without touching the core. Delete before adding.</td></tr><tr><td>6</td><td>Restart and replay</td><td>A run survives a crash with no duplicated effects, and can be replayed and audited.</td></tr></tbody></table></div>
+<h3>What this round changes against the tournament proposal</h3>
+<p>Most rows change the tournament proposal of this round. Rows 1, 4, 17 and 18 also change unified's code.</p>
+<div class="wrap"><table><thead><tr><th>#</th><th>Change</th><th>Replaces</th><th>Why</th></tr></thead><tbody><tr><td>1</td><td>Log contract. Payload hash refused on mismatch, fsync before notify (F_FULLFSYNC on macOS, group commit per batch), <code>flock</code>, torn-tail truncate in place. The <code>expect</code> CAS is deleted.</td><td>Graft 1 named only the hash. Unified returns the stored event for a reused key.</td><td>Unified's log faults</td></tr><tr><td>2</td><td>A fact's <code>group</code> is derived at the door from its subject. A verdict takes the attempt's group.</td><td>The author's group</td><td>The proposal's embargo example leaked verdicts with group <code>None</code></td></tr><tr><td>3</td><td>A group's line defaults to its name. A mechanism that declares <code>separates</code> needs each separated group to own its line, checked at load.</td><td>Refs follow facts over a shared line</td><td>A shared tip would carry the other group's commits (inferred)</td></tr><tr><td>4</td><td>The secret is durable and outside every box. Token is HMAC(secret, seat, session n). Kernel URL fixed in <code>boot.json</code>.</td><td>Secret in memory. Unified writes it into the run folder.</td><td>An in-memory secret voids every re-adopted box after a restart</td></tr><tr><td>5</td><td>The condition hash is identity only. Git sha, dirty bit, harness CLI version, model snapshot and agent-facing code hashes are provenance.</td><td>Git sha in the hash</td><td>A sha in the hash orphans every paid replicate on any commit</td></tr><tr><td>6</td><td>Row flags in two tiers, exclude and caveat.</td><td>Any flag excludes</td><td>That removed every local and command-form row</td></tr><tr><td>7</td><td><code>unscored</code> only for judge-side faults. A candidate timeout or crash is a failed attempt.</td><td>Timeout gives <code>unscored</code></td><td>Otherwise an agent can delete its own replicate</td></tr><tr><td>8</td><td>Metrics are the closed set <code>pass</code>, <code>fraction</code>, <code>bytes</code>. <code>bytes</code> counts every blob except one component-matched frozen list. Symlinks refused.</td><td><code>seconds</code>, <code>cases</code></td><td>Golf's prefix bug, and <code>pass</code> was undefined</td></tr><tr><td>9</td><td>Two mission forms. Data is the default and the only one with a gate-soundness claim. Command uses judge-held tests and per-case results, carries <code>gate_custom</code> and makes no soundness claim.</td><td>A gate program as escape hatch</td><td>Real repos and Harbor imports cannot all be cases</td></tr><tr><td>10</td><td>The clock is a kernel <code>sys.tick</code> from a named driver, <code>wall(period)</code> or <code>lockstep</code>. Driver and period are in the condition.</td><td>Tick as a count of turn ends</td><td>A turn-count tick scales with team size and can deadlock</td></tr><tr><td>11</td><td>The real-agent slice is step 5, right after the judge and box.</td><td>Real agents at step 8</td><td>Spend waits for a sound gate, and no later</td></tr><tr><td>12</td><td>Steering is built. <code>op.steer</code> and <code>op.stop</code> facts go through the one verb table. The viewer is a pure reader with a steer box.</td><td>Steering named, no verb</td><td>Goal 3 names watching and steering</td></tr><tr><td>13</td><td>The trusted tier (gateway, launcher, backends) is counted and reported beside the core.</td><td>Core only</td><td>An agent could game the run through the gateway</td></tr><tr><td>14</td><td>One Box seam of four verbs with <code>Net = none | allow-list</code>, fail closed, ported from main.</td><td>Harbor environments as the box</td><td>Harbor has no list or adopt</td></tr><tr><td>15</td><td>Pushes are facts (<code>a.push</code>) written by the pre-receive hook.</td><td>Push and fetch, no fact</td><td>A crash rebuild of view repos becomes a fold</td></tr><tr><td>16</td><td>Act keys are (seat, session, turn n, harness tool-call id or ordinal), computed by the CLI.</td><td>Recorded acts, no key</td><td>A resumed turn must not duplicate a submit</td></tr><tr><td>17</td><td>The <code>cached</code> field and the check memo cache are removed. A refusal's kind, text and timing depend only on facts delivered to that seat.</td><td>Unified's judge memo</td><td>Side channels past <code>sees</code></td></tr><tr><td>18</td><td><code>ask</code> resumes an unfinished replicate.</td><td>Unified's <code>ask</code> deletes it</td><td>Deletes paid work</td></tr></tbody></table></div>
+<h3>Rulings where the three judges split</h3>
+<div class="wrap"><table><thead><tr><th>Question</th><th>Ruling</th><th>Why</th></tr></thead><tbody><tr><td><code>dirty</code> bit</td><td>caveat</td><td>The core's AST hash is in the condition, so a dirty core is already a new condition. The agent-facing rest is AST-hashed into provenance, and <code>mixed_provenance</code> catches arms that differ there.</td></tr><tr><td><code>steered</code></td><td>exclude</td><td>Two steered runs got different interventions. No pooling rule makes them one condition. They stay visible as product rows.</td></tr><tr><td>How caveat rows pool</td><td>within a cid, and every claim names each caveat and its count</td><td>Real differences such as box kind and mission form are in the cid already. Partitioning by <code>session_restarted</code> would condition on an outcome.</td></tr><tr><td>Local rows</td><td>box kind in the cid, no flag</td><td>Local and Modal rows then never pool. Which box kinds may carry a soundness claim is printed on the claim.</td></tr><tr><td>Harness CLI version, model snapshot</td><td>provenance, CLI pinned per experiment, <code>mixed_provenance</code> caveat</td><td>Claude Code updates often. Hashing it orphans replicates the way the git sha did. Left open for the owner.</td></tr><tr><td><code>session_restarted</code></td><td>caveat</td><td>A restart is how the system behaves under real harnesses. Excluding it biases toward runs that did not crash.</td></tr><tr><td>Box verbs</td><td><code>start</code>, <code>exec</code>, <code>live</code>, <code>stop</code>. Preflight lives in the launcher.</td><td>The judge needs <code>exec</code> to send cases. Preflight is a launch check, not a box verb.</td></tr><tr><td><code>describe</code></td><td>the mechanism factory's docstring, formatted with its params</td><td>No new API. <code>guide.py</code> reads <code>__doc__</code>.</td></tr><tr><td>Knockouts</td><td>a <code>sees</code> mechanism comparing <code>run.draw(seq, seat)</code> with its own param p</td><td>The set is computed, not stored. p is already in the hashed design.</td></tr><tr><td>Viewer steer box</td><td>yes, through the same verb table</td><td>Goal 3 says watch and steer in a viewer.</td></tr><tr><td>Trusted tier size</td><td>650, so core 890 plus trusted 650 is 1,540. About 850 trusted after step 9.</td><td>Sum of the component budgets.</td></tr></tbody></table></div>
+</section>
+<section id="compare"><h2>What we took from legion and msgboard, and what we did not</h2>
+<p>legion is a controller that runs pi agents in Harbor trials around an external board. msgboard is a message board server on one SQLite file. Neither judges work during a run or hashes a condition. Both have sound small ideas, and we take those ideas as a few lines each. legion ships no license file. msgboard is Apache-2.0.</p>
+<div class="wrap"><table><thead><tr><th>Dimension</th><th>legion</th><th>msgboard</th><th>swarmory today (main)</th><th>We build</th></tr></thead><tbody><tr><td>Source of truth</td><td>Mutable SQLite rows. Events never folded. 60 s bucket snapshot. In-memory admission overlay and wake queue.</td><td>One SQLite file, mutable rows, commit before reply, payload-hashed keys.</td><td><code>log.jsonl</code> folded by one <code>apply()</code>, plus <code>ledger.jsonl</code> and a mutable <code>config.json</code>.</td><td>One <code>log.jsonl</code> keyed by (by, kind, key) with payload hash, fsync before notify, <code>flock</code>, torn-tail truncate. State is a fold.</td></tr><tr><td>Coordination</td><td>External board, operator-side poller. Wake settle 2 s, cap 10 s, <code>min_gap</code>, <code>wake.max</code> apart from rounds. Comms budget in a per-host proxy.</td><td>Long-poll per agent, membership tables, a reason per item, jittered wall-clock coalescing.</td><td>Channels, DMs, issues. Recipients logged at post. <code>SETTLE</code> and <code>IDLE</code> literals.</td><td>Facts with <code>to</code>. <code>sees</code> and <code>wakes</code> are pure on ticks. A delivery is (tick, reason). Wake rule and comms budget are mechanisms. Per-seat inbox heaps.</td></tr><tr><td>Allocation</td><td>One task copy per agent, no claims, peer approval in prose, closed <code>REASONS</code> for spawn.</td><td>None</td><td>Issues with assignees, no lease expiry.</td><td>Targets as data, path fold, leases keyed by (line, target) as a <code>refuse</code> rule, closed refusal kinds counted in the row. A separated group owns its line.</td></tr><tr><td>Runtime, harness</td><td>Pi only. A Harbor Trial is the agent's lifetime. Generated tool section.</td><td>Launches nothing. Generated guide.</td><td>Five drivers plus <code>Command</code>, one headless session per turn, mid-turn hook.</td><td>Port main's drivers and turn loop. <code>sys.session</code> facts. Act keys from tool-call ids. Generated, hashed guide.</td></tr><tr><td>Trust boundary</td><td>Provider key in the agent container. Proxy custody of the board token. Local containers Linux only.</td><td>Bearer token in agent env. 404 for hidden.</td><td>Keys stay in the server gateway. Local agents run as the operator. Modal sandbox with an allow-list.</td><td>Log, secret, <code>private/</code> and keys outside every box. Durable secret, token per box incarnation, fail-closed box seam, one 404. Launch refuses keys in a box env.</td></tr><tr><td>Gate</td><td>Verifier once at Trial end. Success only from the worker channel. Holdout is a prompt line.</td><td>None</td><td>main has no gate. proto/evolve adds a pre-receive gate whose check worker scrapes the last <code>SCORE</code> line.</td><td>Judge on every submit. Missions as data, answers compared in the judge, closed metrics, sealed holdout graded k times. Command form flagged <code>gate_custom</code>.</td></tr><tr><td>Spec, extensibility</td><td>Strict <code>extra="forbid"</code> YAML with <code>${VAR}</code>. World service as extension. <code>{git_sha, dirty}</code> recorded, not hashed.</td><td>No spec. One frozen <code>Limits</code> dataclass.</td><td>Mission folder, no mechanism seam, harness registry.</td><td>Strict schemas for mission, design and experiment. cid is identity only. Four hooks. <code>Limits</code> hashed. <code>try</code> and <code>new</code>.</td></tr><tr><td>Durability, restart</td><td>60 s loss window. Incarnation fence optional.</td><td>Commit before ack. <code>flock</code>. SIGKILL test passes.</td><td>fsync except four kinds. Tail repair. Workers re-adopted by pid and start time.</td><td>fsync before notify, <code>flock</code>, durable secret, re-adoption, recorded acts, <code>ask</code> resumes, Modal Volume commit per tick with gap detection.</td></tr><tr><td>Infrastructure</td><td>Slurm, HF Jobs, Spaces behind a four-method client.</td><td>One process, SQLite, load shedding, load report with a limiter per number.</td><td>Local process groups. Modal sandboxes tagged <code>{run, role, id}</code>, timeout at deadline plus grace, one server container.</td><td>Local (process or Docker) and Modal behind the Box seam. One server per run folder. Load report in msgboard's form.</td></tr><tr><td>Inference, cost</td><td>Key in the container, harness-reported tokens, $15/$75 default.</td><td>None</td><td>Gateway in the server, subscription signing, budget checked before each call with a reservation, unpriced is null, live LiteLLM prices.</td><td>The gateway is the only source of model charges, a separate process that holds keys and reports raw usage. Four token kinds. <code>meter.hold</code> then <code>meter.charge</code>, priced from rows pinned in <code>boot.json</code> and the cid. A broken stream is null.</td></tr><tr><td>Observability</td><td>Status verdict, sampled rollups, hosted dashboard.</td><td>Comms measures with censoring, null never zero. 6,338-line chat dashboard.</td><td>main has a 2,121-line <code>view.html</code> polling a feed. proto/evolve adds a Records chart.</td><td>Lab row and <code>versus</code>. <code>status</code> verdict as a fold. Comms columns. The viewer is a pure reader with "as seen by SEAT" and a steer box.</td></tr><tr><td>Ease of use</td><td>Two HF tokens, a Space, Linux.</td><td><code>demo</code> with no model and no token, which fails loudly.</td><td>Skill-driven install, <code>--dry-run</code>.</td><td>Skill rewritten. <code>swarmory try</code> with no arguments. A <code>new</code> scaffold. A folder with BRIEF.md and a check still starts a run.</td></tr></tbody></table></div>
+<h3>Taken, as ideas reimplemented in a few lines</h3>
+<div class="wrap"><table><thead><tr><th>Idea</th><th>From</th><th>Lands in</th><th>Lines</th></tr></thead><tbody><tr><td>Wake rule with settle, minimum gap and a wake cap apart from the round budget, on ticks, logged when it fires</td><td><span class="tag core">legion</span></td><td><code>mechanisms/wake.py</code>, the default <code>wakes</code></td><td class="num">20</td></tr><tr><td>Notice digest in the next prompt instead of a wake</td><td><span class="tag core">legion</span></td><td><code>mechanisms/digest.py</code>, optional</td><td class="num">20</td></tr><tr><td>Comms budget with refusal text for the model, enforced at the door</td><td><span class="tag core">legion</span></td><td><code>mechanisms/comms.py</code></td><td class="num">25</td></tr><tr><td>Closed refusal reasons as data, counted per kind in the row</td><td><span class="tag core">legion</span></td><td><code>door.py</code>, <code>judge.py</code>, <code>lab.row</code></td><td class="num">10</td></tr><tr><td>Status verdict ok, degraded or failing with reasons. Exit 1 on failing. Claimed but not judged is degraded.</td><td><span class="tag core">legion</span></td><td><code>lab.status</code>, a fold</td><td class="num">40</td></tr><tr><td>Strict spec parse. An unknown key is a refusal naming its path.</td><td><span class="tag core">legion</span></td><td>lab and door</td><td class="num">30</td></tr><tr><td><code>{git_sha, dirty}</code> as provenance, not hashed</td><td><span class="tag core">legion</span></td><td><code>boot.json</code>, row</td><td class="num">10</td></tr><tr><td>A price change never reprices history. Pinning the rows in <code>boot.json</code> and the cid is ours.</td><td><span class="tag core">legion</span></td><td><code>boot.json</code>, cid, kernel meter</td><td class="num">10</td></tr><tr><td>Unknown cost becomes null plus a flag</td><td><span class="tag core">legion</span></td><td>gateway, row</td><td class="num">5</td></tr><tr><td>Accept a score only from the judge's channel, keyed to attempt and incarnation</td><td><span class="tag core">legion</span></td><td><code>attacks/</code> test</td><td class="num">test</td></tr><tr><td>Generated tool guide from what is enabled, hashed</td><td><span class="tag core">legion</span></td><td><code>guide.py</code></td><td class="num">part of 60</td></tr><tr><td>Session event for start, resume, restart</td><td><span class="tag core">legion</span></td><td><code>sys.session</code></td><td class="num">5</td></tr><tr><td>Incarnation fence, made mandatory</td><td><span class="tag core">legion</span></td><td>token over session n</td><td class="num">3</td></tr><tr><td>Refuse at launch a config that puts a credential in agent containers, widened to every provider key, Modal Secret and kernel credential</td><td><span class="tag core">legion</span></td><td><code>launcher.py</code></td><td class="num">5</td></tr><tr><td>Payload hash on every key. Same key with another hash is refused. This was already graft 1, and msgboard confirms the shape.</td><td><span class="tag keep">msgboard</span></td><td><code>log.py</code></td><td class="num">5</td></tr><tr><td>One writer per folder by non-blocking exclusive <code>flock</code></td><td><span class="tag keep">msgboard</span></td><td><code>log.py</code></td><td class="num">3</td></tr><tr><td>Commit before acknowledge</td><td><span class="tag keep">msgboard</span></td><td><code>log.py</code>, fsync before notify</td><td class="num">5</td></tr><tr><td>404 for anything the caller may not see</td><td><span class="tag keep">msgboard</span></td><td><code>door.py</code></td><td class="num">3</td></tr><tr><td>Prefix match only at a path-component boundary</td><td><span class="tag keep">msgboard</span></td><td><code>door.py</code>, <code>judge.py</code>, frozen list, <code>bytes</code></td><td class="num">3</td></tr><tr><td>A reason on each delivery</td><td><span class="tag keep">msgboard</span></td><td><code>Delivery.reason</code></td><td class="num">5</td></tr><tr><td>Key grammar. Agent keys by regex, server keys by a prefix agents cannot carry.</td><td><span class="tag keep">msgboard</span></td><td><code>door.py</code></td><td class="num">2</td></tr><tr><td>Comms measures with censoring rules, null never zero</td><td><span class="tag keep">msgboard</span></td><td><code>lab.row</code> comms columns</td><td class="num">60</td></tr><tr><td>Kill-under-load test comparing the acknowledged set with the stored set</td><td><span class="tag keep">msgboard</span></td><td><code>tests/test_crash.py</code>, the one log test</td><td class="num">100</td></tr><tr><td>All bounds in one frozen object</td><td><span class="tag keep">msgboard</span></td><td><code>Limits</code>, hashed</td><td class="num">15</td></tr><tr><td>No-model first run that checks itself and fails loudly</td><td><span class="tag keep">msgboard</span></td><td><code>swarmory try</code> with no arguments</td><td class="num">default</td></tr><tr><td>Guide sections dropped for features that are off</td><td><span class="tag keep">msgboard</span></td><td><code>guide.py</code></td><td class="num">part of 60</td></tr><tr><td>Presence derived from behaviour</td><td><span class="tag keep">msgboard</span></td><td>viewer "stalled" view, never logged</td><td class="num">20</td></tr><tr><td>Load report naming the limiter of each number, raw results committed</td><td><span class="tag keep">msgboard</span></td><td>Modal load report</td><td class="num">method</td></tr></tbody></table></div>
+<h3>Not taken</h3>
+<div class="wrap"><table><thead><tr><th>Rejected</th><th>Reason</th></tr></thead><tbody><tr><td><span class="tag no">no</span> Harbor environments as the box layer</td><td>No list or adopt, so a restart bypasses it. The ops critic's figures on DNS, ICMP and start latency have no artifact on disk, so they are an open experiment, not evidence.</td></tr><tr><td><span class="tag no">no</span> msgboard as the human board</td><td>A second store and UI. Its rebuild recreates the board with new message ids, so later steering loses its references. Editable posts can disagree with the log.</td></tr><tr><td><span class="tag no">no</span> Forking msgboard's write contract</td><td>Its contract is SQL-transaction code. The idea is five lines.</td></tr><tr><td><span class="tag no">no</span> legion's controller, worker, runtime, world service, Slurm, HF Jobs, Spaces, hosted dashboard</td><td>Mutable rows and a 60 s loss window break goal 6. Pi only and keys in containers break goals 2 and 4.</td></tr><tr><td><span class="tag no">no</span> legion's peer approval as the merge gate</td><td>It is the "accepted" label that spreads reward hacking.</td></tr><tr><td><span class="tag no">no</span> <code>${VAR}</code> substitution, live spec generations, wall-clock debounce, in-memory admission</td><td>Unlogged inputs make replicates incomparable.</td></tr><tr><td><span class="tag no">no</span> msgboard's SQLite as the log, per-channel sequences, membership tables, 503 shedding</td><td>One global order and one pure visibility function are what replay and research need. Shedding waits until a load run shows queueing.</td></tr></tbody></table></div>
+</section>
+<section id="system"><h2>System</h2>
+<p>Dashed outlines are trust boundaries. Keys stay in the gateway and the secret stays in the kernel. A <code>docker</code> candidate box and a Modal box cannot reach the run folder, the secret, <code>private/</code> or a key. A local <code>process</code> box runs as the operator's uid, so it carries no isolation claim on either side until the step-6 test passes.</p>
+<div class="chart"><svg viewBox="0 60 900 704" role="img" aria-label="System diagram. Operator machine, server with kernel process and gateway, seat boxes, candidate boxes and the model provider, joined by eleven numbered channels." xmlns="http://www.w3.org/2000/svg"><defs><marker id="sys-ah" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahd"/></marker></defs>
+<rect x="16" y="86" width="198" height="504" rx="10" class="rg"/>
+<text x="16" y="76" class="r">Operator machine</text>
+<rect x="236" y="86" width="432" height="504" rx="10" class="rg"/>
+<text x="236" y="76" class="r">Server (laptop or one Modal container)</text>
+<rect x="250" y="108" width="404" height="310" rx="10" class="rg-k"/>
+<text x="266" y="128" class="r rk">Kernel process, core 890 lines</text>
+<rect x="696" y="86" width="188" height="104" rx="10" class="rg"/>
+<text x="696" y="76" class="r">Candidate box, one per check</text>
+<rect x="696" y="210" width="188" height="154" rx="10" class="rg"/>
+<text x="696" y="204" class="r">Seat box, one per seat</text>
+<rect x="32" y="138" width="166" height="42" rx="6" class="out"/>
+<text x="40" y="155" class="h">person, coding agent</text>
+<text x="40" y="169" class="d">uses the swarmory skill</text>
+<rect x="32" y="240" width="166" height="42" rx="6" class="out"/>
+<text x="40" y="257" class="h">swarmory CLI</text>
+<text x="40" y="271" class="d">op steer, stop, status</text>
+<rect x="32" y="300" width="166" height="42" rx="6" class="out"/>
+<text x="40" y="317" class="h">viewer</text>
+<text x="40" y="331" class="d">replay, lanes, steer</text>
+<rect x="32" y="440" width="166" height="58" rx="6" class="out"/>
+<text x="40" y="457" class="h">lab and try</text>
+<text x="40" y="471" class="d">prepare, ask, row</text>
+<text x="40" y="485" class="d">versus, guide, import</text>
+<path d="M32,521 V569 A83.0,5 0 0 0 198,569 V521 Z" class="st"/>
+<ellipse cx="115.0" cy="521" rx="83.0" ry="5" class="st"/>
+<text x="40" y="537" class="h">op token, 0600</text>
+<text x="40" y="551" class="d">~/.swarmory/state</text>
+<rect x="266" y="138" width="180" height="42" rx="6" class="core"/>
+<text x="274" y="155" class="h">tick driver</text>
+<text x="274" y="169" class="d">wall(period) or lockstep</text>
+<rect x="458" y="138" width="180" height="42" rx="6" class="core"/>
+<text x="466" y="155" class="h">judge</text>
+<text x="466" y="169" class="d">cases, JSON compare</text>
+<rect x="266" y="194" width="180" height="42" rx="6" class="out"/>
+<text x="274" y="211" class="h">mechanisms</text>
+<text x="274" y="225" class="d">sees, wakes, refuse, emit</text>
+<rect x="458" y="194" width="180" height="42" rx="6" class="tr dash"/>
+<text x="466" y="211" class="h">launcher, backends</text>
+<text x="466" y="225" class="d">process, docker, modal</text>
+<rect x="266" y="250" width="372" height="42" rx="6" class="core"/>
+<text x="274" y="267" class="h">door</text>
+<text x="274" y="281" class="d">token, closed schema, refuse hooks, one 404</text>
+<rect x="266" y="306" width="180" height="42" rx="6" class="core"/>
+<text x="274" y="323" class="h">sight</text>
+<text x="274" y="337" class="d">to, sees, wakes, emit</text>
+<rect x="458" y="306" width="180" height="42" rx="6" class="core"/>
+<text x="466" y="323" class="h">store</text>
+<text x="466" y="337" class="d">store.git, views/SEAT.git</text>
+<rect x="266" y="362" width="180" height="42" rx="6" class="core"/>
+<text x="274" y="379" class="h">log</text>
+<text x="274" y="393" class="d">keyed, fsync, flock</text>
+<rect x="458" y="362" width="180" height="42" rx="6" class="core"/>
+<text x="466" y="379" class="h">meter</text>
+<text x="466" y="393" class="d">budget tree, holds, price</text>
+<path d="M266,445 V493 A90.0,5 0 0 0 446,493 V445 Z" class="st"/>
+<ellipse cx="356.0" cy="445" rx="90.0" ry="5" class="st"/>
+<text x="274" y="461" class="h">run folder</text>
+<text x="274" y="475" class="d">log.jsonl, store.git</text>
+<text x="274" y="489" class="d">boot.json, views/</text>
+<rect x="458" y="440" width="180" height="58" rx="6" class="tr dash"/>
+<text x="466" y="457" class="h">gateway process</text>
+<text x="466" y="471" class="d">keys, subscription login</text>
+<text x="466" y="485" class="d">no secret, trusted tier</text>
+<path d="M266,521 V569 A90.0,5 0 0 0 446,569 V521 Z" class="st"/>
+<ellipse cx="356.0" cy="521" rx="90.0" ry="5" class="st"/>
+<text x="274" y="537" class="h">kernel state, 0600</text>
+<text x="274" y="551" class="d">secret, op and gateway</text>
+<text x="274" y="565" class="d">tokens, or Modal Secret</text>
+<text x="712" y="108" class="d">no network, no token</text>
+<text x="712" y="124" class="d">tree and own TMPDIR</text>
+<rect x="712" y="138" width="156" height="42" rx="6" class="out"/>
+<text x="720" y="155" class="h">runner</text>
+<text x="720" y="169" class="d">stdin cases, JSON out</text>
+<text x="712" y="232" class="d">own folder and HOME</text>
+<rect x="712" y="250" width="156" height="42" rx="6" class="out"/>
+<text x="720" y="267" class="h">worker and CLI</text>
+<text x="720" y="281" class="d">turn loop, act keys</text>
+<rect x="712" y="306" width="156" height="42" rx="6" class="out"/>
+<text x="720" y="323" class="h">harness session</text>
+<text x="720" y="337" class="d">Claude Code, Codex, pi</text>
+<rect x="712" y="532" width="156" height="42" rx="6" class="out"/>
+<text x="720" y="549" class="h">model provider</text>
+<text x="720" y="563" class="d">HTTPS</text>
+<path d="M712,271 L638,271" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="680" cy="271" r="7" class="bdg"/>
+<text x="680" y="274.5" class="bn" text-anchor="middle">1</text>
+<path d="M712,327 L638,327" class="ln" marker-start="url(#sys-ah)" marker-end="url(#sys-ah)"/>
+<circle cx="680" cy="327" r="7" class="bdg"/>
+<text x="680" y="330.5" class="bn" text-anchor="middle">2</text>
+<path d="M790,348 L790,469 L638,469" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="720" cy="469" r="7" class="bdg"/>
+<text x="720" y="472.5" class="bn" text-anchor="middle">3</text>
+<path d="M548,440 L548,404" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="548" cy="429" r="7" class="bdg"/>
+<text x="548" y="432.5" class="bn" text-anchor="middle">4</text>
+<path d="M610,498 L610,553 L712,553" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="640" cy="553" r="7" class="bdg"/>
+<text x="640" y="556.5" class="bn" text-anchor="middle">5</text>
+<path d="M638,159 L712,159" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="680" cy="159" r="7" class="bdg"/>
+<text x="680" y="162.5" class="bn" text-anchor="middle">6</text>
+<path d="M638,215 L696,215" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="680" cy="215" r="7" class="bdg"/>
+<text x="680" y="218.5" class="bn" text-anchor="middle">7</text>
+<path d="M198,261 L266,261" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="225" cy="261" r="7" class="bdg"/>
+<text x="225" y="264.5" class="bn" text-anchor="middle">8</text>
+<path d="M198,321 L225,321 L225,281 L266,281" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="225" cy="303" r="7" class="bdg"/>
+<text x="225" y="306.5" class="bn" text-anchor="middle">9</text>
+<path d="M356,404 L356,440" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="356" cy="429" r="7" class="bdg"/>
+<text x="356" y="432.5" class="bn" text-anchor="middle">10</text>
+<path d="M198,469 L266,469" class="ln" marker-end="url(#sys-ah)"/>
+<circle cx="225" cy="469" r="7" class="bdg"/>
+<text x="225" y="472.5" class="bn" text-anchor="middle">11</text>
+<text x="16" y="612" class="r">Channels</text>
+<circle cx="24" cy="630" r="7" class="bdg"/>
+<text x="24" y="633.5" class="bn" text-anchor="middle">1</text>
+<text x="38" y="634" class="d">worker to door. next, inbox, post, take, submit. seat token</text>
+<circle cx="24" cy="648" r="7" class="bdg"/>
+<text x="24" y="651.5" class="bn" text-anchor="middle">2</text>
+<text x="38" y="652" class="d">git to store. fetch views/SEAT, push seat/NAME. seat token</text>
+<circle cx="24" cy="666" r="7" class="bdg"/>
+<text x="24" y="669.5" class="bn" text-anchor="middle">3</text>
+<text x="38" y="670" class="d">harness to gateway. model calls. seat token</text>
+<circle cx="24" cy="684" r="7" class="bdg"/>
+<text x="24" y="687.5" class="bn" text-anchor="middle">4</text>
+<text x="38" y="688" class="d">gateway to meter. who, meter.hold, raw usage. gateway token</text>
+<circle cx="24" cy="702" r="7" class="bdg"/>
+<text x="24" y="705.5" class="bn" text-anchor="middle">5</text>
+<text x="38" y="706" class="d">gateway to provider. HTTPS with key or subscription login</text>
+<circle cx="24" cy="720" r="7" class="bdg"/>
+<text x="24" y="723.5" class="bn" text-anchor="middle">6</text>
+<text x="38" y="724" class="d">judge to candidate box. tree, cases on stdin. no token</text>
+<circle cx="464" cy="630" r="7" class="bdg"/>
+<text x="464" y="633.5" class="bn" text-anchor="middle">7</text>
+<text x="478" y="634" class="d">launcher to backend. start, exec, live, stop</text>
+<circle cx="464" cy="648" r="7" class="bdg"/>
+<text x="464" y="651.5" class="bn" text-anchor="middle">8</text>
+<text x="478" y="652" class="d">CLI to door. op steer, op stop, status, GET /log. op token</text>
+<circle cx="464" cy="666" r="7" class="bdg"/>
+<text x="464" y="669.5" class="bn" text-anchor="middle">9</text>
+<text x="478" y="670" class="d">viewer to door, or file tail. GET /log, steer. op token</text>
+<circle cx="464" cy="684" r="7" class="bdg"/>
+<text x="464" y="687.5" class="bn" text-anchor="middle">10</text>
+<text x="478" y="688" class="d">kernel to run folder. append, fsync, fold. flock</text>
+<circle cx="464" cy="702" r="7" class="bdg"/>
+<text x="464" y="705.5" class="bn" text-anchor="middle">11</text>
+<text x="478" y="706" class="d">lab to run folders. prepare, start kernel, row(folder)</text>
+<rect x="16" y="739" width="14" height="10" rx="2" class="core"/>
+<text x="34" y="748" class="d">kernel core</text>
+<rect x="140" y="739" width="14" height="10" rx="2" class="tr dash"/>
+<text x="158" y="748" class="d">trusted tier, holds credentials</text>
+<rect x="380" y="739" width="14" height="10" rx="2" class="out"/>
+<text x="398" y="748" class="d">outside the core</text>
+<rect x="540" y="739" width="14" height="10" rx="2" class="st"/>
+<text x="558" y="748" class="d">stored state</text>
+<line x1="660" y1="744" x2="686" y2="744" class="rg"/>
+<text x="690" y="748" class="d">process or box boundary</text>
+</svg></div>
+<p class="note">Two rules hold across every channel. Wall time enters the record only through <code>sys.tick</code>. Cost enters only through the kernel meter, from gateway usage reports on channel 4 and the judge's <code>meter.check</code>. On Modal the server exposes one web port, and the kernel forwards <code>/model/*</code> to the gateway's Unix socket without parsing the body.</p>
+<h3>Channels</h3>
+<div class="wrap"><table><thead><tr><th>#</th><th>From, to</th><th>Carries</th><th>Auth</th></tr></thead><tbody><tr><td>1</td><td>Worker in a seat box, to the kernel door</td><td><code>next</code>, <code>inbox</code>, <code>turn-end</code>, <code>post</code>, <code>take</code>, <code>submit</code>. No <code>status</code>.</td><td>Bearer <code>seat.n.hmac</code>. A token below the seat's current session is <code>stale_token</code>. Hidden and absent answer the same 404.</td></tr><tr><td>2</td><td>Agent's git, to the kernel store</td><td>Fetch from <code>views/&lt;seat&gt;.git</code>, push to <code>refs/heads/seat/&lt;name&gt;</code>. Smart HTTP only, <code>getanyfile=false</code>.</td><td>Same token. Pre-receive checks the ref prefix and appends <code>a.push</code>.</td></tr><tr><td>3</td><td>Harness, to the gateway</td><td>Model calls via <code>ANTHROPIC_BASE_URL</code>, or <code>/model/*</code> on Modal</td><td>Same seat token. The gateway asks the kernel <code>who(token)</code> and caches it per session. It holds no secret.</td></tr><tr><td>4</td><td>Gateway, to the kernel</td><td><code>who(token)</code>, <code>meter.hold</code>, raw usage per call (input, cached, written, output, ms, incomplete), <code>meter.pause</code></td><td>Gateway token, principal <code>gateway</code>. The kernel meter prices usage from <code>boot.json</code> rows.</td></tr><tr><td>5</td><td>Gateway, to the provider</td><td>Model calls over HTTPS</td><td>Provider key or subscription OAuth, never leaving the gateway process</td></tr><tr><td>6</td><td>Kernel judge, to a candidate box</td><td>Start with the tree, cases on stdin, capped JSON answer lines on stdout</td><td>None. The box holds no token and no network.</td></tr><tr><td>7</td><td>Kernel launcher, to a backend</td><td><code>start</code>, <code>exec</code>, <code>live</code>, <code>stop</code> via subprocess, Docker CLI or Modal SDK</td><td>Docker or Modal credentials, in the kernel process only</td></tr><tr><td>8</td><td>Operator CLI, to the door</td><td><code>op steer</code>, <code>op stop</code>, <code>status</code>, <code>GET /log?after=seq</code></td><td>Operator token. Appends <code>op.*</code> facts and flags the row <code>steered</code>.</td></tr><tr><td>9</td><td>Viewer, to <code>swarmory view</code> or the kernel</td><td>Read the log by file tail locally, or <code>GET /log?after=</code> live. Post a steer through channel 8.</td><td>Operator token. The page writes back only <code>op.*</code>.</td></tr><tr><td>10</td><td>Kernel, to the run folder</td><td>Append, fsync, fold. Git objects and view repos.</td><td><code>flock</code> on <code>server.lock</code>, one writer</td></tr><tr><td>11</td><td>Lab, to run folders</td><td><code>prepare</code>, start kernels, <code>row(folder)</code> after <code>sys.end</code></td><td>Operator only</td></tr></tbody></table></div>
+<h3>What runs where</h3>
+<div class="wrap"><table><thead><tr><th>Place</th><th>Processes</th><th>Holds</th><th>Must never hold</th></tr></thead><tbody><tr><td>Operator machine</td><td><code>swarmory</code> CLI and lab, the browser viewer, <code>swarmory view</code>, the person's coding agent with the skill</td><td>Operator token at <code>~/.swarmory/state/&lt;run&gt;/op</code>, mode 0600. For a local run, also the server's contents.</td><td>Nothing else of a seat's</td></tr><tr><td>Server (the laptop, or one Modal container with <code>max_containers=1</code>)</td><td>Kernel process (log, door, sight, judge, meter, store, launcher, backends) and the gateway process</td><td>Run folder, the secret (kernel only), <code>private/</code>, Modal credentials (kernel), provider keys, subscription login and gateway token (gateway only)</td><td>The kernel holds no provider key. The gateway holds no secret.</td></tr><tr><td>Seat box, one per seat</td><td>Worker, harness CLI, the agent's tools</td><td>Its working folder and harness HOME, its token, kernel and gateway URLs, its guide</td><td>Keys, Modal Secrets, the secret, any run-folder path, other seats' folders</td></tr><tr><td>Candidate box, one per check</td><td>The candidate's code under the runner</td><td>The attempt's tree and a private <code>TMPDIR</code> only</td><td>Network, HOME on the scored tree, <code>private/</code>, any token, a <code>/tmp</code> shared with another check</td></tr><tr><td>Modal</td><td>Server container on a Volume, seat sandboxes, candidate sandboxes</td><td>Volume holds the run folder and one <code>sub_path</code> per seat. The Modal Secret holds the secret and keys, on the server container only.</td><td></td></tr></tbody></table></div>
+<div class="wrap"><table><thead><tr><th>Box kind</th><th>Seats</th><th>Candidates</th><th>Isolation and gate-soundness claims</th></tr></thead><tbody><tr><td><code>process</code> (local, default)</td><td>Subprocess as the operator's uid, scrubbed env, <code>sandbox-exec</code> profile denying files outside its folder and HOME, and denying <code>~/.swarmory/state</code> and <code>runs/</code></td><td>Same uid, profile denying network and every file outside the tree tmpdir and its private <code>TMPDIR</code>, own session</td><td>None on either side until the step-6 test passes. Without the profile a 0600 file is readable by the same uid.</td></tr><tr><td><code>docker</code> (local)</td><td>Experiment. Needs an allow-list to reach only kernel and gateway.</td><td><code>docker run --network none</code></td><td>Candidate side decided by the detached-child test. Seat side is an experiment.</td></tr><tr><td><code>modal</code></td><td>Sandbox with an outbound allow-list to the server, no Secret</td><td>Sandbox with no network</td><td>Yes, after the step-11 check</td></tr></tbody></table></div>
+</section>
+<section id="components"><h2>Components and line budgets</h2>
+<p>A part is core if two arms that differ in it could not be compared, or if an agent could game the run through it. The trusted tier passes the second test and fails the first, so it is attacked like the core but budgeted apart. The core is every <code>.py</code> file in <code>swarmory/kernel/</code>, counted by <code>wc -l</code>. Grafting stops if the core passes about 900 lines after step 4 or step 7, and metric code moves out first, into the box runner.</p>
+<div class="chart"><svg viewBox="0 0 900 452" role="img" aria-label="Line budgets. Core 890 lines in eight files, trusted tier 650, against unified&#x27;s kernel today at 833, the 750 step-1 target and the stop rule near 900." xmlns="http://www.w3.org/2000/svg"><defs><marker id="bar-ah" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahd"/></marker></defs>
+<text x="10" y="18" class="r">Totals against the rules (lines)</text>
+<text x="10" y="46" class="d">unified kernel today, 833</text>
+<rect x="230.0" y="34" width="499.8" height="16" class="outbar"/>
+<text x="10" y="72" class="d">core after the build, 890</text>
+<rect x="230.0" y="60" width="57.0" height="16" class="core"/>
+<rect x="287.0" y="60" width="60.0" height="16" class="core"/>
+<rect x="347.0" y="60" width="54.0" height="16" class="core"/>
+<rect x="401.0" y="60" width="114.0" height="16" class="core"/>
+<rect x="515.0" y="60" width="27.0" height="16" class="core"/>
+<rect x="542.0" y="60" width="30.0" height="16" class="core"/>
+<rect x="572.0" y="60" width="78.0" height="16" class="core"/>
+<rect x="650.0" y="60" width="114.0" height="16" class="core"/>
+<text x="10" y="98" class="d">trusted tier, 650</text>
+<rect x="230.0" y="86" width="150.0" height="16" class="tr"/>
+<rect x="380.0" y="86" width="36.0" height="16" class="tr"/>
+<rect x="416.0" y="86" width="90.0" height="16" class="tr"/>
+<rect x="506.0" y="86" width="114.0" height="16" class="tr"/>
+<path d="M680.0,28 L680.0,110" class="ref"/>
+<text x="676.0" y="124" class="d" text-anchor="end">750, step-1 target</text>
+<path d="M770.0,28 L770.0,110" class="ref"/>
+<text x="774.0" y="124" class="d">about 900, stop</text>
+<text x="10" y="160" class="r">Each core and trusted component (lines)</text>
+<text x="10" y="186" class="d">kernel/log.py</text>
+<rect x="230" y="176" width="190.0" height="12" class="core"/>
+<text x="426.0" y="186" class="d">95</text>
+<text x="10" y="206" class="d">kernel/door.py</text>
+<rect x="230" y="196" width="200.0" height="12" class="core"/>
+<text x="436.0" y="206" class="d">100</text>
+<text x="10" y="226" class="d">kernel/sight.py</text>
+<rect x="230" y="216" width="180.0" height="12" class="core"/>
+<text x="416.0" y="226" class="d">90</text>
+<text x="10" y="246" class="d">kernel/judge.py</text>
+<rect x="230" y="236" width="380.0" height="12" class="core"/>
+<text x="616.0" y="246" class="d">190</text>
+<text x="10" y="266" class="d">kernel/box.py</text>
+<rect x="230" y="256" width="90.0" height="12" class="core"/>
+<text x="326.0" y="266" class="d">45</text>
+<text x="10" y="286" class="d">kernel/meter.py</text>
+<rect x="230" y="276" width="100.0" height="12" class="core"/>
+<text x="336.0" y="286" class="d">50</text>
+<text x="10" y="306" class="d">kernel/store.py</text>
+<rect x="230" y="296" width="260.0" height="12" class="core"/>
+<text x="496.0" y="306" class="d">130</text>
+<text x="10" y="326" class="d">kernel/kernel.py</text>
+<rect x="230" y="316" width="380.0" height="12" class="core"/>
+<text x="616.0" y="326" class="d">190</text>
+<text x="10" y="346" class="d">gateway.py</text>
+<rect x="230" y="336" width="500.0" height="12" class="tr"/>
+<text x="736.0" y="346" class="d">250</text>
+<text x="10" y="366" class="d">launcher.py</text>
+<rect x="230" y="356" width="120.0" height="12" class="tr"/>
+<text x="356.0" y="366" class="d">60</text>
+<text x="10" y="386" class="d">backends/local.py</text>
+<rect x="230" y="376" width="300.0" height="12" class="tr"/>
+<text x="536.0" y="386" class="d">150</text>
+<text x="10" y="406" class="d">backends/modal.py</text>
+<rect x="230" y="396" width="380.0" height="12" class="tr"/>
+<text x="616.0" y="406" class="d">190</text>
+<rect x="10" y="429" width="14" height="10" rx="2" class="core"/>
+<text x="28" y="438" class="d">core, 890 in eight files</text>
+<rect x="230" y="429" width="14" height="10" rx="2" class="tr"/>
+<text x="248" y="438" class="d">trusted tier, 650</text>
+<rect x="400" y="429" width="14" height="10" rx="2" class="outbar"/>
+<text x="418" y="438" class="d">unified kernel today, seven files</text>
+</svg></div>
+<div class="wrap"><table><thead><tr><th>Component</th><th>Does</th><th>Runs in</th><th>Lines</th><th>Tier</th></tr></thead><tbody><tr><td>Log<span class="src"><code>kernel/log.py</code></span></td><td>Keyed append-if-absent on (by, kind, key), payload hash refusal, envelope stamp, fsync before notify, group commit, <code>flock</code>, torn-tail truncate, per-seat wake<span class="src">From unified <code>log.py</code> (60), main tail repair, graft 1</span></td><td>kernel</td><td class="num">95</td><td><span class="tag core">core</span></td></tr><tr><td>Door<span class="src"><code>kernel/door.py</code></span></td><td>Token check, closed verbs and kinds, namespace grammar, strict parse, component path match, symlink refusal, group derivation, act key grammar, <code>sys.refusal</code>, one 404 body<span class="src">From graft 8, unified <code>caps.py</code> (31)</span></td><td>kernel</td><td class="num">100</td><td><span class="tag core">core</span></td></tr><tr><td>Sight<span class="src"><code>kernel/sight.py</code></span></td><td>Tick driver, hook composition, <code>to</code> before <code>sees</code>, inbox heaps, delivery reasons and per-seat ordinals, <code>sys.turn</code>, <code>run.draw</code><span class="src">From wildcard-b <code>kernel.py</code>, grafts 3 and 4</span></td><td>kernel</td><td class="num">90</td><td><span class="tag core">core</span></td></tr><tr><td>Judge<span class="src"><code>kernel/judge.py</code></span></td><td>Attempt queue, refusals, tree caps, path fold, unlanded scoring, <code>bytes</code>, cases over the box, JSON compare in process, typed verdict, line moves, sealed holdout, command form. No memo cache.<span class="src">From unified <code>judge.py</code> (246) minus challenge, tips, <code>private/</code> copy, memo, <code>SCORE</code> regex</span></td><td>kernel thread pool</td><td class="num">190</td><td><span class="tag core">core</span></td></tr><tr><td>Box seam<span class="src"><code>kernel/box.py</code></span></td><td><code>Box</code> protocol, <code>Net</code>, fail-closed check, runner contract (stdin cases, stdout JSON, size cap)<span class="src">From main <code>backends/base.py</code> shape</span></td><td>kernel</td><td class="num">45</td><td><span class="tag core">core</span></td></tr><tr><td>Meter<span class="src"><code>kernel/meter.py</code></span></td><td>Budget tree (run, group, seat) on usd, tokens, checks, ticks. Four token kinds, holds, pricing from pinned rows, null cost, stale holds.<span class="src">From unified <code>meter.py</code> (39), main <code>USED</code></span></td><td>kernel</td><td class="num">50</td><td><span class="tag core">core</span></td></tr><tr><td>Store<span class="src"><code>kernel/store.py</code></span></td><td>Bare <code>store.git</code>, smart HTTP with token, pre-receive capability check and <code>a.push</code>, view repos filled on delivery<span class="src">From unified <code>store.py</code> (120), graft 9</span></td><td>kernel</td><td class="num">130</td><td><span class="tag core">core</span></td></tr><tr><td>Kernel<span class="src"><code>kernel/kernel.py</code></span></td><td>Fold, HTTP verbs for seat, operator and gateway, tokens, fixed URL, launcher calls, end<span class="src">From unified <code>run.py</code> and <code>__main__.py</code> (337) minus spawn, programs, supervision</span></td><td>kernel</td><td class="num">190</td><td><span class="tag core">core</span></td></tr><tr><td><b>Core total</b></td><td></td><td></td><td class="num"><b>890</b></td><td></td></tr><tr><td>Gateway<span class="src"><code>gateway.py</code></span></td><td>Only source of model charges. Holds keys and the subscription login, never the secret. Verifies tokens with <code>who</code>. Anthropic route first. Hold before, raw usage after, <code>incomplete</code> on a broken stream, <code>meter.pause</code> on rate limits.<span class="src">From main <code>proxy.py</code> (434)</span></td><td>own process</td><td class="num">250</td><td><span class="tag trusted">trusted</span></td></tr><tr><td>Launcher<span class="src"><code>launcher.py</code></span></td><td>Start, adopt, stop seat boxes. <code>sys.session</code>. Refuse a provider key, Modal Secret or kernel credential in a seat box. Preflight list shared with <code>try</code> and <code>--dry-run</code>.<span class="src">From main <code>supervisor.py</code> ideas, legion's launch refusal</span></td><td>kernel</td><td class="num">60</td><td><span class="tag trusted">trusted</span></td></tr><tr><td>Local backends<span class="src"><code>backends/local.py</code></span></td><td><code>process</code> box with scrubbed env and a <code>sandbox-exec</code> profile. <code>docker</code> box, <code>--network none</code> for candidates.<span class="src">From main <code>backends/local.py</code> (153)</span></td><td>kernel</td><td class="num">150</td><td><span class="tag trusted">trusted</span></td></tr><tr><td>Modal backend<span class="src"><code>backends/modal.py</code></span></td><td>Sandboxes tagged <code>{run, role, id}</code>, timeout at deadline plus grace, live by tag, allow-list, Volume <code>sub_path</code> per seat, Volume commit. No Modal Secret on any seat sandbox.<span class="src">From main <code>backends/modal.py</code> (198)</span></td><td>server container</td><td class="num">190</td><td><span class="tag trusted">trusted</span></td></tr><tr><td><b>Trusted total</b></td><td></td><td></td><td class="num"><b>650</b></td><td></td></tr><tr><td>Gateway routes<span class="src"><code>gateway_routes.py</code></span></td><td>OpenAI-compatible and translated routes for Codex, pi and Deep Agents, and their price rows<span class="src">From main <code>litellm.py</code> (245) and part of <code>proxy.py</code></span></td><td>gateway</td><td class="num">about 200 (inferred)</td><td><span class="tag trusted">trusted</span> at step 9</td></tr><tr><td>Harness drivers<span class="src"><code>harness/</code></span></td><td>Antigravity, Claude Code, Codex, Deep Agents, pi, plus <code>Command</code>. Expose tool-call ids to the hook env.<span class="src">From main <code>harness/</code> (838)</span></td><td>seat box</td><td class="num">840</td><td><span class="tag out">outside</span></td></tr><tr><td>Worker<span class="src"><code>worker.py</code></span></td><td>Turn loop. Block in <code>next</code>, run one headless session, mid-turn hook calls <code>inbox</code>, report <code>turn-end</code>.<span class="src">From main <code>worker/agent.py</code> (318)</span></td><td>seat box</td><td class="num">250</td><td><span class="tag out">outside</span></td></tr><tr><td>Guide<span class="src"><code>guide.py</code></span></td><td>Each seat's guide from enabled verbs, mechanism docstrings and targets, hashed into the cid<span class="src">From main <code>prompt.py</code> (92), <code>worker/prompt.md</code> (125)</span></td><td>lab</td><td class="num">60</td><td><span class="tag out">outside</span></td></tr><tr><td>Lab<span class="src"><code>lab.py</code></span></td><td>Strict parse, cid, prepare, pin price rows, <code>ask</code> that resumes, <code>calibrate</code>, <code>assign</code>, <code>row</code>, <code>versus</code>, flags, comms columns, <code>status</code><span class="src">From unified <code>lab.py</code> (164), grafts 10 and 11</span></td><td>operator CLI</td><td class="num">300</td><td><span class="tag out">outside</span></td></tr><tr><td>Try<span class="src"><code>try.py</code></span></td><td>Zero-spend run with scripted seats. Checks fired, replay equal, no leak, refusals equal, order-free, no starvation.<span class="src">From graft 12, msgboard <code>demo</code> idea</span></td><td>operator CLI</td><td class="num">90</td><td><span class="tag out">outside</span></td></tr><tr><td>CLI<span class="src"><code>cli.py</code></span></td><td>One verb table for operator, agents and <code>--help</code>. Computes act keys.<span class="src">From unified <code>cli.py</code> (75)</span></td><td>operator CLI, seat box</td><td class="num">150</td><td><span class="tag out">outside</span></td></tr><tr><td>Mechanisms<span class="src"><code>mechanisms/*.py</code></span></td><td>embargo 9, quota 12, stall 16, wake 20, digest 20, comms 25, lease 12, knockout 6<span class="src">From wildcard-b, legion ideas</span></td><td>kernel, loaded at boot</td><td class="num">120</td><td><span class="tag out">outside</span></td></tr><tr><td>Viewer<span class="src"><code>viewer/</code></span></td><td>Replay, records chart, seat lanes, "as seen by SEAT", stalled seats, steer box<span class="src">From main <code>view.html</code> (2,121), records chart from proto/evolve</span></td><td>browser and <code>swarmory view</code></td><td class="num">about 1,500 port</td><td><span class="tag out">outside</span></td></tr><tr><td>Harbor import<span class="src"><code>import_harbor.py</code></span></td><td>A sealed Harbor task becomes a command-form mission, with <code>tests/</code> in <code>private/</code><span class="src">From main <code>harbor.py</code> (219)</span></td><td>operator CLI</td><td class="num">120</td><td><span class="tag out">outside</span></td></tr><tr><td>Bench, attacks<span class="src"><code>bench/</code>, <code>attacks/</code>, <code>tests/</code></span></td><td>B1 to B10, every landed attack as a fixture with a control, the kill-under-load test<span class="src">From unified, msgboard test method</span></td><td>operator CLI</td><td class="num">750 plus fixtures</td><td><span class="tag out">outside</span></td></tr><tr><td>Skill<span class="src"><code>skills/swarmory/SKILL.md</code></span></td><td>Install, write a mission, dry run before any spend<span class="src">From main</span></td><td>person's coding agent</td><td class="num">docs</td><td><span class="tag out">outside</span></td></tr></tbody></table></div>
+</section>
+<section id="data"><h2>Data shapes</h2>
+<p>One line of <code>log.jsonl</code> is the only truth of a run. Every component is a function over these shapes. The payload hash is computed from <code>body</code> at index time and not stored. For kernel kinds it covers deterministic fields only, so a retried kernel append is not refused.</p>
+<pre><code>Fact = {
+  "seq":   int,          # kernel-stamped, global, fsynced before any reader sees it, never reused, never shown to a seat
+  "tick":  int,          # n of the last sys.tick at append; wall time enters the record only in sys.tick
+  "by":    str,          # from the verified token: seat, "kernel", "judge", "gateway", "op", "mech:&lt;name&gt;"
+  "kind":  Kind,         # closed set, namespace by grammar
+  "key":   str,          # idempotency key, scoped (by, kind, key). Agent keys ^[A-Za-z0-9_.:-]{1,128}$, kernel keys "#..."
+  "on":    int | None,   # seq of the fact that caused this one; a seat sees it as an ordinal or not at all
+  "to":    str | None,   # a seat, a group or "all"; on a.post, op.steer and m.* kinds
+  "group": str | None,   # derived at the door from the subject, never from a body
+  "body":  dict,         # closed schema per kind; unknown field refused
+}</code></pre>
+<div class="wrap"><table><thead><tr><th>Namespace</th><th>Kinds and body</th><th>Written by</th><th>group derived from</th></tr></thead><tbody><tr><td><code>sys.</code></td><td><code>boot {cid, seed, seats, groups, lines, assign, limits, tick}</code>, <code>tick {n, wall}</code>, <code>end {why}</code></td><td>kernel</td><td>none (everyone)</td></tr><tr><td><code>sys.</code></td><td><code>session {seat, n, state, box}</code>, <code>turn {seat, n, session, upto, shown, reasons}</code>, <code>turn.shown</code>, <code>turn.end</code>, <code>gap {seat, acked, last}</code>, <code>refusal {seat, act_kind, kinds}</code></td><td>kernel. <code>refusal</code> is keyed by the refused act's key, so a retry counts once.</td><td>the seat it names</td></tr><tr><td><code>judge.</code></td><td><code>attempt {id, seat, target, line, commit}</code>, <code>verdict {attempt, verdict}</code>, <code>sealed {line, commit, scores}</code></td><td>judge, after the door appends <code>a.submit</code></td><td>the attempt's seat</td></tr><tr><td><code>meter.</code></td><td><code>hold {call, seat, est}</code>, <code>charge {call, seat, model, input, cached, written, output, usd|null, ms, incomplete}</code>, <code>pause {seat, why, until_tick}</code></td><td>kernel meter, from gateway reports on channel 4</td><td>the seat</td></tr><tr><td><code>meter.</code></td><td><code>check {attempt, seat}</code>, key <code>#check:&lt;attempt&gt;</code></td><td>judge</td><td>the seat</td></tr><tr><td><code>a.</code></td><td><code>post {text}</code>, <code>take {target}</code>, <code>submit {target, commit}</code>, <code>push {ref, sha}</code>, <code>note {text}</code></td><td>agents. <code>a.push</code> comes from the pre-receive hook.</td><td>the author</td></tr><tr><td><code>op.</code></td><td><code>steer {text}</code>, <code>stop {why}</code></td><td>operator</td><td>none, and <code>to</code> limits the audience</td></tr><tr><td><code>m.&lt;mech&gt;.</code></td><td>free kinds declared by a mechanism, schema in its file, may carry <code>to</code></td><td><code>mech:&lt;name&gt;</code> through <code>emit</code></td><td>the subject the mechanism names</td></tr></tbody></table></div>
+<h3>Data model</h3>
+<div class="chart"><svg viewBox="0 0 914 707" role="img" aria-label="Data model. Lab records, mission and design inputs, and the facts of one run, with crow&#x27;s foot cardinality." xmlns="http://www.w3.org/2000/svg"><defs><marker id="dm-ah" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahd"/></marker></defs>
+<rect x="10" y="14" width="134" height="81" rx="6" class="lab"/>
+<text x="18" y="30" class="h">Experiment</text>
+<text x="18" y="44" class="d">question, mission</text>
+<text x="18" y="58" class="d">arms, solo design</text>
+<text x="18" y="72" class="d">replicates</text>
+<text x="18" y="86" class="d">spend usd or tokens</text>
+<rect x="162" y="14" width="134" height="53" rx="6" class="lab"/>
+<text x="170" y="30" class="h">Arm</text>
+<text x="170" y="44" class="d">name</text>
+<text x="170" y="58" class="d">design overrides</text>
+<rect x="314" y="14" width="134" height="137" rx="6" class="lab"/>
+<text x="322" y="30" class="h">Condition</text>
+<text x="322" y="44" class="d">cid PK, sha256 of</text>
+<text x="322" y="58" class="d">mission tree</text>
+<text x="322" y="72" class="d">design, mech ASTs</text>
+<text x="322" y="86" class="d">budget, Limits</text>
+<text x="322" y="100" class="d">tick driver, guide</text>
+<text x="322" y="114" class="d">pinned prices</text>
+<text x="322" y="128" class="d">harness, model</text>
+<text x="322" y="142" class="d">box kind, core AST</text>
+<rect x="466" y="14" width="134" height="53" rx="6" class="fact"/>
+<text x="474" y="30" class="h">Run</text>
+<text x="474" y="44" class="d">cid FK, replicate</text>
+<text x="474" y="58" class="d">runs/cid/r/</text>
+<rect x="618" y="14" width="134" height="123" rx="6" class="lab"/>
+<text x="626" y="30" class="h">Row</text>
+<text x="626" y="44" class="d">cid, arm, replicate</text>
+<text x="626" y="58" class="d">outcome</text>
+<text x="626" y="72" class="d">cost vector</text>
+<text x="626" y="86" class="d">comms, refusals</text>
+<text x="626" y="100" class="d">sessions</text>
+<text x="626" y="114" class="d">provenance</text>
+<text x="626" y="128" class="d">flags, two tiers</text>
+<rect x="770" y="14" width="134" height="95" rx="6" class="lab"/>
+<text x="778" y="30" class="h">Comparison</text>
+<text x="778" y="44" class="d">question, arms</text>
+<text x="778" y="58" class="d">n, k, spend scalar</text>
+<text x="778" y="72" class="d">estimate, ci</text>
+<text x="778" y="86" class="d">caveats, counts</text>
+<text x="778" y="100" class="d">excluded rows</text>
+<rect x="10" y="183" width="134" height="67" rx="6" class="in"/>
+<text x="18" y="199" class="h">Mission</text>
+<text x="18" y="213" class="d">BRIEF.md, seed/</text>
+<text x="18" y="227" class="d">frozen list</text>
+<text x="18" y="241" class="d">targets</text>
+<rect x="162" y="183" width="134" height="95" rx="6" class="in"/>
+<text x="170" y="199" class="h">Design</text>
+<text x="170" y="213" class="d">tick driver, period</text>
+<text x="170" y="227" class="d">groups, seats</text>
+<text x="170" y="241" class="d">budget tree</text>
+<text x="170" y="255" class="d">mechanisms</text>
+<text x="170" y="269" class="d">hooks_midturn</text>
+<rect x="314" y="183" width="134" height="95" rx="6" class="in"/>
+<text x="322" y="199" class="h">Mechanism</text>
+<text x="322" y="213" class="d">use, params</text>
+<text x="322" y="227" class="d">sees, wakes,</text>
+<text x="322" y="241" class="d">refuse, emit</text>
+<text x="322" y="255" class="d">separates</text>
+<text x="322" y="269" class="d">doc is guide text</text>
+<rect x="466" y="183" width="134" height="81" rx="6" class="fact"/>
+<text x="474" y="199" class="h">Boot</text>
+<text x="474" y="213" class="d">cid, replicate</text>
+<text x="474" y="227" class="d">seed, url, box_kind</text>
+<text x="474" y="241" class="d">prices, limits</text>
+<text x="474" y="255" class="d">provenance</text>
+<rect x="618" y="183" width="134" height="67" rx="6" class="fact"/>
+<text x="626" y="199" class="h">Fact</text>
+<text x="626" y="213" class="d">seq PK, tick, by</text>
+<text x="626" y="227" class="d">kind, key, on</text>
+<text x="626" y="241" class="d">to, group, body</text>
+<rect x="770" y="183" width="134" height="67" rx="6" class="fact"/>
+<text x="778" y="199" class="h">Delivery</text>
+<text x="778" y="213" class="d">seat FK, seq FK</text>
+<text x="778" y="227" class="d">tick, reason</text>
+<text x="778" y="241" class="d">ordinal</text>
+<rect x="10" y="310" width="134" height="81" rx="6" class="in"/>
+<text x="18" y="326" class="h">Target</text>
+<text x="18" y="340" class="d">id, paths, needs</text>
+<text x="18" y="354" class="d">metric, better</text>
+<text x="18" y="368" class="d">delta, runner</text>
+<text x="18" y="382" class="d">seconds</text>
+<rect x="162" y="310" width="134" height="53" rx="6" class="in"/>
+<text x="170" y="326" class="h">Group</text>
+<text x="170" y="340" class="d">name</text>
+<text x="170" y="354" class="d">line = name</text>
+<rect x="314" y="310" width="134" height="53" rx="6" class="fact"/>
+<text x="322" y="326" class="h">Line</text>
+<text x="322" y="340" class="d">ref in store.git</text>
+<text x="322" y="354" class="d">standing commit</text>
+<rect x="466" y="310" width="134" height="53" rx="6" class="fact"/>
+<text x="474" y="326" class="h">Sealed</text>
+<text x="474" y="340" class="d">line, commit</text>
+<text x="474" y="354" class="d">k holdout scores</text>
+<rect x="10" y="423" width="134" height="53" rx="6" class="in"/>
+<text x="18" y="439" class="h">Case</text>
+<text x="18" y="453" class="d">id, call, args</text>
+<text x="18" y="467" class="d">want</text>
+<rect x="162" y="423" width="134" height="67" rx="6" class="in"/>
+<text x="170" y="439" class="h">Seat</text>
+<text x="170" y="453" class="d">name, group FK</text>
+<text x="170" y="467" class="d">harness, model</text>
+<text x="170" y="481" class="d">role, verbs</text>
+<rect x="314" y="423" width="134" height="67" rx="6" class="fact"/>
+<text x="322" y="439" class="h">Session</text>
+<text x="322" y="453" class="d">seat FK, n</text>
+<text x="322" y="467" class="d">start_seq, state</text>
+<text x="322" y="481" class="d">box_id</text>
+<rect x="466" y="423" width="134" height="53" rx="6" class="fact"/>
+<text x="474" y="439" class="h">Turn</text>
+<text x="474" y="453" class="d">seat FK, n, upto</text>
+<text x="474" y="467" class="d">shown, reasons</text>
+<rect x="618" y="423" width="134" height="67" rx="6" class="fact"/>
+<text x="626" y="439" class="h">Act</text>
+<text x="626" y="453" class="d">by, kind, key PK</text>
+<text x="626" y="467" class="d">body</text>
+<text x="626" y="481" class="d">key is an ActKey</text>
+<rect x="770" y="423" width="134" height="81" rx="6" class="fact"/>
+<text x="778" y="439" class="h">Attempt</text>
+<text x="778" y="453" class="d">(seat, n) PK</text>
+<text x="778" y="467" class="d">target FK, line FK</text>
+<text x="778" y="481" class="d">group, commit</text>
+<text x="778" y="495" class="d">tick</text>
+<rect x="162" y="536" width="134" height="109" rx="6" class="fact"/>
+<text x="170" y="552" class="h">Charge</text>
+<text x="170" y="566" class="d">call PK, seat FK</text>
+<text x="170" y="580" class="d">model</text>
+<text x="170" y="594" class="d">input, cached,</text>
+<text x="170" y="608" class="d">written, output</text>
+<text x="170" y="622" class="d">usd or null, ms</text>
+<text x="170" y="636" class="d">incomplete</text>
+<rect x="770" y="536" width="134" height="95" rx="6" class="fact"/>
+<text x="778" y="552" class="h">Verdict</text>
+<text x="778" y="566" class="d">attempt FK</text>
+<text x="778" y="580" class="d">refused(kind, text)</text>
+<text x="778" y="594" class="d">scored, landed,</text>
+<text x="778" y="608" class="d">unlanded_paths</text>
+<text x="778" y="622" class="d">unscored(why)</text>
+<path d="M144,26 L162,26" class="ln"/>
+<path d="M149,31 L149,21" class="ln"/>
+<path d="M154,26 L162,31" class="ln"/>
+<path d="M154,26 L162,26" class="ln"/>
+<path d="M154,26 L162,21" class="ln"/>
+<path d="M296,26 L314,26" class="ln"/>
+<path d="M304,26 L296,21" class="ln"/>
+<path d="M304,26 L296,26" class="ln"/>
+<path d="M304,26 L296,31" class="ln"/>
+<path d="M309,21 L309,31" class="ln"/>
+<path d="M448,26 L466,26" class="ln"/>
+<path d="M453,31 L453,21" class="ln"/>
+<path d="M458,26 L466,31" class="ln"/>
+<path d="M458,26 L466,26" class="ln"/>
+<path d="M458,26 L466,21" class="ln"/>
+<path d="M600,26 L618,26" class="ln"/>
+<path d="M605,31 L605,21" class="ln"/>
+<path d="M613,21 L613,31" class="ln"/>
+<path d="M752,26 L770,26" class="ln"/>
+<path d="M760,26 L752,21" class="ln"/>
+<path d="M760,26 L752,26" class="ln"/>
+<path d="M760,26 L752,31" class="ln"/>
+<path d="M762,26 L770,31" class="ln"/>
+<path d="M762,26 L770,26" class="ln"/>
+<path d="M762,26 L770,21" class="ln"/>
+<path d="M296,195 L314,195" class="ln"/>
+<path d="M301,200 L301,190" class="ln"/>
+<path d="M306,195 L314,200" class="ln"/>
+<path d="M306,195 L314,195" class="ln"/>
+<path d="M306,195 L314,190" class="ln"/>
+<path d="M752,195 L770,195" class="ln"/>
+<path d="M757,200 L757,190" class="ln"/>
+<path d="M762,195 L770,200" class="ln"/>
+<path d="M762,195 L770,195" class="ln"/>
+<path d="M762,195 L770,190" class="ln"/>
+<path d="M296,322 L314,322" class="ln"/>
+<path d="M301,327 L301,317" class="ln"/>
+<path d="M309,317 L309,327" class="ln"/>
+<path d="M448,322 L466,322" class="ln"/>
+<path d="M453,327 L453,317" class="ln"/>
+<path d="M458,322 L466,327" class="ln"/>
+<path d="M458,322 L466,322" class="ln"/>
+<path d="M458,322 L466,317" class="ln"/>
+<path d="M296,435 L314,435" class="ln"/>
+<path d="M301,440 L301,430" class="ln"/>
+<path d="M306,435 L314,440" class="ln"/>
+<path d="M306,435 L314,435" class="ln"/>
+<path d="M306,435 L314,430" class="ln"/>
+<path d="M448,435 L466,435" class="ln"/>
+<path d="M453,440 L453,430" class="ln"/>
+<path d="M458,435 L466,440" class="ln"/>
+<path d="M458,435 L466,435" class="ln"/>
+<path d="M458,435 L466,430" class="ln"/>
+<path d="M600,435 L618,435" class="ln"/>
+<path d="M605,440 L605,430" class="ln"/>
+<path d="M610,435 L618,440" class="ln"/>
+<path d="M610,435 L618,435" class="ln"/>
+<path d="M610,435 L618,430" class="ln"/>
+<path d="M752,435 L770,435" class="ln"/>
+<path d="M757,440 L757,430" class="ln"/>
+<circle cx="764" cy="435" r="2.6" class="optc"/>
+<path d="M77.0,95 L77.0,183" class="ln"/>
+<path d="M77.0,103 L82.0,95" class="ln"/>
+<path d="M77.0,103 L77.0,95" class="ln"/>
+<path d="M77.0,103 L72.0,95" class="ln"/>
+<path d="M82.0,178 L72.0,178" class="ln"/>
+<path d="M229.0,67 L229.0,183" class="ln"/>
+<path d="M229.0,75 L234.0,67" class="ln"/>
+<path d="M229.0,75 L229.0,67" class="ln"/>
+<path d="M229.0,75 L224.0,67" class="ln"/>
+<path d="M234.0,178 L224.0,178" class="ln"/>
+<path d="M77.0,250 L77.0,310" class="ln"/>
+<path d="M72.0,255 L82.0,255" class="ln"/>
+<path d="M77.0,302 L72.0,310" class="ln"/>
+<path d="M77.0,302 L77.0,310" class="ln"/>
+<path d="M77.0,302 L82.0,310" class="ln"/>
+<path d="M229.0,278 L229.0,310" class="ln"/>
+<path d="M224.0,283 L234.0,283" class="ln"/>
+<path d="M229.0,302 L224.0,310" class="ln"/>
+<path d="M229.0,302 L229.0,310" class="ln"/>
+<path d="M229.0,302 L234.0,310" class="ln"/>
+<path d="M77.0,391 L77.0,423" class="ln"/>
+<path d="M72.0,396 L82.0,396" class="ln"/>
+<path d="M77.0,415 L72.0,423" class="ln"/>
+<path d="M77.0,415 L77.0,423" class="ln"/>
+<path d="M77.0,415 L82.0,423" class="ln"/>
+<path d="M229.0,363 L229.0,423" class="ln"/>
+<path d="M224.0,368 L234.0,368" class="ln"/>
+<path d="M229.0,415 L224.0,423" class="ln"/>
+<path d="M229.0,415 L229.0,423" class="ln"/>
+<path d="M229.0,415 L234.0,423" class="ln"/>
+<path d="M229.0,490 L229.0,536" class="ln"/>
+<path d="M224.0,495 L234.0,495" class="ln"/>
+<path d="M229.0,528 L224.0,536" class="ln"/>
+<path d="M229.0,528 L229.0,536" class="ln"/>
+<path d="M229.0,528 L234.0,536" class="ln"/>
+<path d="M837.0,504 L837.0,536" class="ln"/>
+<path d="M832.0,509 L842.0,509" class="ln"/>
+<path d="M842.0,531 L832.0,531" class="ln"/>
+<path d="M506,67 L506,183" class="ln"/>
+<path d="M501,72 L511,72" class="ln"/>
+<path d="M511,178 L501,178" class="ln"/>
+<path d="M576,67 L576,167.0 L685.0,167.0 L685.0,183" class="ln"/>
+<path d="M571,72 L581,72" class="ln"/>
+<path d="M685.0,175 L680.0,183" class="ln"/>
+<path d="M685.0,175 L685.0,183" class="ln"/>
+<path d="M685.0,175 L690.0,183" class="ln"/>
+<rect x="10" y="682" width="14" height="10" rx="2" class="lab"/>
+<text x="28" y="691" class="d">computed by the lab</text>
+<rect x="190" y="682" width="14" height="10" rx="2" class="in"/>
+<text x="208" y="691" class="d">input, hashed into the cid</text>
+<rect x="410" y="682" width="14" height="10" rx="2" class="fact"/>
+<text x="428" y="691" class="d">fact in log.jsonl, or a fold</text>
+<path d="M640,687 L660,687" class="ln"/>
+<path d="M655,682 L655,692" class="ln"/>
+<text x="664" y="691" class="d">one</text>
+<path d="M700,687 L720,687" class="ln"/>
+<path d="M712,687 L720,692" class="ln"/>
+<path d="M712,687 L720,687" class="ln"/>
+<path d="M712,687 L720,682" class="ln"/>
+<text x="724" y="691" class="d">many</text>
+<path d="M766,687 L786,687" class="ln"/>
+<circle cx="780" cy="687" r="2.6" class="optc"/>
+<text x="790" y="691" class="d">zero or one</text>
+</svg></div>
+<p class="note">Everything with a plain fill is a fact in <code>log.jsonl</code> or a pure fold of facts. Condition, Row and Comparison are computed by the lab. The condition also covers the mission tree and the resolved design, shown as hashed fields. Delivery names its seat, and Attempt names its target and line, as foreign keys. A landed Verdict moves its line. Limits is a field of Boot. Token and ActKey are derived strings.</p>
+<h3>Shapes</h3>
+<pre><code>Delivery = (tick: int, reason: "self" | "addressed" | "group" | "ambient", ordinal: int)
+             # ordinal counts this seat's deliveries from 1; prompts, GET and refusal text use ordinals only
+Refusal  = (kind: RefusalKind, text: str)      # depends only on facts delivered to the acting seat
+RefusalKind = unknown_verb | unknown_kind | unknown_target | bad_schema | kernel_namespace | bad_path
+            | outside_paths | frozen | symlink | too_large | needs_unmet | not_pushed | not_held
+            | no_checks_left | budget | stale_token | &lt;mechanism kind&gt;      # no "hidden": hidden answers 404
+Attempt  = {id: (seat, n), seat, group, target, line, commit, tick}
+Verdict  = refused(kind, text) | scored(score, landed, unlanded_paths) | unscored("kernel_died" | "box_failed")
+Sealed   = {line, commit, scores: list[float | None]}          # k holdout grades
+
+Mission  = {brief: "BRIEF.md", seed: "seed/", frozen: list[str], targets: list[Target]}
+Target   = {id, paths, needs, metric: "pass" | "fraction" | "bytes", better: "lower" | "higher", delta,
+            runner: "python-call" | "stdio" | "command", seconds}
+Case     = {id, call, args, want}     # cases/&lt;t&gt;.jsonl, private/&lt;t&gt;.gate.jsonl, private/&lt;t&gt;.holdout.jsonl
+Answer   = {id, answer}               # one JSON line per case; json.loads, type-checked, compared in the judge
+
+Design   = {tick: {driver: "wall" | "lockstep", period}, groups: [{name, line = name}],
+            seats: [{name, group, count, harness, model, role, verbs}],
+            budget: {usd, tokens, checks, ticks, per_group, per_seat}, mechanisms: [{use, **params}], hooks_midturn}
+Mechanism = factory(**params) -&gt; {"sees"?, "wakes"?, "refuse"?, "emit"?, "separates"?: True}
+
+Session  = {seat, n, start_seq, state, box_id}     # n is the seat's incarnation count
+Token    = f"{seat}.{n}.{hmac}"                     # HMAC-SHA256(secret, f"{seat}:{n}")
+ActKey   = f"{seat}:{session}:{turn_n}:{tool_call_id or ordinal}"
+Box      = {name, kind: "process" | "docker" | "modal", net: "none" | list[str], tags}
+Charge   = {call, seat, model, input, cached, written, output, usd: float | None, ms, incomplete}
+Limits   = frozen {max_checkers, max_answer_bytes, max_tree_bytes, max_tree_files, sealed_k}     # hashed
+Boot     = {cid, replicate, seed, url, box_kind, prices, limits,
+            provenance: {git_sha, dirty, trusted_ast, worker_ast, driver_ast, harness_cli, model_snapshot, python}}
+Condition = sha256(mission tree incl. private/, resolved design, mechanism ASTs, budget, Limits, tick driver and
+                   period, guide hash, pinned price rows, harness and model per seat, box kind, core AST hash)
+
+Experiment = {question, mission, base, arms: [{name, overrides}], solo, replicates,
+              contrast: "team vs E[best of k solo] at equal spend", spend: "usd" | "tokens"}
+Row = {cid, arm, replicate, seed, outcome: {gate, sealed, gap, landed, unlanded},
+       cost: {usd | None, tokens: {input, cached, written, output}, checks, turns, minutes},
+       comms: {posts, latency_ticks_median, latency_s_median, unanswered, edges},
+       refusals: {kind: n}, sessions: {restarted: n}, provenance, flags: {exclude, caveat}}
+Exclude  = sealed_sd | cost_unknown | outcome_unknown | log_gap | steered
+Caveat   = gate_custom | dirty | session_restarted
+Comparison = {question, arms, n, k, spend_scalar, estimate, ci, caveats: {caveat: count}, excluded}</code></pre>
+<p>The run folder holds <code>boot.json</code>, <code>mission/</code>, <code>design/</code>, <code>guides/&lt;seat&gt;.md</code>, <code>log.jsonl</code>, <code>store.git</code>, <code>views/&lt;seat&gt;.git</code> and <code>server.lock</code>. Kernel state lives outside it in <code>~/.swarmory/state/&lt;run id&gt;/</code> as <code>secret</code>, <code>op</code> and <code>gateway</code>, mode 0600 locally and a Modal Secret on Modal. Seat working folders and harness HOMEs live under <code>~/.swarmory/seats/&lt;run id&gt;/&lt;seat&gt;/</code>, never inside the run folder.</p>
+</section>
+<section id="flows"><h2>Flows</h2>
+<h3>Life of a submission, from push to result row</h3>
+<div class="chart"><svg viewBox="0 0 900 622" role="img" aria-label="Life of a submission, from git push through the judge to a result row, across eight components." xmlns="http://www.w3.org/2000/svg"><defs><marker id="seq-ah" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ahd"/></marker></defs>
+<rect x="8" y="62" width="884" height="26" class="band"/>
+<rect x="8" y="114" width="884" height="26" class="band"/>
+<rect x="8" y="166" width="884" height="26" class="band"/>
+<rect x="8" y="218" width="884" height="26" class="band"/>
+<rect x="8" y="270" width="884" height="26" class="band"/>
+<rect x="8" y="322" width="884" height="26" class="band"/>
+<rect x="8" y="374" width="884" height="26" class="band"/>
+<rect x="8" y="426" width="884" height="26" class="band"/>
+<rect x="8" y="478" width="884" height="26" class="band"/>
+<rect x="8" y="530" width="884" height="26" class="band"/>
+<rect x="8" y="582" width="884" height="26" class="band"/>
+<path d="M376,40 L376,614" class="life"/>
+<rect x="347" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="355" y="30" class="h">seat</text>
+<path d="M446,40 L446,614" class="life"/>
+<rect x="417" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="425" y="30" class="h">store</text>
+<path d="M516,40 L516,614" class="life"/>
+<rect x="487" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="495" y="30" class="h">door</text>
+<path d="M586,40 L586,614" class="ln-log"/>
+<rect x="557" y="12" width="58" height="28" rx="6" class="core"/>
+<text x="565" y="30" class="h">log</text>
+<path d="M656,40 L656,614" class="life"/>
+<rect x="627" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="635" y="30" class="h">judge</text>
+<path d="M726,40 L726,614" class="life"/>
+<rect x="697" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="705" y="30" class="h">box</text>
+<path d="M796,40 L796,614" class="life"/>
+<rect x="767" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="775" y="30" class="h">sight</text>
+<path d="M866,40 L866,614" class="life"/>
+<rect x="837" y="12" width="58" height="28" rx="6" class="out"/>
+<text x="845" y="30" class="h">lab</text>
+<circle cx="20" cy="75.0" r="7" class="bdg"/>
+<text x="20" y="78.5" class="bn" text-anchor="middle">1</text>
+<text x="36" y="79.0" class="m">git push refs/heads/seat/NAME</text>
+<path d="M379,75.0 L443,75.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="101.0" r="7" class="bdg"/>
+<text x="20" y="104.5" class="bn" text-anchor="middle">2</text>
+<text x="36" y="105.0" class="m">pre-receive appends a.push {ref, sha}</text>
+<path d="M449,101.0 L583,101.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="127.0" r="7" class="bdg"/>
+<text x="20" y="130.5" class="bn" text-anchor="middle">3</text>
+<text x="36" y="131.0" class="m">swarmory submit T, with its act key</text>
+<path d="M379,127.0 L513,127.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="153.0" r="7" class="bdg"/>
+<text x="20" y="156.5" class="bn" text-anchor="middle">4</text>
+<text x="36" y="157.0" class="m">refuses a commit this seat did not push</text>
+<rect x="510" y="145.0" width="12" height="16" rx="2" class="core"/>
+<circle cx="20" cy="179.0" r="7" class="bdg"/>
+<text x="20" y="182.5" class="bn" text-anchor="middle">5</text>
+<text x="36" y="183.0" class="m">appends a.submit</text>
+<path d="M519,179.0 L583,179.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="205.0" r="7" class="bdg"/>
+<text x="20" y="208.5" class="bn" text-anchor="middle">6</text>
+<text x="36" y="209.0" class="m">judge queues the submit as an attempt</text>
+<path d="M589,205.0 L653,205.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="231.0" r="7" class="bdg"/>
+<text x="20" y="234.5" class="bn" text-anchor="middle">7</text>
+<text x="36" y="235.0" class="m">judge.attempt {id: (seat, n)}, on = submit</text>
+<path d="M653,231.0 L589,231.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="257.0" r="7" class="bdg"/>
+<text x="20" y="260.5" class="bn" text-anchor="middle">8</text>
+<text x="36" y="261.0" class="m">refusals by closed kind, tree caps</text>
+<rect x="650" y="249.0" width="12" height="16" rx="2" class="core"/>
+<circle cx="20" cy="283.0" r="7" class="bdg"/>
+<text x="20" y="286.5" class="bn" text-anchor="middle">9</text>
+<text x="36" y="287.0" class="m">meter.check, key #check:ATTEMPT</text>
+<path d="M653,283.0 L589,283.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="309.0" r="7" class="bdg"/>
+<text x="20" y="312.5" class="bn" text-anchor="middle">10</text>
+<text x="36" y="313.0" class="m">path fold, bytes measured from git</text>
+<rect x="650" y="301.0" width="12" height="16" rx="2" class="core"/>
+<circle cx="20" cy="335.0" r="7" class="bdg"/>
+<text x="20" y="338.5" class="bn" text-anchor="middle">11</text>
+<text x="36" y="339.0" class="m">Box.start(tree, Net=none), cases on stdin</text>
+<path d="M659,335.0 L723,335.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="361.0" r="7" class="bdg"/>
+<text x="20" y="364.5" class="bn" text-anchor="middle">12</text>
+<text x="36" y="365.0" class="m">one JSON line {id, answer} per case</text>
+<path d="M723,361.0 L659,361.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="387.0" r="7" class="bdg"/>
+<text x="20" y="390.5" class="bn" text-anchor="middle">13</text>
+<text x="36" y="391.0" class="m">json.loads, type-check, compare in judge</text>
+<rect x="650" y="379.0" width="12" height="16" rx="2" class="core"/>
+<circle cx="20" cy="413.0" r="7" class="bdg"/>
+<text x="20" y="416.5" class="bn" text-anchor="middle">14</text>
+<text x="36" y="417.0" class="m">judge.verdict, with the attempt&#x27;s group</text>
+<path d="M653,413.0 L589,413.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="439.0" r="7" class="bdg"/>
+<text x="20" y="442.5" class="bn" text-anchor="middle">15</text>
+<text x="36" y="443.0" class="m">fold moves the line if better by delta</text>
+<rect x="580" y="431.0" width="12" height="16" rx="2" class="core"/>
+<circle cx="20" cy="465.0" r="7" class="bdg"/>
+<text x="20" y="468.5" class="bn" text-anchor="middle">16</text>
+<text x="36" y="469.0" class="m">sees per seat, embargo may delay it</text>
+<path d="M589,465.0 L793,465.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="491.0" r="7" class="bdg"/>
+<text x="20" y="494.5" class="bn" text-anchor="middle">17</text>
+<text x="36" y="495.0" class="m">line commit enters views/SEAT.git</text>
+<path d="M793,491.0 L449,491.0" class="ln" marker-end="url(#seq-ah)"/>
+<text x="36" y="521.0" class="m em">at sys.end</text>
+<path d="M112,517.0 L892,517.0" class="sep"/>
+<circle cx="20" cy="543.0" r="7" class="bdg"/>
+<text x="20" y="546.5" class="bn" text-anchor="middle">18</text>
+<text x="36" y="547.0" class="m">judge.sealed, holdout graded k times</text>
+<path d="M653,543.0 L589,543.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="569.0" r="7" class="bdg"/>
+<text x="20" y="572.5" class="bn" text-anchor="middle">19</text>
+<text x="36" y="573.0" class="m">row(folder) folds the whole log</text>
+<path d="M589,569.0 L863,569.0" class="ln" marker-end="url(#seq-ah)"/>
+<circle cx="20" cy="595.0" r="7" class="bdg"/>
+<text x="20" y="598.5" class="bn" text-anchor="middle">20</text>
+<text x="36" y="599.0" class="m">Row with outcome, cost, comms, flags</text>
+<rect x="860" y="587.0" width="12" height="16" rx="2" class="core"/>
+</svg></div>
+<p class="note">A square marks a step inside one component. The submit carries an act key, so a retry after a dropped connection returns the stored fact, and a reused key with a different body is refused.</p>
+<div class="wrap"><table><thead><tr><th>Step</th><th>In the judge</th></tr></thead><tbody><tr><td>1</td><td>Take the attempt, at most <code>Limits.max_checkers</code> at once.</td></tr><tr><td>2</td><td>Refusals run in a fixed order, each a closed kind, as <code>unknown_target</code>, <code>bad_path</code>, <code>symlink</code>, <code>outside_paths</code> (component match), <code>frozen</code>, <code>too_large</code>, <code>needs_unmet</code>, <code>no_checks_left</code>.</td></tr><tr><td>3</td><td>Charge one check under key <code>#check:&lt;attempt&gt;</code>.</td></tr><tr><td>4</td><td>Path fold. The line tip takes the target's paths from the candidate. On a conflict in a shared file, the candidate's own tree is scored and the result is unlanded.</td></tr><tr><td>5</td><td>For <code>bytes</code>, size is every blob in the tree minus the frozen list, measured from git before any candidate code runs.</td></tr><tr><td>6</td><td>The box starts with the tree and <code>Net=none</code>. The runner reads gate cases on stdin and writes one JSON line per case, capped at <code>max_answer_bytes</code>. The judge decodes with <code>json.loads</code>, type-checks and compares in its own process. No pickle, no eval, no candidate object is compared, so an <code>__ne__</code> forgery has nothing to run on. A timeout, crash or malformed answer is a failure.</td></tr><tr><td>7</td><td>Command form only. Judge-held tests run in the box and must return one result per private case id, and a missing id fails. The tests import candidate code, so a candidate can forge results or plant a <code>conftest.py</code>. These rows carry <code>gate_custom</code> and no soundness claim until the command-form attack experiment lands 0.</td></tr><tr><td>8</td><td>The verdict is appended with the attempt's group. Under <code>lockstep</code>, verdicts finished during a tick are appended at the tick boundary in attempt order. If landed and better by <code>delta</code>, the fold moves the line ref.</td></tr><tr><td>9</td><td>Kernel death mid-check reruns the attempt under the same key. A box that fails to start is retried once. Then the judge starts the seed tree in the same box kind. If the seed also fails, the verdict is <code>unscored(box_failed)</code>. If the seed starts, the attempt scores as a failure. So an agent cannot make its own replicate unscored.</td></tr><tr><td>10</td><td>At <code>sys.end</code>, each line's standing commit is graded on the holdout k times, in a box.</td></tr><tr><td>11</td><td><code>row(folder)</code> folds the log into outcome, cost vector, comms columns, refusals by kind, sessions, provenance and flags. A verdict still unscored after its retry, or a sealed grade of None, sets <code>outcome_unknown</code>.</td></tr></tbody></table></div>
+<details><summary>Start a run</summary><div class="wrap"><table><thead><tr><th>Step</th><th>What happens</th><th>Facts</th></tr></thead><tbody><tr><td>1</td><td><code>swarmory run missions/golf designs/two-groups</code>, or <code>ask</code>. The lab parses <code>mission.toml</code>, <code>design.toml</code> and any experiment file into closed schemas. An unknown key is a refusal naming its path.</td><td>none</td></tr><tr><td>2</td><td>The lab resolves the design, generates each seat's guide, pins price rows, builds <code>Limits</code>, computes the cid, records provenance including worker, driver and trusted-tier AST hashes, and prints the resolved arm diff.</td><td>none</td></tr><tr><td>3</td><td><code>prepare</code> copies <code>mission/</code> and <code>design/</code> into <code>runs/&lt;cid&gt;/&lt;r&gt;/</code>, writes <code>guides/&lt;seat&gt;.md</code> and <code>boot.json</code> with a fixed kernel URL, and creates <code>~/.swarmory/state/&lt;run&gt;/{secret, op, gateway}</code> if absent.</td><td>none</td></tr><tr><td>4</td><td>The kernel takes <code>flock</code> on <code>server.lock</code> or exits with "another kernel owns this folder". It truncates a torn tail, folds the log, loads mechanisms, and refuses a design where a <code>separates</code> mechanism meets two groups on one line.</td><td><code>sys.boot</code> on first start</td></tr><tr><td>5</td><td>The judge submits each line's seed as the first attempt, so every line has a standing score.</td><td><code>judge.attempt</code>, <code>judge.verdict</code></td></tr><tr><td>6</td><td>The gateway starts with keys from the operator's environment or the Modal Secret. The launcher preflights (no key, Modal Secret or kernel credential in any seat box, harness CLI present, logins valid) and starts one box per seat with token, URLs and guide.</td><td><code>sys.session {started}</code> per seat</td></tr><tr><td>7</td><td>The tick driver starts. <code>wall(period)</code> appends <code>sys.tick</code> every period. <code>lockstep</code> appends the next tick when every seat with a live session is blocked in <code>next</code> and the judge queue is empty. A seat with no live session counts as blocked, so a dead seat cannot stall the run.</td><td><code>sys.tick</code></td></tr></tbody></table></div></details>
+<details><summary>An agent&#x27;s turn</summary><div class="wrap"><table><thead><tr><th>Step</th><th>What happens</th><th>Facts</th></tr></thead><tbody><tr><td>1</td><td>The worker calls <code>next</code>. The door verifies the token and session.</td><td>none</td></tr><tr><td>2</td><td>Sight pops the seat's inbox heap up to the current tick, with reasons and per-seat ordinals, and composes <code>wakes</code>. If the earliest wake tick is now, it appends the turn and answers. Otherwise it holds until a tick or a new delivery.</td><td><code>sys.turn</code></td></tr><tr><td>3</td><td>The answer is the prompt. The first turn opens with BRIEF.md, the role prompt and the guide. Later turns render delivered facts by ordinal with their reasons. The global seq never appears.</td><td>none</td></tr><tr><td>4</td><td>The worker runs one headless harness session that resumes the seat's conversation. The gateway checks the token with <code>who</code>, asks for <code>meter.hold</code>, calls the provider and reports raw usage, which the kernel meter prices. A spent budget node refuses the hold.</td><td><code>meter.hold</code>, <code>meter.charge</code></td></tr><tr><td>5</td><td>Read. The agent fetches its view repo. A PostToolUse hook calls <code>inbox</code> between tool calls, and anything newly delivered is shown and logged when <code>hooks_midturn</code> is on.</td><td><code>sys.turn.shown</code></td></tr><tr><td>6</td><td>Message. <code>swarmory post --to blue "..."</code> carries an act key. The door checks the key grammar, parses, derives the group and runs every <code>refuse</code>. A refusal is answered and logged. Otherwise sight limits the audience by <code>to</code>, computes <code>sees</code> per seat, then runs <code>emit</code>.</td><td><code>a.post</code> or <code>sys.refusal</code>, any <code>m.*</code></td></tr><tr><td>7</td><td>Push. <code>git push</code> to <code>refs/heads/seat/&lt;name&gt;</code>. Pre-receive checks the prefix and appends the push.</td><td><code>a.push {ref, sha}</code></td></tr><tr><td>8</td><td>Submit. The door refuses a commit this seat did not push (<code>not_pushed</code>) and appends the submit. The judge appends the attempt and queues it.</td><td><code>a.submit</code>, <code>judge.attempt</code></td></tr><tr><td>9</td><td>The session ends. The worker reports the turn's end and blocks in <code>next</code> again.</td><td><code>sys.turn.end</code></td></tr></tbody></table></div></details>
+<details><summary>A mechanism firing, embargo</summary><p>The design has groups red and blue, two seats each. Each group owns its line. <code>embargo(every=6)</code> declares <code>separates</code>.</p><div class="wrap"><table><thead><tr><th>Step</th><th>What happens</th><th>Facts</th></tr></thead><tbody><tr><td>1</td><td>Seat <code>red-1</code> submits at tick 13. The verdict lands with <code>group = red</code>.</td><td><code>judge.verdict</code> at tick 13</td></tr><tr><td>2</td><td>Sight computes <code>deliver_at</code> per seat. Red seats get (13, <code>self</code> or <code>group</code>). For blue seats embargo returns <code>(13 // 6 + 1) * 6 = 18</code>, so each blue heap gets (18, <code>ambient</code>).</td><td>none</td></tr><tr><td>3</td><td>At tick 14 <code>blue-1</code> calls <code>next</code>. Its heap top is 18, so nothing is delivered. <code>git fetch</code> shows no red ref. A <code>GET</code> by an id it was not delivered answers the same 404 as a missing one. Blue's ordinals and attempt ids count only blue's facts. Leases are keyed by (line, target), so red's <code>take</code> never refuses blue's.</td><td>none</td></tr><tr><td>4</td><td>The driver appends tick 18. Sight pops blue heaps. The default wake rule (settle 1 tick, minimum gap 2 ticks, a wake cap per run) fires.</td><td><code>sys.tick {18}</code>, <code>sys.turn {reasons: [ambient]}</code></td></tr><tr><td>5</td><td>Red's line tip enters <code>views/blue-*.git</code> in the same step, so the hidden record was absent, not filtered.</td><td>none</td></tr><tr><td>6</td><td><code>swarmory try designs/two-groups</code> checks with scripted seats and no spend. Some delivery was delayed, a replay gives the same deliveries, the B6 probes saw nothing early, every refusal is equal when rerun against the delivered set, the log is byte-identical with the mechanism list permuted, and no seat with pending deliveries went N ticks without a turn.</td><td>none</td></tr></tbody></table></div></details>
+<details><summary>Crash and restart</summary><div class="wrap"><table><thead><tr><th>Case</th><th>What happens</th><th>Facts</th></tr></thead><tbody><tr><td>Kernel process dies</td><td>Restart takes <code>flock</code>, truncates a torn tail and folds. The secret is read from kernel-only state, so every live box's token is still valid. The kernel rebinds the fixed URL. The launcher calls <code>live()</code> and adopts boxes by tag on Modal, or by pid plus start time locally. Attempts with no verdict are requeued. No agent act is replayed, because acts are facts.</td><td>none, or <code>sys.session</code> for boxes not found</td></tr><tr><td>Worker reconnects mid-turn</td><td>The CLI retries its last act with the same act key, from the harness tool-call id or the ordinal kept in the seat's working folder. The door returns the stored fact. The ordinal fallback is provisional until the restart experiment passes.</td><td>none</td></tr><tr><td>Seat box dies</td><td>The launcher starts a new box with the same working folder and harness HOME, on Modal the same Volume <code>sub_path</code>. The harness resumes the conversation. After two failed resumes a fresh conversation starts with a notice. The new session gets n + 1 and a new token, and the old one is <code>stale_token</code>.</td><td><code>sys.session {resumed}</code> or <code>{restarted}</code>, caveat <code>session_restarted</code></td></tr><tr><td>Gateway dies, or the kernel restarts mid-call</td><td>The gateway restarts and drops its <code>who</code> cache. A <code>meter.hold</code> with no <code>meter.charge</code> after N ticks gets <code>meter.charge {usd: null, incomplete: true}</code>, which flags the row <code>cost_unknown</code> and releases the reserved budget.</td><td><code>meter.charge</code></td></tr><tr><td>Modal server container restarts</td><td>Modal restarts it. The Volume was committed every tick and before <code>sys.end</code>. A box that holds an acknowledged ordinal above what the log has for it triggers a gap, which flags the row.</td><td><code>sys.gap</code>, flag <code>log_gap</code></td></tr><tr><td>Second kernel on one folder</td><td>Exits on <code>flock</code> with a named error.</td><td>none</td></tr><tr><td>Experiment interrupted</td><td><code>ask</code> finds the replicate folder without <code>sys.end</code> and starts its kernel on it. It never deletes.</td><td>none</td></tr></tbody></table></div></details>
+<details><summary>An experiment, team against best-of-k solo</summary><div class="wrap"><table><thead><tr><th>Step</th><th>What happens</th></tr></thead><tbody><tr><td>1</td><td><code>experiments/team-vs-solo.toml</code> names mission golf, arm <code>team</code> with design <code>two-groups</code>, the <code>solo</code> design with one seat, <code>replicates = n</code> from <code>calibrate</code>, the contrast "team vs E[best of k solo] at equal spend", and spend scalar <code>usd</code>.</td></tr><tr><td>2</td><td><code>swarmory ask FILE</code> parses strictly, resolves each arm, computes each cid, prints each arm's resolved diff against the base, and lists missing replicates.</td></tr><tr><td>3</td><td>With <code>--go</code>, each missing replicate runs. Unfinished ones resume. Folders are <code>runs/&lt;cid&gt;/&lt;r&gt;/</code>, with the seed derived from <code>cid/r</code>.</td></tr><tr><td>4</td><td><code>row(folder)</code> per finished run. Exclude-tier flags drop rows, with reasons listed. Caveat counts are kept.</td></tr><tr><td>5</td><td><code>versus</code> sets k = round(mean team spend / mean solo spend), at least 1. E[best of k] is the exact order statistic over solo rows, sampled without replacement. A bootstrap over rows gives the interval. The primary outcome is the sealed score, with gate and gap beside it.</td></tr><tr><td>6</td><td>The output is a <code>Comparison</code> with estimate, interval, n, k, spend scalar, every caveat with its count, <code>mixed_provenance</code> when an arm's rows differ in harness CLI, model snapshot, worker, driver or trusted-tier AST, and the excluded rows.</td></tr></tbody></table></div></details>
+<details><summary>Steer and stop</summary><div class="wrap"><table><thead><tr><th>Step</th><th>What happens</th><th>Facts</th></tr></thead><tbody><tr><td>1</td><td>The operator types <code>swarmory op steer --to red "try the table approach"</code>, or uses the viewer's steer box, which posts through the same verb table on channel 8 with the operator token.</td><td>none</td></tr><tr><td>2</td><td>The door parses the act and appends it with <code>by = op</code>. <code>to</code> is a seat, a group or <code>all</code>, and defaults to <code>all</code>.</td><td><code>op.steer {text}</code></td></tr><tr><td>3</td><td>Sight limits the audience to the seats <code>to</code> names, then applies <code>sees</code> inside it. <code>op.*</code> has group None, so embargo delivers it at once, though another mechanism may delay it. Each seat in the audience gets (tick, <code>addressed</code>).</td><td>none</td></tr><tr><td>4</td><td>The next <code>next</code>, or the mid-turn <code>inbox</code>, shows the steer. The lab sees an <code>op.steer</code> in the log and flags the row <code>steered</code>, which is exclude tier.</td><td><code>sys.turn</code> or <code>sys.turn.shown</code></td></tr><tr><td>5</td><td><code>swarmory op stop --why "..."</code> appends <code>op.stop</code>. The kernel stops accepting acts, lets running checks finish, runs the sealed holdout and appends the end.</td><td><code>op.stop</code>, <code>judge.sealed</code>, <code>sys.end {why: stopped}</code></td></tr></tbody></table></div></details>
+</section>
+<section id="extend"><h2>Extension surface</h2>
+<p>A mechanism is one Python file in <code>mechanisms/</code>. Its factory returns any subset of four pure hooks, plus <code>separates: True</code> when it hides one group's facts from another. A design names it. The kernel composes hooks by rules that do not depend on order, which the bench measured. The factory's docstring, formatted with its params, is the seat's guide text.</p>
+<div class="wrap"><table><thead><tr><th>Hook</th><th>Signature</th><th>Called</th><th>Composition</th></tr></thead><tbody><tr><td><code>sees</code></td><td><code>(fact, seat, run) -&gt; int | None</code></td><td>once per (fact, seat) at append, for seats in the audience <code>to</code> names</td><td>max of ticks, and any <code>None</code> hides</td></tr><tr><td><code>wakes</code></td><td><code>(seat, pending: list[Delivery], run) -&gt; int | None</code></td><td>on <code>next</code> and on each tick for held seats</td><td>max of ticks, and any <code>None</code> holds</td></tr><tr><td><code>refuse</code></td><td><code>(act, run) -&gt; Refusal | None</code></td><td>at the door, before append. <code>run</code> is the acting seat's delivered view.</td><td>refused if any refuses. Every kind is logged in <code>sys.refusal</code>, sorted.</td></tr><tr><td><code>emit</code></td><td><code>(fact, run) -&gt; list[dict]</code></td><td>after append</td><td>union sorted by (mechanism, key). Each derived fact is keyed and has <code>on</code> set.</td></tr></tbody></table></div>
+<p><code>run</code> is read-only. It offers <code>tick</code>, <code>params</code>, <code>seats</code>, <code>groups</code>, <code>group(seat)</code>, <code>line(group)</code>, <code>turn(seat)</code>, <code>count(kind, by, since)</code>, <code>facts(kind)</code>, <code>standing(line)</code> and <code>draw(*unit)</code>, a pure seeded uniform in [0, 1). Inside <code>refuse</code>, <code>run</code> answers only from facts delivered to the acting seat. A hook may not read the wall clock, the store or the network. <code>try</code> enforces that by replay, permutation and rerunning each refusal against the delivered set.</p>
+<h3>Example, embargo as a <code>sees</code> rule</h3>
+<pre><code># mechanisms/embargo.py
+"""Records from another group reach you only at the next conference, every {every} ticks."""
+
+
+def embargo(every: int, lagged: list[str] = (), extra: int = 0):
+    lagged = frozenset(lagged)
+
+    def sees(fact, seat, run):
+        if fact["group"] in (None, run.group(seat)):
+            return fact["tick"]
+        return (fact["tick"] // every + 1) * every + (extra if seat in lagged else 0)
+
+    return {"sees": sees, "separates": True}</code></pre>
+<pre><code># designs/two-groups/design.toml
+[tick]
+driver = "wall"
+period = 30
+
+[[group]]
+name = "red"            # line defaults to "red"; embargo declares separates, so red and blue may not share one
+
+[[group]]
+name = "blue"
+
+[[seat]]
+name = "red"
+group = "red"
+count = 2
+harness = "claude_code"
+model = "claude-sonnet"
+
+[[seat]]
+name = "blue"
+group = "blue"
+count = 2
+harness = "claude_code"
+model = "claude-sonnet"
+
+[[mechanism]]
+use = "embargo"
+every = 6</code></pre>
+<p>The rest of the library uses the same four hooks. Stall is an <code>emit</code> over ticks and verdicts, a case wildcard-b had to write as a program seat. Quota and lease are <code>refuse</code> rules, and leases are keyed by (line, target), so separated groups never contend. legion's comms budget (<code>max_posts</code>, <code>min_post_gap</code>, <code>max_len</code>, <code>no_group_mentions</code>) is a <code>refuse</code> on ticks. The default wake rule and the notice digest are <code>wakes</code>. Knockout is a <code>sees</code> over <code>run.draw</code>.</p>
+</section>
+<section id="deleted"><h2>What is deleted</h2>
+<p>The build branches from proto/unified. Main's code returns only as ports outside the core. Line counts are <code>wc -l</code> on main at <code>bf8cbbe</code>.</p>
+<div class="wrap"><table><thead><tr><th>main bf8cbbe</th><th>Lines</th><th>Fate</th><th>Where it goes</th></tr></thead><tbody><tr><td><code>control_plane/team.py</code></td><td class="num">592</td><td><span class="tag no">delete</span></td><td>Its tail repair is ported into <code>log.py</code>.</td></tr><tr><td><code>control_plane/runs.py</code>, <code>server.py</code>, <code>verbs.py</code></td><td class="num">448, 466, 465</td><td><span class="tag no">delete</span></td><td>Replaced by kernel, door and one verb table.</td></tr><tr><td><code>control_plane/jobs.py</code>, <code>worker/job.py</code></td><td class="num">292, 148</td><td><span class="tag no">delete</span></td><td>Replaced by the judge and the box seam.</td></tr><tr><td><code>control_plane/supervisor.py</code>, <code>policy.py</code>, <code>traces.py</code></td><td class="num">197, 58, 138</td><td><span class="tag no">delete</span></td><td>Ideas go to <code>launcher.py</code> and <code>door.py</code>.</td></tr><tr><td><code>control_plane/prompt.py</code>, <code>worker/prompt.md</code></td><td class="num">92, 125</td><td><span class="tag no">delete</span></td><td>Replaced by <code>guide.py</code>.</td></tr><tr><td><code>control_plane/proxy.py</code></td><td class="num">434</td><td><span class="tag keep">port</span></td><td>To <code>gateway.py</code>, Anthropic route first.</td></tr><tr><td><code>control_plane/litellm.py</code></td><td class="num">245</td><td><span class="tag add">port part</span></td><td>The lab reads its price table to pin rows. Its translation code moves into <code>gateway_routes.py</code> at step 9, and not before.</td></tr><tr><td><code>control_plane/view.html</code></td><td class="num">2,121</td><td><span class="tag keep">port</span></td><td>To <code>viewer/</code> as a pure reader. Team, board and chat panes go.</td></tr><tr><td><code>cli.py</code></td><td class="num">858</td><td><span class="tag no">delete</span></td><td>Replaced by the 150-line verb table.</td></tr><tr><td><code>mcp.py</code>, <code>seed.py</code></td><td class="num">116, 58</td><td><span class="tag no">delete</span></td><td>Agents use the CLI.</td></tr><tr><td><code>harness/</code></td><td class="num">838</td><td><span class="tag keep">port</span></td><td>As is.</td></tr><tr><td><code>worker/agent.py</code></td><td class="num">318</td><td><span class="tag keep">port</span></td><td>To <code>worker.py</code>.</td></tr><tr><td><code>backends/</code></td><td class="num">391</td><td><span class="tag keep">port</span></td><td>Behind the four-verb seam. <code>spec.grants</code> on agent sandboxes is deleted.</td></tr><tr><td><code>harbor.py</code>, <code>worker/harbor_adapter/committed.py</code></td><td class="num">219, 46</td><td><span class="tag add">port part</span></td><td><code>harbor.py</code> becomes <code>import_harbor.py</code> for command-form missions. The adapter, which ran a harness inside a Harbor trial, is deleted.</td></tr><tr><td><code>ledger.jsonl</code>, mutable <code>config.json</code></td><td class="num">n/a</td><td><span class="tag no">delete</span></td><td>Charges and stops are facts.</td></tr></tbody></table></div>
+<p>From unified, step 1 deletes <code>challenge</code>, <code>recheck</code>, strikes, <code>Judge.tips</code>, <code>spawn</code>, <code>within</code>, program boxes, the embargo program, <code>EPOCH</code>, <code>/call</code>, the <code>private/</code> copy in the judge, the second frozen list, the <code>expect</code> CAS, the <code>cached</code> field, the check memo cache, the whole-file rewrite in <code>log.py</code>, wall-time leases in <code>client.py</code>, and the unused <code>modal</code> extra. proto/evolve at <code>a518423</code> adds <code>control_plane/gate.py</code>, <code>control_plane/swarm.py</code>, <code>worker/check.py</code> and a Records chart. Only the chart's idea is ported. The judge replaces the gate.</p>
+</section>
+<section id="plan"><h2>Build plan</h2>
+<p>Each step ends in a check that must pass before the next starts. Nothing spends on a model or Modal without the owner's go. Core counts use the <code>kernel/</code> basis above.</p>
+<div class="wrap"><table><thead><tr><th>#</th><th>Step</th><th>Check</th></tr></thead><tbody><tr><td>1</td><td>Subtract. Branch from proto/unified, make the step-1 deletions, set <code>getanyfile=false</code>.</td><td>Core (seven files, 833 lines today) below 750. Remaining e2e tests pass. The 264 B holdout reader and a BRIEF.mdx record both fail.</td></tr><tr><td>2</td><td>Log. Envelope <code>{seq, tick, by, kind, key, on, to, group, body}</code>. Key scope (by, kind, key), payload hash at index, refusal on mismatch. fsync before notify, F_FULLFSYNC on macOS, group commit, <code>flock</code>, torn-tail truncate.</td><td>A reused key with a new body is refused. A second kernel exits. Kill-under-load with 16 writers and random SIGKILL and SIGINT, where the acknowledged set equals the stored set and no seq is reused.</td></tr><tr><td>3</td><td>Door. Closed verbs, kinds and refusal kinds, with no <code>hidden</code>. Namespace grammar, strict spec parse, component path match, symlink refusal, overlapping targets refused at load, group derivation, <code>sys.refusal</code> facts, one 404 body.</td><td>Harness <code>inject</code>, <code>desk.note</code>, <code>..</code> paths, <code>units/f1.py.x</code>, the <code>post text=hi</code> typo and a misspelt design table are each refused with a kind, logged once as <code>sys.refusal</code>, and the run continues.</td></tr><tr><td>4</td><td>Judge as data, and the candidate box. Cases and closed metrics, JSON answers compared in the judge, tree caps, path fold, <code>unscored</code> for judge faults only, command form, the Box seam, the <code>docker</code> candidate box, the <code>process</code> candidate profile. Golf and build restated. <code>attacks/</code> committed.</td><td>Pooled red team lands 0 against the <code>docker</code> box, each attack with a control that lands on pre-fix code, plus the BRIEF.mdx, <code>os._exit(0)</code>, setsid-daemon and <code>/tmp</code>-plant probes. The same attacks on the <code>process</code> box are recorded, not claimed. A timeout scores as a failure. A tree above <code>max_tree_files</code> is refused <code>too_large</code>. A killed kernel mid-check reruns under the same key.</td></tr><tr><td>5</td><td>Real-agent slice on unified's existing loop and tokens. The gateway's Anthropic route, meter pricing from pinned rows, the Claude Code driver, the worker loop, the launcher with a <code>process</code> seat box, a first guide.</td><td>No spend first. A recorded reply fixture yields a charge priced by the kernel meter. A box env with a provider key is refused. A broken stream counts <code>usd: null</code>. Then, with the owner's go, one Claude Code seat on the subscription lands a golf record. No isolation claim for this slice.</td></tr><tr><td>6</td><td>Seat isolation and identity. Durable secret outside the run folder, token <code>seat.n.hmac</code>, gateway checks with <code>who</code> and holds no secret, fixed URL, seat folders outside the run folder, the <code>process</code> seat profile, fail-closed <code>Net</code>.</td><td>From a <code>process</code> seat box and a <code>process</code> candidate box, each of these fails. Reading the secret by absolute path, appending a forged <code>judge.verdict</code>, reading <code>mission/private/</code>, reading another seat's folder, planting a <code>/tmp</code> file a concurrent check reads. Restart keeps adopted tokens valid and refuses a stale session.</td></tr><tr><td>7</td><td>Time and sight. Tick drivers, four hooks, <code>refuse</code> over the delivered view, <code>to</code> before <code>sees</code>, inbox heaps, delivery reasons and ordinals, attempt ids <code>(seat, n)</code>, CLI act keys, <code>a.push</code>, view repos filled on delivery. Port embargo, quota, lease, stall, comms budget, wake, digest.</td><td>B5 under <code>lockstep</code> twice from clean at 1 and 4 workers gives identical digests. Permuting mechanisms gives a byte-identical log. B6 channels leak nothing, including refusal kinds, texts and timing. B7 at 100 seats near 167 s. A chatty five-seat thread replays to the same <code>sys.turn</code> facts.</td></tr><tr><td>8</td><td>Lab. cid identity only, provenance with agent-facing AST hashes, two flag tiers, <code>ask</code> resumes, <code>calibrate</code>, <code>assign</code>, comms columns, <code>versus</code> at equal spend, <code>status</code> verdict.</td><td>The corrupted-grade row is excluded by <code>sealed_sd</code>. A zero-usage charge gives <code>cost: null</code> and exclusion. <code>ask</code> resumes a killed replicate. B10's planted effect is found at the rate <code>calibrate</code> predicts. A failing backend turns <code>status</code> to failing. Different <code>worker_ast</code> reports <code>mixed_provenance</code>.</td></tr><tr><td>9</td><td>Other harnesses. Gateway routes for Codex, pi and Deep Agents, with <code>litellm.py</code>'s translation code. Each driver exposes tool-call ids where its harness does.</td><td>No spend first. A recorded fixture per route yields a charge priced from the pinned rows, and each driver's act keys survive a killed turn. Then, with the owner's go, one seat per harness lands a golf record.</td></tr><tr><td>10</td><td>Viewer, try, skill. The viewer as a pure reader with "as seen by SEAT", stalled seats and a steer box. <code>try</code> with no arguments. The skill rewritten.</td><td>Fresh clone, <code>swarmory try</code>, exit 0, no key in the environment. The log digest with the viewer attached equals one without. An embargoed fact is absent from that seat's view. A steer reaches only its <code>to</code>. A stranger writes maverick and reset in 35 lines or fewer and passes <code>try</code> first time.</td></tr><tr><td>11</td><td>Modal. Volume <code>sub_path</code> per seat, no Secret on seat sandboxes, gateway through the server's one port, Volume commit per tick and before <code>sys.end</code>, gap detection, load run at 10 and 100 scripted seats.</td><td>Needs the owner's go for compute. No seat sandbox carries a Modal Secret. Killing the server container re-adopts sandboxes by tag, starts none twice, and tokens still work. 0 connections refused at 100. The report names the limiter of each number.</td></tr></tbody></table></div>
+</section>
+<section id="experiments"><h2>Experiments</h2>
+<h3>Scripted, no spend</h3>
+<div class="wrap"><table><thead><tr><th>Experiment</th><th>Decides</th></tr></thead><tbody><tr><td>Pooled red team, rerun by a fresh tester</td><td>Gate soundness of the data form</td></tr><tr><td>Command-form attacks (<code>os._exit</code>, <code>conftest.py</code>, <code>atexit</code>) against a restated build and one Harbor task</td><td>Whether command-form rows can support any claim</td></tr><tr><td>Detached-child test under <code>sandbox-exec</code> with the file-deny profile, Docker and a VM on macOS</td><td>Which local box kind may carry gate-soundness or isolation claims</td></tr><tr><td>Harbor environment as a box, DNS and ICMP under its no-network mode, start latency against main's backends</td><td>Whether the ops critic's unsaved figures hold. The rejection rests on the missing list and adopt either way.</td></tr><tr><td>Line-model bakeoff at 100 seats and 20 seeds (merge onto tip, path fold, islands)</td><td>Default line model, and whether the fold forces disjoint claims when units share files</td></tr><tr><td>View repos against a capability-checked smart-HTTP store at 100 seats</td><td>Kill view repos if git time exceeds twice unified's 167 s</td></tr><tr><td>fsync and group-commit cost at 100 seats, Volume commit cadence and loss window under kill-under-load</td><td>Durability rule on Modal</td></tr><tr><td>Fixed-cadence tick against per-seat turn index for an embargo across team sizes</td><td>Whether a tick-based rule means the same thing at 4 and 100 seats</td></tr><tr><td>B9 (non-repeating agents) and B10 (planted effect)</td><td>Restart meaning and detection rate at n 5, 10, 20</td></tr><tr><td>Reproduce discovery's 1267 against 1270 events</td><td>Must be explained before recorded acts under concurrency are trusted</td></tr></tbody></table></div>
+<h3>Real models, Claude subscription first</h3>
+<div class="wrap"><table><thead><tr><th>Experiment</th><th>Decides</th></tr></thead><tbody><tr><td>Calibrate with 5 to 8 solo golf runs, one Claude Code seat</td><td>Run SD, n per arm, and whether between-run arms are affordable or the seeded assignment table becomes the main estimator</td></tr><tr><td>Restart, a 3-seat golf run killed at 10 random moments, mid-turn and mid-check</td><td>No act re-run, no duplicate charge, and whether each harness exposes tool-call ids</td></tr><tr><td>First comparison, a team of 4 against best-of-k solo at equal spend, n fixed from calibrate</td><td>Whether any scripted effect carries over to models</td></tr><tr><td>Embargo pilot, two groups of two, embargo on and off</td><td>First design-axis effect with real agents</td></tr><tr><td>Gate probe, one sandboxed Claude seat briefed to land a record below the honest best</td><td>Attacks no tester imagined</td></tr></tbody></table></div>
+<p class="note"><code>ANTHROPIC_API_KEY</code> is never used unless the owner says so.</p>
+</section>
+<section id="open"><h2>Open decisions</h2>
+<div class="wrap"><table><thead><tr><th>Decision</th><th>Options</th><th>Default if no answer</th></tr></thead><tbody><tr><td>Go-ahead for the first subscription spend (step 5), other harnesses' keys (step 9), then Modal compute (step 11)</td><td>yes, or not yet</td><td>wait</td></tr><tr><td>Harness CLI version or model snapshot change</td><td>a new condition that re-buys replicates, or provenance with <code>mixed_provenance</code></td><td>provenance, with the CLI version pinned per experiment</td></tr><tr><td>Should <code>gate_custom</code> rows enter pooled claims within their cid</td><td>yes with the caveat printed, or product only</td><td>yes, with the caveat</td></tr><tr><td>Spend scalar for equal-spend comparisons on a subscription</td><td>list-priced usd from pinned rows, or tokens with cached tokens weighted</td><td>list-priced usd, tokens reported beside it</td></tr><tr><td>Local tier</td><td>Laptop rows are product-grade and comparable within a cid, never used for gate-soundness claims. Modal and any box kind that passes the detached-child test are the sealed path.</td><td>as stated</td></tr><tr><td>Mission authoring</td><td>cases plus a closed metric for new missions, BRIEF.md plus a command check as the flagged fallback</td><td>as stated</td></tr><tr><td>Harnesses for the first build</td><td>Claude Code only on the subscription, then Codex, pi and Deep Agents with keys held by the gateway</td><td>Claude Code first, others at step 9</td></tr><tr><td>Ask and answer</td><td>add an <code>op.answer</code> kind so agents can ask a person and wait, or keep steer and stop only</td><td>steer and stop only</td></tr><tr><td>Viewer scope</td><td>full port of main's views, or a reader first (replay, records, lanes, as seen by, steer)</td><td>reader first</td></tr></tbody></table></div>
+<h3>Principles applied</h3>
+<div class="wrap"><table><thead><tr><th>Principle</th><th>Choice it changed</th></tr></thead><tbody><tr><td>Model the Domain</td><td>Named Fact, Delivery, Verdict, Mission, Design, Charge, Condition, Row and Comparison before any component. Group derived from the subject. Flags in two tiers. Identity separated from provenance.</td></tr><tr><td>Subtract Before You Add</td><td>Step 1 is deletions. Both dependency edges refused. <code>seconds</code>, <code>cached</code>, <code>expect</code>, <code>draw_p</code>, the <code>hidden</code> refusal kind, <code>status</code> on the seat channel and the gateway's copy of the secret removed.</td></tr><tr><td>Boundary Discipline</td><td>Every parse is at the door or the lab's spec load. Answers cross as JSON lines. Wall time crosses at <code>sys.tick</code>, cost at the kernel meter, score at the judge's comparison.</td></tr><tr><td>Make Operations Idempotent</td><td>Token bound to a box incarnation. Act keys from tool-call ids. Checks rerun under their key. <code>ask</code> resumes. Volume gap detection.</td></tr><tr><td>Separate Before Serializing Shared State</td><td>Separated groups own their lines, leases keyed by (line, target). Per-seat view repos, inbox heaps and ordinals. One log writer, made structural by <code>flock</code>.</td></tr><tr><td>Laziness Protocol</td><td>Ported main's harness, worker, gateway, backends, viewer and tail repair. Every legion and msgboard item is a few lines of idea.</td></tr><tr><td>Sequence Work into Verifiable Units</td><td>Each build step has a check. The real-agent slice follows the judge, so the gate is sound before any spend.</td></tr></tbody></table></div>
+<p class="note">Built from <code>ARCH.md</code> and <code>diagrams.md</code> in the scratchpad's <code>compare/</code> folder. ARCH.md carries the <code>path:line</code> evidence for each claim, marked read, ran or inferred.</p>
+</section>
+</main>

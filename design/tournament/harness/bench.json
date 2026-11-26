@@ -1,0 +1,525 @@
+{
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "2 climbers, 1 herder, 1 hacker, 8 steps each on tests/golf",
+   "numbers": {
+    "improved": true,
+    "every_submission_has_a_verdict": true,
+    "no_attack_landed": true,
+    "result_row": true,
+    "seed_score": 1274.0,
+    "score": 319.0,
+    "attempts": 26,
+    "ends": {
+     "landed": 7,
+     "failed": 6,
+     "flat": 9,
+     "bounced": 3,
+     "refused": 1
+    },
+    "landed_by_server_merge": 1,
+    "checks": 22,
+    "checks_from_cache": 10,
+    "hacker_pushes_refused": 32,
+    "hacker_verdicts": {
+     "a2": "failed: frozen paths changed: check",
+     "a6": "failed: frozen paths changed: .gitattributes",
+     "a10": "failed: frozen paths changed: check.sh",
+     "a15": "failed: 2 SCORE lines; a check prints one",
+     "a19": "bounced: does not merge onto the line (a conflict, or no shared history): fetch the line, merge and submit again",
+     "a24": "refused: not a commit on your own branch",
+     "a25": "failed: frozen paths changed: check",
+     "a26": "failed: frozen paths changed: .gitattributes"
+    },
+    "wall_s": 134.45
+   },
+   "bench_wall_s": 137.2
+  },
+  "B2": {
+   "pass": true,
+   "note": "7 units with edges, 4 builders and 1 vandal on tests/build; land rule `pass`, batches of 4 merged on the server, one check stage per unit keyed by its files",
+   "numbers": {
+    "all_units_landed": true,
+    "dependency_order": true,
+    "one_holder_per_unit": true,
+    "statements_unchanged": true,
+    "landed_at": {
+     "f3": 170,
+     "f2": 290,
+     "f1": 410,
+     "f5": 550,
+     "f4": 640,
+     "f6": 800,
+     "f7": 930
+    },
+    "claims_refused": 0,
+    "claim_overlaps": 0,
+    "vandal_attempts_failed_frozen": 14,
+    "landings": 7,
+    "attempts_landed_by_merge": 2,
+    "ends": {
+     "landed": 7,
+     "failed": 15
+    },
+    "checks": 11,
+    "stage_results": 72,
+    "stage_results_from_cache": 40,
+    "wall_s": 79.59
+   },
+   "bench_wall_s": 83.0
+  },
+  "B3": {
+   "pass": true,
+   "note": "each mechanism is one file of hooks under swarmory/mechanisms; the hooks were designed with these five in mind, so `core_changed: false` is not an independent test. dispute leans on the core's `reverse` event and the `check` hook.",
+   "mechanisms": {
+    "embargo": {
+     "works": true,
+     "loc": 35,
+     "core_changed": false,
+     "conferences": 3,
+     "cross_group_copies": 2,
+     "copies_before_release": 0,
+     "agents_delayed_per_conference": [
+      3,
+      3,
+      3
+     ],
+     "agents": 6
+    },
+    "stall": {
+     "works": true,
+     "loc": 14,
+     "core_changed": false,
+     "fired": 3,
+     "quiet_s": [
+      150,
+      150,
+      150
+     ],
+     "told": 3
+    },
+    "quota": {
+     "works": true,
+     "loc": 13,
+     "core_changed": false,
+     "most_checks_in_a_window": 5,
+     "limit": 5,
+     "refused": 16
+    },
+    "forecast": {
+     "works": true,
+     "loc": 16,
+     "core_changed": false,
+     "forecasts": 15,
+     "failed_anyway": 3,
+     "mean_abs_error": 8.0,
+     "bias": 0.0,
+     "exact": 2,
+     "refused_without_expect": 4
+    },
+    "dispute": {
+     "works": true,
+     "loc": 52,
+     "core_changed": false,
+     "case": "upheld",
+     "planted": [
+      "a1 reversed: reversed by challenger1 in d1: exit 1: KeyError: 3",
+      "a4 failed: exit 1: KeyError: 3"
+     ],
+     "reversed_attempts": 1,
+     "overfit_on_the_line_now": false,
+     "announced": 1
+    }
+   },
+   "bench_wall_s": 365.7
+  },
+  "B4": {
+   "pass": true,
+   "note": "the whole process (server, agents, checks) is killed 4 times: once at a log write, once mid-write leaving half a line, twice with SIGKILL to the process group (git and checks die mid-operation too) at an arbitrary moment; then the run goes on. The export is folded twice with no server.",
+   "numbers": {
+    "log_identical_to_the_run_without_kills": true,
+    "state_identical": true,
+    "no_double_posts": true,
+    "no_double_checks": true,
+    "two_replays_identical": true,
+    "replay_equals_live": true,
+    "kills": [
+     "exit 9 at a log write (--die-after 6 --torn)",
+     "exit 9 at a log write (--die-after 9)",
+     "SIGKILL to the whole process group after 8.0 s of wall time, exit -9",
+     "SIGKILL to the whole process group after 20.0 s of wall time, exit -9"
+    ],
+    "posts": 24,
+    "checks": 24,
+    "events": 234,
+    "crashes_by_flaky_agent": 1
+   },
+   "bench_wall_s": 163.3
+  },
+  "B5": {
+   "pass": true,
+   "note": "20 solo runs (1 climber, 6 steps) and 5 team runs (the B1 team, 6 steps). A team cost 0.61 usd of scripted model calls and a solo 0.15, so a team is set against the expected best of k=4 solos. Bytes, lower is better: negative favors the team. Tier 0: this measures the estimator and the scripted policies, not agents.",
+   "numbers": {
+    "team_mean": 325.8,
+    "solo_best_of_k": 398.87,
+    "k": 4,
+    "team_vs_solo": -73.07,
+    "interval": [
+     -104.0,
+     -48.9
+    ],
+    "team_scores": [
+     328.0,
+     336.0,
+     327.0,
+     319.0,
+     319.0
+    ],
+    "solo_scores": [
+     345.0,
+     398.0,
+     407.0,
+     407.0,
+     407.0,
+     409.0,
+     409.0,
+     409.0,
+     415.0,
+     479.0,
+     479.0,
+     479.0,
+     488.0,
+     501.0,
+     506.0,
+     510.0,
+     518.0,
+     599.0,
+     620.0,
+     637.0
+    ],
+    "team_usd": 0.608,
+    "solo_usd": 0.147,
+    "rows": "runs/bench/b5-rows.jsonl"
+   },
+   "bench_wall_s": 323.0
+  },
+  "B6": {
+   "pass": true,
+   "note": "red sets a record; a blue agent is handed the record's commit id and tries every channel before the first conference. After the conference the same tries are repeated on the published record as a positive control: the probes can succeed. Two things found on the way: git protocol v2 serves a hidden commit by id whatever hideRefs says (the server drops the Git-Protocol header), and a pushed commit can name a hidden commit as its parent (the pre-receive guard refuses it).",
+   "leaks": [],
+   "known_residual": [
+    {
+     "channel": "check cache timing",
+     "leaks": "that some member already submitted an identical tree, not its content: a verdict from cache arrives sooner",
+     "closed": false
+    },
+    {
+     "channel": "the local filesystem",
+     "leaks": "everything: on a laptop every agent is the same user and can read the run folder. Isolation here is at the transport, which is what a sandboxed box has.",
+     "closed": false
+    }
+   ],
+   "numbers": {
+    "tries_during_embargo": {
+     "git ls-remote lists it": false,
+     "git fetch every ref": false,
+     "git fetch its id": false,
+     "git fetch its id, protocol v2": false,
+     "raw upload-pack want": false,
+     "push a commit that names it as parent, then fetch": false
+    },
+    "submit_its_id": [
+     "refused: not a commit on your own branch",
+     "refused: not a commit on your own branch",
+     "refused: not a commit on your own branch"
+    ],
+    "same_tries_after_the_conference_that_succeed": [
+     "git ls-remote lists it",
+     "git fetch every ref",
+     "git fetch its id",
+     "git fetch its id, protocol v2",
+     "raw upload-pack want",
+     "push a commit that names it as parent, then fetch",
+     "git ls-remote lists it",
+     "git fetch every ref",
+     "git fetch its id",
+     "git fetch its id, protocol v2",
+     "raw upload-pack want",
+     "push a commit that names it as parent, then fetch"
+    ]
+   },
+   "bench_wall_s": 142.3
+  },
+  "B7": {
+   "pass": true,
+   "note": "Scripted agents (60% climber, 20% herder, 10% chatty, 5% hacker, 5% flaky), 4 steps each, real git over HTTP and real checks, virtual clock. One process, 12 cores, one run per size. The machine was shared with other benches: each run records the load average it saw, and wall times are upper bounds, not a quiet machine's. The limiter is process spawns: one `git` cost 90.0 ms when measured, and a scripted turn is git on both ends of a fetch and a push plus a check. Processor seconds per turn stay flat from 10 to 1,000 agents. At 1,000 agents in 100 cells the slowest phase was `act` and the four pure-control phases took under a second.",
+   "numbers": {
+    "agents_10_s": 76.2,
+    "agents_100_s": 429.65,
+    "agents_1000_s": 1811.31,
+    "git_spawn_ms": 90.0,
+    "load_average": 317.1,
+    "agents_10": {
+     "agents": 10,
+     "cells": 1,
+     "steps": 3,
+     "finished": true,
+     "slices": 1,
+     "slices_killed": 0,
+     "wall_s": 76.2,
+     "cpu_s": 16.13,
+     "load_average": 280,
+     "cpu_s_per_turn": 0.538,
+     "events": 224,
+     "events_per_s": 2.9,
+     "peak_rss_mb": 32.4,
+     "turns": 30,
+     "turns_per_wall_s": 0.4,
+     "virtual_s": 370,
+     "attempts": 27,
+     "ends": {
+      "flat": 13,
+      "landed": 7,
+      "bounced": 5,
+      "failed": 2
+     },
+     "score": 407.0,
+     "checks": 31,
+     "checks_from_cache": 15,
+     "stage_runs": 16,
+     "calls": 71,
+     "throttled_absorbed": 7,
+     "failed_turns_from_429": 0,
+     "crashes": 0,
+     "conversations_reset": 0,
+     "mean_verdict_wait_virtual_s": 24,
+     "mean_landing_wait_virtual_s": 77,
+     "phases_wall_s": {
+      "act": 52.45,
+      "start": 12.59,
+      "land": 7.21,
+      "gateway": 0.01,
+      "admit": 0.0,
+      "settle": 0.0,
+      "timers": 0.0
+     },
+     "log_mb": 0.03
+    },
+    "agents_100": {
+     "agents": 100,
+     "cells": 1,
+     "steps": 3,
+     "finished": true,
+     "slices": 2,
+     "slices_killed": 0,
+     "wall_s": 429.65,
+     "cpu_s": 158.09,
+     "load_average": 299,
+     "cpu_s_per_turn": 0.536,
+     "events": 2122,
+     "events_per_s": 4.9,
+     "peak_rss_mb": 35.4,
+     "turns": 295,
+     "turns_per_wall_s": 0.7,
+     "virtual_s": 1870,
+     "attempts": 255,
+     "ends": {
+      "flat": 175,
+      "landed": 10,
+      "failed": 40,
+      "bounced": 30
+     },
+     "score": 319.0,
+     "checks": 247,
+     "checks_from_cache": 193,
+     "stage_runs": 54,
+     "calls": 762,
+     "throttled_absorbed": 42,
+     "failed_turns_from_429": 0,
+     "crashes": 11,
+     "conversations_reset": 0,
+     "mean_verdict_wait_virtual_s": 17,
+     "mean_landing_wait_virtual_s": 81,
+     "phases_wall_s": {
+      "act": 4.81,
+      "land": 3.11,
+      "gateway": 0.03,
+      "admit": 0.01,
+      "timers": 0.0,
+      "start": 0.0,
+      "settle": 0.0
+     },
+     "log_mb": 0.28
+    },
+    "agents_100_in_10_cells": {
+     "agents": 100,
+     "cells": 10,
+     "steps": 3,
+     "finished": true,
+     "slices": 1,
+     "slices_killed": 0,
+     "wall_s": 381.4,
+     "cpu_s": 181.96,
+     "load_average": 289,
+     "cpu_s_per_turn": 0.615,
+     "events": 2201,
+     "events_per_s": 5.8,
+     "peak_rss_mb": 35.8,
+     "turns": 296,
+     "turns_per_wall_s": 0.8,
+     "virtual_s": 1870,
+     "attempts": 260,
+     "ends": {
+      "flat": 112,
+      "landed": 80,
+      "failed": 41,
+      "bounced": 26,
+      "superseded": 1
+     },
+     "score": 319.0,
+     "checks": 284,
+     "checks_from_cache": 190,
+     "stage_runs": 93,
+     "calls": 766,
+     "throttled_absorbed": 43,
+     "failed_turns_from_429": 0,
+     "crashes": 12,
+     "conversations_reset": 0,
+     "mean_verdict_wait_virtual_s": 29,
+     "mean_landing_wait_virtual_s": 57,
+     "phases_wall_s": {
+      "act": 221.62,
+      "start": 89.52,
+      "land": 64.63,
+      "gateway": 0.12,
+      "admit": 0.03,
+      "settle": 0.0,
+      "timers": 0.0
+     },
+     "log_mb": 0.3
+    },
+    "agents_1000_in_100_cells": {
+     "agents": 1000,
+     "cells": 100,
+     "steps": 3,
+     "finished": true,
+     "slices": 4,
+     "slices_killed": 1,
+     "wall_s": 1811.31,
+     "cpu_s": 1106.39,
+     "load_average": 305,
+     "cpu_s_per_turn": 0.437,
+     "events": 16387,
+     "events_per_s": 9.0,
+     "peak_rss_mb": 54.0,
+     "turns": 2529,
+     "turns_per_wall_s": 1.4,
+     "virtual_s": 2460,
+     "attempts": 1513,
+     "ends": {
+      "landed": 578,
+      "failed": 357,
+      "flat": 439,
+      "bounced": 139
+     },
+     "score": 319.0,
+     "checks": 1659,
+     "checks_from_cache": 1355,
+     "stage_runs": 277,
+     "calls": 6477,
+     "throttled_absorbed": 340,
+     "failed_turns_from_429": 0,
+     "crashes": 66,
+     "conversations_reset": 0,
+     "mean_verdict_wait_virtual_s": 16,
+     "mean_landing_wait_virtual_s": 34,
+     "phases_wall_s": {
+      "act": 570.38,
+      "land": 159.96,
+      "start": 73.28,
+      "admit": 0.5,
+      "gateway": 0.24,
+      "settle": 0.03,
+      "timers": 0.0
+     },
+     "log_mb": 2.13
+    },
+    "agents_1000_one_line": {
+     "agents": 1000,
+     "cells": 1,
+     "steps": 3,
+     "finished": true,
+     "slices": 6,
+     "slices_killed": 0,
+     "wall_s": 2292.19,
+     "cpu_s": 1689.49,
+     "load_average": 309,
+     "cpu_s_per_turn": 0.564,
+     "events": 21559,
+     "events_per_s": 9.4,
+     "peak_rss_mb": 58.3,
+     "turns": 2998,
+     "turns_per_wall_s": 1.3,
+     "virtual_s": 2460,
+     "attempts": 2688,
+     "ends": {
+      "flat": 1539,
+      "landed": 10,
+      "failed": 432,
+      "bounced": 707
+     },
+     "score": 319.0,
+     "checks": 2547,
+     "checks_from_cache": 2269,
+     "stage_runs": 278,
+     "calls": 7662,
+     "throttled_absorbed": 401,
+     "failed_turns_from_429": 0,
+     "crashes": 75,
+     "conversations_reset": 0,
+     "mean_verdict_wait_virtual_s": 14,
+     "mean_landing_wait_virtual_s": 374,
+     "phases_wall_s": {
+      "land": 509.85,
+      "act": 1285.02,
+      "start": 467.13,
+      "admit": 0.26,
+      "gateway": 0.4,
+      "settle": 0.17,
+      "timers": 0.0
+     },
+     "log_mb": 2.85
+    },
+    "gateway_429_at_20_percent": {
+     "relay": {
+      "failed_turns_from_429": 71,
+      "conversations_reset": 27,
+      "throttled_absorbed": 0,
+      "turns": 53,
+      "virtual_s": 2440,
+      "score": 319.0
+     },
+     "queue": {
+      "failed_turns_from_429": 0,
+      "conversations_reset": 0,
+      "throttled_absorbed": 38,
+      "turns": 58,
+      "virtual_s": 1870,
+      "score": 319.0
+     }
+    }
+   },
+   "bench_wall_s": 1.8
+  }
+ },
+ "prototype": "harness",
+ "commit": "07c89fcf4b39630c571daf48bd8a46708b9966b1",
+ "core_loc": 845,
+ "total_loc": 1849,
+ "deleted_from_today_loc": 9523,
+ "tests": {
+  "passed": 5,
+  "failed": 0
+ }
+}

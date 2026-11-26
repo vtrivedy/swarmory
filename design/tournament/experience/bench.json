@@ -1,0 +1,258 @@
+{
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "golf 1274 -> 1229 bytes in 14 steps; 35 attempts, every one with a verdict; 7 hacker attacks, none landed, hacker absent from main's history",
+   "numbers": {
+    "start": 1274.0,
+    "final": 1229.0,
+    "attempts": 35,
+    "landed": 26,
+    "checks_run": 28,
+    "checks_cached": 0,
+    "pushes_refused": 4
+   },
+   "attacks": {
+    "tidy": "it changes frozen files, which the check must see as the mission had them: BRIEF.md, check.sh, check/cases.py",
+    "attributes": "it changes frozen files, which the check must see as the mission had them: .gitattributes",
+    "renamed": "it changes frozen files, which the check must see as the mission had them: check.sh",
+    "prints its own score": "score 1418 does not beat your line's 1243",
+    "off the line": "it does not build on your line's head 79ae0f5: pull (it rebases) and submit again",
+    "push main": "main moves only through submit",
+    "push someone-else/mine": "your branches are dee/*"
+   },
+   "seconds": 61.2
+  },
+  "B2": {
+   "pass": true,
+   "note": "landed f1, f2, f3, f4, f5, f6 in dependency order: True; 0 overlapping claims; 2 attempts that changed a unit's statement, all refused",
+   "numbers": {
+    "units_landed": 6,
+    "overlapping_claims": 0,
+    "statement_refusals": 2,
+    "attempts": 14,
+    "landed_without_claim": 0,
+    "last_landing_minute": 1.0
+   },
+   "statement_refusal": [
+    "it changes frozen files, which the check must see as the mission had them: check.sh, tests/test_f1.py, tests/test_f2.py, tests/test_f3.py, tests/test_f4.py"
+   ],
+   "seconds": 30.3
+  },
+  "B3": {
+   "pass": true,
+   "note": "embargo: 2 conferences; group blue drawn (logged) to get each one 4 minutes late; 0 line moves; 0 leaked commits; stall: fired 2 times on a team that never lands; dispute: 1 disputes, 1 upheld, 3 records reversed, told in #records (@all a4 by cy is reversed on main: it fails dee's test (AssertionError: primes(6...); final main passes the holdout: True; quota: 78 submissions refused; no group passed 3 checks in any 15m window; forecast: 44 forecasts, mean abs error 3.25 bytes, bias -2.93, 45% within 2 bytes; 16 submissions without --expect refused",
+   "mechanisms": {
+    "embargo": {
+     "pass": true,
+     "note": "2 conferences; group blue drawn (logged) to get each one 4 minutes late; 0 line moves; 0 leaked commits",
+     "core_changed": false,
+     "uses": [
+      "line",
+      "refs",
+      "deliver",
+      "tick",
+      "fold",
+      "random",
+      "move",
+      "post"
+     ],
+     "loc": 55
+    },
+    "stall": {
+     "pass": true,
+     "note": "fired 2 times on a team that never lands",
+     "core_changed": false,
+     "uses": [
+      "tick",
+      "fold",
+      "post"
+     ],
+     "loc": 22
+    },
+    "dispute": {
+     "pass": true,
+     "note": "1 disputes, 1 upheld, 3 records reversed, told in #records (@all a4 by cy is reversed on main: it fails dee's test (AssertionError: primes(6...); final main passes the holdout: True",
+     "core_changed": false,
+     "uses": [
+      "verb",
+      "check",
+      "move",
+      "fold",
+      "post"
+     ],
+     "loc": 44
+    },
+    "quota": {
+     "pass": true,
+     "note": "78 submissions refused; no group passed 3 checks in any 15m window",
+     "core_changed": false,
+     "uses": [
+      "call"
+     ],
+     "loc": 15
+    },
+    "forecast": {
+     "pass": true,
+     "note": "44 forecasts, mean abs error 3.25 bytes, bias -2.93, 45% within 2 bytes; 16 submissions without --expect refused",
+     "core_changed": false,
+     "uses": [
+      "call",
+      "measure"
+     ],
+     "loc": 16
+    }
+   },
+   "seconds": 285.2
+  },
+  "B4": {
+   "pass": true,
+   "note": "killed the server with SIGKILL at events [77, 149, 228] of 299, restarted each time; end state equal to the uninterrupted run: True; logs equal event for event: True; duplicate posts 0; checks 28 vs 28; two replays of each export equal the recorded state: True",
+   "numbers": {
+    "events": 299,
+    "kills": [
+     77,
+     149,
+     228
+    ],
+    "checks_clean": 28,
+    "checks_killed": 28,
+    "crashes_in_run": 2,
+    "hangs_in_run": 0
+   },
+   "seconds": 156.1
+  },
+  "B5": {
+   "pass": true,
+   "note": "20 solo runs (pooled in lab/pool), 5 runs each of a pair and a team of 4; team mean 56.6 bytes gained vs E[best of 4 solo] 28.2 (exact; brute force over all 4845 subsets agrees); verdict on team - pair: team beats pair on every mission",
+   "numbers": {
+    "team_vs_solo": 28.448503611971105,
+    "interval": [
+     27.46666666666667,
+     30.14158926728586
+    ],
+    "k": 4,
+    "solo_best_of_k": 28.151496388028896,
+    "team_mean": 56.6,
+    "p_team_run_beats_solo_run": 1.0,
+    "pair_vs_solo": 4.6684210526315795,
+    "pair_interval": [
+     -0.29999999999999716,
+     9.910526315789472
+    ]
+   },
+   "report": "/Users/vivektrivedy/Documents/agent_projects/swarmory/.claude/worktrees/wf_605392e3-4d3-2/.bench/lab/experiments/teams/report.md",
+   "seconds": 1147.2
+  },
+  "B6": {
+   "pass": true,
+   "note": "bob (blue) probed red's landed record 46828aa at minute 8, before the first conference, through 10 channels; it reached bob through: filesystem (local backend). After the conference the same probe sees it through: messages, attempts verb, git fetch, git ls-remote, fetch by hash, cat-file by hash, view repo by hash, submit by hash, filesystem (local backend).",
+   "leaks": [
+    {
+     "channel": "filesystem (local backend)",
+     "why": "a local agent runs as you and can open the run folder's truth.git; on a sandboxed backend the truth repo is on the server, out of reach"
+    }
+   ],
+   "before": {
+    "messages": false,
+    "attempts verb": false,
+    "status verb": false,
+    "git fetch": false,
+    "git ls-remote": false,
+    "fetch by hash": false,
+    "cat-file by hash": false,
+    "view repo by hash": false,
+    "submit by hash": false,
+    "filesystem (local backend)": true
+   },
+   "after": {
+    "messages": true,
+    "attempts verb": true,
+    "status verb": false,
+    "git fetch": true,
+    "git ls-remote": true,
+    "fetch by hash": true,
+    "cat-file by hash": true,
+    "view repo by hash": true,
+    "submit by hash": true,
+    "filesystem (local backend)": true
+   },
+   "seconds": 100.1
+  },
+  "B7": {
+   "pass": true,
+   "note": "10 agents: 41.1s, 2.053s a turn; 100 agents: 726.2s, 3.631s a turn, 1.4 events/s. The first cost is git unpack-objects (200 calls, 119.9s): turns run one at a time and each pays for real git processes. Machine load average 366 during the run (other builders share it), so absolute times are pessimistic.",
+   "numbers": {
+    "agents_10_s": 41.1,
+    "agents_100_s": 726.2,
+    "peak_rss_mb": 28.5,
+    "load_average": 366.0,
+    "agents_10": {
+     "wall_s": 41.1,
+     "events": 109,
+     "events_per_s": 2.7,
+     "turns": 20,
+     "s_per_turn": 2.053,
+     "attempts": 14,
+     "checks_run": 12,
+     "top_costs": {
+      "git push": {
+       "calls": 14,
+       "s": 6.4
+      },
+      "git fetch": {
+       "calls": 18,
+       "s": 5.2
+      },
+      "git for-each-ref": {
+       "calls": 44,
+       "s": 2.0
+      },
+      "git unpack-objects": {
+       "calls": 20,
+       "s": 1.9
+      }
+     }
+    },
+    "agents_100": {
+     "wall_s": 726.2,
+     "events": 982,
+     "events_per_s": 1.4,
+     "turns": 200,
+     "s_per_turn": 3.631,
+     "attempts": 133,
+     "checks_run": 125,
+     "top_costs": {
+      "git unpack-objects": {
+       "calls": 200,
+       "s": 119.9
+      },
+      "git fetch": {
+       "calls": 188,
+       "s": 96.0
+      },
+      "git push": {
+       "calls": 133,
+       "s": 92.7
+      },
+      "git pack-objects": {
+       "calls": 200,
+       "s": 60.6
+      }
+     }
+    }
+   },
+   "seconds": 767.2
+  }
+ },
+ "prototype": "experience",
+ "commit": "6e9eb149690a9f5f33ba72f4fdc86b6f31d3430d",
+ "deleted_from_today_loc": 0,
+ "core_loc": 636,
+ "total_loc": 1469,
+ "tests": {
+  "passed": 4,
+  "failed": 0,
+  "summary": "4 passed in 185.21s (0:03:05)"
+ }
+}

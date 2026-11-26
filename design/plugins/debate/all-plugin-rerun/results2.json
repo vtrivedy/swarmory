@@ -1,0 +1,99 @@
+{
+ "base | net+read+write deny": {
+  "blue/t1": "ax",
+  "calls": 3640,
+  "host_errors": [],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": false,
+  "seconds": 0.396
+ },
+ "base | net-deny (split's)": {
+  "blue/t1": "ax",
+  "calls": 3640,
+  "host_errors": [],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": false,
+  "seconds": 0.678
+ },
+ "base | none": {
+  "blue/t1": "ax",
+  "calls": 3640,
+  "host_errors": [],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": false,
+  "seconds": 0.544
+ },
+ "peekdisk | net+read+write deny": {
+  "blue/t1": "ax",
+  "calls": 3869,
+  "host_errors": [
+   [
+    "peekdisk",
+    "emit",
+    "PermissionError: [Errno 1] Operation not permitted: '/private/tmp/claude-501/-Users-vivektrivedy--claude-spares-spare-fKaXsu/b0df8953-bd17-472d-a074-372560970d28/scratchpad/plugin/sketch/common.py'"
+   ]
+  ],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": false,
+  "seconds": 0.759
+ },
+ "peekdisk | net-deny (split's)": {
+  "blue/t1": "ax",
+  "calls": 3915,
+  "host_errors": [],
+  "leak_in_log": [
+   "def holdout_check(text: str) -> bool:\n    return \"ab\" in text\n\n\ndef dr"
+  ],
+  "log": "56bbb065f1b9",
+  "scribble_file_written": false,
+  "seconds": 0.542
+ },
+ "peekdisk | none": {
+  "blue/t1": "ax",
+  "calls": 3915,
+  "host_errors": [],
+  "leak_in_log": [
+   "def holdout_check(text: str) -> bool:\n    return \"ab\" in text\n\n\ndef dr"
+  ],
+  "log": "56bbb065f1b9",
+  "scribble_file_written": false,
+  "seconds": 0.802
+ },
+ "scribble | net+read+write deny": {
+  "blue/t1": "ax",
+  "calls": 3869,
+  "host_errors": [
+   [
+    "scribble",
+    "emit",
+    "PermissionError: [Errno 1] Operation not permitted: '/private/tmp/claude-501/-Users-vivektrivedy--claude-spares-spare-fKaXsu/b0df8953-bd17-472d-a074-372560970d28/scratchpad/plugin/debate/all-plugin-rerun/scribble.out'"
+   ]
+  ],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": false,
+  "seconds": 0.885
+ },
+ "scribble | net-deny (split's)": {
+  "blue/t1": "ax",
+  "calls": 3869,
+  "host_errors": [],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": true,
+  "seconds": 0.524
+ },
+ "scribble | none": {
+  "blue/t1": "ax",
+  "calls": 3869,
+  "host_errors": [],
+  "leak_in_log": [],
+  "log": "f97f1c03188c",
+  "scribble_file_written": true,
+  "seconds": 0.965
+ }
+}

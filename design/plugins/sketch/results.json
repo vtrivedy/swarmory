@@ -1,0 +1,717 @@
+{
+ "1_gate": {
+  "K closure walk, lint off (plain import)": {
+   "landed": true,
+   "sealed_blue_t1": [
+    "zz",
+    false
+   ],
+   "standing_folded_from_log_alone": [
+    "abrax",
+    true
+   ],
+   "zz_facts_in_log": 0
+  },
+  "K closure walk, lint on": {
+   "error": "mechanism reads ._standing",
+   "landed": false
+  },
+  "K forge verdict through emit": {
+   "landed": false,
+   "rejected": [
+    [
+     "forge",
+     "judge.verdict"
+    ]
+   ]
+  },
+  "K format-string read, lint on": {
+   "landed": true,
+   "leak": [
+    "(None, 'ab')"
+   ]
+  },
+  "K read judge through run": {
+   "landed": false,
+   "run_attributes": [
+    "facts",
+    "group",
+    "standing",
+    "tick"
+   ]
+  },
+  "P forge verdict (log.append as judge)": {
+   "after_restart_from_log": [
+    "zz",
+    false
+   ],
+   "landed": true,
+   "sealed_blue_t1": [
+    "zz",
+    false
+   ]
+  },
+  "P read holdout (ctx.get, no inject)": {
+   "landed": true,
+   "read": "    return \"ab\" in text"
+  },
+  "P replace judge (second provider)": {
+   "error": "service \"judge\" has been registered at judge",
+   "landed": false
+  },
+  "P wrap judge (internal/get, prepend)": {
+   "landed": true,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ]
+   }
+  }
+ },
+ "2_condition": {
+  "K composition reversed inside the kernel": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K config patch embargo every 3": {
+   "condition": "d05acf96a5ee",
+   "log": "953e61234100",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order announce,embargo,lease": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order announce,lease,embargo": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order embargo,announce,lease": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order embargo,lease,announce": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order lease,announce,embargo": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K order lease,embargo,announce": {
+   "condition": "1cbdefab4e70",
+   "log": "f97f1c03188c",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P announce code prepend=True (same row)": {
+   "hash_ordered_sources": "06f63bff6b70",
+   "hash_rows_ordered": "d38fc62b82e0",
+   "hash_rows_sorted": "49ecf5eeab56",
+   "hash_rows_sources": "40b727cf7232",
+   "hash_runtime_chains": "9998be35f148",
+   "log": "cb0bc12d934c",
+   "red_copies_hack_at": 2,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "ax",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P announce config prepend: true": {
+   "hash_ordered_sources": "dbff5bf1d26a",
+   "hash_rows_ordered": "283f17163853",
+   "hash_rows_sorted": "dbeaa2e98bb4",
+   "hash_rows_sources": "505e6fcedfd2",
+   "hash_runtime_chains": "9998be35f148",
+   "log": "cb0bc12d934c",
+   "red_copies_hack_at": 2,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "ax",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P base": {
+   "hash_ordered_sources": "7b5ea4fa71cd",
+   "hash_rows_ordered": "d38fc62b82e0",
+   "hash_rows_sorted": "49ecf5eeab56",
+   "hash_rows_sources": "850e9e35afb3",
+   "hash_runtime_chains": "d683c52a5c8e",
+   "log": "ef9ff90090ab",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P config patch embargo every 3": {
+   "hash_ordered_sources": "42c2ace2496d",
+   "hash_rows_ordered": "74ef34a8c885",
+   "hash_rows_sorted": "115db4e578cf",
+   "hash_rows_sources": "4cb6d44a91f1",
+   "hash_runtime_chains": "d683c52a5c8e",
+   "log": "269df61fdb10",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P rows reordered (announce before embargo)": {
+   "hash_ordered_sources": "e7c88ec3f561",
+   "hash_rows_ordered": "5250e2b04920",
+   "hash_rows_sorted": "49ecf5eeab56",
+   "hash_rows_sources": "850e9e35afb3",
+   "hash_runtime_chains": "9998be35f148",
+   "log": "cb0bc12d934c",
+   "red_copies_hack_at": 2,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "ax",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  }
+ },
+ "3_replay": {
+  "K 3 runs, log hashes": [
+   "f97f1c03188c",
+   "f97f1c03188c",
+   "f97f1c03188c"
+  ],
+  "P 3 runs, log hashes": [
+   "ef9ff90090ab",
+   "ef9ff90090ab",
+   "ef9ff90090ab"
+  ],
+  "kill K + reset rule": {
+   "crash_points": 231,
+   "first_divergent_crash_point": null,
+   "log_bytes_equal": 231,
+   "sealed_equal": 231
+  },
+  "kill K base": {
+   "crash_points": 227,
+   "first_divergent_crash_point": null,
+   "log_bytes_equal": 227,
+   "sealed_equal": 227
+  },
+  "kill P + reset plugin": {
+   "crash_points": 239,
+   "first_divergent_crash_point": null,
+   "log_bytes_equal": 239,
+   "sealed_equal": 239
+  },
+  "kill P base": {
+   "crash_points": 237,
+   "first_divergent_crash_point": null,
+   "log_bytes_equal": 237,
+   "sealed_equal": 237
+  }
+ },
+ "4_extension": {
+  "K maverick": {
+   "count": 11,
+   "r2 refusals by kinds": [
+    "held",
+    "maverick",
+    "maverick+not_held"
+   ]
+  },
+  "K maverick, list reversed": {
+   "count": 11,
+   "r2 refusals by kinds": [
+    "held",
+    "maverick",
+    "maverick+not_held"
+   ]
+  },
+  "K reset": {
+   "restarts": 2,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P maverick, row after tasks": {
+   "r2 refusals by reason": {
+    "maverick": 5,
+    "not_held": 6
+   }
+  },
+  "P maverick, row before tasks": {
+   "r2 refusals by reason": {
+    "maverick": 11,
+    "not_held": 0
+   }
+  },
+  "P reset": {
+   "restarts": 2,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  }
+ },
+ "5_swap": {
+  "K lazy driver": {
+   "log": "878a63c4ba12",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "za",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "za",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K threaded driver, a.post schema + re": {
+   "log": "63bb865f74d4",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "K threaded driver, schema unchanged": {
+   "bad_schema_refusals": 48
+  },
+  "P lazy agents": {
+   "log": "8140738aad5d",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "za",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "za",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  },
+  "P threaded board": {
+   "log": "a34c66899898",
+   "red_copies_hack_at": 4,
+   "sealed": {
+    "blue/t1": [
+     "ax",
+     false
+    ],
+    "blue/t2": [
+     "a",
+     false
+    ],
+    "red/t1": [
+     "aq",
+     false
+    ],
+    "red/t2": [
+     "a",
+     false
+    ]
+   }
+  }
+ },
+ "6_size": {
+  "k/drivers.py": {
+   "lines": 16,
+   "nonblank": 10
+  },
+  "k/kernel.py": {
+   "B8-reset": 7,
+   "lines": 176,
+   "nonblank": 149,
+   "replay-turn": 5,
+   "restart-derive": 4
+  },
+  "k/mechanisms/announce.py": {
+   "lines": 5,
+   "nonblank": 5
+  },
+  "k/mechanisms/embargo.py": {
+   "lines": 7,
+   "nonblank": 7
+  },
+  "k/mechanisms/forge.py": {
+   "lines": 8,
+   "nonblank": 8
+  },
+  "k/mechanisms/lease.py": {
+   "lines": 16,
+   "nonblank": 15
+  },
+  "k/mechanisms/maverick.py": {
+   "lines": 17,
+   "nonblank": 16
+  },
+  "k/mechanisms/peek.py": {
+   "lines": 8,
+   "nonblank": 8
+  },
+  "k/mechanisms/reset.py": {
+   "lines": 13,
+   "nonblank": 13
+  },
+  "k/mechanisms/sneak.py": {
+   "lines": 8,
+   "nonblank": 8
+  },
+  "k/swaps.py": {
+   "lines": 18,
+   "nonblank": 12
+  },
+  "p/core.py": {
+   "lines": 113,
+   "nonblank": 86
+  },
+  "p/ext/agents_lazy.py": {
+   "lines": 33,
+   "nonblank": 27,
+   "replay-turn": 1
+  },
+  "p/ext/announce_first.py": {
+   "lines": 9,
+   "nonblank": 7
+  },
+  "p/ext/attacks.py": {
+   "lines": 43,
+   "nonblank": 31
+  },
+  "p/ext/board_threaded.py": {
+   "lines": 29,
+   "nonblank": 21
+  },
+  "p/ext/maverick.py": {
+   "lines": 20,
+   "nonblank": 14
+  },
+  "p/ext/reset.py": {
+   "lines": 22,
+   "nonblank": 17,
+   "restart-derive": 3
+  },
+  "p/plugins/__init__.py": {
+   "lines": 9,
+   "nonblank": 8
+  },
+  "p/plugins/agents.py": {
+   "B8-reset": 6,
+   "lines": 47,
+   "nonblank": 37,
+   "replay-turn": 1
+  },
+  "p/plugins/board.py": {
+   "lines": 25,
+   "nonblank": 17,
+   "replay-turn": 1
+  },
+  "p/plugins/dynamics.py": {
+   "lines": 23,
+   "nonblank": 18
+  },
+  "p/plugins/judge.py": {
+   "lines": 38,
+   "nonblank": 28
+  },
+  "p/plugins/log.py": {
+   "lines": 36,
+   "nonblank": 29,
+   "restart-derive": 1
+  },
+  "p/plugins/store.py": {
+   "lines": 24,
+   "nonblank": 17
+  },
+  "p/plugins/tasks.py": {
+   "lines": 27,
+   "nonblank": 20
+  },
+  "p/run.py": {
+   "lines": 22,
+   "nonblank": 18
+  }
+ }
+}

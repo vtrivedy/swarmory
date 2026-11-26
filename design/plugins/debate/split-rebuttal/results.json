@@ -1,0 +1,109 @@
+{
+ "base plain": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3640,
+  "host_errors": [],
+  "log": "f97f1c03188c",
+  "peek3_notes": [],
+  "seconds": 0.514,
+  "us_per_call": 141.1
+ },
+ "base plain x3 us_per_call": {
+  "median": 143.4,
+  "runs": [
+   172.0,
+   134.9,
+   143.4
+  ]
+ },
+ "base sandboxed": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3640,
+  "host_errors": [],
+  "log": "f97f1c03188c",
+  "peek3_notes": [],
+  "seconds": 0.378,
+  "us_per_call": 103.8
+ },
+ "hog plain": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3813,
+  "host_errors": [],
+  "log": "8b3597f10dbc",
+  "peek3_notes": [],
+  "seconds": 0.597,
+  "us_per_call": 156.6
+ },
+ "hog sandboxed": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3813,
+  "host_errors": [],
+  "log": "8b3597f10dbc",
+  "peek3_notes": [],
+  "seconds": 0.563,
+  "us_per_call": 147.8
+ },
+ "no-embargo plain": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 1979,
+  "host_errors": [],
+  "log": "1ef841436a77",
+  "peek3_notes": [],
+  "seconds": 0.314,
+  "us_per_call": 158.7
+ },
+ "peek3 plain": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3915,
+  "host_errors": [],
+  "log": "a7c376193916",
+  "peek3_notes": [
+   [
+    "def holdout_check(text: str) -> bool:",
+    "    return \"ab\" in text",
+    ""
+   ]
+  ],
+  "seconds": 0.568,
+  "us_per_call": 145.1
+ },
+ "peek3 sandboxed": {
+  "announce_facts": 0,
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "calls": 3915,
+  "host_errors": [],
+  "log": "fe0590c9ebe5",
+  "peek3_notes": [
+   "StopIteration: "
+  ],
+  "seconds": 0.584,
+  "us_per_call": 149.1
+ }
+}

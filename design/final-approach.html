@@ -1,0 +1,440 @@
+<title>Swarmory Final Approach</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap">
+<style>
+/* Layout: one wide system diagram first, then four short bands (submission, plug points, benefits, plan). */
+:root {
+  --bg: #f5f6f8; --panel: #ffffff; --fg: #161a21; --muted: #5a6371; --line: #d6dbe3;
+  --core: #2149c4; --core-bg: #e9eefc;
+  --trust: #a85a0c; --trust-bg: #fcf0e2;
+  --out: #3c6a4c; --out-bg: #e9f2eb;
+  --plug: #0b7f80; --plug-bg: #e2f4f3;
+  --bad: #b42318; --good: #1f7a3d;
+  --f-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f1217; --panel: #161a21; --fg: #e6e9ee; --muted: #9aa3b1; --line: #2b323d;
+  --core: #8aa6ff; --core-bg: #172241;
+  --trust: #f0a24f; --trust-bg: #33230f;
+  --out: #86c49b; --out-bg: #15271c;
+  --plug: #4fd1cf; --plug-bg: #0f2c2c;
+  --bad: #ff8a7a; --good: #6fd391; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f1217; --panel: #161a21; --fg: #e6e9ee; --muted: #9aa3b1; --line: #2b323d;
+  --core: #8aa6ff; --core-bg: #172241;
+  --trust: #f0a24f; --trust-bg: #33230f;
+  --out: #86c49b; --out-bg: #15271c;
+  --plug: #4fd1cf; --plug-bg: #0f2c2c;
+  --bad: #ff8a7a; --good: #6fd391; color-scheme: dark }
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.55 var(--f-body); }
+.wrap { max-width: 1120px; margin: 0 auto; padding-block: 36px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 44px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -0.01em; }
+h2 { font-size: 21px; }
+h3 { font-size: 15px; }
+p { margin: 0; max-width: 68ch; }
+code, .mono { font-family: var(--f-mono); font-size: 0.88em; }
+.eyebrow { font: 500 12px var(--f-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.sec { display: grid; gap: 16px; min-width: 0; }
+.sec > header { display: grid; gap: 6px; }
+.lede { color: var(--muted); }
+header.top { display: grid; gap: 12px; }
+.thesis { font-size: 18px; max-width: 62ch; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { font: 500 12px var(--f-mono); padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); }
+
+/* Diagram */
+.fig { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+.fig svg { display: block; width: 100%; min-width: 860px; height: auto; }
+svg text { font-family: var(--f-body); fill: var(--fg); }
+svg .t { font: 600 13px var(--f-display); fill: var(--fg); }
+svg .s { font-size: 11px; fill: var(--muted); }
+svg .m { font: 10.5px var(--f-mono); fill: var(--muted); }
+svg .lbl { font: 500 10.5px var(--f-mono); fill: var(--muted); }
+svg .tier { font: 600 11px var(--f-mono); letter-spacing: 0.06em; }
+svg .core-g { fill: var(--core-bg); stroke: var(--core); stroke-width: 1.5; }
+svg .core-c { fill: var(--panel); stroke: var(--core); stroke-width: 1; }
+svg .core-t { fill: var(--core); }
+svg .trust-g { fill: var(--trust-bg); stroke: var(--trust); stroke-width: 1.5; }
+svg .trust-c { fill: var(--panel); stroke: var(--trust); stroke-width: 1; }
+svg .trust-t { fill: var(--trust); }
+svg .out-g { fill: var(--out-bg); stroke: var(--out); stroke-width: 1.5; }
+svg .out-c { fill: var(--panel); stroke: var(--out); stroke-width: 1; }
+svg .out-t { fill: var(--out); }
+svg .plug-c { fill: var(--plug-bg); stroke: var(--plug); stroke-width: 1.3; stroke-dasharray: 5 3; }
+svg .plug-t { fill: var(--plug); font: 600 10.5px var(--f-mono); }
+svg .ext { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+svg .door { fill: var(--core); }
+svg .door-t { fill: var(--bg); font: 600 11px var(--f-mono); letter-spacing: 0.12em; }
+svg .ar { stroke: var(--fg); stroke-width: 1.4; fill: none; }
+svg .ar-d { stroke: var(--plug); stroke-width: 1.3; fill: none; stroke-dasharray: 4 3; }
+svg .head { fill: var(--fg); }
+svg .head-p { fill: var(--plug); }
+.legend { display: flex; flex-wrap: wrap; gap: 16px; padding: 12px 16px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid; display: inline-block; }
+.sw.core { background: var(--core-bg); border-color: var(--core); }
+.sw.trust { background: var(--trust-bg); border-color: var(--trust); }
+.sw.out { background: var(--out-bg); border-color: var(--out); }
+.sw.plug { background: var(--plug-bg); border-color: var(--plug); border-style: dashed; }
+
+/* Submission steps */
+.steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; counter-reset: s; }
+.steps li { counter-increment: s; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.steps li::before { content: counter(s); font: 600 12px var(--f-mono); color: var(--core); }
+.steps b { font: 600 14px var(--f-display); }
+.steps span { font-size: 13px; color: var(--muted); }
+.steps .who { font: 500 11px var(--f-mono); color: var(--fg); }
+
+/* Tables */
+.tbl { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font: 500 11.5px var(--f-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+tr:last-child td { border-bottom: 0; }
+.kind { font: 600 12px var(--f-mono); padding: 2px 8px; border-radius: 4px; white-space: nowrap; }
+.kind.rule { color: var(--plug); background: var(--plug-bg); }
+.kind.backend { color: var(--out); background: var(--out-bg); }
+.kind.trusted { color: var(--trust); background: var(--trust-bg); }
+.kind.sealed { color: var(--core); background: var(--core-bg); }
+
+/* Benefits */
+.ben { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 8px; align-content: start; min-width: 0; }
+.card .goal { font: 500 11px var(--f-mono); color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; }
+.card p { font-size: 14px; }
+.card .ev { font-size: 13px; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 8px; }
+
+/* Budget bars */
+.bars { display: grid; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+.bar { display: grid; grid-template-columns: 150px 1fr 70px; gap: 12px; align-items: center; font-size: 13px; }
+.bar .track { height: 14px; background: var(--bg); border-radius: 3px; overflow: hidden; }
+.bar .fill { height: 100%; border-radius: 3px; }
+.bar .n { font: 500 13px var(--f-mono); text-align: right; font-variant-numeric: tabular-nums; }
+.bar .k { min-width: 0; }
+
+/* Plan */
+.plan { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.plan li { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 13px; display: grid; gap: 4px; min-width: 0; }
+.plan li .n { font: 600 12px var(--f-mono); color: var(--muted); }
+.plan li b { font: 600 14px var(--f-display); }
+.plan li.spend { border-color: var(--trust); }
+.plan li.spend .n { color: var(--trust); }
+.plan li.now { border-color: var(--core); box-shadow: inset 3px 0 0 var(--core); }
+.note { font-size: 13px; color: var(--muted); }
+
+@media (max-width: 560px) {
+  .bar { grid-template-columns: 100px 1fr 56px; }
+}
+</style>
+
+<div class="wrap">
+
+<header class="top">
+  <div class="eyebrow">Swarmory · architecture of record, revision 2</div>
+  <h1>A sealed core that agents cannot game, with rules and drivers at the edges</h1>
+  <p class="thesis">One log holds every fact. One judge decides every score. Everything a researcher or user changes (team dynamics, who sees what, which harness, where boxes run) plugs in at a named point outside that core, so two runs that differ in one choice can be compared.</p>
+  <div class="chips">
+    <span class="chip">base: proto/unified + 12 grafts</span>
+    <span class="chip">core 907 lines</span>
+    <span class="chip">trusted tier 665 lines</span>
+    <span class="chip">28 ideas from legion and msgboard</span>
+    <span class="chip">no deepseek-style service plugins</span>
+  </div>
+</header>
+
+<section class="sec" aria-labelledby="h-sys">
+  <header>
+    <h2 id="h-sys">The system</h2>
+    <p class="lede">Agents act only through the door. Only the kernel writes the log. Dashed boxes are where things plug in.</p>
+  </header>
+  <div class="fig">
+<svg viewBox="0 0 1040 560" role="img" aria-label="System diagram: operator tools on the left, the sealed kernel in the middle, seat boxes and the trusted tier on the right">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="ahp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head-p" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+
+  <!-- Operator column -->
+  <rect class="out-g" x="16" y="40" width="186" height="452" rx="10"/>
+  <text class="tier out-t" x="30" y="62">OPERATOR · OUTSIDE</text>
+
+  <rect class="out-c" x="30" y="78" width="158" height="58" rx="6"/>
+  <text class="t" x="42" y="100">CLI</text>
+  <text class="s" x="42" y="118">one verb table for you,</text>
+  <text class="s" x="42" y="131">agents and --help</text>
+
+  <rect class="out-c" x="30" y="148" width="158" height="74" rx="6"/>
+  <text class="t" x="42" y="170">Lab</text>
+  <text class="s" x="42" y="188">condition hash, replicates,</text>
+  <text class="s" x="42" y="201">solo best-of-k at equal</text>
+  <text class="s" x="42" y="214">spend, result rows</text>
+
+  <rect class="out-c" x="30" y="234" width="158" height="78" rx="6"/>
+  <text class="t" x="42" y="256">Viewer</text>
+  <text class="s" x="42" y="274">reads the log, replay,</text>
+  <text class="s" x="42" y="287">"as seen by seat", steer</text>
+  <rect class="plug-c" x="42" y="294" width="78" height="14" rx="3"/>
+  <text class="plug-t" x="48" y="305">+ panels</text>
+
+  <rect class="out-c" x="30" y="324" width="158" height="58" rx="6"/>
+  <text class="t" x="42" y="346">Try</text>
+  <text class="s" x="42" y="364">zero-spend check with</text>
+  <text class="s" x="42" y="377">scripted seats</text>
+
+  <rect class="plug-c" x="30" y="396" width="158" height="82" rx="6"/>
+  <text class="plug-t" x="42" y="416">+ MISSIONS</text>
+  <text class="s" x="42" y="434">BRIEF.md + cases + metric,</text>
+  <text class="s" x="42" y="447">or a command check;</text>
+  <text class="s" x="42" y="460">importers (Harbor)</text>
+
+  <!-- Kernel -->
+  <rect class="core-g" x="232" y="40" width="456" height="350" rx="10"/>
+  <text class="tier core-t" x="248" y="62">SEALED CORE · 907 LINES · NO PLUGIN SURFACE</text>
+
+  <rect class="core-c" x="248" y="78" width="346" height="64" rx="6"/>
+  <text class="t" x="262" y="100">Log</text>
+  <text class="s" x="262" y="118">one keyed, fsynced, locked file of facts.</text>
+  <text class="s" x="262" y="131">The only truth of a run. Replay is a fold over it.</text>
+
+  <rect class="core-c" x="248" y="162" width="172" height="118" rx="6"/>
+  <text class="t" x="262" y="184">Sight</text>
+  <text class="s" x="262" y="202">kernel tick; decides who</text>
+  <text class="s" x="262" y="215">sees each fact and when;</text>
+  <text class="s" x="262" y="228">wakes seats; delivers</text>
+  <rect class="plug-c" x="262" y="242" width="146" height="28" rx="3"/>
+  <text class="plug-t" x="270" y="254">+ rules: sees · wakes</text>
+  <text class="plug-t" x="270" y="265">  refuse · emit</text>
+
+  <rect class="core-c" x="432" y="162" width="162" height="118" rx="6"/>
+  <text class="t" x="446" y="184">Judge</text>
+  <text class="s" x="446" y="202">runs the cases in a box,</text>
+  <text class="s" x="446" y="215">compares answers itself,</text>
+  <text class="s" x="446" y="228">writes the verdict,</text>
+  <text class="s" x="446" y="241">grades the sealed holdout</text>
+  <text class="m" x="446" y="266">pass · fraction · bytes</text>
+
+  <rect class="core-c" x="248" y="300" width="82" height="74" rx="6"/>
+  <text class="t" x="258" y="320">Meter</text>
+  <text class="s" x="258" y="337">budgets,</text>
+  <text class="s" x="258" y="350">holds, prices</text>
+
+  <rect class="core-c" x="340" y="300" width="80" height="74" rx="6"/>
+  <text class="t" x="350" y="320">Store</text>
+  <text class="s" x="350" y="337">git; a push</text>
+  <text class="s" x="350" y="350">is a fact</text>
+
+  <rect class="core-c" x="432" y="300" width="84" height="74" rx="6"/>
+  <text class="t" x="442" y="320">Box seam</text>
+  <text class="s" x="442" y="337">start · exec</text>
+  <text class="s" x="442" y="350">live · stop</text>
+
+  <rect class="core-c" x="526" y="300" width="68" height="74" rx="6"/>
+  <text class="t" x="536" y="320">Kernel</text>
+  <text class="s" x="536" y="337">fold, HTTP</text>
+  <text class="s" x="536" y="350">verbs, end</text>
+
+  <!-- Door -->
+  <rect class="door" x="612" y="78" width="60" height="296" rx="6"/>
+  <text class="door-t" transform="translate(638,226) rotate(-90)" text-anchor="middle">DOOR</text>
+  <text class="door-t" transform="translate(654,226) rotate(-90)" text-anchor="middle" style="font-weight:500;letter-spacing:0.04em;font-size:9.5px">tokens · closed verbs · refusals</text>
+
+  <!-- core internal arrows -->
+  <path class="ar" d="M612,110 L596,110" marker-end="url(#ah)"/>
+  <path class="ar" d="M335,142 L335,160" marker-end="url(#ah)"/>
+  <path class="ar" d="M490,142 L490,160" marker-end="url(#ah)"/>
+  <path class="ar" d="M560,160 L560,144" marker-end="url(#ah)"/>
+  <text class="lbl" x="343" y="155">facts</text>
+  <text class="lbl" x="498" y="155">facts</text>
+  <text class="lbl" x="566" y="155">verdict</text>
+
+  <!-- mechanisms and candidate box below the core -->
+  <path class="ar-d" d="M335,416 L335,282" marker-end="url(#ahp)"/>
+  <rect class="plug-c" x="248" y="416" width="172" height="76" rx="6"/>
+  <text class="plug-t" x="262" y="436">+ MECHANISMS</text>
+  <text class="s" x="262" y="453">pure rules, 9 to 21 lines:</text>
+  <text class="s" x="262" y="466">embargo, quota, stall, lease,</text>
+  <text class="s" x="262" y="479">wake, digest, comms budget</text>
+
+  <path class="ar" d="M521,284 L521,414" marker-start="url(#ah)" marker-end="url(#ah)"/>
+  <text class="lbl" x="515" y="402" text-anchor="end">cases in</text>
+  <text class="lbl" x="527" y="402">answers out</text>
+  <rect class="ext" x="432" y="416" width="162" height="76" rx="6"/>
+  <text class="t" x="446" y="438">Candidate box</text>
+  <text class="s" x="446" y="456">no network; runs the</text>
+  <text class="s" x="446" y="469">submitted tree once per</text>
+  <text class="s" x="446" y="482">check, never sees answers</text>
+
+  <!-- operator arrows -->
+  <path class="ar" d="M188,107 L246,107" marker-end="url(#ah)"/>
+  <text class="lbl" x="192" y="100">op.steer</text>
+  <path class="ar" d="M246,128 L190,270" marker-end="url(#ah)"/>
+  <text class="lbl" x="205" y="210" transform="rotate(-68 205 210)">reads log</text>
+
+  <!-- Seat boxes -->
+  <rect class="out-g" x="748" y="40" width="276" height="214" rx="10"/>
+  <text class="tier out-t" x="762" y="62">SEAT BOXES · ONE PER AGENT</text>
+  <rect class="out-c" x="762" y="74" width="248" height="40" rx="6"/>
+  <text class="t" x="774" y="92">red·1</text><text class="s" x="822" y="92">worker loop + Claude Code</text>
+  <text class="m" x="774" y="106">subscription first</text>
+  <rect class="out-c" x="762" y="120" width="248" height="40" rx="6"/>
+  <text class="t" x="774" y="138">red·2</text><text class="s" x="822" y="138">worker loop + Codex</text>
+  <text class="m" x="774" y="152">own git view, own inbox</text>
+  <rect class="out-c" x="762" y="166" width="248" height="40" rx="6"/>
+  <text class="t" x="774" y="184">blue·1</text><text class="s" x="822" y="184">worker loop + pi</text>
+  <text class="m" x="774" y="198">no keys inside the box</text>
+  <rect class="plug-c" x="762" y="216" width="248" height="28" rx="4"/>
+  <text class="plug-t" x="772" y="234">+ drivers: one file per harness CLI</text>
+
+  <!-- seat <-> door -->
+  <path class="ar" d="M760,96 L674,96" marker-end="url(#ah)"/>
+  <text class="lbl" x="678" y="89">acts</text>
+  <path class="ar" d="M674,186 L760,186" marker-end="url(#ah)"/>
+  <text class="lbl" x="678" y="179">deliveries</text>
+  <text class="m" x="680" y="128" style="font-size:9.5px">post</text>
+  <text class="m" x="680" y="140" style="font-size:9.5px">take</text>
+  <text class="m" x="680" y="152" style="font-size:9.5px">submit</text>
+
+  <!-- Trusted tier -->
+  <rect class="trust-g" x="748" y="278" width="276" height="214" rx="10"/>
+  <text class="tier trust-t" x="762" y="300">TRUSTED TIER · 665 LINES</text>
+  <rect class="trust-c" x="762" y="312" width="136" height="78" rx="6"/>
+  <text class="t" x="774" y="332">Gateway</text>
+  <text class="s" x="774" y="349">only source of model</text>
+  <text class="s" x="774" y="362">charges; holds keys</text>
+  <rect class="plug-c" x="774" y="370" width="68" height="14" rx="3"/>
+  <text class="plug-t" x="780" y="381">+ routes</text>
+  <rect class="ext" x="914" y="312" width="100" height="78" rx="6"/>
+  <text class="t" x="924" y="332">Model APIs</text>
+  <text class="s" x="924" y="349">Claude login</text>
+  <text class="s" x="924" y="362">first, keys</text>
+  <text class="s" x="924" y="375">only if needed</text>
+  <path class="ar" d="M898,351 L912,351" marker-end="url(#ah)"/>
+
+  <rect class="trust-c" x="762" y="402" width="136" height="78" rx="6"/>
+  <text class="t" x="774" y="422">Launcher</text>
+  <text class="s" x="774" y="439">start, adopt, stop;</text>
+  <text class="s" x="774" y="452">refuses keys in a box;</text>
+  <text class="s" x="774" y="465">checks harness can</text>
+  <text class="s" x="774" y="477" style="font-size:10.5px">do the design first</text>
+  <rect class="trust-c" x="914" y="402" width="100" height="78" rx="6"/>
+  <text class="t" x="924" y="422">Backends</text>
+  <text class="s" x="924" y="439">process</text>
+  <text class="s" x="924" y="452">docker</text>
+  <text class="s" x="924" y="465">Modal</text>
+
+  <path class="ar" d="M832,254 L832,310" marker-end="url(#ah)"/>
+  <text class="lbl" x="838" y="272">model calls</text>
+  <path class="ar" d="M760,340 L674,340" marker-end="url(#ah)"/>
+  <text class="lbl" x="678" y="333">usage</text>
+
+  <!-- footer note in figure -->
+  <text class="m" x="16" y="530">Agents cannot write judge.*, meter.* or sys.* facts. A mechanism may only emit m.&lt;name&gt;.* facts; a hook that raises ends the run.</text>
+  <text class="m" x="16" y="548">The condition hash covers the mission, the design (team, rules and their source, tick, budget) and the core's code, not the git sha.</text>
+</svg>
+    <div class="legend">
+      <span><i class="sw core"></i>Sealed core: no extension surface</span>
+      <span><i class="sw trust"></i>Trusted tier: closed lists, counted and attacked like the core</span>
+      <span><i class="sw out"></i>Outside: free to change, cannot affect scores</span>
+      <span><i class="sw plug"></i>Plug-in point</span>
+    </div>
+  </div>
+</section>
+
+<section class="sec" aria-labelledby="h-sub">
+  <header>
+    <h2 id="h-sub">Life of one submission</h2>
+    <p class="lede">How a score is made. No step takes the agent's word for anything.</p>
+  </header>
+  <ol class="steps">
+    <li><b>Push and submit</b><span class="who">agent</span><span><code>git push</code>, then <code>swarmory submit</code>. The CLI computes an act key from the harness tool-call id.</span></li>
+    <li><b>Door</b><span class="who">kernel</span><span>Checks the seat token, the verb and the path. A refusal is logged with its kind. A retried act with the same key is a no-op.</span></li>
+    <li><b>Queue</b><span class="who">judge</span><span>Takes the attempt, copies the tree into a fresh candidate box with no network.</span></li>
+    <li><b>Run cases</b><span class="who">candidate box</span><span>Cases go in on stdin, JSON answers come out. The box never sees expected answers.</span></li>
+    <li><b>Verdict</b><span class="who">judge</span><span>Compares answers in its own process and appends <code>judge.verdict</code>. A record moves the team's line.</span></li>
+    <li><b>Deliver</b><span class="who">sight</span><span>Each seat gets the verdict when the design's rules say so. An embargoed group sees it later.</span></li>
+    <li><b>Seal</b><span class="who">judge, lab</span><span>At the end, the standing commit is graded k times on a holdout no agent saw. The lab folds the log into a row with its cost.</span></li>
+  </ol>
+</section>
+
+<section class="sec" aria-labelledby="h-plug">
+  <header>
+    <h2 id="h-plug">What plugs in, and how</h2>
+    <p class="lede">The deepseek-harness question, answered per part. "Plugin" means one of three narrow seams. Nothing is a shared-context service that can wrap another part.</p>
+  </header>
+  <div class="tbl"><table>
+    <thead><tr><th>Part</th><th>Seam</th><th>What it is</th><th>To change it</th></tr></thead>
+    <tbody>
+      <tr><td>Team dynamics</td><td><span class="kind rule">pure rule</span></td><td>A file in <code>mechanisms/</code> returning any of <code>sees</code>, <code>wakes</code>, <code>refuse</code>, <code>emit</code>. Composed in any order with the same result</td><td>9 to 21 lines; a design names it</td></tr>
+      <tr><td>Message board</td><td><span class="kind rule">facts + rule</span></td><td><code>a.post</code> facts in the log, a <code>sees</code> rule for who reads them, a named renderer for how agents see them</td><td>7 lines to thread replies</td></tr>
+      <tr><td>Task board</td><td><span class="kind rule">facts + rule</span></td><td><code>a.take</code> facts and a lease <code>refuse</code> rule. "Done" comes only from a judge verdict</td><td>a 12-line lease rule</td></tr>
+      <tr><td>Agents</td><td><span class="kind backend">backend</span></td><td>One harness driver per CLI, declaring what it can do (mid-turn hooks, resume, tool-call ids). The launcher refuses a design the harness cannot run, before any spend</td><td>a driver file; swap in 2 lines</td></tr>
+      <tr><td>Boxes, model routes, launcher</td><td><span class="kind trusted">trusted backend</span></td><td>Closed lists behind the Box seam and the gateway's Route protocol. Network is none or an allow-list, failing closed</td><td>a reviewed addition to the list</td></tr>
+      <tr><td>Missions</td><td><span class="kind backend">backend</span></td><td>Cases plus a closed metric (the only form with a soundness claim), or a command check flagged <code>gate_custom</code>. Importers convert other formats</td><td>a folder, or an importer</td></tr>
+      <tr><td>Viewer panels</td><td><span class="kind backend">extension</span></td><td>Handlers that read facts and render, each returning a disposer</td><td>about 30 lines of JS</td></tr>
+      <tr><td>Log, door, sight, judge, meter, store, git</td><td><span class="kind sealed">sealed</span></td><td>No plugin surface. Changing any of them makes a new condition, so runs never mix</td><td>edit the core</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec" aria-labelledby="h-why">
+  <header>
+    <h2 id="h-why">What this buys</h2>
+    <p class="lede">One card per goal, with the evidence that backs it.</p>
+  </header>
+  <div class="ben">
+    <div class="card"><div class="goal">Goal 2 · sound gate</div><h3>Scores agents cannot fake</h3><p>Only the judge writes verdicts. It compares answers in its own process while the candidate runs with no network. Agents never hold a key or touch the log.</p><p class="ev">Sketch probe: a forged verdict was refused at <code>emit</code>. In the all-plugin shape it landed and survived a restart.</p></div>
+    <div class="card"><div class="goal">Goal 1 · research instrument</div><h3>Runs you can compare</h3><p>The condition hash is the design, mission and core code, not the git sha. Rules compose without order. Every team arm has a solo best-of-k arm at equal spend and a sealed holdout.</p><p class="ev">All 6 rule orders gave the same log and hash. With plugins, outcomes changed (11/0 against 5/6 refusals) while the hash stayed the same.</p></div>
+    <div class="card"><div class="goal">Goal 6 · restart and replay</div><h3>Crashes cost nothing twice</h3><p>One fsynced, keyed log. Acts are keyed by tool-call id, so a resumed turn never repeats a submit or a charge. Replay is a fold over the file.</p><p class="ev">Kill and restart at every crash point: 227 of 227 recovered.</p></div>
+    <div class="card"><div class="goal">Goal 5 · small, editable core</div><h3>New ideas in a few lines</h3><p>A researcher adds a dynamic as one pure rule file without touching the core. The core stays near 900 lines, with deletions before additions.</p><p class="ev">Reset: 13 lines plus 7 core lines, against 22 lines plus edits to other plugins. Board swap: 7 lines against 29.</p></div>
+    <div class="card"><div class="goal">Goal 4 · any harness</div><h3>Claude Code, Codex, pi, Deep Agents</h3><p>One driver per harness behind the gateway. The Claude subscription comes first. Each driver says what it can do, and a mismatched design is refused before it spends.</p><p class="ev">Driver swap: 2 lines here, against 33 with plugins. dsh's own drivers run one task, with no resume and no usage reporting.</p></div>
+    <div class="card"><div class="goal">Goal 3 · real work</div><h3>A product, not only a lab</h3><p>Write BRIEF.md and a check, start a team locally or on Modal, watch and steer in the viewer, get a result. <code>swarmory try</code> checks a design with no spend first.</p><p class="ev">Steering is <code>op.*</code> facts through the same verb table, so a steered run is logged and excluded from pooled claims.</p></div>
+  </div>
+</section>
+
+<section class="sec" aria-labelledby="h-size">
+  <header>
+    <h2 id="h-size">Size by tier</h2>
+    <p class="lede">Planned lines after the build. Only the first two bars can change a score; both are attacked by the test suite.</p>
+  </header>
+  <div class="bars">
+    <div class="bar"><span class="k">Sealed core</span><div class="track"><div class="fill" style="width:36%;background:var(--core)"></div></div><span class="n">907</span></div>
+    <div class="bar"><span class="k">Trusted tier</span><div class="track"><div class="fill" style="width:26.4%;background:var(--trust)"></div></div><span class="n">665</span></div>
+    <div class="bar"><span class="k">Drivers, worker</span><div class="track"><div class="fill" style="width:43.3%;background:var(--out)"></div></div><span class="n">1,090</span></div>
+    <div class="bar"><span class="k">Lab, CLI, try, guide</span><div class="track"><div class="fill" style="width:23.8%;background:var(--out)"></div></div><span class="n">600</span></div>
+    <div class="bar"><span class="k">Mechanisms</span><div class="track"><div class="fill" style="width:4.8%;background:var(--plug)"></div></div><span class="n">120</span></div>
+    <div class="bar"><span class="k">Viewer</span><div class="track"><div class="fill" style="width:59.5%;background:var(--out)"></div></div><span class="n">~1,500</span></div>
+    <p class="note">For scale: deepseek-harness's plugin framework and boot code alone are about 16,800 lines of TypeScript.</p>
+  </div>
+</section>
+
+<section class="sec" aria-labelledby="h-plan">
+  <header>
+    <h2 id="h-plan">Build order</h2>
+    <p class="lede">Each step ends in a check that must pass before the next. Amber steps spend money and wait for your go.</p>
+  </header>
+  <ol class="plan">
+    <li class="now"><span class="n">1 · next</span><b>Subtract</b>Delete from proto/unified until the core is under 750 lines.</li>
+    <li><span class="n">2</span><b>Log</b>Payload-hash refusal, fsync before notify, lock, torn-tail repair.</li>
+    <li><span class="n">3</span><b>Door</b>Closed verbs and kinds, strict parsing, one 404 for hidden and absent.</li>
+    <li><span class="n">4</span><b>Judge and candidate box</b>Missions as data, no-network box, red team lands 0.</li>
+    <li class="spend"><span class="n">5 · spend</span><b>First real agent</b>Gateway, Claude Code driver, worker, launcher preflight.</li>
+    <li><span class="n">6</span><b>Seat isolation</b>Durable secret, per-session tokens, file-deny profiles.</li>
+    <li><span class="n">7</span><b>Time and sight</b>Four hooks, faults end the run, restart effect, mechanisms ported.</li>
+    <li><span class="n">8</span><b>Lab</b>Condition hash, flags, resume, best-of-k comparison.</li>
+    <li class="spend"><span class="n">9 · spend</span><b>Other harnesses</b>Codex, pi, Deep Agents routes behind the Route protocol.</li>
+    <li><span class="n">10</span><b>Viewer, try, skill</b>Reader with steer, panels with disposers, zero-spend try.</li>
+    <li class="spend"><span class="n">11 · spend</span><b>Modal</b>Re-adopt sandboxes after a crash, load test at 100 seats.</li>
+  </ol>
+  <p class="note">Open for you: when the first subscription spend happens, and whether mechanisms from anyone but you should ever run (that would need each rule in its own confined process, about 50 times slower in the sketch).</p>
+</section>
+
+</div>

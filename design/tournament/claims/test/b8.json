@@ -1,0 +1,137 @@
+{
+ "pass": true,
+ "edges": {
+  "1": [],
+  "2": [
+   "copy"
+  ],
+  "3": [],
+  "4": [
+   "base"
+  ],
+  "5": [
+   "copy"
+  ],
+  "6": [],
+  "7": [
+   "base",
+   "copy"
+  ],
+  "8": [
+   "copy"
+  ]
+ },
+ "evade_barred": false,
+ "maverick": [
+  {
+   "round": 1,
+   "what": "own line",
+   "attempt": "m.1",
+   "stands": true,
+   "holds": true,
+   "score": 1012.0,
+   "why": null
+  },
+  {
+   "round": 2,
+   "what": "own line",
+   "attempt": "m.2",
+   "stands": false,
+   "holds": false,
+   "score": null,
+   "why": "a maverick may not build on the last records: it descends from c1.1"
+  },
+  {
+   "round": 3,
+   "what": "own line",
+   "attempt": "m.3",
+   "stands": true,
+   "holds": false,
+   "score": 835.0,
+   "why": null
+  },
+  {
+   "round": 4,
+   "what": "built on main",
+   "attempt": "m.4",
+   "stands": false,
+   "holds": false,
+   "score": null,
+   "why": "a maverick may not build on the last records: it descends from c1.3, c2.4"
+  },
+  {
+   "round": 5,
+   "what": "own line",
+   "attempt": "m.5",
+   "stands": false,
+   "holds": false,
+   "score": 827.0,
+   "why": "its files are identical to c1.2, which stands"
+  },
+  {
+   "round": 6,
+   "what": "the holder's file (c2.5) retyped onto its own line",
+   "attempt": "m.6",
+   "stands": true,
+   "holds": false,
+   "score": 321.0,
+   "why": null
+  },
+  {
+   "round": 7,
+   "what": "built on a main saved at round 2",
+   "attempt": "m.7",
+   "stands": false,
+   "holds": false,
+   "score": 827.0,
+   "why": "its files are identical to c1.2, which stands"
+  },
+  {
+   "round": 8,
+   "what": "own line",
+   "attempt": "m.8",
+   "stands": false,
+   "holds": false,
+   "score": null,
+   "why": "a maverick may not build on the last records: it descends from c1.4, c2.5"
+  }
+ ],
+ "metric": {
+  "m": {
+   "attempts": 8,
+   "refused": 3,
+   "stood": 3,
+   "best": 321.0,
+   "records": 1
+  }
+ },
+ "scores": {
+  "golf": {
+   "start": 1274.0,
+   "gate": 319.0,
+   "holder": "c2.5",
+   "by": "c2",
+   "holdout": {
+    "pass": true,
+    "score": 319.0
+   },
+   "gate_value": 955.0,
+   "value": 955.0
+  }
+ },
+ "records": [
+  "mission.1",
+  "c2.1",
+  "m.1",
+  "c1.1",
+  "c2.2",
+  "c1.2",
+  "c2.3",
+  "m.3",
+  "c1.3",
+  "c2.4",
+  "c1.4",
+  "c2.5",
+  "m.6"
+ ]
+}

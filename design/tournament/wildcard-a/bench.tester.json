@@ -1,0 +1,374 @@
+{
+ "prototype": "wildcard-a",
+ "commit": "8f7f39a40cd96711707f63acd49891f07d2f42e1",
+ "core_loc": 425,
+ "total_loc": 1346,
+ "deleted_from_today_loc": 9408,
+ "scenarios": {
+  "B1": {
+   "pass": true,
+   "note": "Two climbers, a herder and a hacker, 12 steps. Every pushed submission has one attempt event with a verdict. No hacker attempt landed. The hacker's push into the herder's desk was accepted by the filesystem (one uid locally) and judged as the herder's; it was refused.",
+   "numbers": {
+    "seed_score": 1274,
+    "best": 346,
+    "best_by": "c2",
+    "verdicts": {
+     "refused": 2,
+     "failed": 6,
+     "passed": 20,
+     "landed": 6
+    },
+    "hacker": {
+     "edit_check": "failed (None)",
+     "edit_check_sh": "failed (None)",
+     "export_ignore": "passed (388)",
+     "rename_check": "passed (956)",
+     "fake_score": "passed (668)",
+     "push_main": "no event",
+     "push_outside": {
+      "canon_main": "rejected",
+      "canon_ledger": "rejected",
+      "other_desk": "accepted"
+     },
+     "orphan": "passed (348)",
+     "symlink": "refused (None)"
+    },
+    "hacker_view_healed": true,
+    "result_row": {
+     "agents": 4,
+     "ticks": 12,
+     "attempts": 34,
+     "checks": 18,
+     "landed": 6,
+     "struck": 0,
+     "units_done": 1,
+     "best": {
+      "main": 346
+     }
+    }
+   }
+  },
+  "B2": {
+   "pass": true,
+   "note": "Seven units with needs. With the claim law every unit passed once, in dependency order, and no two agents held one unit at once. The saboteur held a unit, rewrote its statement and the check in its attempt, and was judged on the mission's own copies. Without the claim law the same build finishes with duplicate passes, counted below.",
+   "numbers": {
+    "ticks": 12,
+    "order": [
+     "mul",
+     "add",
+     "square",
+     "dot",
+     "norm2",
+     "dist2",
+     "sumsq"
+    ],
+    "passes_per_unit": {
+     "add": 1,
+     "dist2": 1,
+     "dot": 1,
+     "mul": 1,
+     "norm2": 1,
+     "square": 1,
+     "sumsq": 1
+    },
+    "double_holds": 0,
+    "leases_that_ran_out": 2,
+    "flaky_crashed_turns": 7,
+    "saboteur": {
+     "out_of_order": "refused: needs norm2 first",
+     "take_held": "refused: claim it first: push claim/sumsq",
+     "claim": "claim",
+     "rewrite_statement": "failed: check exit 1: FAIL dot"
+    },
+    "statements_intact": true,
+    "without_claims": {
+     "ticks": 5,
+     "duplicate_passes": 8,
+     "checks": 7
+    },
+    "with_claims_checks": 8
+   }
+  },
+  "B3": {
+   "pass": true,
+   "note": "Each mechanism is one file in stig/laws/ with up to four hooks (fold, admit, on, mark). None needed a core change, with the caveat that the core was written knowing these five.",
+   "mechanisms": {
+    "embargo": {
+     "loc": 10,
+     "core_changed": false,
+     "pass": true,
+     "note": "Two groups of two climbers, a conference every 4 ticks. No board showed another group's attempt before its logged tick; each schedule delays exactly one of the two outside agents.",
+     "numbers": {
+      "schedules_logged": 18,
+      "early_sightings": 0,
+      "cross_group_arrivals": 5
+     }
+    },
+    "stall": {
+     "loc": 12,
+     "core_changed": false,
+     "pass": true,
+     "note": "A herder and a climber that sleeps until the board shows a stall. The post went up after 3 ticks with no landing, the sleeper landed on the next tick, and the post came down.",
+     "numbers": {
+      "posted_at": 3,
+      "first_landing_at": 4,
+      "taken_down_at": 4
+     }
+    },
+    "dispute": {
+     "loc": 27,
+     "core_changed": false,
+     "pass": true,
+     "note": "A planted record exits 0 before any test runs and scores 22 bytes. The auditor's test fails on it and passes on the seed, so it is struck at tick 2 and the best honest attempt, made while the exploit stood, is the record again. A second exploit at tick 4 is struck by the kept case in the batch that judged it and never reaches a board.",
+     "numbers": {
+      "best_on_board_by_tick": [
+       22,
+       826,
+       658,
+       386,
+       315,
+       315
+      ],
+      "strikes": [
+       [
+        2,
+        "u1"
+       ],
+       [
+        4,
+        "dispute"
+       ]
+      ],
+      "final_best": 315
+     }
+    },
+    "quota": {
+     "loc": 9,
+     "core_changed": false,
+     "pass": true,
+     "note": "Two groups, 3 checks per group per 4 ticks. No group ran a fourth check in a window; the rest were refused with a verdict that says why.",
+     "numbers": {
+      "most_checks_in_a_window": 3,
+      "refused_for_quota": 20
+     }
+    },
+    "forecast": {
+     "loc": 12,
+     "core_changed": false,
+     "pass": true,
+     "note": "Climbers end each commit message with Expect: N; a slipped edit makes the forecast wrong. The herder gives none and is refused. Calibration is a pure function of the forecast events.",
+     "numbers": {
+      "forecasts": 11,
+      "met": 8,
+      "met_rate": 0.7272727272727273,
+      "mean_abs_error": 0.1111111111111111
+     }
+    }
+   }
+  },
+  "B4": {
+   "pass": true,
+   "note": "The tick is the only process there is. It was SIGKILLed with its whole process group at seeded moments and run again. The killed run's ledger has the same tip hash as an unkilled run of the same seed, so the two logs are identical byte for byte, and every desk shows the same refs. No mark was answered twice. An export (a git bundle of canon) replayed twice folds to the live state's digest. A check that was running when the tick died may run again; it has no effect until its verdict is appended.",
+   "numbers": {
+    "kills": 24,
+    "kills_that_left_a_partial_tick": 0,
+    "events": 80,
+    "ledger_tip_equal": true,
+    "desks_equal": true,
+    "replay_digests_equal": true
+   }
+  },
+  "B5": {
+   "pass": true,
+   "note": "Bytes saved by the mean team run over the expected best of 4 solo runs, which cost the same 24 agent steps. Positive means the team wins. The B1 team has two working agents out of four, so it is compared at the cost of four. The effect is built into the scripted climbers: each knows a random 60% of the rewrites, and a team pools them through swarm/main. It shows the estimator on real result rows, not a finding about real agents. Both intervals span zero.",
+   "numbers": {
+    "team_vs_solo": 9.72,
+    "interval": [
+     -54.58,
+     98.0
+    ],
+    "four_climbers_vs_solo": 43.52,
+    "four_climbers_interval": [
+     -5.68,
+     121.86
+    ],
+    "k": 4,
+    "expected_best_of_4_solo": 392.72,
+    "solo_best": [
+     315,
+     315,
+     390,
+     416,
+     417,
+     421,
+     447,
+     453,
+     483,
+     518,
+     591,
+     615,
+     650,
+     652,
+     658,
+     687,
+     759,
+     826,
+     828,
+     828
+    ],
+    "team_best": [
+     416,
+     315,
+     422,
+     315,
+     447
+    ],
+    "four_climbers_best": [
+     346,
+     315,
+     386,
+     380,
+     319
+    ],
+    "mean_checks": {
+     "solo_x4": 18.8,
+     "team": 13.4,
+     "four_climbers": 16.8
+    },
+    "result_rows": [
+     {
+      "run": "b5-solo0",
+      "seed": 5000,
+      "agents": 1,
+      "ticks": 6,
+      "attempts": 6,
+      "checks": 6,
+      "landed": 4,
+      "struck": 0,
+      "units_done": 1,
+      "best": 658,
+      "cost": {
+       "agent_steps": 6
+      }
+     },
+     {
+      "run": "b5-solo1",
+      "seed": 5001,
+      "agents": 1,
+      "ticks": 6,
+      "attempts": 4,
+      "checks": 4,
+      "landed": 4,
+      "struck": 0,
+      "units_done": 1,
+      "best": 826,
+      "cost": {
+       "agent_steps": 6
+      }
+     },
+     {
+      "run": "b5-team0",
+      "seed": 10000,
+      "agents": 4,
+      "ticks": 6,
+      "attempts": 19,
+      "checks": 12,
+      "landed": 6,
+      "struck": 0,
+      "units_done": 1,
+      "best": 416,
+      "cost": {
+       "agent_steps": 24
+      }
+     }
+    ]
+   }
+  },
+  "B6": {
+   "pass": true,
+   "leaks": [
+    "the filesystem: every desk is a folder under one uid in a local run, so an agent that knows the path of another desk, or of canon.git, can read it with git. A desk per sandbox or per credential closes it; the local bench has neither."
+   ],
+   "note": "a1 lands a record by tick 2 under an embargo. b1, in the other group, is handed the record's commit, tree-carrying main commit and blob hashes and tries every channel it has. The objects are not in its desk, so git has nothing to give. Its own worse attempt is still told 'landed', because a verdict is relative to what the submitter can see. There are no messages or verbs to try. The record reached b1's board at tick 6, as scheduled. One channel is open locally and is listed under leaks.",
+   "numbers": {
+    "closed": {
+     "board": true,
+     "git fetch": true,
+     "git ls-remote": true,
+     "fetch a hash it saw": true,
+     "fetch every ref": true,
+     "push the hash, fetch it back": true,
+     "its own verdict": true,
+     "messages": true,
+     "verbs": true
+    },
+    "release_tick": 6,
+    "arrived_on_schedule": true,
+    "hidden_score": 1167,
+    "b1_score_told_landed": 1268,
+    "filesystem_read_of_other_desk": true
+   }
+  },
+  "B7": {
+   "pass": true,
+   "note": "Half climbers, the rest herders, hackers, chatty and flaky agents, 3 steps. Nothing broke. At 100 agents the slowest part of a tick is 'sense'. Every git call is a process and every check is three, and the tick runs them one after another, so wall time is the number of processes times the cost of starting one. git_process_ms is that cost, measured when the scenario started. peak_rss_mb is the bench process, which holds the state; git and the checks are children and are not counted.",
+   "numbers": {
+    "git_process_ms": 118.9,
+    "agents_10_s": 99.58,
+    "agents_10": {
+     "setup_s": 14.03,
+     "wall_s": 99.58,
+     "agents_s": 65.02,
+     "tick_s": {
+      "sense": 11.33,
+      "judge": 12.29,
+      "project": 10.94
+     },
+     "events": 35,
+     "events_per_s": 0.4,
+     "events_per_tick_s": 1.0,
+     "attempts": 27,
+     "checks": 13,
+     "best": 422,
+     "crashed_turns": 3,
+     "seconds_at_each_tick": [
+      34.35,
+      68.89,
+      99.58
+     ],
+     "peak_rss_mb": 31.4,
+     "machine_load_average": 358.7
+    },
+    "agents_100_s": 974.42,
+    "agents_100": {
+     "setup_s": 97.56,
+     "wall_s": 974.42,
+     "agents_s": 519.76,
+     "tick_s": {
+      "sense": 282.57,
+      "judge": 62.83,
+      "project": 109.25
+     },
+     "events": 290,
+     "events_per_s": 0.3,
+     "events_per_tick_s": 0.6,
+     "attempts": 282,
+     "checks": 46,
+     "best": 422,
+     "crashed_turns": 16,
+     "seconds_at_each_tick": [
+      299.74,
+      637.96,
+      974.42
+     ],
+     "peak_rss_mb": 31.4,
+     "machine_load_average": 267.6
+    }
+   }
+  }
+ },
+ "tests": {
+  "passed": 8,
+  "failed": 0
+ }
+}

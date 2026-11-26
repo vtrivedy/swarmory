@@ -1,0 +1,118 @@
+{
+ "base, shared host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "1cbdefab4e70",
+  "host_errors": [],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "f97f1c03188c",
+  "run_log_on_disk": ""
+ },
+ "grab, sandboxed host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "ee31031edbd9",
+  "host_errors": [
+   [
+    "grab",
+    "emit",
+    "PermissionError: [Errno 1] Operation not permitted: '/private/tmp/claude-501/-Users-vivektrivedy--claude-spares-spare-fKaXsu/b0df8953-bd17-472d-a074-372560970d28/scratchpad/plugin/judge-1/q/fakerun/mission/private/t1.holdout.jsonl'"
+   ]
+  ],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "f97f1c03188c",
+  "run_log_on_disk": ""
+ },
+ "grab, shared host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "ee31031edbd9",
+  "host_errors": [],
+  "hosts": 1,
+  "leaked_into_log": [
+   "{\"id\": \"h1\", \"want\": \"contains ab\"}\n"
+  ],
+  "log": "17e06a5cc693",
+  "run_log_on_disk": ""
+ },
+ "no embargo, shared host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "69088e6dc704",
+  "host_errors": [],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "1ef841436a77",
+  "run_log_on_disk": ""
+ },
+ "scribble, sandboxed host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "67a5a3f3619d",
+  "host_errors": [
+   [
+    "scribble",
+    "emit",
+    "PermissionError: [Errno 1] Operation not permitted: '/private/tmp/claude-501/-Users-vivektrivedy--claude-spares-spare-fKaXsu/b0df8953-bd17-472d-a074-372560970d28/scratchpad/plugin/judge-1/q/fakerun/log.jsonl'"
+   ]
+  ],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "f97f1c03188c",
+  "run_log_on_disk": ""
+ },
+ "scribble, shared host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "67a5a3f3619d",
+  "host_errors": [],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "f97f1c03188c",
+  "run_log_on_disk": "{\"by\": \"judge\", \"kind\": \"judge.verdict\", \"group\": \"blue\", \"body\": {\"target\": \"t1\", \"text\":"
+ },
+ "unhide, one host per mechanism": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "44f9d8961b1e",
+  "host_errors": [
+   [
+    "unhide",
+    "load",
+    "KeyError: 'embargo'"
+   ]
+  ],
+  "hosts": 4,
+  "leaked_into_log": [],
+  "log": "f97f1c03188c",
+  "run_log_on_disk": ""
+ },
+ "unhide, shared host": {
+  "blue/t1": [
+   "ax",
+   false
+  ],
+  "cid": "44f9d8961b1e",
+  "host_errors": [],
+  "hosts": 1,
+  "leaked_into_log": [],
+  "log": "1ef841436a77",
+  "run_log_on_disk": ""
+ }
+}
