@@ -1,4 +1,5 @@
 """Modal cloud backend: 4-verb ModalBox, 3-UID server secret-splitter, bounded Volume sync, and export."""
+import argparse
 import io
 import os
 import secrets
@@ -60,7 +61,7 @@ def _is_kernel_secret(key: str) -> bool:
 
 
 def split_secrets(env: dict, runtime_dir: Path, *, scrub_parent: bool = False,
-                  gw_gid: int | None = None) -> dict[str, dict[str, str]]:
+                  kernel_uid: int | None = None, gw_gid: int | None = None) -> dict[str, dict[str, str]]:
     """PID-1 3-UID secret split: front=empty, gateway=provider keys+GwAuth, kernel=master/Modal+GwAuth."""
     rdir = Path(runtime_dir)
     rdir.mkdir(parents=True, exist_ok=True)
@@ -70,24 +71,22 @@ def split_secrets(env: dict, runtime_dir: Path, *, scrub_parent: bool = False,
         with os.fdopen(os.open(gw_auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640), "w") as f:
             f.write(secrets.token_hex(32))
     os.chmod(gw_auth_path, 0o640)
-    if gw_gid is not None:
-        os.chown(gw_auth_path, -1, gw_gid)
+    if kernel_uid is not None or gw_gid is not None:
+        os.chown(gw_auth_path, -1 if kernel_uid is None else kernel_uid, -1 if gw_gid is None else gw_gid)
 
     base = {k: v for k, v in env.items() if k in FRONT_SAFE_ENV}
     front_env = dict(base)
     gw_env = {**base, "SWARMORY_GW_AUTH_FILE": str(gw_auth_path)}
     kern_env = {**base, "SWARMORY_GW_AUTH_FILE": str(gw_auth_path)}
-    to_scrub = []
     for k, v in list(env.items()):
         if _is_gateway_secret(k):
             gw_env[k] = v
-            to_scrub.append(k)
         elif _is_kernel_secret(k):
             kern_env[k] = v
-            to_scrub.append(k)
     if scrub_parent:
-        for k in to_scrub:
-            env.pop(k, None)
+        for k in list(env):
+            if k not in FRONT_SAFE_ENV:
+                env.pop(k, None)
     return {"front": front_env, "gateway": gw_env, "kernel": kern_env, "gw_auth_file": str(gw_auth_path)}
 
 
@@ -96,8 +95,9 @@ def modal_server_entrypoint(runtime_dir: Path, data_dir: Path = Path(DATA_DIR), 
                             env: dict | None = None) -> dict:
     """Splits modal.Secret env for 3 UIDs, scrubs parent env, and spawns gateway + front (+ runs dir)."""
     target_env = os.environ if env is None else env
+    kernel_uid = uids["kernel"][0] if (uids and "kernel" in uids) else None
     gw_gid = uids["gateway"][1] if (uids and "gateway" in uids) else None
-    split = split_secrets(target_env, runtime_dir, scrub_parent=True, gw_gid=gw_gid)
+    split = split_secrets(target_env, runtime_dir, scrub_parent=True, kernel_uid=kernel_uid, gw_gid=gw_gid)
     runs_dir = Path(data_dir) / "runs"
     gw_sock = Path(runtime_dir) / "gateway.sock"
     popen = spawn or subprocess.Popen
@@ -316,7 +316,9 @@ class ModalBox:
         run_id = tags.get("run", "default")
         seat_id = tags.get("id", "seat")
         sub_path = str(spec.get("sub_path") or f"seats/{run_id}/{seat_id}").strip("/")
-        if not sub_path or ".." in Path(sub_path).parts:
+        parts = Path(sub_path).parts
+        if (not sub_path or "\\" in sub_path or len(parts) < 2 or parts[0] != "seats"
+                or any(p in ("", ".", "..") for p in parts)):
             raise ValueError(f"invalid volume sub_path: {sub_path!r}")
 
         self.syncer.before_sandbox()
@@ -361,6 +363,7 @@ class ModalBox:
             raise ValueError("candidate sandbox forbids Modal Secrets")
         if validate_net(spec.get("net", "none")) != "none":
             raise ValueError("candidate run requires net='none'")
+        check_seat_env(spec.get("env") or {})
         m = _modal(self._mod)
         sb_timeout = max(30, int(timeout) + 30)
         try:
@@ -435,7 +438,9 @@ def export_run(run_id: str, out_dir: Path, volume_name: str = VOLUME_NAME, modal
         etype = getattr(ent, "type", None)
         if str(etype).endswith("DIRECTORY") or epath.endswith("/"):
             continue
-        rel = epath[len(prefix) + 1:] if epath.startswith(prefix + "/") else epath
+        if not epath.startswith(prefix + "/"):
+            continue
+        rel = epath[len(prefix) + 1:]
         rel_p = Path(rel)
         if not rel or rel_p.is_absolute() or ".." in rel_p.parts:
             raise ValueError(f"unsafe volume entry path: {epath!r}")
@@ -458,3 +463,30 @@ def server_image_spec() -> dict:
         "entrypoint": f"python3 -m swarmory.backends.modal --serve --data {DATA_DIR}",
         "size": SERVER_SIZE,
     }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="swarmory.backends.modal")
+    ap.add_argument("--serve", action="store_true", help="Run 3-UID Modal server entrypoint (gateway + front)")
+    ap.add_argument("--data", default=DATA_DIR, help="Volume data directory")
+    ap.add_argument("--runtime-dir", default="/run/swarmory", help="Runtime socket/auth directory")
+    ap.add_argument("--port", type=int, default=8080, help="Front HTTP listen port")
+    ns = ap.parse_args(argv)
+    if not ns.serve:
+        ap.print_help()
+        return
+    started = modal_server_entrypoint(Path(ns.runtime_dir), data_dir=Path(ns.data), port=ns.port)
+    try:
+        while True:
+            for p in started["procs"].values():
+                if p.poll() is not None:
+                    raise SystemExit(p.returncode or 1)
+            time.sleep(0.5)
+    finally:
+        for p in started["procs"].values():
+            if p.poll() is None:
+                p.terminate()
+
+
+if __name__ == "__main__":
+    main()

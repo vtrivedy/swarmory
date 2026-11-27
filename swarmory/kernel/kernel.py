@@ -93,8 +93,8 @@ class Kernel:
         return self.append("kernel", "sys.session", {"seat": seat, "n": n, "state": state, "box": seat, "fresh_session": fresh_session, **({"reset_to": reset_to} if reset_to else {})},
                            key=f"#session:{seat}:{n}", group=self.boxes[seat]["cell"])
     def check_gap(self, box: dict, acked: int):
-        if acked > (last := len(self.sight.shown.get(box["name"], ()))):
-            return self.append("kernel", "sys.gap", {"seat": box["name"], "acked": acked, "last": last}, key=f"#gap:{box['name']}:{acked}:{last}", group=box["cell"])
+        if acked > (last := len(self.sight.shown.get(box["name"], ()))) and ("kernel", "sys.gap", key := f"#gap:{box['name']}:{last}") not in self.log.keys:
+            return self.append("kernel", "sys.gap", {"seat": box["name"], "acked": acked, "last": last}, key=key, group=box["cell"])
     def charge_check(self, box: dict, submit_seq: int):
         with self.lock:
             self.meter.refuse(box, {"checks": 1})

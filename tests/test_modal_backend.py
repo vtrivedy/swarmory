@@ -192,8 +192,9 @@ def test_modal_box_invariants_seat_candidate_readoption_and_sync(tmp_path):
         box.start({"net": ["srv.modal.run"], "grants": ["aws"], "tags": {"run": "r1", "role": "seat", "id": "a1"}})
     with pytest.raises(PreflightError):
         box.start({"net": ["srv.modal.run"], "env": {"ANTHROPIC_API_KEY": "sk-bad"}, "tags": {"run": "r1", "role": "seat", "id": "a1"}})
-    with pytest.raises(ValueError):
-        box.start({"net": ["srv.modal.run"], "sub_path": "../escape", "tags": {"run": "r1", "role": "seat", "id": "a1"}})
+    for bad_sub in ("../escape", "runs/r1", "seats", "seats/.", "seats/r1/..", "seats\\r1"):
+        with pytest.raises(ValueError):
+            box.start({"net": ["srv.modal.run"], "sub_path": bad_sub, "tags": {"run": "r1", "role": "seat", "id": "a1"}})
 
     # 2. Valid seat start: allowlist, sub_path mount, zero secrets, before_sandbox sync, tag re-adoption (no double-start)
     sb1 = box.start({
@@ -235,6 +236,8 @@ def test_modal_box_invariants_seat_candidate_readoption_and_sync(tmp_path):
         box.run({**spec, "net": ["srv.modal.run"]}, lambda i, o: None, timeout=10)
     with pytest.raises(ValueError):
         box.run({**spec, "secrets": ["x"]}, lambda i, o: None, timeout=10)
+    with pytest.raises(PreflightError):
+        box.run({**spec, "env": {"ANTHROPIC_API_KEY": "sk-cand-bad"}}, lambda i, o: None, timeout=10)
 
     def _io(stdin, stdout):
         stdin.write(b'{"call":"primes","args":[5]}\n')
@@ -271,8 +274,11 @@ def test_modal_box_invariants_seat_candidate_readoption_and_sync(tmp_path):
     assert server_image_spec()["max_containers"] == 1
 
 
-def test_three_uid_secret_split_and_entrypoint(tmp_path):
-    """3-UID split: front=0 secrets, gateway=provider keys+GwAuth, kernel=master/Modal+GwAuth, parent env scrubbed."""
+def test_three_uid_secret_split_and_entrypoint(tmp_path, monkeypatch):
+    """3-UID split: front=0 secrets, gateway=provider keys+GwAuth, kernel=master/Modal+GwAuth, parent env scrubbed, chown, __main__."""
+    import subprocess
+    import sys
+
     parent_env = {
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
@@ -286,15 +292,17 @@ def test_three_uid_secret_split_and_entrypoint(tmp_path):
         "SWARMORY_VIEW_TOKEN": "view-hex",
         "MODAL_TOKEN_ID": "ak-modal",
         "MODAL_TOKEN_SECRET": "as-modal",
+        "AWS_SECRET_ACCESS_KEY": "aws-custom-secret",
+        "SWARMORY_GW_AUTH": "raw-gw-auth",
     }
-    res = split_secrets(parent_env, tmp_path / "rt", scrub_parent=True)
+    chown_calls = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chown_calls.append((Path(p).name, u, g)))
+    res = split_secrets(parent_env, tmp_path / "rt", scrub_parent=True, kernel_uid=1002, gw_gid=2001)
+    assert chown_calls == [("gw_auth", 1002, 2001)]
 
-    # Parent env scrubbed of all secrets
-    for secret_k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-                     "CODEX_AUTH_JSON", "SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN",
-                     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"):
-        assert secret_k not in parent_env
-    assert parent_env["PATH"] == "/usr/bin:/bin"
+    # Parent env scrubbed of ALL non-FRONT_SAFE_ENV vars (including unknown/custom secrets)
+    assert set(parent_env) == {"PATH", "LANG"}
+    assert "AWS_SECRET_ACCESS_KEY" not in parent_env and "SWARMORY_GW_AUTH" not in parent_env
 
     # Front holds ZERO secrets
     assert set(res["front"]) == {"PATH", "LANG"}
@@ -330,6 +338,10 @@ def test_three_uid_secret_split_and_entrypoint(tmp_path):
     assert "ANTHROPIC_API_KEY" in spawned["gateway"]["env"] and "SWARMORY_SECRET" not in spawned["gateway"]["env"]
     assert "ANTHROPIC_API_KEY" not in spawned["front"]["env"] and "SWARMORY_SECRET" not in spawned["front"]["env"]
     assert "--runs-dir" in spawned["front"]["cmd"] and out["gateway_sock"].endswith("gateway.sock")
+
+    # __main__ entrypoint responds to --help cleanly
+    r = subprocess.run([sys.executable, "-m", "swarmory.backends.modal", "--help"], capture_output=True, text=True)
+    assert r.returncode == 0 and "--serve" in r.stdout
 
 
 def test_volume_rollback_last_ordinal_appends_sys_gap_and_excludes_row(tmp_path, monkeypatch):
@@ -370,6 +382,9 @@ def test_volume_rollback_last_ordinal_appends_sys_gap_and_excludes_row(tmp_path,
         assert b2.last_ordinal == 99
         b2.inbox(wait=0)
         b2.next(wait=0)  # repeated header with same (acked, last) is idempotent
+        # Distinct higher acked values at same (seat, last) must NOT flood log.jsonl or raise 409
+        for rogue_ord in ("100", "101", "²", "9" * 40):
+            b2.post("/inbox", {"wait": 0}, headers={"X-Swarmory-Last-Ordinal": rogue_ord})
         gaps = [e for e in k.log.events if e["kind"] == "sys.gap"]
         assert len(gaps) == 1
         assert gaps[0]["body"]["seat"] == "a1" and gaps[0]["body"]["acked"] == 99
@@ -393,12 +408,19 @@ def test_swarmory_export_cli_and_traversal_guard(tmp_path, monkeypatch, capsys):
         "runs/r42/boot.json": b'{"run_id":"r42"}',
         "runs/r42/log.jsonl": b'{"seq":1,"kind":"sys.boot"}\n',
         "runs/r42/traces/a1/session-001.jsonl": b'{"kind":"say","text":"hi"}\n',
+        "runs/r420/boot.json": b'{"run_id":"r420"}',
     }
     mod, _ = _make_fake_modal(vol_files=vol_files)
+    # Also simulate a Volume.listdir that returns sibling prefix entries (runs/r420/...)
+    orig_listdir = _FakeVolume.listdir
+    mod.Volume.from_name("test-vol").listdir = lambda prefix, recursive=False: [
+        SimpleNamespace(path=k, type="FILE") for k in sorted(vol_files)
+    ]
     out_dir = tmp_path / "exported"
     res = export_run("r42", out_dir, volume_name="test-vol", modal_mod=mod)
     assert res["files"] == 3 and (out_dir / "boot.json").read_text() == '{"run_id":"r42"}'
     assert (out_dir / "traces" / "a1" / "session-001.jsonl").is_file()
+    assert not (out_dir / "runs" / "r420" / "boot.json").exists()
 
     # Path traversal refused on run_id and volume entry
     with pytest.raises(ValueError):

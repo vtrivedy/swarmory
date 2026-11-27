@@ -238,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(raw or b"{}")
             if path in ("/next", "/inbox"):
                 raw_ord = (self.headers.get("X-Swarmory-Last-Ordinal") or "").strip()
-                if raw_ord.isdigit():
+                if raw_ord.isascii() and raw_ord.isdigit() and len(raw_ord) <= 12:
                     k.check_gap(box, int(raw_ord))
                 trig = "turn" if path == "/next" else "hook"
                 return self.send_json(200, k.sight.deliver(box["name"], trig, float(req.get("wait", 0))))
