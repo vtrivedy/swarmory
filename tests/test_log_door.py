@@ -137,6 +137,10 @@ def test_payload_hash_mismatch_and_atomic_batch(tmp_path):
                 ("s1", "a.board.post", {"text": "bad"}, "k1", 0, None, "all", "red"),
             ])
         assert len(log.events) == 1, "failed batch must write zero facts"
+        with pytest.raises(TypeError):
+            log.append("s1", "a.board.post", {"bad": object()}, key="k-bad")
+        ev3 = log.append("s1", "a.board.post", {"text": "after-err"}, key="k3")
+        assert ev3["seq"] == 2
     finally:
         log.close()
 
@@ -187,6 +191,8 @@ def test_tokens_incarnation_fence_and_split_sockets(tmp_path):
         assert code == 200 and "acts" in bdata and "limits" in bdata and "prices" in bdata
         assert unix_req(sock, "POST", "/internal/hold", gw_auth, {"gw_token": door_tok, "call": "c0", "est": 0.1})[0] == 403
         assert unix_req(sock, "POST", "/internal/hold", gw_auth, {"gw_token": stale_gw, "call": "c0", "est": 0.1})[0] == 403
+        assert unix_req(sock, "POST", "/internal/hold", gw_auth, {"gw_token": gw_tok, "est": 0.1})[0] == 400
+        assert unix_req(sock, "POST", "/internal/hold", gw_auth, {"gw_token": gw_tok, "call": "c0", "est": -1})[0] == 400
         code, held = unix_req(sock, "POST", "/internal/hold", gw_auth, {"gw_token": gw_tok, "call": "c1", "est": 0.1})
         assert code == 200 and held["kind"] == "meter.hold"
     finally:
@@ -248,20 +254,31 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
         for tok, payload, want_kind in cases:
             c, r = http_req(url + "/act", "POST", tok, payload)
             assert c in (400, 403, 404) and r["kind"] == want_kind, (payload, c, r)
-        # Retry one refused key and verify sys.refusal logged once.
+        # Retry one refused key and verify sys.refusal logged once; same key from s2 logs separately and never leaks to s1.
         http_req(url + "/act", "POST", tok1, {"verb": "inject", "key": "r-inj", "body": {}})
-        # Oversized body > max_act_bytes.
+        http_req(url + "/act", "POST", tok2, {"verb": "inject", "key": "r-inj", "body": {}})
+        # Trailing newline in act key rejected (\Z not $).
+        c, r = http_req(url + "/act", "POST", tok1, {"verb": "board.post", "key": "k-nl\n", "body": {"text": "x"}})
+        assert c == 400 and r["kind"] == "bad_schema"
+        # Oversized body > max_act_bytes rejected before full read.
         c, r = http_req(url + "/act", "POST", tok1, b'{"verb":"board.post","key":"big","body":{"text":"' + b"x" * 20000 + b'"}}')
         assert c == 400 and r["kind"] == "too_large"
 
         c, full_log = http_req(url + "/log", "GET", sec["view"])
-        refusals = [e for e in full_log if e["kind"] == "sys.refusal" and e["key"] == "#refusal:r-inj"]
-        assert len(refusals) == 1 and refusals[0]["body"]["kinds"] == ["unknown_verb"]
+        r1 = [e for e in full_log if e["kind"] == "sys.refusal" and e["key"] == "#refusal:s1:r-inj"]
+        r2 = [e for e in full_log if e["kind"] == "sys.refusal" and e["key"] == "#refusal:s2:r-inj"]
+        assert len(r1) == 1 and r1[0]["body"]["kinds"] == ["unknown_verb"] and r1[0]["to"] == "s1"
+        assert len(r2) == 1 and r2[0]["to"] == "s2"
+        _, s1_seen = http_req(url + "/read", "POST", tok1, {"after": 0, "kinds": ["sys.refusal"]})
+        assert all(e["body"]["seat"] == "s1" for e in s1_seen), "peer refusals must never leak to s1"
     finally:
         k.kill()
 
     with pytest.raises(Refusal) as e:
         check_path("../secret")
+    assert e.value.kind == "bad_path"
+    with pytest.raises(Refusal) as e:
+        check_path(".GITATTRIBUTES")
     assert e.value.kind == "bad_path"
     with pytest.raises(Refusal) as e:
         check_mode("120000")
@@ -275,8 +292,10 @@ def test_spec_strict_toml_kits_and_needs(tmp_path):
     with pytest.raises(SpecError, match=r"mission\.bogus"):
         load_mission({"target": [{"id": "t1"}], "bogus": 1})
     with pytest.raises(SpecError, match=r"overlaps replace"):
-        load_mission({"target": [{"id": "a", "paths": ["src/a.py"], "landing": "replace"},
+        load_mission({"target": [{"id": "a", "paths": ["."], "landing": "replace"},
                                  {"id": "b", "paths": ["src/a.py"], "landing": "replace"}]})
+    with pytest.raises(SpecError, match="invalid"):
+        validate_plugin_decl("board\n", {"acts": {}})
     assert load_mission({"target": [{"id": "a", "paths": ["src/a.py"], "landing": "merge"},
                                     {"id": "b", "paths": ["src/a.py"], "landing": "merge"}]})
     with pytest.raises(SpecError, match=r"design\.typo"):

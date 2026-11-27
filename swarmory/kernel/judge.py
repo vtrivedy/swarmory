@@ -30,12 +30,16 @@ class Judge:
         self.k, self.folder = kernel, folder
         self.targets = {t["id"]: t for t in mission["target"]}
         self.attempts, self.verdicts, self.standing, self.sealed = {}, {}, {}, {}
+        self.counts, self.seq_to_aid = defaultdict(int), {}
         self.queue, self.locks = queue.Queue(), defaultdict(threading.Lock)
 
     def apply(self, ev: dict):
         kind, b = ev["kind"], ev["body"]
         if kind == "a.submit":
-            self.attempts[b["id"]] = {**b, "by": ev["by"], "seq": ev["seq"], "group": ev["group"]}
+            self.counts[ev["by"]] += 1
+            aid = f"{ev['by']}-{self.counts[ev['by']]}"
+            self.seq_to_aid[ev["seq"]] = aid
+            self.attempts[aid] = {**b, "id": aid, "by": ev["by"], "seq": ev["seq"], "group": ev["group"]}
         elif kind == "judge.verdict":
             self.verdicts[b["attempt"]] = b
             if b["landed"]:
@@ -56,13 +60,12 @@ class Judge:
         key = req.get("key")
         if box["name"] != "judge" and key is not None and (type(key) is not str or not ACT_KEY_RE.match(key)):
             raise Refusal("bad_schema", "invalid submit key")
-        with self.k.lock:
-            aid = f"a{len(self.attempts)}"
-            body = {"id": aid, "target": target, "commit": req["commit"], "line": box["line"],
-                    "expect": req.get("expect"), "note": req.get("note"), "spent": self.k.meter.totals()}
+        body = {"target": target, "commit": req["commit"], "line": box["line"],
+                "expect": req.get("expect"), "note": req.get("note")}
         ev = self.k.append(box["name"], "a.submit", body, key=key, group=box["cell"])
-        if ev["body"]["id"] not in self.verdicts:
-            self.queue.put(ev["body"]["id"])
+        aid = self.seq_to_aid[ev["seq"]]
+        if aid not in self.verdicts:
+            self.queue.put(aid)
         return ev
 
     def work(self):
@@ -86,6 +89,7 @@ class Judge:
                 if aid in self.verdicts or body["landed"] and tip != self.k.store.tip(a["line"]):
                     continue
                 body["seconds"] = round(time.monotonic() - started, 3)
+                body["spent"] = self.k.meter.totals()
                 self.k.append("judge", "judge.verdict", {
                     "attempt": aid, "submit_seq": a["seq"], "target": a["target"], "line": a["line"], **body},
                     key=f"#verdict:{aid}", on=a["seq"], group=a["group"])

@@ -60,11 +60,11 @@ class Box:
 
     def submit(self, commit: str, target: str = None, expect=None, note=None, key: str = None, wait=True) -> dict:
         a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})
-        after, aid = a["seq"], a["body"]["id"]
+        after, sseq = a["seq"], a["seq"]
         while wait:
             for ev in self.read(after, ["judge.verdict"], wait=10):
                 after = ev["seq"]
-                if ev["body"].get("attempt") == aid:
+                if ev["body"].get("submit_seq") == sseq:
                     return {**a, "verdict": ev["body"]}
         return a
 

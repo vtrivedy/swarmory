@@ -1,5 +1,6 @@
 """A run: folds log.jsonl into store, judge and meter state, enforces Door auth/acts, and supervises seats."""
 import json
+import math
 import os
 import signal
 import subprocess
@@ -144,7 +145,8 @@ class Kernel:
             if type(req) is dict and type(req.get("key")) is str and ACT_KEY_RE.match(req["key"]):
                 try:
                     self.append("kernel", "sys.refusal", {"seat": box["name"], "act_kind": str(req.get("verb", "")),
-                                "kinds": [r.kind]}, key=f"#refusal:{req['key']}", group=box["cell"])
+                                "kinds": [r.kind]}, key=f"#refusal:{box['name']}:{req['key']}",
+                                to=box["name"], group=box["cell"])
                 except KeyMismatch:
                     pass
             raise
@@ -173,11 +175,15 @@ class Kernel:
 
     def internal_hold(self, req: dict) -> dict:
         seat, _ = verify_seat(self.secret, str(req.get("gw_token", "")), "gw", self.sessions)
-        box, est = self.boxes[seat], float(req.get("est", 0))
+        call, est = req.get("call"), req.get("est", 0)
+        if type(call) is not str or not call or type(est) is bool or not isinstance(est, (int, float)) \
+                or not math.isfinite(est) or est < 0:
+            raise Refusal("bad_schema", "hold requires non-empty call and finite non-negative est")
+        box, est = self.boxes[seat], float(est)
         with self.lock:
             self.meter.refuse(box, {"usd": est})
-        return self.append("gateway", "meter.hold", {"call": req["call"], "seat": seat, "est": est,
-                           "gw_pid": req.get("gw_pid"), "nodes": nodes(box)}, key=f"#hold:{req['call']}", group=box["cell"])
+        return self.append("gateway", "meter.hold", {"call": call, "seat": seat, "est": est,
+                           "gw_pid": req.get("gw_pid"), "nodes": nodes(box)}, key=f"#hold:{call}", group=box["cell"])
 
     def start(self, box: dict):
         home = self.folder / "boxes" / box["name"]; home.mkdir(parents=True, exist_ok=True)

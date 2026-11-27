@@ -8,7 +8,7 @@ import secrets
 import unicodedata
 from pathlib import Path
 
-ACT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+ACT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
 KERNEL_NS = ("sys.", "judge.", "meter.", "op.")
 RESERVED_FIELDS = frozenset({"to", "on"})
 ALLOWED_MODES = frozenset({"100644", "100755"})
@@ -57,14 +57,21 @@ def verify_seat(secret: bytes, token: str, domain: str, sessions: dict) -> tuple
     return seat, n
 
 
+def _norm_p(x: str) -> str:
+    s = x.strip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    return "" if s == "." else s
+
+
 def in_paths(path: str, prefixes) -> bool:
-    p = path.strip("/")
-    return any(p == q or p.startswith(q + "/") for q in (x.strip("/") for x in prefixes))
+    p = _norm_p(path)
+    return any(q == "" or p == q or p.startswith(q + "/") for q in (_norm_p(x) for x in prefixes))
 
 
 def check_path(path: str):
     if not path or path.startswith("/") or "\\" in path or any(ord(c) < 32 or ord(c) == 127 for c in path) \
-            or any(p in ("", ".", "..", ".gitattributes", ".gitmodules") for p in path.split("/")):
+            or any(p.casefold() in ("", ".", "..", ".gitattributes", ".gitmodules") for p in path.split("/")):
         raise Refusal("bad_path", f"disallowed path: {path!r}")
 
 

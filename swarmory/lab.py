@@ -82,9 +82,9 @@ def replay(folder: Path) -> dict:
 
 
 def calibration(evs: list) -> dict:
-    verdicts = {e["body"]["attempt"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
-    pairs = [(e["body"]["expect"], verdicts[e["body"]["id"]]["score"]) for e in evs if e["kind"] == "a.submit"
-             and e["body"].get("expect") is not None and verdicts.get(e["body"]["id"], {}).get("score") is not None]
+    verdicts = {e["body"]["submit_seq"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
+    pairs = [(e["body"]["expect"], verdicts[e["seq"]]["score"]) for e in evs if e["kind"] == "a.submit"
+             and e["body"].get("expect") is not None and verdicts.get(e["seq"], {}).get("score") is not None]
     if not pairs:
         return {"n": 0}
     return {"n": len(pairs), "mae": round(statistics.mean(abs(x - y) for x, y in pairs), 3),
@@ -95,13 +95,13 @@ def row(folder: Path) -> dict:
     """One result row per run, the same columns for every run."""
     evs, boot = events(folder), json.loads((folder / "boot.json").read_text())
     attempts = [e for e in evs if e["kind"] == "a.submit" and e["by"] != "judge"]
-    verdicts = {e["body"]["attempt"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
+    verdicts = {e["body"]["submit_seq"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
     sealed = [e["body"] for e in evs if e["kind"] == "judge.sealed"]
     end = next((e["body"] for e in evs if e["kind"] == "sys.end"), None)
     best = min(sealed, key=lambda s: statistics.mean(s["scores"]) if all(s["ok"]) else math.inf, default=None)
     sealed_score = statistics.mean(best["scores"]) if best and all(best["ok"]) else None
-    landed = [(a["body"]["spent"]["usd"], verdicts[a["body"]["id"]]["score"]) for a in attempts
-              if verdicts.get(a["body"]["id"], {}).get("landed")]
+    landed = [(verdicts[a["seq"]].get("spent", {}).get("usd", 0), verdicts[a["seq"]]["score"]) for a in attempts
+              if verdicts.get(a["seq"], {}).get("landed")]
     return {
         "run": folder.name, "cid": boot["cid"], "replicate": boot["replicate"], "seed": boot["seed"],
         "outcome": {"gate": best["gate"] if best else None, "sealed": sealed_score,
@@ -109,7 +109,7 @@ def row(folder: Path) -> dict:
                     "gap": None if sealed_score is None else round(best["gate"] - sealed_score, 3)},
         "cost": end["spent"] if end else None,
         "attempts": len(attempts), "landed": len(landed),
-        "refused": sum(verdicts.get(a["body"]["id"], {}).get("state") == "refused" for a in attempts),
+        "refused": sum(verdicts.get(a["seq"], {}).get("state") == "refused" for a in attempts),
         "curve": landed, "forecast": calibration(evs),
         "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None},
     }

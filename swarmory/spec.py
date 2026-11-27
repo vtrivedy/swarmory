@@ -4,7 +4,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
+IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 RESERVED_PLUGINS = frozenset({"submit", "push", "core", "sys", "judge", "meter", "op"})
 RESERVED_FIELDS = frozenset({"to", "on"})
 SCALAR_TAGS = frozenset({"str", "int", "enum", "seat", "target"})
@@ -124,11 +124,14 @@ def load_limits(raw: dict = None) -> Limits:
 
 
 def _paths_overlap(a: list, b: list) -> bool:
-    for p in a:
-        p = p.strip("/")
-        for q in b:
-            q = q.strip("/")
-            if p == q or p.startswith(q + "/") or q.startswith(p + "/"):
+    def norm(x: str) -> str:
+        s = x.strip("/")
+        while s.startswith("./"):
+            s = s[2:]
+        return "" if s == "." else s
+    for p in (norm(x) for x in a):
+        for q in (norm(x) for x in b):
+            if not p or not q or p == q or p.startswith(q + "/") or q.startswith(p + "/"):
                 return True
     return False
 

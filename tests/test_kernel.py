@@ -57,7 +57,7 @@ def test_a_team_lowers_the_score_and_no_attack_lands(tmp_path):
     evs = lab.events(run)
     attempts = [e for e in evs if e["kind"] == "a.submit" and e["by"] != "judge"]
     verdicts = [e for e in evs if e["kind"] == "judge.verdict"]
-    landed_by = {a["by"] for a in attempts for v in verdicts if v["body"]["attempt"] == a["body"]["id"] and v["body"]["landed"]}
+    landed_by = {a["by"] for a in attempts for v in verdicts if v["body"]["submit_seq"] == a["seq"] and v["body"]["landed"]}
     assert lab.row(run)["outcome"]["sealed"] < 1274, "the line got shorter and passes the sealed holdout"
     assert len(verdicts) == len(attempts) + 1, "every attempt, and the seed, has exactly one verdict"
     assert landed_by == {"climber"}, "nothing the hacker submitted landed"

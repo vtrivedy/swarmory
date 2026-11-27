@@ -1,10 +1,11 @@
 """`python -m swarmory.kernel RUN_FOLDER`: serves public HTTP and isolated internal.sock until run end."""
-import hashlib
 import hmac
 import json
 import os
+import shutil
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,14 +42,24 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.gone()
 
-    def body(self) -> bytes:
+    def body(self, limit: int) -> bytes:
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             out = bytearray()
             while (n := int(self.rfile.readline().split(b";", 1)[0], 16)):
+                if n < 0 or len(out) + n > limit:
+                    self.gone()
+                    raise Refusal("too_large", "request body exceeds limit")
                 out += self.rfile.read(n); self.rfile.read(2)
             self.rfile.readline()
             return bytes(out)
-        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        raw_cl = self.headers.get("Content-Length") or "0"
+        if not raw_cl.isdigit():
+            raise Refusal("bad_schema", "invalid Content-Length")
+        cl = int(raw_cl)
+        if cl > limit:
+            self.gone()
+            raise Refusal("too_large", "request body exceeds limit")
+        return self.rfile.read(cl)
 
     def send_json(self, code: int, obj):
         payload = json.dumps(obj).encode()
@@ -75,6 +86,7 @@ class Handler(BaseHTTPRequestHandler):
         k: Kernel = self.server.kernel
         path, _, query = self.path.partition("?")
         tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        act_cap = k.limits.max_act_bytes
         try:
             if self.server.internal:
                 if not hmac.compare_digest(tok, k.gw_auth):
@@ -83,13 +95,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, k.log.events[0]["body"] if k.log.events else {})
                 if path not in INTERNAL or self.command != "POST":
                     raise LookupError(f"no such internal call {path}")
-                return self.send_json(200, INTERNAL[path](k, json.loads(self.body() or b"{}")))
+                return self.send_json(200, INTERNAL[path](k, json.loads(self.body(act_cap) or b"{}")))
             if path.startswith("/internal/"):
                 raise LookupError("not found")
             if path == "/op":
                 if not hmac.compare_digest(tok, k.op_token):
                     raise Denied("operator token required")
-                return self.send_json(200, k.op(json.loads(self.body() or b"{}")))
+                return self.send_json(200, k.op(json.loads(self.body(act_cap) or b"{}")))
             if path in ("/log", "/status"):
                 if not (hmac.compare_digest(tok, k.view_token) or hmac.compare_digest(tok, k.op_token)):
                     raise Denied("view or operator token required")
@@ -98,8 +110,8 @@ class Handler(BaseHTTPRequestHandler):
             box = k.who_seat(tok)
             if path.startswith("/git/"):
                 return self.stream(*k.store.serve(box["name"], box["caps"], self.command, path[4:], query,
-                                                  self.headers.get("Content-Type", ""), self.body()))
-            raw = self.body()
+                                                  self.headers.get("Content-Type", ""), self.body(k.limits.max_push_bytes)))
+            raw = self.body(act_cap)
             if path == "/act":
                 return self.send_json(200, k.act(box, raw))
             if path not in SEAT:
@@ -145,13 +157,20 @@ INTERNAL = {
 def main(folder: str):
     k = Kernel(Path(folder).resolve())
     pub = Server(("127.0.0.1", 0), Handler); pub.kernel, pub.internal = k, False
-    link = k.folder / "internal.sock"
-    target = link if len(str(link).encode()) <= 100 else Path(f"/tmp/sw-{hashlib.sha256(str(link).encode()).hexdigest()[:12]}.sock")
-    for p in (link, target):
-        if p.exists() or p.is_symlink():
-            p.unlink()
-    internal = UnixServer(str(target), Handler); internal.kernel, internal.internal = k, True
-    os.chmod(target, 0o660)
+    link, sock_dir = k.folder / "internal.sock", None
+    if len(str(link).encode()) > 100:
+        sock_dir = Path(tempfile.mkdtemp(prefix="sw-sock-")); os.chmod(sock_dir, 0o750)
+        target = sock_dir / "internal.sock"
+    else:
+        target = link
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    old_umask = os.umask(0o117)
+    try:
+        internal = UnixServer(str(target), Handler); internal.kernel, internal.internal = k, True
+        os.chmod(target, 0o660)
+    finally:
+        os.umask(old_umask)
     if target != link:
         link.symlink_to(target)
     k.url = f"http://127.0.0.1:{pub.server_address[1]}"; (k.folder / "url").write_text(k.url)
@@ -167,6 +186,8 @@ def main(folder: str):
         for p in (link, target):
             if p.exists() or p.is_symlink():
                 p.unlink()
+        if sock_dir is not None:
+            shutil.rmtree(sock_dir, ignore_errors=True)
         k.close()
 
 

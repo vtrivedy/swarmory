@@ -57,7 +57,7 @@ class Log:
                     good = f.tell()
             if path.stat().st_size != good:
                 os.truncate(path, good)
-                with path.open("rb") as f:
+                with path.open("r+b") as f:
                     full_fsync(f.fileno())
         self.file, self._q, self._closed = path.open("a"), queue.Queue(), False
         self._writer = threading.Thread(target=self._loop, daemon=True)
@@ -74,32 +74,40 @@ class Log:
                 if (nxt := self._q.get_nowait()) is None:
                     stop = True; break
                 batch.append(nxt)
-            pending, lines, next_seq, seen = [], [], len(self.events) + 1, dict(self.keys)
-            for items, done, box in batch:
-                evs, new, ls, rseen, seq = [], [], [], dict(seen), next_seq
-                try:
-                    for by, kind, body, key, tick, on, to, group in items:
-                        k, h = (f"#auto:{seq}" if key is None else str(key)), payload_hash(to, on, body)
-                        if (prev := rseen.get((by, kind, k))) is not None:
-                            if prev[1] != h:
-                                raise KeyMismatch(f"key mismatch: ({by}, {kind}, {k})")
-                            evs.append(prev[0]); continue
-                        ev = {"seq": seq, "tick": int(tick), "by": by, "kind": kind, "key": k,
-                              "on": on, "to": to, "group": group, "body": dict(body)}
-                        rseen[by, kind, k] = (ev, h); evs.append(ev); new.append(ev)
-                        ls.append(json.dumps(ev, separators=(",", ":")) + "\n"); seq += 1
-                except KeyMismatch as err:
-                    box[1] = err; continue
-                seen, next_seq, box[0] = rseen, seq, evs
-                pending.extend(new); lines.extend(ls)
-            if lines:
-                self.file.write("".join(lines)); self.file.flush(); full_fsync(self.file.fileno())
-                with self.cond:
-                    for ev in pending:
-                        self._index(ev)
-                    self.cond.notify_all()
-            for _, done, _ in batch:
-                done.set()
+            try:
+                pending, lines, next_seq, seen = [], [], len(self.events) + 1, dict(self.keys)
+                for items, _, box in batch:
+                    evs, new, ls, rseen, seq = [], [], [], dict(seen), next_seq
+                    try:
+                        for by, kind, body, key, tick, on, to, group in items:
+                            k, h = (f"#auto:{seq}" if key is None else str(key)), payload_hash(to, on, body)
+                            if (prev := rseen.get((by, kind, k))) is not None:
+                                if prev[1] != h:
+                                    raise KeyMismatch(f"key mismatch: ({by}, {kind}, {k})")
+                                evs.append(prev[0]); continue
+                            ev = {"seq": seq, "tick": int(tick), "by": by, "kind": kind, "key": k,
+                                  "on": on, "to": to, "group": group, "body": dict(body)}
+                            rseen[by, kind, k] = (ev, h); evs.append(ev); new.append(ev)
+                            ls.append(json.dumps(ev, separators=(",", ":")) + "\n"); seq += 1
+                    except Exception as err:
+                        box[1] = err; continue
+                    seen, next_seq, box[0] = rseen, seq, evs
+                    pending.extend(new); lines.extend(ls)
+                if lines:
+                    try:
+                        self.file.write("".join(lines)); self.file.flush(); full_fsync(self.file.fileno())
+                    except Exception as err:
+                        for _, _, box in batch:
+                            if box[1] is None:
+                                box[0], box[1] = None, err
+                    else:
+                        with self.cond:
+                            for ev in pending:
+                                self._index(ev)
+                            self.cond.notify_all()
+            finally:
+                for _, done, _ in batch:
+                    done.set()
             if stop:
                 return
 
