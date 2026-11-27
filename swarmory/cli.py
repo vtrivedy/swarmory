@@ -45,7 +45,8 @@ def _render_help(acts: dict) -> str:
         "Operator:",
         "  swarmory try",
         "  swarmory run MISSION DESIGN [--seconds S] [--seed N] [--budget usd=5,checks=100]",
-        "  swarmory row RUN | replay RUN | ask EXPERIMENT.toml [--go]",
+        "  swarmory row RUN | replay RUN | status RUN | ask EXPERIMENT.toml [--go]",
+        "  swarmory calibrate RUN [RUN ...] | versus --team RUN... --solo RUN... [--claim effect|soundness]",
         "",
         "Agent (core):",
         "  swarmory whoami | next [--wait S] | inbox [--wait S] | turn-end [--status ok|paused]",
@@ -145,13 +146,39 @@ def main(argv=None):
                 out = lab.row(folder)
         elif verb in ("row", "replay"):
             out = (lab.row if verb == "row" else lab.replay)(Path(rest[0]))
+        elif verb == "status":
+            out = lab.status(Path(rest[0]))
+            print(json.dumps(out, indent=1))
+            sys.exit(1 if out["verdict"] == "failing" else 0)
+        elif verb == "calibrate":
+            ap = argparse.ArgumentParser(prog="swarmory calibrate")
+            ap.add_argument("runs", nargs="+")
+            ns = ap.parse_args(rest)
+            rows = [lab.row(Path(p)) for p in ns.runs]
+            out = lab.calibrate(rows)
+        elif verb == "versus":
+            ap = argparse.ArgumentParser(prog="swarmory versus")
+            ap.add_argument("--team", nargs="+", required=True)
+            ap.add_argument("--solo", nargs="+", required=True)
+            ap.add_argument("--solo-depth", nargs="+", default=None)
+            ap.add_argument("--claim", default="effect", choices=("effect", "soundness"))
+            ap.add_argument("--better", default="lower", choices=("lower", "higher"))
+            ap.add_argument("--spend", default="usd", choices=("usd", "tokens"))
+            ns = ap.parse_args(rest)
+            out = lab.versus(
+                [lab.row(Path(p)) for p in ns.team],
+                [lab.row(Path(p)) for p in ns.solo],
+                better=ns.better, claim=ns.claim, spend=ns.spend,
+                solo_depth=[lab.row(Path(p)) for p in ns.solo_depth] if ns.solo_depth else None,
+            )
         elif verb == "ask":
             ap = argparse.ArgumentParser(prog="swarmory ask")
             ap.add_argument("file")
             ap.add_argument("--go", action="store_true")
             ns = ap.parse_args(rest)
             res = lab.ask(Path(ns.file), go=ns.go)
-            out = {"missing": res["missing"], "arms": {a: [r["outcome"] for r in rs] for a, rs in res["rows"].items()}}
+            out = {"missing": res["missing"], "resumed": res["resumed"], "diffs": res["diffs"],
+                   "arms": {a: [r["outcome"] for r in rs] for a, rs in res["rows"].items()}}
         else:
             box = Box()
             if verb == "whoami":
