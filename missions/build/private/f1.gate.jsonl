@@ -1,0 +1,3 @@
+{"id":"f1_0","call":"units.f1:add","args":[2,3],"want":5}
+{"id":"f1_1","call":"units.f1:add","args":[-1,1],"want":0}
+{"id":"f1_2","call":"units.f1:add","args":[100,-42],"want":58}

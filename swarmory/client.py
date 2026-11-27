@@ -68,9 +68,6 @@ class Box:
                     return {**a, "verdict": ev["body"]}
         return a
 
-    def ref(self, ref: str, sha: str) -> dict:
-        return self.post("/ref", {"ref": ref, "sha": sha})
-
     def git(self, repo, *args, check=True) -> str:
         self.alive()
         p = subprocess.run(["git", "-c", f"http.extraHeader=Authorization: Bearer {self.token}", *args], cwd=repo,

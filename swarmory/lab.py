@@ -29,7 +29,7 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
 
 def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, budget: dict = None,
             seed: int = 0, seconds: float = 120, replicate: int = 0, checkers: int = 8,
-            state_dir: Path = None, acts: dict = None) -> Path:
+            state_dir: Path = None, acts: dict = None, box_kind: str = "process", limits: dict = None) -> Path:
     design = design or tomllib.loads((design_dir / "design.toml").read_text())
     budget = budget or {}
     cid = condition(mission, design_dir, design, budget, seconds)
@@ -39,11 +39,13 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
             shutil.copytree(src, folder / dst, ignore=shutil.ignore_patterns("__pycache__"))
     boot = {"run_id": secrets.token_hex(8), "cid": cid, "replicate": replicate, "seed": seed, "design": design,
             "budget": budget, "seconds": seconds, "prices": PRICES, "checkers": checkers,
-            "isolation": "local", "sealed": False}
+            "box_kind": box_kind, "isolation": box_kind, "sealed": box_kind != "process"}
     if state_dir is not None:
         boot["state_dir"] = str(state_dir)
     if acts is not None:
         boot["acts"] = acts
+    if limits is not None:
+        boot["limits"] = limits
     (folder / "boot.json").write_text(json.dumps(boot, indent=1))
     return folder
 
@@ -73,7 +75,7 @@ def replay(folder: Path) -> dict:
     from swarmory.kernel.run import Kernel
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "run"
-        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "server.lock", "internal.sock"))
+        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "views", "server.lock", "internal.sock"))
         k = Kernel(copy)
         try:
             return k.state()

@@ -1,66 +1,62 @@
+frozen = ["tests", "try.sh", "BRIEF.md"]
+aggregate = "pass_all"
+
 [[target]]
 id = "f1"
 says = "add(a, b) returns a + b"
 paths = ["units/f1.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = []
-[target.check]
-try = "sh try.sh f1"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
 
 [[target]]
 id = "f2"
 says = "mul(a, b) returns a * b"
 paths = ["units/f2.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = []
-[target.check]
-try = "sh try.sh f2"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
 
 [[target]]
 id = "f3"
 says = "neg(x) returns -x"
 paths = ["units/f3.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = []
-[target.check]
-try = "sh try.sh f3"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
 
 [[target]]
 id = "f4"
 says = "dot(u, v) is the sum of mul(a, b) over pairs, added with add"
 paths = ["units/f4.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = ["f1", "f2"]
-[target.check]
-try = "sh try.sh f4"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
 
 [[target]]
 id = "f5"
 says = "sub(a, b) is add(a, neg(b))"
 paths = ["units/f5.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = ["f1", "f3"]
-[target.check]
-try = "sh try.sh f5"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
 
 [[target]]
 id = "f6"
 says = "dist2(u, v) is dot(d, d) where d holds sub(a, b) over pairs"
 paths = ["units/f6.py"]
-frozen = ["tests", "try.sh", "BRIEF.md"]
 needs = ["f4", "f5"]
-[target.check]
-try = "sh try.sh f6"
-gate = "python3 -I private/gate.py"
+landing = "merge"
+metric = "pass"
+runner = "python-call"
 seconds = 30
-

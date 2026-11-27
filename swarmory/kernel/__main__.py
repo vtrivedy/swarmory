@@ -16,9 +16,8 @@ from .door import Refusal
 from .log import KeyMismatch
 from .meter import Over, nodes
 from .run import Kernel
-from .store import Denied, need
 
-ERRORS = {ValueError: 400, Denied: 403, Over: 402, KeyMismatch: 409}
+ERRORS = {ValueError: 400, Over: 402, KeyMismatch: 409}
 
 
 class Server(ThreadingHTTPServer):
@@ -47,8 +46,7 @@ class Handler(BaseHTTPRequestHandler):
             out = bytearray()
             while (n := int(self.rfile.readline().split(b";", 1)[0], 16)):
                 if n < 0 or len(out) + n > limit:
-                    self.gone()
-                    raise Refusal("too_large", "request body exceeds limit")
+                    self.gone(); raise Refusal("too_large", "request body exceeds limit")
                 out += self.rfile.read(n); self.rfile.read(2)
             self.rfile.readline()
             return bytes(out)
@@ -57,8 +55,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Refusal("bad_schema", "invalid Content-Length")
         cl = int(raw_cl)
         if cl > limit:
-            self.gone()
-            raise Refusal("too_large", "request body exceeds limit")
+            self.gone(); raise Refusal("too_large", "request body exceeds limit")
         return self.rfile.read(cl)
 
     def send_json(self, code: int, obj):
@@ -66,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
 
-    def stream(self, status: int, headers: dict, proc):
+    def stream(self, status: int, headers: dict, proc, release):
         try:
             self.send_response(status)
             for k, v in headers.items():
@@ -81,6 +78,7 @@ class Handler(BaseHTTPRequestHandler):
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+            release()
 
     def route(self):
         k: Kernel = self.server.kernel
@@ -90,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.server.internal:
                 if not hmac.compare_digest(tok, k.gw_auth):
-                    raise Denied("gateway auth required")
+                    raise Refusal("stale_token", "gateway auth required", 403)
                 if path == "/internal/boot" and self.command == "GET":
                     return self.send_json(200, k.log.events[0]["body"] if k.log.events else {})
                 if path not in INTERNAL or self.command != "POST":
@@ -100,16 +98,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise LookupError("not found")
             if path == "/op":
                 if not hmac.compare_digest(tok, k.op_token):
-                    raise Denied("operator token required")
+                    raise Refusal("stale_token", "operator token required", 403)
                 return self.send_json(200, k.op(json.loads(self.body(act_cap) or b"{}")))
             if path in ("/log", "/status"):
                 if not (hmac.compare_digest(tok, k.view_token) or hmac.compare_digest(tok, k.op_token)):
-                    raise Denied("view or operator token required")
+                    raise Refusal("stale_token", "view or operator token required", 403)
                 return self.send_json(200, {"ended": k.ended, "tick": k.tick, "events": len(k.log.events)}
                                       if path == "/status" else k.log.events[int((parse_qs(query).get("after") or ["0"])[0]):])
             box = k.who_seat(tok)
             if path.startswith("/git/"):
-                return self.stream(*k.store.serve(box["name"], box["caps"], self.command, path[4:], query,
+                vrefs, href = k.visible_refs(box)
+                return self.stream(*k.store.serve(box["name"], vrefs, href, self.command, path[4:], query,
                                                   self.headers.get("Content-Type", ""), self.body(k.limits.max_push_bytes)))
             raw = self.body(act_cap)
             if path == "/act":
@@ -129,24 +128,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.gone()
 
 
-def _ref(k: Kernel, box: dict, req: dict) -> dict:
-    name, sha = str(req.get("ref", "")), str(req.get("sha", ""))
-    need(box["caps"], "ref", "ref/" + name.removeprefix("refs/"))
-    if not k.store.reachable(sha, box["caps"]):
-        raise Denied("you may point a ref only at a commit you can read")
-    k.store.move(name, sha)
-    return k.append(box["name"], "sys.ref", {"ref": name, "sha": sha}, group=box["cell"])
-
-
 SEAT = {
     "/read": lambda k, b, r: k.read_for(b, int(r.get("after", 0)), r.get("kinds") or (), float(r.get("wait", 0))),
     "/next": lambda k, b, r: {"tick": k.tick, "facts": k.read_for(b, int(r.get("after", 0)), wait=float(r.get("wait", 0)))},
     "/inbox": lambda k, b, r: {"tick": k.tick, "facts": k.read_for(b, int(r.get("after", 0)))},
     "/turn-end": lambda k, b, r: k.append("kernel", "sys.turn.end", {"seat": b["name"], "turn": r.get("turn", 0), "status": r.get("status", "ok")}, group=b["cell"]),
-    "/submit": lambda k, b, r: k.judge.submit(b, r), "/ref": _ref, "/whoami": lambda k, b, r: b,
+    "/submit": lambda k, b, r: k.judge.submit(b, r), "/whoami": lambda k, b, r: b,
 }
 INTERNAL = {
     "/internal/hold": lambda k, r: k.internal_hold(r),
+    "/internal/push": lambda k, r: k.internal_push(r),
     "/internal/charge": lambda k, r: k.append("gateway", "meter.charge", {**r, "nodes": nodes(k.boxes[r["seat"]])},
                                               key=f"#charge:{r['call']}", group=k.boxes[r["seat"]]["cell"]),
     "/internal/pause": lambda k, r: k.append("gateway", "meter.pause", r, key=f"#pause:{r.get('key', time.time())}",
@@ -173,6 +164,7 @@ def main(folder: str):
         os.umask(old_umask)
     if target != link:
         link.symlink_to(target)
+    k.store.internal_sock = str(target)
     k.url = f"http://127.0.0.1:{pub.server_address[1]}"; (k.folder / "url").write_text(k.url)
     for srv in (pub, internal):
         threading.Thread(target=srv.serve_forever, daemon=True).start()

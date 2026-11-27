@@ -18,7 +18,6 @@ from .log import KeyMismatch, Log
 from .meter import Meter, nodes
 from .store import Store
 
-ROOT = ["read log/*", "append log/*", "fetch ref/*", "push ref/*", "ref ref/*", "submit target/*"]
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
 DEFAULT_ACTS = {"board.post": {"text": ("str", 4096)}}
 
@@ -36,17 +35,19 @@ class Kernel:
         self.lock, self.tick, self.ended, self.folded = threading.RLock(), 0, False, 0
         self.boxes, self.sessions, self.shown, self.procs, self.exits = {}, {}, {}, {}, {}
         self.acts = _norm_acts(self.boot.get("acts") or self.design.get("acts") or DEFAULT_ACTS)
-        self.store, self.judge = Store(folder / "store.git"), Judge(self, self.mission, folder / "mission")
+        self.store = Store(folder / "store.git", self.limits.max_push_bytes, self.limits.max_tree_bytes)
+        self.judge = Judge(self, self.mission, folder / "mission")
         self.meter = Meter(self.boot.get("prices", {}), {"run": self.boot.get("budget", {}),
                            **{f"cell/{c['name']}": c.get("budget", {}) for c in self.design.get("cell", [])}})
         sec = load_secrets(self.boot.get("run_id") or folder.name,
                            Path(self.boot["state_dir"]) if self.boot.get("state_dir") else None)
         self.secret, self.op_token, self.view_token, self.gw_auth = (
             sec["secret"].encode(), sec["op"], sec["view"], sec["gateway"])
+        self.store.gw_auth = self.gw_auth
         self.log = Log(folder / "log.jsonl"); self._fold_new()
         seed = self.store.init(folder / "mission" / "seed", sorted(self.lines()))
         if not self.log.events:
-            seats = [{"name": "judge", "cell": "all", "line": "main", "caps": ROOT, "verbs": None,
+            seats = [{"name": "judge", "cell": "all", "line": "main", "verbs": None,
                       "cmd": None, "budget": {}, "args": {}}, *self.manifest()]
             boot_body = {"cid": self.boot["cid"], "seed": seed, "seats": seats, "groups": sorted({b["cell"] for b in seats}),
                          "lines": sorted(self.lines()), "assign": self.boot.get("assign", {}),
@@ -60,7 +61,6 @@ class Kernel:
                     if t.get("better"):
                         self.judge.submit({**self.boxes["judge"], "line": line, "cell": self.cell_of(line)},
                                           {"target": t["id"], "commit": seed, "note": "seed", "key": f"#seed:{line}:{t['id']}"})
-        self.store.share({n: b["caps"] for n, b in self.boxes.items()})
         tips = {e["body"]["line"]: e["body"]["tip"] for e in self.log.events
                 if e["kind"] == "judge.verdict" and e["body"].get("landed") and e["body"].get("tip")}
         for line, tip in tips.items():
@@ -82,11 +82,14 @@ class Kernel:
             for i in range(1, count + 1):
                 name, cell = (f"{s['name']}-{i}" if count > 1 else s["name"]), s.get("cell", "all")
                 line = cells.get(cell, {}).get("line", "main")
-                caps = self.design.get("roles", {}).get(s["role"], []) if "role" in s else s.get("caps", [])
                 out.append({"name": name, "cmd": s["cmd"], "cell": cell, "line": line, "verbs": s.get("verbs"),
-                            "caps": [c.format(self=name, cell=cell, line=line) for c in caps],
                             "budget": s.get("budget", {}), "args": s.get("args", {})})
         return out
+
+    def visible_refs(self, box: dict) -> tuple[dict, str]:
+        ref = f"refs/heads/{box['line']}"
+        tip = self.store.tip(box["line"])
+        return ({ref: tip} if tip else {}), ref
 
     def _fold_new(self):
         with self.lock:
@@ -118,11 +121,11 @@ class Kernel:
     def append_batch(self, items: list) -> list:
         evs = self.log.append_batch(items); self._fold_new(); return evs
 
-    def charge_check(self, box: dict, aid: str, submit_seq: int):
+    def charge_check(self, box: dict, submit_seq: int):
         with self.lock:
             self.meter.refuse(box, {"checks": 1})
         return self.append("judge", "meter.check", {"seat": box["name"], "submit_seq": submit_seq,
-                           "nodes": nodes(box), "checks": 1}, key=f"#check:{aid}", group=box["cell"])
+                           "nodes": nodes(box), "checks": 1}, key=f"#check:{submit_seq}", group=box["cell"])
 
     def door_token(self, name: str) -> str:
         return make_token(self.secret, name, self.sessions[name], "door")
@@ -184,6 +187,13 @@ class Kernel:
             self.meter.refuse(box, {"usd": est})
         return self.append("gateway", "meter.hold", {"call": call, "seat": seat, "est": est,
                            "gw_pid": req.get("gw_pid"), "nodes": nodes(box)}, key=f"#hold:{call}", group=box["cell"])
+
+    def internal_push(self, req: dict) -> dict:
+        seat, ref, sha = req.get("seat"), req.get("ref"), req.get("sha")
+        if seat not in self.boxes or ref != f"refs/heads/seat/{seat}" or type(sha) is not str or len(sha) != 40:
+            raise Refusal("bad_schema", "invalid push report")
+        return self.append(seat, "a.push", {"ref": ref, "sha": sha},
+                           key=f"#push:{seat}:{sha}", group=self.boxes[seat]["cell"])
 
     def start(self, box: dict):
         home = self.folder / "boxes" / box["name"]; home.mkdir(parents=True, exist_ok=True)

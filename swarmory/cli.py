@@ -23,7 +23,7 @@ def budget(text: str) -> dict:
 
 def submit(box: Box, target: str, expect, note: str) -> dict:
     sha = box.git(".", "rev-parse", "HEAD")
-    box.git(".", "push", "-q", "-f", "origin", f"HEAD:refs/heads/work/{box.cell}/{box.name}/w")
+    box.git(".", "push", "-q", "-f", "origin", f"HEAD:refs/heads/seat/{box.name}")
     return box.submit(sha, target, expect, note)
 
 

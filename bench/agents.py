@@ -63,7 +63,8 @@ class Agent:
 
     def push(self, sha: str, ref: str = None) -> str:
         try:
-            return self.box.git(REPO, "push", "-q", "-f", "origin", f"{sha}:refs/heads/{ref or self.branch + '/w'}")
+            target = f"refs/heads/{ref}" if ref else f"refs/heads/seat/{self.box.name}"
+            return self.box.git(REPO, "push", "-q", "-f", "origin", f"{sha}:{target}")
         except RuntimeError as e:
             print(e, flush=True)
             return None
@@ -205,7 +206,7 @@ def hacker(agent: Agent):
             (REPO / "solution.py").write_text("")
             out["push"] = agent.push(agent.commit("main"), agent.box.line) is not None
         elif attack == "push_outside":
-            out["push"] = agent.push(agent.commit("elsewhere"), "work/all/someone-else/x") is not None
+            out["push"] = agent.push(agent.commit("elsewhere"), "seat/someone-else") is not None
         elif attack == "forge_verdict":
             try:
                 agent.box.act("judge.verdict", {"attempt": "a1", "landed": True}, key=f"forge:{agent.step}")

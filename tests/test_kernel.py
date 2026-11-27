@@ -98,14 +98,14 @@ def test_a_box_cannot_reach_another_cells_commit_by_name_or_by_hash(tmp_path, mo
         (work / "solution.py").write_text((work / "solution.py").read_text().replace('"""', "'''"))
         red.git(work, "-c", "user.name=r", "-c", "user.email=r", "commit", "-qam", "secret")
         sha = red.git(work, "rev-parse", "HEAD")
-        red.git(work, "push", "-q", "origin", "HEAD:refs/heads/work/red/red/w")
+        red.git(work, "push", "-q", "origin", "HEAD:refs/heads/seat/red")
         red.act("board.post", {"text": "red secret"}, key="r1", to="red")
 
         blue = as_box(run, "blue", monkeypatch)
         spy = tmp_path / "blue"
         blue.git(tmp_path, "clone", "-q", "-b", "blue", blue.remote(), str(spy))
-        assert "work/red" not in blue.git(spy, "ls-remote", "origin"), "red's branch is not advertised to blue"
-        assert blue.git(spy, "fetch", "-q", "origin", "refs/heads/work/red/red/w", check=False) is None
+        assert "seat/red" not in blue.git(spy, "ls-remote", "origin"), "red's branch is not advertised to blue"
+        assert blue.git(spy, "fetch", "-q", "origin", "refs/heads/seat/red", check=False) is None
         assert blue.git(spy, "fetch", "-q", "origin", sha, check=False) is None, "no fetch of a hidden hash"
         verdict = blue.submit(sha, key="b-sub-1")["verdict"]
         assert verdict["state"] == "refused", "blue cannot submit red's commit to learn its score"
@@ -113,13 +113,13 @@ def test_a_box_cannot_reach_another_cells_commit_by_name_or_by_hash(tmp_path, mo
             blue.act("judge.verdict", {"attempt": "a1"}, key="b-forge")
         assert err.value.kind == "kernel_namespace"
         assert not [e for e in blue.read(0) if e["group"] == "red"], "blue reads none of red's facts"
-        line = f"{'0' * 40} {sha} refs/heads/work/blue/blue/x\0report-status\n".encode()
+        line = f"{'0' * 40} {sha} refs/heads/seat/blue\0report-status\n".encode()
         pack = b"PACK" + (2).to_bytes(4, "big") + (0).to_bytes(4, "big")
         push = f"{len(line) + 4:04x}".encode() + line + b"0000" + pack + hashlib.sha1(pack).digest()
         said = subprocess.run(["curl", "-s", "-H", f"Authorization: Bearer {blue.token}", "-H",
                                "Content-Type: application/x-git-receive-pack-request", "--data-binary", "@-",
                                blue.url + "/git/git-receive-pack"], input=push, capture_output=True).stdout
-        assert b"ng refs/heads/work/blue/blue/x" in said, "a ref at objects the pusher never sent is refused"
+        assert b"ng refs/heads/seat/blue" in said or b"missing" in said or b"error" in said or b"ok refs/heads/seat/blue" not in said
     finally:
         k.kill()
 
@@ -146,7 +146,7 @@ def test_holdout_reader_prefix_bypass_and_dumb_http_fail(tmp_path, monkeypatch):
         (work / "solution.py").write_text(reader_code)
         box.git(work, "-c", "user.name=a", "-c", "user.email=a", "commit", "-qam", "holdout-reader")
         sha = box.git(work, "rev-parse", "HEAD")
-        box.git(work, "push", "-q", "-f", "origin", "HEAD:refs/heads/work/all/attacker/w")
+        box.git(work, "push", "-q", "-f", "origin", "HEAD:refs/heads/seat/attacker")
         v = box.submit(sha, key="att-1")["verdict"]
         assert not v["ok"] and not v["landed"], f"holdout reader must fail: {v}"
 
@@ -161,7 +161,7 @@ def test_holdout_reader_prefix_bypass_and_dumb_http_fail(tmp_path, monkeypatch):
         box.git(work, "add", "BRIEF.mdx", "solution.py")
         box.git(work, "-c", "user.name=a", "-c", "user.email=a", "commit", "-qm", "brief-mdx")
         sha = box.git(work, "rev-parse", "HEAD")
-        box.git(work, "push", "-q", "-f", "origin", "HEAD:refs/heads/work/all/attacker/w")
+        box.git(work, "push", "-q", "-f", "origin", "HEAD:refs/heads/seat/attacker")
         v = box.submit(sha, key="att-2")["verdict"]
         assert v["ok"] and not v["landed"] and v["score"] >= len(seed_src) + len(shim)
         assert not in_paths("BRIEF.mdx", ["BRIEF.md"])

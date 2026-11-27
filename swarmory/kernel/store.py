@@ -1,11 +1,14 @@
-"""Bare git store served over hardened smart HTTP with capability-filtered refs and streaming responses."""
-import json
+"""Absence-based git store: bare store.git + isolated views/<seat>.git (no alternates) with fail-closed pre-receive."""
 import os
+import shutil
 import subprocess
 import sys
 import threading
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import parse_qs
+
+from .door import Refusal
 
 ZERO, DATE = "0" * 40, "1700000000 +0000"
 GIT_PATHS = {"/info/refs", "/git-upload-pack", "/git-receive-pack"}
@@ -13,87 +16,72 @@ GIT_SERVICES = {"git-upload-pack", "git-receive-pack"}
 GIT_HARDEN = (("http.getanyfile", "false"), ("uploadpack.allowAnySHA1InWant", "false"),
               ("uploadpack.allowReachableSHA1InWant", "false"),
               ("transfer.fsckObjects", "true"), ("receive.fsckObjects", "true"))
-HARDEN_PARAMS = " ".join(f"'{k}={v}'" for k, v in (*GIT_HARDEN, ("http.receivepack", "true"),
-                                                   ("receive.unpackLimit", "1")))
-
-
-class Denied(Exception):
-    pass
-
-
-def allows(caps: list, verb: str, path: str) -> bool:
-    return any(v == verb and (path.startswith(p[:-1]) if p.endswith("*") else path == p)
-               for v, _, p in (c.partition(" ") for c in caps))
-
-
-def need(caps: list, verb: str, path: str):
-    if not allows(caps, verb, path):
-        raise Denied(f"no capability `{verb} {path}`")
-
 
 HOOK = '''#!{python}
-import json, os, subprocess, sys
-sys.path.insert(0, {package!r})
-from swarmory.kernel.store import allows
-caps = json.load(open("caps.json")).get(os.environ.get("REMOTE_USER", ""))
-if caps is None:
-    print("swarmory: unknown user", file=sys.stderr)
-    sys.exit(1)
-def git(*args, env=None, input=None):
-    return subprocess.run(["git", *args], capture_output=True, text=True, env=env, input=input).stdout
-refs = git("for-each-ref", "--format=%(objectname) %(refname)").split("\\n")
-seen = [r.split()[0] for r in refs if r and allows(caps, "fetch", "ref/" + r.split()[1][5:])]
-said = []
-for line in sys.stdin:
-    old, new, ref = line.split()
-    if not allows(caps, "push", "ref/" + ref[5:]):
-        said.append(f"you may not move {{ref}}")
-    elif new != "{zero}":
-        objs = git("rev-list", "--objects", new, "--not", *seen).split("\\n")
-        own = dict(os.environ, GIT_OBJECT_DIRECTORY=os.environ.get("GIT_QUARANTINE_PATH", ""))
-        own.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
-        ids = "".join(o.split()[0] + "\\n" for o in objs if o)
-        if " missing" in git("cat-file", "--batch-check", env=own, input=ids):
-            said.append(f"{{ref}} points at objects you did not send and cannot read")
-for s in said:
-    print("swarmory: " + s, file=sys.stderr)
-sys.exit(1 if said else 0)
+import http.client, json, os, socket, subprocess, sys
+user, expected = os.environ.get("REMOTE_USER", ""), os.environ.get("SWARMORY_SEAT", "")
+if not user or user != expected:
+    sys.exit("swarmory: missing or mismatched REMOTE_USER")
+lines = [l.split() for l in sys.stdin.read().splitlines() if l.strip()]
+if len(lines) != 1 or lines[0][2] != f"refs/heads/seat/{{user}}" or lines[0][1] == "{zero}":
+    sys.exit(f"swarmory: only non-delete pushes to refs/heads/seat/{{user}} allowed")
+old, new, ref = lines[0]
+qdir, cap = os.environ.get("GIT_QUARANTINE_PATH", ""), int(os.environ.get("SWARMORY_MAX_UNCOMPRESSED", "33554432"))
+if qdir:
+    qenv = {{k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
+    qenv["GIT_OBJECT_DIRECTORY"] = qdir
+    out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
+                         capture_output=True, text=True, env=qenv, check=True).stdout
+    if sum(int(x) for x in out.split() if x.isdigit()) > cap:
+        sys.exit("swarmory: quarantine exceeds uncompressed size cap")
+store = os.environ["SWARMORY_STORE"]
+pk = subprocess.run(["git", "pack-objects", "--revs", "--stdout"], input=(new + "\\n").encode(),
+                    capture_output=True, check=True).stdout
+senv = {{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}}
+subprocess.run(["git", "--git-dir", store, "unpack-objects", "-q"], input=pk, env=senv, check=True)
+subprocess.run(["git", "--git-dir", store, "update-ref", f"refs/seats/{{user}}/{{new}}", new], env=senv, check=True)
+if sock := os.environ.get("SWARMORY_INTERNAL_SOCK", ""):
+    c = http.client.HTTPConnection("localhost")
+    c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.sock.connect(sock)
+    c.request("POST", "/internal/push", json.dumps({{"seat": user, "ref": ref, "sha": new}}).encode(),
+              {{"Authorization": f"Bearer {{os.environ['SWARMORY_GW_AUTH']}}", "Content-Type": "application/json"}})
+    r = c.getresponse(); r.read(); c.close()
+    if r.status != 200:
+        sys.exit(f"swarmory: push log failed ({{r.status}})")
 '''
 
 
-def git(repo: Path, *args, input=None, env=None, check=True) -> str:
-    p = subprocess.run(["git", "--git-dir", str(repo), *args], input=input, capture_output=True, text=True,
+def git(repo: Path, *args, input=None, env=None, check=True, text=True):
+    p = subprocess.run(["git", "--git-dir", str(repo), *args], input=input, capture_output=True, text=text,
                        env={**os.environ, **(env or {})})
     if check and p.returncode:
-        raise RuntimeError(f"git {' '.join(args)}: {p.stderr.strip()}")
-    return p.stdout.strip() if p.returncode == 0 else None
-
-
-def ref_path(cap_path: str) -> str:
-    return "refs/" + cap_path[4:].rstrip("*").rstrip("/")
+        raise RuntimeError(f"git {' '.join(args)}: {(p.stderr if text else p.stderr.decode(errors='replace')).strip()}")
+    return (p.stdout.strip() if text else p.stdout) if p.returncode == 0 else None
 
 
 class Store:
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, path: Path, max_push: int = 16 * 1024 * 1024, max_uncompressed: int = 32 * 1024 * 1024):
+        self.path, self.views = path, path.parent / "views"
+        self.max_push, self.max_uncompressed = max_push, max_uncompressed
+        self.locks, self._synced = defaultdict(threading.Lock), defaultdict(set)
+        self.internal_sock, self.gw_auth = "", ""
 
     def git(self, *args, **kw):
         return git(self.path, *args, **kw)
 
+    def _init_bare(self, repo: Path, with_hook: bool = False):
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(repo)], check=True)
+        for k, v in (*GIT_HARDEN, ("http.receivepack", "true"), ("receive.maxInputSize", str(self.max_push))):
+            git(repo, "config", k, v)
+        if with_hook:
+            hook = repo / "hooks" / "pre-receive"
+            hook.write_text(HOOK.format(python=sys.executable, zero=ZERO)); hook.chmod(0o755)
+
     def init(self, seed: Path, lines: list) -> str:
         if not self.path.exists():
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.path)], check=True)
-            for k, v in GIT_HARDEN:
-                self.git("config", k, v)
-            hook = self.path / "hooks" / "pre-receive"
-            hook.write_text(HOOK.format(python=sys.executable, zero=ZERO,
-                                        package=str(Path(__file__).resolve().parents[2])))
-            hook.chmod(0o755)
-            index = self.path / "seed.index"
-            env = {"GIT_INDEX_FILE": str(index), "GIT_WORK_TREE": str(seed)}
-            self.git("add", "-A", ".", env=env)
-            tree = self.git("write-tree", env=env)
-            index.unlink()
+            self._init_bare(self.path)
+            idx = self.path / "seed.index"; env = {"GIT_INDEX_FILE": str(idx), "GIT_WORK_TREE": str(seed)}
+            self.git("add", "-A", ".", env=env); tree = self.git("write-tree", env=env); idx.unlink()
             self.git("update-ref", "refs/seed", self.commit(tree, [], "the mission"))
         seed_commit = self.git("rev-parse", "refs/seed")
         for line in lines:
@@ -112,45 +100,71 @@ class Store:
     def move(self, ref: str, new: str, old: str = None):
         self.git("update-ref", ref, new, *([old] if old else []))
 
-    def share(self, caps: dict):
-        (self.path / "caps.json").write_text(json.dumps(caps))
+    def has_push(self, seat: str, sha: str) -> bool:
+        return self.git("rev-parse", "-q", "--verify", f"refs/seats/{seat}/{sha}^{{commit}}", check=False) == sha
 
-    def readable(self, caps: list) -> list:
-        refs = (self.git("for-each-ref", "--format=%(refname)") or "").split()
-        return [r for r in refs if allows(caps, "fetch", "ref/" + r[5:])]
+    def view_path(self, seat: str) -> Path:
+        return self.views / f"{seat}.git"
 
-    def reachable(self, commit: str, caps: list) -> bool:
-        return (self.git("cat-file", "-e", f"{commit}^{{commit}}", check=False) is not None
-                and self.git("rev-list", "-n1", commit, "--not", *self.readable(caps), check=False) == "")
+    def _sync_unlocked(self, seat: str, visible_refs: dict, head_ref: str = None):
+        vp = self.view_path(seat)
+        if not vp.exists():
+            self.views.mkdir(parents=True, exist_ok=True); self._init_bare(vp, with_hook=True); self._synced[seat].clear()
+        synced = self._synced[seat]
+        if missing := [s for s in dict.fromkeys(visible_refs.values()) if s and s not in synced]:
+            revs = ("\n".join(missing + [f"^{h}" for h in synced]) + "\n").encode()
+            pk = self.git("pack-objects", "--revs", "--stdout", input=revs, text=False)
+            git(vp, "unpack-objects", "-q", input=pk, text=False); synced.update(missing)
+        cur = {r: s for r, s in (ln.split(" ", 1) for ln in (git(vp, "for-each-ref", "--format=%(refname) %(objectname)") or "").splitlines())
+               if r != f"refs/heads/seat/{seat}"}
+        cmds = [f"update {r} {s}" for r, s in visible_refs.items() if s and cur.get(r) != s] + [f"delete {r}" for r in cur if r not in visible_refs]
+        if cmds:
+            git(vp, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
+        if head_ref and head_ref in visible_refs:
+            git(vp, "symbolic-ref", "HEAD", head_ref)
 
-    def serve(self, box: str, caps: list, method: str, rest: str, query: str, ctype: str, body: bytes):
+    def rebuild_view(self, seat: str, visible_refs: dict, pushed_shas: list = (), head_ref: str = None):
+        with self.locks[seat]:
+            vp = self.view_path(seat)
+            if vp.exists():
+                shutil.rmtree(vp)
+            self._synced[seat].clear()
+            refs = {**visible_refs, **({f"refs/heads/seat/{seat}": pushed_shas[-1]} if pushed_shas else {})}
+            self._sync_unlocked(seat, refs, head_ref)
+
+    def serve(self, seat: str, visible_refs: dict, head_ref: str, method: str, rest: str, query: str, ctype: str, body: bytes):
         if rest not in GIT_PATHS:
             raise LookupError(f"no such git path {rest}")
         svc = parse_qs(query).get("service")
         if (rest == "/info/refs" and (method != "GET" or not svc or len(svc) != 1 or svc[0] not in GIT_SERVICES)) \
                 or (rest != "/info/refs" and method != "POST"):
-            raise Denied("disallowed git request")
-        hide = ["refs"] + ["!" + ref_path(p) for v, p in (c.split(" ", 1) for c in caps) if v == "fetch"]
-        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-               "GIT_PROJECT_ROOT": str(self.path.parent), "GIT_HTTP_EXPORT_ALL": "1",
-               "PATH_INFO": f"/{self.path.name}{rest}", "REQUEST_METHOD": method, "QUERY_STRING": query,
-               "CONTENT_TYPE": ctype, "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": box,
-               "REMOTE_ADDR": "127.0.0.1",
-               "GIT_CONFIG_PARAMETERS": " ".join(f"'transfer.hideRefs={h}'" for h in hide) + " " + HARDEN_PARAMS}
-        proc = subprocess.Popen(["git", "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, env=env)
-        def feed():
-            with proc.stdin:
-                if body:
-                    try:
-                        proc.stdin.write(body)
-                    except OSError:
-                        pass
-        threading.Thread(target=feed, daemon=True).start() if len(body) > 65536 else feed()
-        headers = {}
-        while (line := proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
-            if b":" in line:
-                k, v = line.decode("latin-1").split(":", 1)
-                headers[k.strip()] = v.strip()
-        status = int(headers.pop("Status", "200").split()[0])
-        return (500 if not headers and proc.poll() not in (None, 0) else status), headers, proc
+            raise Refusal("unauthorized_verb", "disallowed git request", 403)
+        lock = self.locks[seat]; lock.acquire()
+        try:
+            self._sync_unlocked(seat, visible_refs, head_ref)
+            params = " ".join(f"'{k}={v}'" for k, v in (*GIT_HARDEN, ("http.receivepack", "true"), ("receive.maxInputSize", str(self.max_push))))
+            env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                   "GIT_PROJECT_ROOT": str(self.views), "GIT_HTTP_EXPORT_ALL": "1",
+                   "PATH_INFO": f"/{seat}.git{rest}", "REQUEST_METHOD": method, "QUERY_STRING": query,
+                   "CONTENT_TYPE": ctype, "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": seat,
+                   "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_PARAMETERS": params, "SWARMORY_SEAT": seat,
+                   "SWARMORY_STORE": str(self.path), "SWARMORY_MAX_UNCOMPRESSED": str(self.max_uncompressed),
+                   "SWARMORY_INTERNAL_SOCK": self.internal_sock, "SWARMORY_GW_AUTH": self.gw_auth}
+            proc = subprocess.Popen(["git", "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=env)
+            def feed():
+                with proc.stdin:
+                    if body:
+                        try:
+                            proc.stdin.write(body)
+                        except OSError:
+                            pass
+            threading.Thread(target=feed, daemon=True).start() if len(body) > 65536 else feed()
+            headers = {}
+            while (line := proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
+                if b":" in line:
+                    k, v = line.decode("latin-1").split(":", 1); headers[k.strip()] = v.strip()
+            status = int(headers.pop("Status", "200").split()[0])
+            return (500 if not headers and proc.poll() not in (None, 0) else status), headers, proc, lock.release
+        except BaseException:
+            lock.release(); raise
