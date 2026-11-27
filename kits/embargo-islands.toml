@@ -1,0 +1,13 @@
+[[plugin]]
+use = "board"
+
+[[plugin]]
+use = "lease"
+
+[[plugin]]
+use = "embargo"
+every = 6
+
+[[plugin]]
+use = "wake"
+settle = 0

@@ -122,7 +122,7 @@ def _replay_hashseed(folder: Path, seed: int) -> str:
     return p.stdout.strip()
 
 
-def run_try() -> tuple[bool, str]:
+def run_try(extra_plugins: list = None) -> tuple[bool, str]:
     base_plugins = [
         {"use": "board"},
         {"use": "lease", "ttl": 5},
@@ -130,6 +130,7 @@ def run_try() -> tuple[bool, str]:
         {"use": "quota", "max_acts": 2, "kind": "a."},
         {"use": "stall", "after": 2},
         {"use": "wake", "settle": 0},
+        *(extra_plugins or ()),
     ]
     with tempfile.TemporaryDirectory(prefix="swarmory-try-") as td:
         tp = Path(td)

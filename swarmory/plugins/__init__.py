@@ -5,11 +5,15 @@ from swarmory.spec import SpecError, load_design
 
 from .board import board
 from .comms import comms
+from .converge import converge
 from .digest import digest
 from .embargo import embargo
 from .knockout import knockout
 from .lease import lease
+from .maverick import maverick
+from .quorum import quorum
 from .quota import quota
+from .reset import reset
 from .review import review
 from .stagger import stagger
 from .stall import stall
@@ -20,11 +24,15 @@ from .winddown import winddown
 REGISTRY = {
     "board": board,
     "comms": comms,
+    "converge": converge,
     "digest": digest,
     "embargo": embargo,
     "knockout": knockout,
     "lease": lease,
+    "maverick": maverick,
+    "quorum": quorum,
     "quota": quota,
+    "reset": reset,
     "review": review,
     "stagger": stagger,
     "stall": stall,

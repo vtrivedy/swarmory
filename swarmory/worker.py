@@ -84,6 +84,19 @@ class Worker:
         self.reset_to = self.env.get("SWARMORY_RESET_TO") or None
         self.fresh_on_start = self.env.get("SWARMORY_FRESH_SESSION", "0") in ("1", "true", "True")
         self.running = None
+        self._trace_off: dict[str, int] = {}
+
+    def upload_trace(self, path: Path):
+        with contextlib.suppress(Exception):
+            if not path.is_file():
+                return
+            off = self._trace_off.get(path.name, 0)
+            raw = path.read_bytes()[off:]
+            if not raw:
+                return
+            for i in range(0, len(raw), 12000):
+                self.box.upload_trace(path.name, raw[i:i + 12000].decode("utf-8", errors="replace"))
+            self._trace_off[path.name] = off + len(raw)
 
     def left(self) -> float:
         return self.deadline - time.time()
@@ -189,6 +202,7 @@ class Worker:
             code, _ = self.run_cmd(cmd, cwd=str(self.work), env=env, stdout=out, stderr=err)
         if code == 0 and not self.conversations:
             self.resumable.touch()
+        self.upload_trace(out_f)
         return code
 
     def live(self):

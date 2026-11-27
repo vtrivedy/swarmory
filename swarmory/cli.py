@@ -1,20 +1,26 @@
-"""Schema-driven CLI: operator commands (try, run, row, replay, ask) and dynamic plugin-verb seat commands."""
+"""Schema-driven CLI: operator commands (try, run, view, plugins, kits, row, replay, ask) and seat commands."""
 import argparse
 import json
 import os
 import secrets
 import sys
+import tempfile
 import time
+import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from swarmory import lab, try_run
 from swarmory.client import Box, Refused, read_door_token
-from swarmory.plugins import REGISTRY
+from swarmory.plugins import KITS_DIR, REGISTRY
 
 
 def _budget(text: str) -> dict:
-    return {k: float(v) for k, v in (kv.split("=") for kv in text.split(","))} if text else {}
+    if not text:
+        return {}
+    if "=" not in text:
+        return {"usd": float(text)}
+    return {k: float(v) for k, v in (kv.split("=") for kv in text.split(","))}
 
 
 def _coerce(val: str, spec: tuple):
@@ -38,13 +44,36 @@ def _all_acts(box: Box = None) -> dict:
     return out
 
 
+def render_plugins_table() -> str:
+    rows = ["| Plugin | Acts | Hooks | Description |", "|---|---|---|---|"]
+    for name, factory in sorted(REGISTRY.items()):
+        decl = factory()
+        acts = ", ".join(sorted(decl.get("acts") or ())) or "-"
+        hooks = ", ".join(h for h in ("sees", "wakes", "refuse", "emit") if h in decl) or "-"
+        doc = (factory.__doc__ or "").strip().splitlines()[0] if factory.__doc__ else "-"
+        rows.append(f"| {name} | {acts} | {hooks} | {doc} |")
+    return "\n".join(rows)
+
+
+def render_kits_table(kits_dir: Path = None) -> str:
+    kdir = KITS_DIR if kits_dir is None else kits_dir
+    rows = ["| Kit | Plugins |", "|---|---|"]
+    for p in sorted(kdir.glob("*.toml")):
+        data = tomllib.loads(p.read_text())
+        pls = ", ".join(pl["use"] for pl in data.get("plugin", ()))
+        rows.append(f"| {p.stem} | {pls} |")
+    return "\n".join(rows)
+
+
 def _render_help(acts: dict) -> str:
     lines = [
         "swarmory: run and inspect coding-agent swarms.",
         "",
         "Operator:",
         "  swarmory try",
-        "  swarmory run MISSION DESIGN [--seconds S] [--seed N] [--budget usd=5,checks=100]",
+        "  swarmory run MISSION [DESIGN] [--team harness:model=N] [--kit standard] [--budget 5] [--dry-run]",
+        "  swarmory view RUN_OR_URL [--steer] [--port 8765]",
+        "  swarmory plugins | kits",
         "  swarmory row RUN | replay RUN | status RUN | ask EXPERIMENT.toml [--go]",
         "  swarmory calibrate RUN [RUN ...] | versus --team RUN... --solo RUN... [--claim effect|soundness]",
         "",
@@ -109,6 +138,54 @@ def _inbox_hook():
         return
 
 
+def _cmd_run(rest: list[str]) -> dict:
+    from swarmory.launcher import preflight
+    from swarmory.plugins import load_plugins
+    from swarmory.spec import expand_seats, load_mission, parse_team_spec, synthesize_brief_mission
+    ap = argparse.ArgumentParser(prog="swarmory run")
+    ap.add_argument("mission")
+    ap.add_argument("design", nargs="?", default=None)
+    ap.add_argument("--team", default=None)
+    ap.add_argument("--kit", default="standard")
+    ap.add_argument("--seconds", type=float, default=600)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--budget", default="")
+    ap.add_argument("--box", default="process", choices=("process", "container"))
+    ap.add_argument("--dry-run", action="store_true")
+    ns = ap.parse_args(rest)
+    m = Path(ns.mission).resolve()
+    brief_only = not (m / "mission.toml").is_file()
+    if ns.design:
+        design_src, design_dict, dname = Path(ns.design).resolve(), None, Path(ns.design).name
+    elif ns.team:
+        design_src, design_dict, dname = None, parse_team_spec(ns.team, kit=ns.kit), f"team-{ns.kit}"
+    else:
+        raise SystemExit("swarmory run: pass DESIGN folder or --team harness:model[=count]")
+    resolved, _ = load_plugins(design_src if design_src is not None else design_dict)
+    preflight(resolved, os.environ, ns.box)
+    if ns.dry_run:
+        with tempfile.TemporaryDirectory(prefix="sw-brief-") as td:
+            mpath = synthesize_brief_mission(m, Path(td)) if brief_only else m
+            mdata = load_mission(mpath)
+        gate_custom = any(t.get("runner") == "command" for t in mdata["target"])
+        return {
+            "dry_run": True, "ok": True, "mode": "brief" if brief_only else "mission",
+            "mission": m.name, "design": dname, "box_kind": ns.box, "gate_custom": gate_custom,
+            "budget": _budget(ns.budget), "seats": [s["name"] for s in expand_seats(resolved)],
+            "plugins": [p["use"] for p in resolved["plugin"]],
+        }
+    folder = Path("runs") / f"{m.name}-{dname}-{int(time.time())}"
+    with tempfile.TemporaryDirectory(prefix="sw-synth-") as td:
+        tp = Path(td)
+        mpath = synthesize_brief_mission(m, tp / "mission") if brief_only else m
+        dpath = design_src if design_src is not None else (tp / "design")
+        if design_src is None:
+            dpath.mkdir(parents=True, exist_ok=True)
+        lab.run(lab.prepare(folder, mpath, dpath, design_dict, _budget(ns.budget), ns.seed, ns.seconds, box_kind=ns.box),
+                ns.seconds + 300)
+    return lab.row(folder)
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
@@ -123,27 +200,23 @@ def main(argv=None):
             ok, summary = try_run.run_try()
             print(summary)
             sys.exit(0 if ok else 1)
-        if verb == "run":
-            ap = argparse.ArgumentParser(prog="swarmory run")
-            ap.add_argument("mission")
-            ap.add_argument("design")
-            ap.add_argument("--seconds", type=float, default=600)
-            ap.add_argument("--seed", type=int, default=0)
-            ap.add_argument("--budget", default="")
-            ap.add_argument("--box", default="process", choices=("process", "container"))
-            ap.add_argument("--dry-run", action="store_true")
+        if verb == "plugins":
+            print(render_plugins_table())
+            return
+        if verb == "kits":
+            print(render_kits_table())
+            return
+        if verb == "view":
+            from swarmory.view import serve_viewer
+            ap = argparse.ArgumentParser(prog="swarmory view")
+            ap.add_argument("target")
+            ap.add_argument("--steer", action="store_true")
+            ap.add_argument("--port", type=int, default=8765)
             ns = ap.parse_args(rest)
-            m, d = Path(ns.mission).resolve(), Path(ns.design).resolve()
-            if ns.dry_run:
-                from swarmory.launcher import preflight
-                from swarmory.plugins import load_plugins
-                resolved, _ = load_plugins(d)
-                preflight(resolved, os.environ, ns.box)
-                out = {"dry_run": True, "ok": True, "mission": m.name, "design": d.name, "box_kind": ns.box}
-            else:
-                folder = Path("runs") / f"{m.name}-{d.name}-{int(time.time())}"
-                lab.run(lab.prepare(folder, m, d, None, _budget(ns.budget), ns.seed, ns.seconds, box_kind=ns.box), ns.seconds + 300)
-                out = lab.row(folder)
+            serve_viewer(ns.target, steer=ns.steer, port=ns.port)
+            return
+        if verb == "run":
+            out = _cmd_run(rest)
         elif verb in ("row", "replay"):
             out = (lab.row if verb == "row" else lab.replay)(Path(rest[0]))
         elif verb == "status":
@@ -153,9 +226,7 @@ def main(argv=None):
         elif verb == "calibrate":
             ap = argparse.ArgumentParser(prog="swarmory calibrate")
             ap.add_argument("runs", nargs="+")
-            ns = ap.parse_args(rest)
-            rows = [lab.row(Path(p)) for p in ns.runs]
-            out = lab.calibrate(rows)
+            out = lab.calibrate([lab.row(Path(p)) for p in ap.parse_args(rest).runs])
         elif verb == "versus":
             ap = argparse.ArgumentParser(prog="swarmory versus")
             ap.add_argument("--team", nargs="+", required=True)

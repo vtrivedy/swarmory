@@ -324,7 +324,7 @@ def replay(folder: Path) -> dict:
     from swarmory.kernel.kernel import Kernel
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "run"
-        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "views", "server.lock", "internal.sock"))
+        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "views", "traces", "server.lock", "internal.sock"))
         k = Kernel(copy)
         try:
             return kernel_state(k)

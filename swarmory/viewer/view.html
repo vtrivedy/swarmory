@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'">
+<title>Swarmory Viewer</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d; --fg: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); font-size: 13px; }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--card); position: sticky; top: 0; z-index: 10; }
+  header h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .pill { padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 12px; padding: 12px; max-width: 1600px; margin: 0 auto; }
+  section.panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  section.panel.wide { grid-column: 1 / -1; }
+  section.panel h2 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .kv { display: flex; flex-wrap: wrap; gap: 14px; font-family: var(--mono); font-size: 12px; }
+  .kv span b { color: var(--muted); font-weight: 500; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  select, input[type=text], textarea, button { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: inherit; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.danger { border-color: var(--bad); color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono); }
+  th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  pre.trace { margin: 0; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; max-height: 260px; overflow: auto; font-family: var(--mono); font-size: 11px; white-space: pre-wrap; word-break: break-word; }
+  .feed { max-height: 280px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+  .fact { padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 11px; }
+  .fact .meta { color: var(--muted); margin-bottom: 2px; }
+  svg.chart { width: 100%; height: 180px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Swarmory Viewer</h1>
+  <span id="run-name" class="pill">loading...</span>
+  <span id="mode-badge" class="pill">read-only</span>
+  <span id="event-count" class="pill">0 facts</span>
+</header>
+<main id="grid"></main>
+<script>
+(() => {
+  "use strict";
+  const grid = document.getElementById("grid");
+  const panels = new Map();
+  const state = {
+    all: [],
+    cursor: null, // null = follow live head
+    meta: { run: "", mode: "folder", can_steer: false },
+    chartAxis: "tick",
+    selectedSeat: "",
+    traceSeat: "",
+    traces: {},
+  };
+
+  function el(tag, attrs, ...kids) {
+    const n = document.createElement(tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") n.className = v;
+      else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2), v);
+      else if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+    }
+    for (const c of kids) if (c !== null && c !== undefined) n.append(typeof c === "string" ? document.createTextNode(c) : c);
+    return n;
+  }
+
+  // Disposer panel seam: registerPanel(id, title, { onFact, render, wide }) -> dispose()
+  function registerPanel(id, title, spec) {
+    if (panels.has(id)) panels.get(id).dispose();
+    const body = el("div", { class: "panel-body" });
+    const head = el("h2", null, el("span", null, title));
+    const sec = el("section", { class: spec.wide ? "panel wide" : "panel", "data-panel": id }, head, body);
+    grid.append(sec);
+    const entry = {
+      id, sec, body, head,
+      onFact: spec.onFact || (() => {}),
+      render: spec.render || (() => {}),
+      reset: spec.reset || (() => {}),
+      dispose() {
+        sec.remove();
+        panels.delete(id);
+      },
+    };
+    panels.set(id, entry);
+    return entry.dispose;
+  }
+
+  function sliceEvents() {
+    const n = state.cursor === null ? state.all.length : Math.min(state.cursor, state.all.length);
+    return state.all.slice(0, n);
+  }
+
+  function rebuildAndRender() {
+    const evs = sliceEvents();
+    for (const p of panels.values()) {
+      p.reset();
+      for (const f of evs) p.onFact(f);
+      p.render(evs);
+    }
+    document.getElementById("event-count").textContent = `${evs.length}/${state.all.length} facts`;
+  }
+
+  // Panel 1: Replay Scrubber & Run Summary
+  {
+    let boot = null, endEv = null, tick = 0, faults = 0, usd = 0, toks = 0, checks = 0;
+    registerPanel("summary", "Replay Scrubber & Summary", {
+      wide: true,
+      reset() { boot = null; endEv = null; tick = 0; faults = 0; usd = 0; toks = 0; checks = 0; },
+      onFact(f) {
+        if (f.kind === "sys.boot") boot = f.body;
+        else if (f.kind === "sys.tick") tick = f.body.n ?? f.tick;
+        else if (f.kind === "sys.end") endEv = f.body;
+        else if (f.kind === "sys.fault") faults++;
+        else if (f.kind === "meter.charge") {
+          usd += f.body.usd ?? f.body.held_usd ?? 0;
+          toks += (f.body.input || 0) + (f.body.cached || 0) + (f.body.written || 0) + (f.body.written_1h || 0) + (f.body.output || 0);
+        } else if (f.kind === "meter.check") checks += f.body.checks || 1;
+      },
+      render(evs) {
+        const body = panels.get("summary").body;
+        body.replaceChildren();
+        const max = state.all.length;
+        const cur = state.cursor === null ? max : Math.min(state.cursor, max);
+        const slider = el("input", {
+          type: "range", min: 0, max, value: cur,
+          oninput(e) {
+            const v = Number(e.target.value);
+            state.cursor = v >= state.all.length ? null : v;
+            rebuildAndRender();
+          },
+        });
+        const liveBtn = el("button", {
+          onclick() { state.cursor = null; rebuildAndRender(); },
+        }, state.cursor === null ? "Following Live" : "Jump to Head");
+        const status = endEv ? `ended (${endEv.why})` : (faults ? "fault" : "running");
+        const kv = el("div", { class: "kv" },
+          el("span", null, el("b", null, "status: "), status),
+          el("span", null, el("b", null, "cid: "), boot ? (boot.cid || "-") : "-"),
+          el("span", null, el("b", null, "tick: "), String(tick)),
+          el("span", null, el("b", null, "usd: "), `$${usd.toFixed(4)}`),
+          el("span", null, el("b", null, "tokens: "), String(toks)),
+          el("span", null, el("b", null, "checks: "), String(checks)),
+          el("span", null, el("b", null, "faults: "), String(faults)),
+          el("span", null, el("b", null, "verbs: "), boot ? String(Object.keys(boot.acts || {}).length) : "0"),
+        );
+        body.append(el("div", { class: "row" }, el("span", { class: "pill" }, `seq 0..${cur}`), slider, liveBtn), kv);
+      },
+    });
+  }
+
+  // Panel 2: Records Chart (score over tick or spend per line)
+  {
+    let points = new Map(), cumUsd = 0;
+    const COLORS = ["#58a6ff", "#3fb950", "#f0883e", "#bc8cff", "#f778ba", "#79c0ff"];
+    registerPanel("records", "Records Chart", {
+      reset() { points = new Map(); cumUsd = 0; },
+      onFact(f) {
+        if (f.kind === "meter.charge") cumUsd += f.body.usd ?? f.body.held_usd ?? 0;
+        if (f.kind === "judge.verdict" && f.body.landed && typeof f.body.score === "number") {
+          const line = f.body.line || "main";
+          if (!points.has(line)) points.set(line, []);
+          points.get(line).push({ tick: f.tick, usd: cumUsd, score: f.body.score });
+        }
+      },
+      render() {
+        const body = panels.get("records").body;
+        body.replaceChildren();
+        const toggle = el("button", {
+          onclick() { state.chartAxis = state.chartAxis === "tick" ? "usd" : "tick"; rebuildAndRender(); },
+        }, `X-axis: ${state.chartAxis}`);
+        body.append(el("div", { class: "row" }, toggle));
+        const allPts = [...points.values()].flat();
+        const NS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(NS, "svg");
+        svg.setAttribute("class", "chart");
+        svg.setAttribute("viewBox", "0 0 440 180");
+        if (!allPts.length) {
+          const t = document.createElementNS(NS, "text");
+          t.setAttribute("x", "220"); t.setAttribute("y", "95");
+          t.setAttribute("text-anchor", "middle"); t.setAttribute("fill", "#8b949e");
+          t.textContent = "No landed records yet";
+          svg.append(t);
+          body.append(svg);
+          return;
+        }
+        const xs = allPts.map(p => p[state.chartAxis]);
+        const ys = allPts.map(p => p.score);
+        const minX = Math.min(...xs), maxX = Math.max(minX + 1e-6, ...xs);
+        const minY = Math.min(...ys), maxY = Math.max(minY + 1e-6, ...ys);
+        const sx = x => 36 + ((x - minX) / (maxX - minX)) * 384;
+        const sy = y => 156 - ((y - minY) / (maxY - minY)) * 132;
+        const legend = el("div", { class: "kv" });
+        let idx = 0;
+        for (const [line, pts] of points.entries()) {
+          const col = COLORS[idx++ % COLORS.length];
+          const poly = document.createElementNS(NS, "polyline");
+          poly.setAttribute("fill", "none");
+          poly.setAttribute("stroke", col);
+          poly.setAttribute("stroke-width", "2");
+          poly.setAttribute("points", pts.map(p => `${sx(p[state.chartAxis]).toFixed(1)},${sy(p.score).toFixed(1)}`).join(" "));
+          svg.append(poly);
+          for (const p of pts) {
+            const c = document.createElementNS(NS, "circle");
+            c.setAttribute("cx", sx(p[state.chartAxis]).toFixed(1));
+            c.setAttribute("cy", sy(p.score).toFixed(1));
+            c.setAttribute("r", "3");
+            c.setAttribute("fill", col);
+            svg.append(c);
+          }
+          const last = pts[pts.length - 1];
+          legend.append(el("span", { style: `color:${col}` }, `${line}: ${last.score}`));
+        }
+        body.append(svg, legend);
+      },
+    });
+  }
+
+  // Panel 3: Seat Lanes (turns, deliveries, acts, verdicts, stalled/paused badges)
+  {
+    let seats = new Map(), pausedGlobal = 0, curTick = 0;
+    function ensure(name, cell = "-", line = "-") {
+      if (!seats.has(name)) seats.set(name, { name, cell, line, turns: 0, deliveries: 0, acts: 0, submits: 0, landed: 0, stalled: false, pausedUntil: 0, restarts: 0 });
+      return seats.get(name);
+    }
+    registerPanel("lanes", "Seat Lanes", {
+      reset() { seats = new Map(); pausedGlobal = 0; curTick = 0; },
+      onFact(f) {
+        curTick = Math.max(curTick, f.tick || 0);
+        if (f.kind === "sys.boot") {
+          for (const s of f.body.seats || []) if (s.name !== "judge") ensure(s.name, s.cell, s.line);
+        } else if (f.kind === "sys.deliver") {
+          const s = ensure(f.body.seat);
+          if (f.body.trigger === "turn") s.turns = Math.max(s.turns, f.body.turn || 0);
+          s.deliveries += (f.body.seqs || []).length;
+        } else if (f.kind === "sys.session" && f.body.state === "restarted" && seats.has(f.body.seat)) {
+          seats.get(f.body.seat).restarts++;
+        } else if (f.kind === "meter.pause") {
+          if (f.body.seat && seats.has(f.body.seat)) seats.get(f.body.seat).pausedUntil = Math.max(seats.get(f.body.seat).pausedUntil, f.body.until_wall || 0);
+          else pausedGlobal = Math.max(pausedGlobal, f.body.until_wall || 0);
+        } else if (f.kind === "m.stall.notice") {
+          for (const s of seats.values()) if (f.to === "all" || f.to === s.cell || f.group === s.cell) s.stalled = true;
+        } else if (f.kind === "a.submit" && seats.has(f.by)) {
+          seats.get(f.by).submits++;
+        } else if (f.kind.startsWith("a.") && seats.has(f.by)) {
+          seats.get(f.by).acts++;
+        } else if (f.kind === "judge.verdict" && f.body.id && seats.has(f.body.id[0])) {
+          if (f.body.landed) { const s = seats.get(f.body.id[0]); s.landed++; s.stalled = false; }
+        }
+      },
+      render() {
+        const body = panels.get("lanes").body;
+        body.replaceChildren();
+        const now = Date.now() / 1000;
+        const tbl = el("table", null,
+          el("thead", null, el("tr", null,
+            el("th", null, "Seat"), el("th", null, "Group/Line"), el("th", null, "Turns"),
+            el("th", null, "Shown"), el("th", null, "Acts"), el("th", null, "Landed"), el("th", null, "Badges"))),
+          el("tbody", null, ...[...seats.values()].map(s => {
+            const badges = [];
+            if (Math.max(pausedGlobal, s.pausedUntil) > now) badges.push(el("span", { class: "pill warn" }, "PAUSED"));
+            if (s.stalled) badges.push(el("span", { class: "pill bad" }, "STALLED"));
+            if (s.restarts) badges.push(el("span", { class: "pill" }, `restarts:${s.restarts}`));
+            return el("tr", null,
+              el("td", null, s.name), el("td", null, `${s.cell}/${s.line}`),
+              el("td", null, String(s.turns)), el("td", null, String(s.deliveries)),
+              el("td", null, String(s.acts)), el("td", null, `${s.landed}/${s.submits}`),
+              el("td", null, ...badges));
+          })));
+        body.append(tbl);
+      },
+    });
+  }
+
+  // Panel 4: "As Seen By SEAT" (exact sys.deliver ordinals; embargoed facts absent!)
+  {
+    let bySeq = new Map(), seatList = [], groups = new Map(), deliveries = [];
+    registerPanel("seat-view", "As Seen By Seat", {
+      reset() { bySeq = new Map(); seatList = []; groups = new Map(); deliveries = []; },
+      onFact(f) {
+        bySeq.set(f.seq, f);
+        if (f.kind === "sys.boot") {
+          for (const s of f.body.seats || []) if (s.name !== "judge") { seatList.push(s.name); groups.set(s.name, s.cell); }
+        } else if (f.kind === "sys.deliver") {
+          deliveries.push(f);
+        }
+      },
+      render() {
+        const body = panels.get("seat-view").body;
+        body.replaceChildren();
+        if (!seatList.length) { body.append(el("span", { class: "pill" }, "no seats")); return; }
+        if (!seatList.includes(state.selectedSeat)) state.selectedSeat = seatList[0];
+        const sel = el("select", {
+          onchange(e) { state.selectedSeat = e.target.value; rebuildAndRender(); },
+        }, ...seatList.map(s => el("option", { value: s, selected: s === state.selectedSeat ? "selected" : null }, s)));
+        const seat = state.selectedSeat, grp = groups.get(seat) || "all";
+        const seqToOrd = new Map(), shown = [];
+        for (const d of deliveries) {
+          if (d.body.seat !== seat) continue;
+          for (const s of d.body.seqs || []) {
+            if (seqToOrd.has(s) || !bySeq.has(s)) continue;
+            seqToOrd.set(s, seqToOrd.size + 1);
+            const f = bySeq.get(s);
+            const reason = f.by === seat ? "self" : (f.to === seat ? "addressed" : (f.to === grp || f.group === grp ? "group" : "ambient"));
+            const onOrd = f.on !== null && f.on !== undefined ? (seqToOrd.get(f.on) ?? null) : null;
+            shown.push({ ord: seqToOrd.get(s), tick: f.tick, by: f.by, kind: f.kind, on: onOrd, to: f.to, reason, body: f.body });
+          }
+        }
+        const feed = el("div", { class: "feed" }, ...shown.map(item =>
+          el("div", { class: "fact" },
+            el("div", { class: "meta" }, `#${item.ord} t=${item.tick} [${item.reason}] ${item.by} ${item.kind}${item.to ? " -> " + item.to : ""}${item.on ? " on #" + item.on : ""}`),
+            el("div", null, JSON.stringify(item.body)))));
+        body.append(el("div", { class: "row" }, el("span", null, "Seat:"), sel, el("span", { class: "pill" }, `${shown.length} delivered`)), feed);
+      },
+    });
+  }
+
+  // Panel 5: Comms & Acts Graph (generic over to/on across all a.<plugin>.* verbs)
+  {
+    let byKind = new Map(), edges = new Map(), bySeq = new Map();
+    registerPanel("comms", "Comms & Acts Graph", {
+      reset() { byKind = new Map(); edges = new Map(); bySeq = new Map(); },
+      onFact(f) {
+        bySeq.set(f.seq, f);
+        if (!f.kind.startsWith("a.")) return;
+        byKind.set(f.kind, (byKind.get(f.kind) || 0) + 1);
+        const dst = f.to || (f.on && bySeq.has(f.on) ? bySeq.get(f.on).by : null);
+        if (dst) {
+          const k = `${f.by} -> ${dst}`;
+          edges.set(k, (edges.get(k) || 0) + 1);
+        }
+      },
+      render() {
+        const body = panels.get("comms").body;
+        body.replaceChildren();
+        const pills = el("div", { class: "row" }, ...[...byKind.entries()].sort().map(([k, c]) => el("span", { class: "pill" }, `${k}: ${c}`)));
+        const tbl = el("table", null,
+          el("thead", null, el("tr", null, el("th", null, "Edge (to / on)"), el("th", null, "Count"))),
+          el("tbody", null, ...[...edges.entries()].sort((a, b) => b[1] - a[1]).map(([e, c]) =>
+            el("tr", null, el("td", null, e), el("td", null, String(c))))));
+        body.append(pills, edges.size ? tbl : el("span", { class: "pill" }, "no directed comms yet"));
+      },
+    });
+  }
+
+  // Panel 6: Observational Traces (traces/<seat>/, outside log.jsonl)
+  {
+    let seatList = [];
+    async function refreshTrace(seat) {
+      if (!seat) return;
+      try {
+        const r = await fetch(`/api/traces/${encodeURIComponent(seat)}`);
+        if (r.ok) { state.traces[seat] = await r.json(); renderTraces(); }
+      } catch (_) {}
+    }
+    function renderTraces() {
+      const p = panels.get("traces");
+      if (!p) return;
+      const body = p.body;
+      body.replaceChildren();
+      if (!seatList.length) { body.append(el("span", { class: "pill" }, "no seats")); return; }
+      if (!seatList.includes(state.traceSeat)) state.traceSeat = seatList[0];
+      const sel = el("select", {
+        onchange(e) { state.traceSeat = e.target.value; refreshTrace(state.traceSeat); },
+      }, ...seatList.map(s => el("option", { value: s, selected: s === state.traceSeat ? "selected" : null }, s)));
+      const btn = el("button", { onclick() { refreshTrace(state.traceSeat); } }, "Refresh");
+      const files = (state.traces[state.traceSeat] || {}).files || {};
+      const blocks = Object.entries(files).map(([fn, txt]) =>
+        el("div", null, el("div", { class: "pill" }, fn), el("pre", { class: "trace" }, txt || "(empty)")));
+      body.append(el("div", { class: "row" }, sel, btn), ...(blocks.length ? blocks : [el("span", { class: "pill" }, "no trace files uploaded")]));
+    }
+    registerPanel("traces", "Observational Traces", {
+      reset() { seatList = []; },
+      onFact(f) {
+        if (f.kind === "sys.boot") for (const s of f.body.seats || []) if (s.name !== "judge") seatList.push(s.name);
+      },
+      render() { renderTraces(); },
+    });
+  }
+
+  // Panel 7: Opt-in Steer / Stop Box (mounted ONLY when can_steer === true)
+  function mountSteerPanel() {
+    registerPanel("steer", "Operator Steer & Stop (OpToken)", {
+      render() {
+        const body = panels.get("steer").body;
+        if (body.childElementCount) return;
+        const toInput = el("input", { type: "text", placeholder: "to (seat, group, or all)", value: "all" });
+        const textInput = el("input", { type: "text", placeholder: "steer message...", style: "flex:1" });
+        const msg = el("span", { class: "pill" }, "ready");
+        const sendBtn = el("button", {
+          async onclick() {
+            const r = await fetch("/api/op", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ verb: "steer", to: toInput.value || null, text: textInput.value }),
+            });
+            msg.textContent = r.ok ? "steered" : `err ${r.status}`;
+            if (r.ok) { textInput.value = ""; poll(); }
+          },
+        }, "Send Steer");
+        const stopBtn = el("button", {
+          class: "danger",
+          async onclick() {
+            const r = await fetch("/api/op", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ verb: "stop", why: "viewer_operator" }),
+            });
+            msg.textContent = r.ok ? "stopped" : `err ${r.status}`;
+            if (r.ok) poll();
+          },
+        }, "Stop Run");
+        body.append(el("div", { class: "row" }, toInput, textInput, sendBtn, stopBtn, msg));
+      },
+    });
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch(`/api/log?after=${state.all.length}`);
+      if (!r.ok) return;
+      const chunk = await r.json();
+      if (Array.isArray(chunk) && chunk.length) {
+        state.all.push(...chunk);
+        rebuildAndRender();
+      }
+    } catch (_) {}
+  }
+
+  async function bootViewer() {
+    const mr = await fetch("/api/meta");
+    if (mr.ok) state.meta = await mr.json();
+    document.getElementById("run-name").textContent = state.meta.run || "run";
+    const mb = document.getElementById("mode-badge");
+    mb.textContent = state.meta.can_steer ? "steer enabled (local)" : "read-only (ViewToken)";
+    mb.className = state.meta.can_steer ? "pill warn" : "pill ok";
+    if (state.meta.can_steer) mountSteerPanel();
+    await poll();
+    rebuildAndRender();
+    setInterval(poll, 1000);
+  }
+
+  window.SwarmoryViewer = { registerPanel, state };
+  bootViewer();
+})();
+</script>
+</body>
+</html>

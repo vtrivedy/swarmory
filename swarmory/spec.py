@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
+KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 RESERVED_PLUGINS = frozenset({"submit", "push", "core", "sys", "judge", "meter", "op"})
 RESERVED_FIELDS = frozenset({"to", "on"})
 SCALAR_TAGS = frozenset({"str", "int", "enum", "seat", "target"})
@@ -149,7 +150,7 @@ def load_mission(src: Path | dict) -> dict:
     for i, t in enumerate(targets):
         p = f"mission.target[{i}]"
         _strict(t, {"id", "says", "paths", "frozen", "needs", "landing", "metric", "better", "delta",
-                    "runner", "seconds", "check"}, {"id"}, p)
+                    "runner", "seconds", "check", "cmd"}, {"id"}, p)
         tid = t["id"]
         if type(tid) is not str or not tid or tid in seen_ids:
             raise SpecError(f"{p}.id: duplicate or invalid target id {tid!r}")
@@ -187,7 +188,7 @@ def expand_kits(design: dict, kits_dir: Path = None) -> list:
         raise SpecError("design.kit: kits_dir required to expand kits")
     expanded = []
     for kname in kits:
-        if type(kname) is not str or not IDENT_RE.match(kname):
+        if type(kname) is not str or not KIT_RE.match(kname):
             raise SpecError(f"design.kit: invalid kit name {kname!r}")
         kfile = kits_dir / f"{kname}.toml"
         if not kfile.is_file():
@@ -291,3 +292,46 @@ def build_boot_batch(boot: dict, design: dict, limits, lines: list, acts: dict, 
         ("kernel", "sys.session", {"seat": b["name"], "n": 1, "state": "started", "box": b["name"]},
          f"#session:{b['name']}:1", 0, None, None, b["cell"]) for b in seats
     ]
+
+
+def parse_team_spec(team: str, kit: str = "standard") -> dict:
+    """Parse `--team harness:model[=count],...` into a flat design table using `kit`."""
+    seats = []
+    for raw in (x.strip() for x in team.split(",") if x.strip()):
+        spec, _, cnt_s = raw.partition("=")
+        if ":" not in spec:
+            raise SpecError(f"team entry {raw!r}: expected harness:model[=count]")
+        harness, model = (p.strip() for p in spec.split(":", 1))
+        if not harness or not model:
+            raise SpecError(f"team entry {raw!r}: empty harness or model")
+        count = int(cnt_s) if cnt_s else 1
+        if count <= 0:
+            raise SpecError(f"team entry {raw!r}: count must be positive")
+        seats.append({"name": harness.replace("-", "_"), "group": "all",
+                      "harness": harness, "model": model, "count": count})
+    if not seats:
+        raise SpecError("team spec requires at least one harness:model entry")
+    return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "line": "main"}],
+            "kit": kit, "seat": seats}
+
+
+def synthesize_brief_mission(folder: Path, dest: Path) -> Path:
+    """Synthesize a `mission.toml` + `seed/` wrapper for a `BRIEF.md`-only folder (gate_custom)."""
+    import shutil
+    brief = folder / "BRIEF.md"
+    if not brief.is_file():
+        raise SpecError(f"{folder}: requires mission.toml or BRIEF.md")
+    seed = dest / "seed"
+    shutil.copytree(folder, seed, ignore=shutil.ignore_patterns(".git", "__pycache__", "runs"))
+    has_check = (folder / "check.sh").is_file()
+    frozen = ["BRIEF.md", *(["check.sh"] if has_check else [])]
+    tid = "check" if has_check else "brief"
+    cmd_line = 'cmd = ["bash", "check.sh"]\n' if has_check else ""
+    (dest / "mission.toml").write_text(
+        f'brief = "BRIEF.md"\nseed = "seed"\nfrozen = {frozen!r}\n\n'
+        f'[[target]]\nid = "{tid}"\nrunner = "command"\nmetric = "pass"\n{cmd_line}'
+    )
+    priv = dest / "private"
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / f"{tid}.gate.jsonl").write_text(f'{{"id": "{tid}"}}\n')
+    return dest

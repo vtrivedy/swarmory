@@ -1,0 +1,183 @@
+"""Pure-reader Viewer server: ViewToken read-only default, opt-in local OpToken --steer, strict CSP."""
+import json
+import secrets
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+from swarmory.launcher import _safe_trace_name, load_secrets
+
+HTML_PATH = Path(__file__).resolve().parent / "viewer" / "view.html"
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def seat_view(events: list[dict], seat: str) -> list[dict]:
+    """Pure fold: reconstruct exact delivered facts and ordinals as seen by `seat` (embargoed facts absent)."""
+    by_seq = {e["seq"]: e for e in events if "seq" in e}
+    boot = next((e["body"] for e in events if e.get("kind") == "sys.boot"), {})
+    grp = next((s.get("cell", "all") for s in boot.get("seats", ()) if s.get("name") == seat), "all")
+    seq_to_ord, out = {}, []
+    for e in events:
+        if e.get("kind") != "sys.deliver" or e["body"].get("seat") != seat:
+            continue
+        for s in e["body"].get("seqs", ()):
+            if s in seq_to_ord or s not in by_seq:
+                continue
+            seq_to_ord[s] = len(seq_to_ord) + 1
+            f = by_seq[s]
+            reason = ("self" if f["by"] == seat else "addressed" if f.get("to") == seat else
+                      "group" if (f.get("to") == grp or f.get("group") == grp) else "ambient")
+            body = ({k: v for k, v in f["body"].items() if k not in ("submit_seq", "spent", "seconds")}
+                    if f["kind"] == "judge.verdict" else f["body"])
+            out.append({"ordinal": seq_to_ord[s], "tick": f["tick"], "by": f["by"], "kind": f["kind"],
+                        "on": seq_to_ord.get(f["on"]) if f.get("on") is not None else None,
+                        "to": f.get("to"), "reason": reason, "body": body})
+    return out
+
+
+class ViewerState:
+    def __init__(self, target: str | Path, steer: bool = False, view_token: str = None, op_token: str = None):
+        s = str(target)
+        self.steer, self.folder, self.live_url = bool(steer), None, None
+        self.view_token, self.op_token = view_token or "", (op_token if steer else "")
+        if s.startswith(("http://", "https://")):
+            self.live_url = self.name = s.rstrip("/")
+        else:
+            self.folder = Path(s).resolve()
+            self.name = self.folder.name
+            if (boot_p := self.folder / "boot.json").is_file():
+                boot = json.loads(boot_p.read_text())
+                sdir = Path(boot["state_dir"]) if boot.get("state_dir") else None
+                sec = load_secrets(boot.get("run_id") or self.folder.name, sdir)
+                self.view_token = self.view_token or sec["view"]
+                if self.steer and not self.op_token:
+                    self.op_token = sec["op"]
+            if (url_p := self.folder / "url").is_file():
+                self.live_url = url_p.read_text().strip().rstrip("/")
+
+    def _proxy(self, method: str, path: str, token: str, body: dict = None) -> tuple[int, dict | list]:
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.live_url + path, data=data, method=method, headers={
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with OPENER.open(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def get_log(self, after: int = 0) -> list:
+        if self.live_url and self.view_token:
+            try:
+                code, data = self._proxy("GET", f"/log?after={after}", self.view_token)
+                if code == 200 and isinstance(data, list):
+                    return data
+            except Exception:
+                pass
+        if self.folder and (lp := self.folder / "log.jsonl").is_file():
+            return [json.loads(ln) for ln in lp.read_text().splitlines() if ln.strip()][after:]
+        return []
+
+    def get_traces(self, seat: str = None) -> dict:
+        if seat is not None:
+            seat = _safe_trace_name(seat)
+        if self.live_url and self.view_token:
+            try:
+                code, data = self._proxy("GET", f"/traces/{seat}" if seat else "/traces", self.view_token)
+                if code == 200 and isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        troot = (self.folder / "traces") if self.folder else None
+        if seat is None:
+            return {"seats": sorted(p.name for p in troot.iterdir() if p.is_dir()) if (troot and troot.is_dir()) else []}
+        sdir = (troot / seat) if troot else None
+        files = ({f.name: f.read_text(errors="replace")[-65536:] for f in sorted(sdir.iterdir()) if f.is_file()}
+                 if (sdir and sdir.is_dir()) else {})
+        return {"seat": seat, "files": files}
+
+    def post_op(self, req: dict) -> tuple[int, dict]:
+        if not self.steer or not self.op_token or not self.live_url:
+            return 403, {"error": "steering disabled (restart viewer with --steer on a live local run)"}
+        return self._proxy("POST", "/op", self.op_token, {**req, "key": req.get("key") or f"viewer:{secrets.token_hex(8)}"})
+
+
+class _ViewHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return None
+
+    def _send(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, obj):
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def do_GET(self):
+        st: ViewerState = self.server.state
+        path, _, query = self.path.partition("?")
+        if path in ("/", "/index.html"):
+            return self._send(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/meta":
+            return self._json(200, {"run": st.name, "mode": "live" if st.live_url else "folder",
+                                    "can_steer": bool(st.steer and st.op_token and st.live_url)})
+        if path == "/api/log":
+            return self._json(200, st.get_log(int((parse_qs(query).get("after") or ["0"])[0])))
+        if path == "/api/traces":
+            return self._json(200, st.get_traces())
+        if path.startswith("/api/traces/"):
+            try:
+                return self._json(200, st.get_traces(path[len("/api/traces/"):]))
+            except Exception as e:
+                return self._json(400, {"error": str(e)})
+        if path.startswith("/api/seat-view/"):
+            seat = path[len("/api/seat-view/"):]
+            return self._json(200, {"seat": seat, "facts": seat_view(st.get_log(0), seat)})
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        st: ViewerState = self.server.state
+        if self.path != "/api/op":
+            return self._json(404, {"error": "not found"})
+        if not st.steer or not st.op_token:
+            return self._json(403, {"error": "steering disabled"})
+        cl = int(self.headers.get("Content-Length") or "0")
+        if cl > 16384:
+            return self._json(413, {"error": "body too large"})
+        try:
+            code, data = st.post_op(json.loads(self.rfile.read(cl) or b"{}"))
+            return self._json(code, data)
+        except Exception as e:
+            return self._json(400, {"error": str(e)})
+
+
+def create_viewer_server(target: str | Path, steer: bool = False, host: str = "127.0.0.1", port: int = 0,
+                         view_token: str = None, op_token: str = None) -> ThreadingHTTPServer:
+    if steer and host not in ("127.0.0.1", "localhost"):
+        raise ValueError("steering viewer must bind strictly to 127.0.0.1")
+    srv = ThreadingHTTPServer((host, port), _ViewHandler)
+    srv.daemon_threads = True
+    srv.state = ViewerState(target, steer=steer, view_token=view_token, op_token=op_token)
+    return srv
+
+
+def serve_viewer(target: str | Path, steer: bool = False, port: int = 8765,
+                 view_token: str = None, op_token: str = None):
+    srv = create_viewer_server(target, steer=steer, host="127.0.0.1", port=port,
+                               view_token=view_token, op_token=op_token)
+    mode = "steer-enabled (OpToken)" if srv.state.steer else "read-only (ViewToken)"
+    print(f"Swarmory Viewer [{mode}]: http://127.0.0.1:{srv.server_address[1]}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()

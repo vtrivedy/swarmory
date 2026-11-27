@@ -3,6 +3,7 @@ import base64
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -17,6 +18,14 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
+TRACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+
+
+def _safe_trace_name(name: str) -> str:
+    from swarmory.kernel.door import Refusal
+    if type(name) is not str or not TRACE_NAME_RE.match(name) or ".." in name or name.startswith("."):
+        raise Refusal("bad_schema", f"invalid trace name {name!r}")
+    return name
 FORBIDDEN_EXACT = frozenset({
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
@@ -187,13 +196,23 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(tok, k.op_token):
                     raise Refusal("stale_token", "operator token required", 403)
                 return self.send_json(200, k.op(json.loads(read_http_body(self, cap) or b"{}")))
-            if path in ("/log", "/status"):
+            if path in ("/log", "/status") or path == "/traces" or path.startswith("/traces/"):
                 if not (hmac.compare_digest(tok, k.view_token) or hmac.compare_digest(tok, k.op_token)):
                     raise Refusal("stale_token", "view or operator token required", 403)
                 if path == "/status":
                     return self.send_json(200, {"ended": k.ended, "tick": k.tick, "events": len(k.log.events)})
-                after = int((parse_qs(query).get("after") or ["0"])[0])
-                return self.send_json(200, k.log.events[after:])
+                if path == "/log":
+                    after = int((parse_qs(query).get("after") or ["0"])[0])
+                    return self.send_json(200, k.log.events[after:])
+                troot = k.folder / "traces"
+                if path == "/traces":
+                    seats = sorted(p.name for p in troot.iterdir() if p.is_dir()) if troot.is_dir() else []
+                    return self.send_json(200, {"seats": seats})
+                seat = _safe_trace_name(path[len("/traces/"):])
+                sdir = troot / seat
+                files = ({f.name: f.read_text(errors="replace")[-65536:] for f in sorted(sdir.iterdir()) if f.is_file()}
+                         if sdir.is_dir() else {})
+                return self.send_json(200, {"seat": seat, "files": files})
             if path.startswith("/git/"):
                 if not tok:
                     self.send_response(401)
@@ -221,6 +240,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, k.judge.submit(box, req))
             if path == "/whoami":
                 return self.send_json(200, {**box, "acts": k.acts})
+            if path == "/trace":
+                fname = _safe_trace_name(req.get("file", "session.jsonl"))
+                data = req.get("data", "")
+                if type(data) is not str:
+                    raise Refusal("bad_schema", "trace data must be string")
+                tdir = k.folder / "traces" / _safe_trace_name(box["name"])
+                tdir.mkdir(parents=True, exist_ok=True)
+                with (tdir / fname).open("a", encoding="utf-8") as tf:
+                    tf.write(data)
+                return self.send_json(200, {"ok": True, "bytes": len(data.encode("utf-8"))})
             raise LookupError(f"no such call {path}")
         except (BrokenPipeError, ConnectionResetError):
             self.gone()

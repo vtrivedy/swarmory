@@ -1,0 +1,14 @@
+[[plugin]]
+use = "board"
+
+[[plugin]]
+use = "quorum"
+k = 2
+
+[[plugin]]
+use = "vote"
+window = 4
+
+[[plugin]]
+use = "wake"
+settle = 0

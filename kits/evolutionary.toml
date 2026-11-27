@@ -1,0 +1,18 @@
+[[plugin]]
+use = "board"
+
+[[plugin]]
+use = "reset"
+after = 3
+
+[[plugin]]
+use = "converge"
+patience = 8
+
+[[plugin]]
+use = "maverick"
+max_consecutive = 2
+
+[[plugin]]
+use = "wake"
+settle = 0
