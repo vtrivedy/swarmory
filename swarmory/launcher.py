@@ -16,6 +16,62 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
+FORBIDDEN_EXACT = frozenset({
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
+    "SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_GW_AUTH", "SWARMORY_OPERATOR_TOKEN",
+    "UV_CACHE_DIR",
+})
+
+
+class PreflightError(ValueError):
+    pass
+
+
+def check_seat_env(env: dict):
+    """Fail-closed check: refuses provider keys, Modal Secrets, kernel credentials, or shared UV_CACHE_DIR in seat env."""
+    for k in env:
+        ku = k.upper()
+        if (ku in FORBIDDEN_EXACT or ku.endswith(("_API_KEY", "_OAUTH_TOKEN", "_SECRET_KEY"))
+                or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))):
+            raise PreflightError(f"forbidden variable {k!r} in seat box environment")
+
+
+def preflight(design: dict, env: dict = None, box_kind: str = "process", seat_env: dict = None,
+              subscription: bool = False, check_cli: bool = False):
+    """Unified preflight shared by --dry-run, ask, and launch."""
+    from swarmory.harness import get_harness
+    from swarmory.pricing import model_provider
+    from swarmory.spec import expand_seats
+    if seat_env:
+        check_seat_env(seat_env)
+    if box_kind not in ("process", "container", "modal"):
+        raise PreflightError(f"unknown box_kind {box_kind!r}")
+    tick_driver = (design.get("tick") or {}).get("driver", "wall")
+    hooks_midturn = bool(design.get("hooks_midturn", False))
+    if tick_driver == "lockstep" and hooks_midturn:
+        raise PreflightError("lockstep tick driver forbids hooks_midturn=True")
+    host_env = os.environ if env is None else env
+    for seat in expand_seats(design):
+        hname = seat.get("harness")
+        if not hname:
+            continue
+        try:
+            h = get_harness(hname)
+        except ValueError as e:
+            raise PreflightError(str(e)) from None
+        if hooks_midturn and not h.hooks:
+            raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support hooks_midturn=True")
+        if not h.can_resume:
+            raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support session resume")
+        if model := seat.get("model"):
+            prov = model_provider(model)
+            if prov and prov not in h.providers:
+                raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support provider {prov!r} for model {model!r}")
+        if check_cli and box_kind == "process" and not shutil.which(h.cli):
+            raise PreflightError(f"seat {seat['name']}: CLI {h.cli!r} not found on PATH")
+        if subscription and h.login and not host_env.get(h.login):
+            raise PreflightError(f"seat {seat['name']}: subscription mode requires {h.login} in gateway environment")
 
 
 def state_dir(run_id: str, base: Path = None) -> Path:
@@ -92,8 +148,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.internal:
                 if not hmac.compare_digest(tok, k.gw_auth):
                     raise Refusal("stale_token", "gateway auth required", 403)
-                if path == "/internal/boot" and self.command == "GET":
-                    return self.send_json(200, k.log.events[0]["body"] if k.log.events else {})
+                if path == "/internal/boot":
+                    req = json.loads(read_http_body(self, cap) or b"{}") if self.command == "POST" else {}
+                    return self.send_json(200, k.internal_boot(req))
                 if self.command != "POST":
                     raise LookupError(f"no such internal call {path}")
                 req = json.loads(read_http_body(self, cap) or b"{}")
@@ -102,9 +159,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/internal/push":
                     return self.send_json(200, k.internal_push(req))
                 if path == "/internal/charge":
-                    return self.send_json(200, k.append("gateway", "meter.charge",
-                                                        {**req, "nodes": nodes(k.boxes[req["seat"]])},
-                                                        key=f"#charge:{req['call']}", group=k.boxes[req["seat"]]["cell"]))
+                    return self.send_json(200, k.internal_charge(req))
                 if path == "/internal/pause":
                     grp = k.boxes[req["seat"]]["cell"] if req.get("seat") in k.boxes else None
                     return self.send_json(200, k.append("gateway", "meter.pause", req,
@@ -211,14 +266,13 @@ class Launcher:
         codes = self.k.exits.get(name, [])
         return bool(codes) and (codes[-1] == 0 or len(codes) > self.max_restarts)
 
-    def start(self, box: dict):
+    def start(self, box: dict, reset_to: str = None, fresh_session: bool = False):
         name = box["name"]
         home = self.k.folder / "boxes" / name
         home.mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if k in SAFE_ENV}
         env.update(
             SWARMORY_URL=self.k.url,
-            SWARMORY_TOKEN=self.k.door_token(name),
             SWARMORY_NAME=name,
             SWARMORY_CELL=box["cell"],
             SWARMORY_LINE=box["line"],
@@ -226,7 +280,30 @@ class Launcher:
             SWARMORY_ARGS=json.dumps(box.get("args", {})),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
-        cmd = [c.format(python=sys.executable, design=self.k.folder / "design") for c in box["cmd"]]
+        if box.get("harness"):
+            tok_file = home / ".door_token"
+            with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400), "w") as f:
+                f.write(self.k.door_token(name))
+            os.chmod(tok_file, 0o400)
+            env.update(
+                SWARMORY_TOKEN_FILE=str(tok_file),
+                SWARMORY_GW_TOKEN=self.k.gw_token(name),
+                SWARMORY_GATEWAY_URL=getattr(self.k, "gateway_url", self.k.url.rstrip("/") + "/model"),
+                SWARMORY_HARNESS=box["harness"],
+                SWARMORY_MODEL=box.get("model") or "",
+                SWARMORY_DIR=str(home),
+                SWARMORY_GUIDE=str(self.k.folder / "guides" / f"{name}.md"),
+                SWARMORY_HOOKS_MIDTURN="1" if self.k.design.get("hooks_midturn") else "0",
+            )
+            if reset_to:
+                env["SWARMORY_RESET_TO"] = reset_to
+            if fresh_session:
+                env["SWARMORY_FRESH_SESSION"] = "1"
+            check_seat_env({k: v for k, v in env.items() if k not in ("SWARMORY_GW_TOKEN",)})
+            cmd = [sys.executable, "-m", "swarmory.worker"]
+        else:
+            env["SWARMORY_TOKEN"] = self.k.door_token(name)
+            cmd = [c.format(python=sys.executable, design=self.k.folder / "design") for c in box["cmd"]]
         with (home / "out.log").open("a") as out:
             p = subprocess.Popen(cmd, cwd=home, env=env, stdout=out, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=True)
@@ -242,8 +319,8 @@ class Launcher:
             p.wait()
         self.k.bump_session(name, state="restarted", reset_to=reset_to, fresh_session=fresh_session)
         box = self.k.boxes[name]
-        if box.get("cmd") and not self.k.ended:
-            self.start(box)
+        if (box.get("cmd") or box.get("harness")) and not self.k.ended:
+            self.start(box, reset_to=reset_to, fresh_session=fresh_session)
 
     def stop_all(self):
         for p in list(self.procs.values()):
@@ -258,7 +335,7 @@ class Launcher:
     def supervise(self):
         deadline = time.time() + self.k.boot.get("seconds", 600)
         for name, box in list(self.k.boxes.items()):
-            if box.get("cmd") and not self.finished(name):
+            if (box.get("cmd") or box.get("harness")) and not self.finished(name):
                 self.start(box)
         while not self.k.ended:
             time.sleep(0.05)
@@ -272,7 +349,7 @@ class Launcher:
                     if not self.finished(name) and not self.k.ended:
                         time.sleep(0.2 * len(self.k.exits.get(name, [1])))
                         self.start(self.k.boxes[name])
-            seats = [n for n, b in self.k.boxes.items() if b.get("cmd")]
+            seats = [n for n, b in self.k.boxes.items() if b.get("cmd") or b.get("harness")]
             if (seats and all(self.finished(n) for n in seats) and not self.k.judge.pending()) or time.time() > deadline:
                 self.stop_all()
                 self.k.end("completed" if time.time() <= deadline else "ticks")

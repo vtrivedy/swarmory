@@ -65,6 +65,14 @@ class RunView:
     def remaining(self, node: str, axis: str = None):
         return self._remaining(node, axis)
 
+    def limit(self, node: str, axis: str):
+        if self._scoped is not None:
+            raise PermissionError("refuse hook may not read global limits")
+        if node == "run" and axis == "ticks":
+            return self._s.k.boot.get("budget", {}).get("ticks")
+        canon = f"box/{node}" if node in self.seats else (f"cell/{node}" if node in self.groups else node)
+        return self._s.k.meter.limits.get(canon, {}).get(axis)
+
     def draw(self, *unit) -> float:
         msg = f"{self._s.k.boot['seed']}:{'/'.join(map(str, unit))}".encode()
         return int.from_bytes(hashlib.sha256(msg).digest()[:8], "big") / (1 << 64)

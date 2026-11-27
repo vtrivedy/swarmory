@@ -1,0 +1,143 @@
+"""Minimal zero-secret asyncio Front Router: /r/<run>/model/* -> gateway, /r/<run>/* -> public (never internal)."""
+import argparse
+import asyncio
+import re
+from urllib.parse import urlsplit
+
+RUN_PATH_RE = re.compile(r"^/r/([A-Za-z0-9_-]{1,64})(/.*)?\Z")
+MAX_BODY = 32 << 20
+HOP = frozenset({"connection", "keep-alive", "proxy-connection", "te", "upgrade"})
+
+
+async def _open_upstream(target: str):
+    if target.startswith("unix:"):
+        return await asyncio.open_unix_connection(target[5:])
+    u = urlsplit(target)
+    return await asyncio.open_connection(u.hostname, u.port or (443 if u.scheme == "https" else 80))
+
+
+async def _send_err(writer: asyncio.StreamWriter, code: int, msg: str):
+    body = f'{{"error":"{msg}"}}'.encode()
+    writer.write(f"HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+    await writer.drain()
+
+
+class FrontRouter:
+    def __init__(self, gateway_target: str, public_targets: dict[str, str] = None, runs_sock_dir: str = None):
+        self.gateway_target = gateway_target
+        self.public_targets = dict(public_targets or {})
+        self.runs_sock_dir = runs_sock_dir
+
+    def _public_for(self, run_id: str) -> str | None:
+        if run_id in self.public_targets:
+            return self.public_targets[run_id]
+        if self.runs_sock_dir:
+            return f"unix:{self.runs_sock_dir.rstrip('/')}/{run_id}/public.sock"
+        return None
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        up_w = None
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
+            if not req_line:
+                return
+            parts = req_line.decode("latin-1").strip().split(" ")
+            if len(parts) < 3:
+                return await _send_err(writer, 400, "bad request line")
+            method, raw_target, version = parts[0], parts[1], parts[2]
+            headers = []
+            cl, chunked = 0, False
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=30.0)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                k, _, v = line.decode("latin-1").strip().partition(":")
+                kl, vv = k.strip().lower(), v.strip()
+                if kl == "content-length":
+                    if not vv.isdigit() or int(vv) > MAX_BODY:
+                        return await _send_err(writer, 413, "body too large")
+                    cl = int(vv)
+                elif kl == "transfer-encoding" and "chunked" in vv.lower():
+                    chunked = True
+                if kl not in HOP and kl != "x-swarmory-run":
+                    headers.append((k.strip(), vv))
+            path, qsep, query = raw_target.partition("?")
+            m = RUN_PATH_RE.match(path)
+            if not m:
+                return await _send_err(writer, 404, "not found")
+            run_id, rest = m[1], (m[2] or "/")
+            if rest.startswith("/internal/") or rest == "/internal":
+                return await _send_err(writer, 404, "not found")
+            if rest.startswith("/model/"):
+                upstream, out_path = self.gateway_target, rest + (qsep + query if qsep else "")
+                headers.append(("X-Swarmory-Run", run_id))
+            else:
+                upstream = self._public_for(run_id)
+                if not upstream:
+                    return await _send_err(writer, 404, "unknown run")
+                out_path = rest + (qsep + query if qsep else "")
+            headers.append(("Connection", "close"))
+            up_r, up_w = await asyncio.wait_for(_open_upstream(upstream), timeout=15.0)
+            head = f"{method} {out_path} {version}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
+            up_w.write(head.encode("latin-1"))
+            await up_w.drain()
+            if chunked:
+                total = 0
+                while True:
+                    sz_line = await reader.readline()
+                    if not sz_line:
+                        break
+                    sz = int(sz_line.split(b";", 1)[0], 16)
+                    if total + sz > MAX_BODY:
+                        return await _send_err(writer, 413, "body too large")
+                    total += sz
+                    up_w.write(sz_line)
+                    if sz:
+                        up_w.write(await reader.readexactly(sz + 2))
+                    else:
+                        up_w.write(await reader.readline())
+                        break
+                    await up_w.drain()
+            elif cl:
+                rem = cl
+                while rem > 0:
+                    chunk = await reader.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    up_w.write(chunk)
+                    await up_w.drain()
+                    rem -= len(chunk)
+            while True:
+                chunk = await up_r.read(65536)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            if up_w is not None:
+                up_w.close()
+            writer.close()
+
+
+async def serve_front(host: str, port: int, router: FrontRouter):
+    srv = await asyncio.start_server(router.handle, host, port)
+    async with srv:
+        await srv.serve_forever()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="swarmory.front")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--gateway", required=True, help="unix:/path or http://host:port")
+    ap.add_argument("--route", action="append", default=[], help="RUN_ID=unix:/path|http://host:port")
+    ap.add_argument("--runs-dir", help="Directory containing <run>/public.sock")
+    ns = ap.parse_args(argv)
+    pub = dict(item.split("=", 1) for item in ns.route)
+    asyncio.run(serve_front(ns.host, ns.port, FrontRouter(ns.gateway, pub, ns.runs_dir)))
+
+
+if __name__ == "__main__":
+    main()

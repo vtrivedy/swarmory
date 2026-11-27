@@ -273,7 +273,8 @@ def expand_seats(design: dict) -> list[dict]:
             cell = s.get("group") or s.get("cell", "all")
             line = cells.get(cell, {}).get("line", cell if cell != "all" else "main")
             out.append({"name": name, "cmd": s.get("cmd"), "cell": cell, "line": line,
-                        "verbs": s.get("verbs"), "budget": s.get("budget", {}), "args": s.get("args", {})})
+                        "verbs": s.get("verbs"), "budget": s.get("budget", {}), "args": s.get("args", {}),
+                        **{k: s[k] for k in ("harness", "model", "role", "provider", "run", "resume", "setup") if k in s}})
     return out
 
 

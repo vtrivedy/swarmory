@@ -269,20 +269,81 @@ class ContainerBox:
     def start(self, spec: dict) -> str:
         validate_net(spec.get("net", "none"))
         cname = f"sw-seat-{secrets.token_hex(6)}"
-        argv = [self.cli, "run", "-d", "--name", cname, "--read-only", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--pids-limit", str(spec.get("pids_limit", 128)),
-                "--memory", str(spec.get("memory", "1g")), "--cpus", str(spec.get("cpus", "2"))]
+        argv = [self.cli, "run", "-d", "--name", cname, "--read-only",
+                "--tmpfs", f"/tmp:rw,noexec,nosuid,size={spec.get('tmpfs_size', '128m')}",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", str(spec.get("pids_limit", 128)),
+                "--memory", str(spec.get("memory", "1g")), "--cpus", str(spec.get("cpus", "2")),
+                "--user", str(spec.get("user", "65534:65534"))]
         for k, v in (spec.get("tags") or {}).items():
             argv += ["--label", f"swarmory.{k}={v}"]
         if spec.get("network"):
             argv += ["--network", spec["network"]]
         elif spec.get("net") == "none":
             argv += ["--network", "none"]
+        for host_p, cont_p in spec.get("ro_mounts", ()):
+            argv += ["-v", f"{host_p}:{cont_p}:ro"]
+        for host_p, cont_p in spec.get("rw_mounts", ()):
+            argv += ["-v", f"{host_p}:{cont_p}:rw"]
+        if spec.get("workdir"):
+            argv += ["-w", spec["workdir"]]
+        for k, v in (spec.get("env") or {}).items():
+            argv += ["-e", f"{k}={v}"]
         argv += [spec.get("image", self.image), *spec["cmd"]]
         p = subprocess.run(argv, capture_output=True, text=True)
         if p.returncode != 0:
             raise BoxStartError(p.stderr.strip())
         return cname
+
+    def start_seat_bridge(self, run_id: str, public_upstream: str, gateway_upstream: str,
+                          sock_mounts: list[tuple[str, str]] = (), port: int = 8080) -> dict:
+        """Creates an --internal Docker network and starts a zero-secret front.py bridge container on it."""
+        net_name = f"sw-net-{run_id}-{secrets.token_hex(3)}"
+        front_name = f"sw-front-{run_id}-{secrets.token_hex(3)}"
+        p = subprocess.run([self.cli, "network", "create", "--internal", net_name], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise BoxStartError(f"docker network create --internal failed: {p.stderr.strip()}")
+        pkg_root = str(Path(__file__).resolve().parents[2])
+        uses_host_tcp = "host.docker.internal" in public_upstream or "host.docker.internal" in gateway_upstream
+        argv = [
+            self.cli, "run", "-d", "--name", front_name, "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
+            "--user", "65534:65534",
+            "-v", f"{pkg_root}:/opt/swarmory:ro",
+            "-e", "PYTHONPATH=/opt/swarmory",
+            "-e", "PYTHONDONTWRITEBYTECODE=1",
+        ]
+        for host_p, cont_p in sock_mounts:
+            argv += ["-v", f"{host_p}:{cont_p}:rw"]
+        if uses_host_tcp:
+            argv += ["--add-host", "host.docker.internal:host-gateway"]
+        else:
+            argv += ["--network", net_name]
+        argv += [
+            self.image, "python3", "-m", "swarmory.front",
+            "--host", "0.0.0.0", "--port", str(port),
+            "--gateway", gateway_upstream,
+            "--route", f"{run_id}={public_upstream}",
+        ]
+        r = subprocess.run(argv, capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run([self.cli, "network", "rm", net_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise BoxStartError(f"front bridge start failed: {r.stderr.strip()}")
+        if uses_host_tcp:
+            c = subprocess.run([self.cli, "network", "connect", net_name, front_name], capture_output=True, text=True)
+            if c.returncode != 0:
+                subprocess.run([self.cli, "rm", "-f", front_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run([self.cli, "network", "rm", net_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raise BoxStartError(f"front network connect failed: {c.stderr.strip()}")
+        return {"network": net_name, "front": front_name, "url": f"http://{front_name}:{port}/r/{run_id}"}
+
+    def stop_seat_bridge(self, bridge: dict):
+        if bridge.get("front"):
+            subprocess.run([self.cli, "rm", "-f", bridge["front"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if bridge.get("network"):
+            subprocess.run([self.cli, "network", "rm", bridge["network"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def live(self, tags: dict = None) -> list:
         argv = [self.cli, "ps", "--format", "{{.Names}}"]

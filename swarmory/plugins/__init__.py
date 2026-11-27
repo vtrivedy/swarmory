@@ -4,19 +4,25 @@ from pathlib import Path
 from swarmory.spec import SpecError, load_design
 
 from .board import board
+from .comms import comms
 from .embargo import embargo
 from .lease import lease
 from .quota import quota
+from .stagger import stagger
 from .stall import stall
 from .wake import wake
+from .winddown import winddown
 
 REGISTRY = {
     "board": board,
-    "lease": lease,
+    "comms": comms,
     "embargo": embargo,
+    "lease": lease,
     "quota": quota,
+    "stagger": stagger,
     "stall": stall,
     "wake": wake,
+    "winddown": winddown,
 }
 
 KITS_DIR = Path(__file__).resolve().parents[2] / "kits"

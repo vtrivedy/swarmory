@@ -25,6 +25,7 @@ SWARMORY_DIR = Path(__file__).resolve().parent
 def _trusted_ast_paths() -> list[Path]:
     return [
         *sorted((SWARMORY_DIR / "kernel").glob("*.py")),
+        SWARMORY_DIR / "pricing.py",
         SWARMORY_DIR / "runner.py",
         SWARMORY_DIR / "backends" / "local.py",
         SWARMORY_DIR / "plugins" / "view.py",
@@ -50,13 +51,23 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
         norm.pop("kits", None)
     if "plugin" in norm and isinstance(norm["plugin"], list):
         norm["plugin"] = sorted(norm["plugin"], key=lambda p: (p.get("use", ""), json.dumps(p, sort_keys=True)))
-    h.update(json.dumps([norm, budget, seconds], sort_keys=True).encode())
+    from swarmory.guide import generate_guide
+    from swarmory.plugins import REGISTRY
+    from swarmory.spec import expand_seats, load_mission
+    mission_d = load_mission(mission) if (mission / "mission.toml").is_file() else {"target": []}
+    acts = norm.get("acts") or {}
+    g_hashes = {
+        s["name"]: hashlib.sha256(generate_guide(s, mission_d, acts, norm.get("plugin") or [], REGISTRY).encode()).hexdigest()
+        for s in expand_seats(norm)
+    }
+    h.update(json.dumps([norm, budget, seconds, g_hashes], sort_keys=True).encode())
     return h.hexdigest()[:12]
 
 
 def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, budget: dict = None,
             seed: int = 0, seconds: float = 120, replicate: int = 0, checkers: int = 8,
-            state_dir: Path = None, acts: dict = None, box_kind: str = "process", limits: dict = None) -> Path:
+            state_dir: Path = None, acts: dict = None, box_kind: str = "process", limits: dict = None,
+            prices: dict = None) -> Path:
     design = design or tomllib.loads((design_dir / "design.toml").read_text())
     budget = budget or {}
     cid = condition(mission, design_dir, design, budget, seconds)
@@ -65,7 +76,7 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
         if not (folder / dst).exists():
             shutil.copytree(src, folder / dst, ignore=shutil.ignore_patterns("__pycache__"))
     boot = {"run_id": secrets.token_hex(8), "cid": cid, "replicate": replicate, "seed": seed, "design": design,
-            "budget": budget, "seconds": seconds, "prices": PRICES, "checkers": checkers,
+            "budget": budget, "seconds": seconds, "prices": PRICES if prices is None else prices, "checkers": checkers,
             "box_kind": box_kind, "isolation": box_kind, "sealed": box_kind != "process"}
     if state_dir is not None:
         boot["state_dir"] = str(state_dir)
@@ -73,6 +84,17 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
         boot["acts"] = acts
     if limits is not None:
         boot["limits"] = limits
+    from swarmory.guide import write_guides
+    from swarmory.plugins import REGISTRY, load_plugins
+    from swarmory.spec import expand_seats, load_mission
+    mission_d = load_mission(mission) if (mission / "mission.toml").is_file() else {"target": []}
+    try:
+        resolved_d, _ = load_plugins(design)
+        r_acts = acts if acts is not None else resolved_d.get("acts", {})
+        r_design = resolved_d
+    except Exception:
+        r_acts, r_design = acts or {}, design
+    write_guides(folder, mission_d, r_design, r_acts, expand_seats(r_design), REGISTRY)
     (folder / "boot.json").write_text(json.dumps(boot, indent=1))
     return folder
 
@@ -145,7 +167,12 @@ def row(folder: Path) -> dict:
     landed = [(verdicts[a["seq"]].get("spent", {}).get("usd", 0), verdicts[a["seq"]]["score"]) for a in attempts
               if verdicts.get(a["seq"], {}).get("landed")]
     fault = any(e["kind"] == "sys.fault" for e in evs)
-    exclude = ["fault"] if fault else []
+    cost_unknown = any(
+        e["kind"] == "meter.charge" and not e["body"].get("aborted")
+        and (e["body"].get("usd") is None or e["body"].get("incomplete"))
+        for e in evs
+    )
+    exclude = [x for x, flag in (("fault", fault), ("cost_unknown", cost_unknown)) if flag]
     return {
         "run": folder.name, "cid": boot["cid"], "replicate": boot["replicate"], "seed": boot["seed"],
         "outcome": {"gate": best["gate"] if best else None, "sealed": sealed_score,
@@ -156,7 +183,8 @@ def row(folder: Path) -> dict:
         "refused": sum(verdicts.get(a["seq"], {}).get("state") == "refused" for a in attempts),
         "curve": landed, "forecast": calibration(evs),
         "exclude": exclude,
-        "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None, "fault": fault},
+        "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None,
+                  "fault": fault, "cost_unknown": cost_unknown},
     }
 
 

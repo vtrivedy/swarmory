@@ -16,10 +16,19 @@ class Refused(Exception):
         self.code, self.error, self.kind = code, error, kind
 
 
+def read_door_token(env: dict = None) -> str:
+    e = os.environ if env is None else env
+    if tf := e.get("SWARMORY_TOKEN_FILE"):
+        return open(tf).read().strip()
+    if os.path.isfile("/run/swarmory/token"):
+        return open("/run/swarmory/token").read().strip()
+    return e["SWARMORY_TOKEN"]
+
+
 class Box:
     def __init__(self):
         e = os.environ
-        self.url, self.token, self.name = e["SWARMORY_URL"], e["SWARMORY_TOKEN"], e["SWARMORY_NAME"]
+        self.url, self.token, self.name = e["SWARMORY_URL"], read_door_token(e), e["SWARMORY_NAME"]
         self.cell, self.line, self.seed = e.get("SWARMORY_CELL", "all"), e.get("SWARMORY_LINE", "main"), \
             int(e.get("SWARMORY_SEED", "0"))
         self.args = json.loads(e.get("SWARMORY_ARGS") or "{}")
@@ -60,8 +69,8 @@ class Box:
     def inbox(self, wait: float = 0) -> dict:
         return self.post("/inbox", {"wait": wait}, timeout=wait + 30)
 
-    def turn_end(self, turn: int = 0, status: str = "ok") -> dict:
-        return self.post("/turn-end", {"turn": turn, "status": status})
+    def turn_end(self, turn: int = 0, status: str = "ok", check_model: bool = False) -> dict:
+        return self.post("/turn-end", {"turn": turn, "status": status, "check_model": check_model})
 
     def submit(self, commit: str, target: str = None, expect=None, note=None, key=None, wait=True) -> dict:
         a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})

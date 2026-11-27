@@ -1,13 +1,15 @@
 """Schema-driven CLI: operator commands (try, run, row, replay, ask) and dynamic plugin-verb seat commands."""
 import argparse
 import json
+import os
 import secrets
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from swarmory import lab, try_run
-from swarmory.client import Box, Refused
+from swarmory.client import Box, Refused, read_door_token
 from swarmory.plugins import REGISTRY
 
 
@@ -75,8 +77,35 @@ def _run_plugin_verb(box: Box, plugin: str, vname: str, rest: list[str], acts: d
         raw = getattr(ns, fname)
         if raw is not None:
             body[fname] = _coerce(raw, fspec)
-    key = ns.key or f"{box.name}:{int(time.time() * 1e6)}:{secrets.token_hex(4)}"
+    turn_n = os.environ.get("SWARMORY_TURN", "0")
+    key = ns.key or f"{box.name}:{turn_n}:{secrets.token_hex(8)}"
     return box.act(full, body, key=key, to=ns.to, on=ns.on)
+
+
+def _git_credential(op: str):
+    if op != "get":
+        return
+    asked = dict(line.partition("=")[::2] for line in sys.stdin.read().splitlines())
+    url = os.environ.get("SWARMORY_URL", "")
+    u = urlsplit(url)
+    if url and (asked.get("protocol"), asked.get("host")) == (u.scheme, u.netloc):
+        print(f"username=swarmory\npassword={read_door_token()}")
+
+
+def _inbox_hook():
+    try:
+        from swarmory.harness import get_harness
+        from swarmory.worker import format_facts
+        box = Box()
+        res = box.inbox(wait=0)
+        facts = res.get("facts") or []
+        if not facts:
+            return
+        text = format_facts(facts)
+        h = get_harness(os.environ.get("SWARMORY_HARNESS", "claude-code"))
+        print(json.dumps(h.inbox(text)))
+    except Exception:
+        return
 
 
 def main(argv=None):
@@ -86,6 +115,9 @@ def main(argv=None):
         return
     verb, rest = args[0], args[1:]
     try:
+        if verb == "git-credential":
+            _git_credential(rest[0] if rest else "")
+            return
         if verb == "try":
             ok, summary = try_run.run_try()
             print(summary)
@@ -97,11 +129,20 @@ def main(argv=None):
             ap.add_argument("--seconds", type=float, default=600)
             ap.add_argument("--seed", type=int, default=0)
             ap.add_argument("--budget", default="")
+            ap.add_argument("--box", default="process", choices=("process", "container"))
+            ap.add_argument("--dry-run", action="store_true")
             ns = ap.parse_args(rest)
             m, d = Path(ns.mission).resolve(), Path(ns.design).resolve()
-            folder = Path("runs") / f"{m.name}-{d.name}-{int(time.time())}"
-            lab.run(lab.prepare(folder, m, d, None, _budget(ns.budget), ns.seed, ns.seconds), ns.seconds + 300)
-            out = lab.row(folder)
+            if ns.dry_run:
+                from swarmory.launcher import preflight
+                from swarmory.plugins import load_plugins
+                resolved, _ = load_plugins(d)
+                preflight(resolved, os.environ, ns.box)
+                out = {"dry_run": True, "ok": True, "mission": m.name, "design": d.name, "box_kind": ns.box}
+            else:
+                folder = Path("runs") / f"{m.name}-{d.name}-{int(time.time())}"
+                lab.run(lab.prepare(folder, m, d, None, _budget(ns.budget), ns.seed, ns.seconds, box_kind=ns.box), ns.seconds + 300)
+                out = lab.row(folder)
         elif verb in ("row", "replay"):
             out = (lab.row if verb == "row" else lab.replay)(Path(rest[0]))
         elif verb == "ask":
@@ -122,7 +163,12 @@ def main(argv=None):
             elif verb == "inbox":
                 ap = argparse.ArgumentParser()
                 ap.add_argument("--wait", type=float, default=0)
-                out = box.inbox(ap.parse_args(rest).wait)
+                ap.add_argument("--hook", action="store_true")
+                ns = ap.parse_args(rest)
+                if ns.hook:
+                    _inbox_hook()
+                    return
+                out = box.inbox(ns.wait)
             elif verb == "turn-end":
                 ap = argparse.ArgumentParser()
                 ap.add_argument("--status", default="ok")
@@ -137,7 +183,8 @@ def main(argv=None):
                 ns = ap.parse_args(rest)
                 sha = box.git(".", "rev-parse", "HEAD")
                 box.git(".", "push", "-q", "-f", "origin", f"HEAD:refs/heads/seat/{box.name}")
-                out = box.submit(sha, ns.target, ns.expect, ns.note, key=f"{box.name}:{secrets.token_hex(6)}")
+                turn_n = os.environ.get("SWARMORY_TURN", "0")
+                out = box.submit(sha, ns.target, ns.expect, ns.note, key=f"{box.name}:{turn_n}:{secrets.token_hex(8)}")
             elif rest:
                 out = _run_plugin_verb(box, verb, rest[0], rest[1:], _all_acts(box))
             else:
