@@ -213,8 +213,12 @@ def test_viewer_non_interference_tokens_steer_seat_view_and_traces(tmp_path):
         assert _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "csrf"})[0] == 403
         assert _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "csrf"},
                      extra_headers={"X-Swarmory-Viewer": "1", "Origin": "http://evil.example"})[0] == 403
-        # Valid same-origin + X-Swarmory-Viewer succeeds
+        # Valid same-origin + X-Swarmory-Viewer succeeds; negative/non-digit Content-Length -> 400
         ok_hdrs = {"X-Swarmory-Viewer": "1", "Origin": f"http://127.0.0.1:{vport}"}
+        import socket as _sock
+        with _sock.create_connection(("127.0.0.1", vport), timeout=5) as s:
+            s.sendall(f"POST /api/op HTTP/1.1\r\nHost: 127.0.0.1:{vport}\r\nX-Swarmory-Viewer: 1\r\nOrigin: http://127.0.0.1:{vport}\r\nContent-Length: -1\r\nConnection: close\r\n\r\n".encode())
+            assert b"400" in s.recv(512)
         code, _, _ = _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "focus-red"},
                            extra_headers=ok_hdrs)
         assert code == 200
@@ -407,3 +411,34 @@ def test_brief_only_quick_run_dry_run_and_discovery_cli(tmp_path, capsys):
     for sub in ("plugins", "kits"):
         p = subprocess.run([sys.executable, "-m", "swarmory.cli", sub], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
         assert "|" in p.stdout
+
+    # Security regressions: FrontRouter CRLF & chunked trailers rejected (400); sealed gateway routes strip query/state/tools.
+    import asyncio
+    from swarmory.front import FrontRouter
+    from swarmory.gateway_routes import AnthropicRoute, GeminiRoute, OpenAIRoute
+
+    async def _front_probe(raw_req: bytes) -> bytes:
+        async def _sink(r, w):
+            await r.read(65536)
+            w.close()
+        up = await asyncio.start_server(_sink, "127.0.0.1", 0)
+        up_port = up.sockets[0].getsockname()[1]
+        srv = await asyncio.start_server(FrontRouter(f"http://127.0.0.1:{up_port}", {"run1": f"http://127.0.0.1:{up_port}"}).handle, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        async with up, srv:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(raw_req)
+            await w.drain()
+            out = await asyncio.wait_for(r.read(1024), timeout=5)
+            w.close()
+            return out
+
+    assert b"400" in asyncio.run(_front_probe(b"GET /r/run1/status?a=1\rInjected: yes HTTP/1.1\r\nHost: x\r\n\r\n"))
+    assert b"400" in asyncio.run(_front_probe(b"POST /r/run1/act HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: smuggle\r\n\r\n"))
+
+    b_a, _, p_a = AnthropicRoute().forward("v1/messages", {"model": "m", "tools": [{"type": "code_execution_2025"}]}, {}, "v1/messages", "evil=1", True, lambda h, p: (h, p))
+    assert "?" not in p_a and json.loads(b_a)["tools"] == []
+    b_o, h_o, p_o = OpenAIRoute().forward("v1/responses", {"model": "m", "store": True, "previous_response_id": "x", "tools": [{"type": "code_interpreter"}]}, {"openai-beta": "assistants=v2"}, "v1/responses", "evil=1", True, lambda h, p: (h, p))
+    assert "?" not in p_o and "openai-beta" not in h_o and "store" not in json.loads(b_o) and "previous_response_id" not in json.loads(b_o) and json.loads(b_o)["tools"] == []
+    b_g, _, _ = GeminiRoute().forward("v1beta/models/*:generateContent", {"cachedContent": "x", "tools": [{"codeExecution": {}}]}, {}, "v1beta/models/g:generateContent", "", True, lambda h, p: (h, p))
+    assert "cachedContent" not in json.loads(b_g) and json.loads(b_g)["tools"] == []

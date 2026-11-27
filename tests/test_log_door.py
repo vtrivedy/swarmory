@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 
 from swarmory import lab
-from swarmory.kernel.door import Refusal, check_collisions, check_mode, check_path, load_secrets, make_token, state_dir
+from swarmory.kernel.door import Refusal, check_collisions, check_mode, check_path, make_token
 from swarmory.kernel.log import AlreadyLocked, KeyMismatch, Log
+from swarmory.launcher import load_secrets, state_dir
 from swarmory.spec import SpecError, load_design, load_experiment, load_mission, validate_plugin_decl
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -223,7 +224,13 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
 
         code, ev = http_req(url + "/act", "POST", tok1, {"verb": "board.post", "key": "p1", "to": "all",
                                                          "body": {"text": "hello"}})
-        assert code == 200 and ev["kind"] == "a.board.post" and ev["group"] == "red" and ev["body"]["tag"] is None
+        assert code == 200 and ev["ok"] is True and ev["kind"] == "a.board.post" and "seq" not in ev and "on" not in ev
+        # HTTP method guards: GET /act and POST /log must return 405
+        assert http_req(url + "/act", "GET", tok1)[0] == 405
+        assert http_req(url + "/log", "POST", sec["view"], {})[0] == 405
+        # turn-end response must never leak raw seq
+        tc, te = http_req(url + "/turn-end", "POST", tok1, {"turn": 0, "status": "ok"})
+        assert tc == 200 and te["status"] == "ok" and "seq" not in te
 
         # Fact.on before reading -> uniform 404 not_found; bool or out-of-range -> 404 not_found.
         for bad_on in (1, True, 0, 999):
@@ -231,13 +238,17 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
                                                          "body": {"text": "reply"}})
             assert c == 404 and r["kind"] == "not_found"
 
-        # After reading, on=<ordinal of post> resolves to ev's global seq.
+        # After reading, on=<ordinal of post> resolves to p1's global seq in log.jsonl (never leaked in HTTP reply).
         c, shown = http_req(url + "/inbox", "POST", tok1, {})
         assert c == 200 and len(shown["facts"]) >= 1
         post_ord = next(f["ordinal"] for f in shown["facts"] if f["kind"] == "a.board.post")
         c, reply = http_req(url + "/act", "POST", tok1, {"verb": "board.post", "key": "on-ok", "on": post_ord,
                                                          "body": {"text": "reply"}})
-        assert c == 200 and reply["on"] == ev["seq"]
+        assert c == 200 and reply["ok"] is True and "seq" not in reply and "on" not in reply
+        _, log_now = http_req(url + "/log", "GET", sec["view"])
+        p1_ev = next(e for e in log_now if e["key"] == "p1")
+        rep_ev = next(e for e in log_now if e["key"] == "on-ok")
+        assert p1_ev["group"] == "red" and p1_ev["body"]["tag"] is None and rep_ev["on"] == p1_ev["seq"]
 
         # Closed refusals + duplicate retry logged once.
         cases = [
@@ -273,6 +284,15 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
         _, s1_seen = http_req(url + "/inbox", "POST", tok1, {})
         refs = [e for e in s1_seen["facts"] if e["kind"] == "sys.refusal"]
         assert refs and all(e["body"]["seat"] == "s1" for e in refs), "peer refusals must never leak to s1"
+        # Concurrent in-flight hold cap (>4 active holds for s1 -> 429 too_many_inflight)
+        gw_tok1 = make_token(sec["secret"].encode(), "s1", 1, "gw")
+        for idx in range(4):
+            hc, _ = unix_req(run / "internal.sock", "POST", "/internal/hold", sec["gateway"],
+                             {"gw_token": gw_tok1, "call": f"inf-{idx}", "est": 0.01})
+            assert hc == 200
+        hc5, hr5 = unix_req(run / "internal.sock", "POST", "/internal/hold", sec["gateway"],
+                            {"gw_token": gw_tok1, "call": "inf-4", "est": 0.01})
+        assert hc5 == 429 and hr5["kind"] == "too_many_inflight"
     finally:
         k.kill()
 

@@ -165,7 +165,10 @@ class _ViewHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
             return self._json(403, {"error": "disallowed Origin"})
-        cl = int(self.headers.get("Content-Length") or "0")
+        raw_cl = (self.headers.get("Content-Length") or "0").strip()
+        if not raw_cl.isascii() or not raw_cl.isdigit():
+            return self._json(400, {"error": "invalid Content-Length"})
+        cl = int(raw_cl)
         if cl > 16384:
             return self._json(413, {"error": "body too large"})
         try:

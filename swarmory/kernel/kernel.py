@@ -1,18 +1,18 @@
 """Core Kernel: single pure fold over log.jsonl, domain endpoints, session fencing, and clean end."""
 import json, math, threading, time, tomllib
 from pathlib import Path
+from swarmory.launcher import load_secrets
 from swarmory.plugins import load_plugins
 from swarmory.pricing import build_charge_body, stale_hold_items
 from swarmory.spec import build_boot_batch, design_cell_of, design_lines, load_limits, norm_acts
-from .door import ACT_KEY_RE, SHA_RE, Refusal, load_secrets, make_token, parse_act, verify_seat
+from .door import ACT_KEY_RE, SHA_RE, Refusal, make_token, parse_act, verify_seat
 from .judge import Judge
 from .log import KeyMismatch, Log, payload_hash
 from .meter import Meter, nodes
 from .sight import HookFault, Sight
 from .store import Store
 
-DEFAULT_ACTS = {"board.post": {"text": ("str", 4096), "tag": ("opt", ("str", 32))}}
-
+MAX_INFLIGHT_HOLDS = 4
 class Kernel:
     def __init__(self, folder: Path, registry: dict = None):
         self.folder, self.boot = folder, json.loads((folder / "boot.json").read_text())
@@ -23,7 +23,8 @@ class Kernel:
         self.boxes, self.sessions, self.exits = {}, {}, {}
         resolved, loaded = load_plugins(self.design, registry=registry)
         self.tick_cfg = self.design.get("tick", {"driver": "wall", "period": 30})
-        self.tick_driver, self.acts = self.tick_cfg.get("driver", "wall"), norm_acts(self.boot.get("acts") or resolved.get("acts") or DEFAULT_ACTS)
+        self.tick_driver = self.tick_cfg.get("driver", "wall")
+        self.acts = norm_acts(self.boot.get("acts") or resolved.get("acts") or {"board.post": {"text": ("str", 4096), "tag": ("opt", ("str", 32))}})
         self.store = Store(folder / "store.git", self.limits.max_push_bytes, self.limits.max_tree_bytes)
         self.judge, self.sight = Judge(self, self.mission, folder / "mission"), Sight(self, loaded)
         groups = self.design.get("group") or self.design.get("cell") or []
@@ -42,7 +43,6 @@ class Kernel:
         for line, tip in {e["body"]["line"]: e["body"]["tip"] for e in self.log.events if e["kind"] == "judge.verdict" and e["body"].get("landed") and e["body"].get("tip")}.items():
             if self.store.tip(line) != tip: self.store.move(f"refs/heads/{line}", tip)
         for aid in self.judge.pending(): self.judge.queue.put(aid)
-
     def visible_refs(self, box: dict):
         return ({**({f"refs/heads/{box['line']}": tip} if (tip := self.store.tip(box["line"])) else {}),
                  **{f"refs/delivered/{s[:12]}": s for s in sorted(self.sight.synced_shas.get(box["name"], ()))}}, f"refs/heads/{box['line']}")
@@ -104,9 +104,9 @@ class Kernel:
             try: self.append("kernel", "sys.refusal", {"seat": seat, "act_kind": act_kind, "kinds": sorted(kinds)}, key=f"#refusal:{seat}:{act_key}", to=seat, group=self.boxes[seat]["cell"])
             except KeyMismatch: pass
     def act(self, box: dict, raw: bytes) -> dict:
-        groups = {n: b["cell"] for n, b in self.boxes.items()}
-        ctx = {"seats": set(self.boxes), "targets": set(self.judge.targets), "groups": groups,
-               "audiences": set(self.boxes) | set(groups.values()) | {"all"}, "max_act_bytes": self.limits.max_act_bytes, "max_str_bytes": self.limits.max_str_bytes}
+        gmap = self.sight.groups_by_seat
+        ctx = {"seats": set(self.boxes), "targets": set(self.judge.targets), "groups": gmap,
+               "audiences": set(self.boxes) | set(gmap.values()) | {"all"}, "max_act_bytes": self.limits.max_act_bytes, "max_str_bytes": self.limits.max_str_bytes}
         try: p = parse_act(raw, box["name"], box.get("verbs"), self.acts, self.sight.shown.get(box["name"], []), ctx)
         except Refusal as r:
             try: req = json.loads(raw or b"{}") if len(raw) <= self.limits.max_act_bytes else {}
@@ -126,15 +126,14 @@ class Kernel:
         return ev
     def turn_end(self, box: dict, req: dict) -> dict:
         seat, last_del = box["name"], self.sight.last_deliver_seq.get(box["name"], 0)
-        if req.get("status") == "paused" or self.meter.paused_wait(seat) > 0:
+        no_ans = req.get("check_model") and self.meter.answered_seq.get(seat, 0) <= last_del
+        saw_pause = no_ans and (self.meter.paused_seq.get(seat, 0) > last_del or self.meter.paused_seq.get(None, 0) > last_del)
+        if req.get("status") == "paused" or self.meter.paused_wait(seat) > 0 or saw_pause:
             return {"status": "paused", "wait_s": round(max(1.0, self.meter.paused_wait(seat)), 3)}
-        if req.get("check_model") and self.meter.answered_seq.get(seat, 0) <= last_del:
-            if self.meter.paused_seq.get(seat, 0) > last_del or self.meter.paused_seq.get(None, 0) > last_del:
-                return {"status": "paused", "wait_s": round(max(1.0, self.meter.paused_wait(seat)), 3)}
-            return {"status": "budget_spent" if self.meter.is_over(box) else "no_model_answer", "wait_s": 0}
-        ev = self.append("kernel", "sys.turn.end", {"seat": seat, "turn": req.get("turn", self.sight.turns[seat]), "status": req.get("status", "ok")}, group=box["cell"])
+        if no_ans: return {"status": "budget_spent" if self.meter.is_over(box) else "no_model_answer", "wait_s": 0}
+        self.append("kernel", "sys.turn.end", {"seat": seat, "turn": req.get("turn", self.sight.turns[seat]), "status": req.get("status", "ok")}, group=box["cell"])
         self.sight.maybe_advance()
-        return {**ev, "status": "ok"}
+        return {"status": "ok", "tick": self.tick}
     def settle_holds(self, gw_pid=None, max_age: float = 900.0):
         if items := stale_hold_items(self.meter, self.boxes, self.tick, gw_pid, max_age): self.append_batch(items)
     def internal_boot(self, req: dict = None) -> dict:
@@ -149,6 +148,8 @@ class Kernel:
         if box.get("model") and asked != box["model"]: raise Refusal("model_mismatch", f"seat {seat} may only call {box['model']}", 403)
         with self.lock:
             self.settle_holds(max_age=900.0)
+            if sum(1 for h in self.meter.holds.values() if h["seat"] == seat) >= MAX_INFLIGHT_HOLDS:
+                raise Refusal("too_many_inflight", "too many concurrent model calls", 429)
             self.meter.refuse(box, {"usd": float(est)})
             ev = self.append("gateway", "meter.hold", {"call": call, "seat": seat, "est": float(est), "gw_pid": req.get("gw_pid"), "at": round(time.time(), 3), "model": asked or "", "nodes": nodes(box)}, key=f"#hold:{call}", group=box["cell"])
         return {**ev, "seat": seat, "model": box.get("model"), "sealed": bool(self.boot.get("sealed"))}

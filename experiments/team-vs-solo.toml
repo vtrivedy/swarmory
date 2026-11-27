@@ -6,7 +6,7 @@ seconds = 120
 [arms.solo]
 design = "../designs/flat"
 replicates = 20
-seat = [{name = "climber", role = "agent", cmd = ["{python}", "-m", "bench.agents", "climber"], args = {steps = 12}}]
+seat = [{name = "climber", group = "all", cmd = ["{python}", "-m", "bench.agents", "climber"], args = {steps = 12}}]
 
 [arms.team]
 design = "../designs/flat"

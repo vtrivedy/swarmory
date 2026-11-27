@@ -11,7 +11,6 @@ from pathlib import Path
 from swarmory import lab
 from swarmory.kernel.door import Refusal
 from swarmory.kernel.kernel import Kernel
-from swarmory.plugins.view import RunView
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLF = ROOT / "missions" / "golf"

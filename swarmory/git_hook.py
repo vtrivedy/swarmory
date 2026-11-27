@@ -21,8 +21,9 @@ def main():
     if not qdir:
         sys.exit("swarmory: missing GIT_QUARANTINE_PATH")
     cap = int(os.environ.get("SWARMORY_MAX_UNCOMPRESSED", str(32 * 1024 * 1024)))
+    git_iso = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
     qenv = {k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
-    qenv["GIT_OBJECT_DIRECTORY"] = qdir
+    qenv.update(git_iso, GIT_OBJECT_DIRECTORY=qdir)
     out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
                          capture_output=True, text=True, env=qenv, check=True).stdout
     if sum(int(x) for x in out.split() if x.isdigit()) > cap:
@@ -30,8 +31,8 @@ def main():
     store = os.environ["SWARMORY_STORE"]
     revs = (f"{new}\n" + (f"^{old}\n" if old != ZERO else "")).encode()
     pk = subprocess.run(["git", "pack-objects", "--revs", "--stdout"], input=revs,
-                        capture_output=True, check=True).stdout
-    senv = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                        env={**os.environ, **git_iso}, capture_output=True, check=True).stdout
+    senv = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **git_iso}
     subprocess.run(["git", "--git-dir", store, "unpack-objects", "-q"], input=pk, env=senv, check=True)
     subprocess.run(["git", "--git-dir", store, "update-ref", f"refs/seats/{user}/{new}", new], env=senv, check=True)
     sock = os.environ.get("SWARMORY_INTERNAL_SOCK", "")

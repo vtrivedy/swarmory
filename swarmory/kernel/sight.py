@@ -130,28 +130,31 @@ class Sight:
     def pop_restarts(self) -> list:
         out, self.restarts = list(self.restarts), []
         return out
+    def _reply(self, status: str, facts: list = None, **kw) -> dict:
+        return {"tick": self.k.tick, "status": status, "facts": [] if facts is None else facts, **kw}
     def deliver(self, seat: str, trigger: str = "turn", wait: float = 0) -> dict:
         end = time.monotonic() + min(float(wait), 30.0)
         while True:
-            if self.k.ended: return {"tick": self.k.tick, "status": "ended", "facts": []}
-            if pw := self.k.meter.paused_wait(seat): return {"tick": self.k.tick, "status": "paused", "wait_s": round(pw, 3), "facts": []}
-            if self.seat_state.get(seat) == "restarting": return {"tick": self.k.tick, "status": "wait", "facts": []}
+            if self.k.ended: return self._reply("ended")
+            if pw := self.k.meter.paused_wait(seat): return self._reply("paused", wait_s=round(pw, 3))
+            if self.seat_state.get(seat) == "restarting": return self._reply("wait")
             if trigger == "turn":
                 self.seat_state[seat] = "waiting"
                 self.maybe_advance()
-                if self.k.ended: return {"tick": self.k.tick, "status": "ended", "facts": []}
+                if self.k.ended: return self._reply("ended")
                 ready = (wt := self._wake_tick(seat)) is not None and wt <= self.k.tick
                 seqs, tn = (self._pop_due(seat), self.turns[seat] + 1) if ready else ([], self.turns[seat])
-            else: seqs, tn, ready = self._pop_due(seat), self.turns[seat], False
-            if trigger != "turn": ready = bool(seqs) or time.monotonic() >= end
+            else:
+                seqs, tn = self._pop_due(seat), self.turns[seat]
+                ready = bool(seqs) or time.monotonic() >= end
             if ready:
                 if trigger == "turn" or seqs:
                     key = f"#deliver:{seat}:{tn}:turn" if trigger == "turn" else f"#deliver:{seat}:{len(self.shown[seat])}:{seqs[-1]}:hook"
                     self.k.append("kernel", "sys.deliver", {"seat": seat, "turn": tn, "session": self.k.sessions[seat],
                                   "seqs": seqs, "trigger": trigger}, key=key, group=self.groups_by_seat[seat])
                 facts = render_facts(self.k.log.events, self.seq_to_ord[seat], seat, self.groups_by_seat[seat], seqs)
-                return {"tick": self.k.tick, "status": "ok", "facts": facts, **({"turn": tn} if trigger == "turn" else {})}
-            if (left := end - time.monotonic()) <= 0: return {"tick": self.k.tick, "status": "wait", "facts": []}
+                return self._reply("ok", facts, **({"turn": tn} if trigger == "turn" else {}))
+            if (left := end - time.monotonic()) <= 0: return self._reply("wait")
             with self.cond: self.cond.wait(min(left, 0.25))
     def maybe_advance(self):
         if self.k.tick_driver != "lockstep" or self.k.ended or not self.seats: return

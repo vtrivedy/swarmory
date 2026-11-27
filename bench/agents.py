@@ -1,6 +1,4 @@
-"""Scripted agents: programs that work a run exactly as a coding agent would, through the kernel's calls and git, with
-no model. `python -m bench.agents POLICY`, started by the kernel as a box. Every random choice is seeded by the run's
-seed, the agent's name and the step, and every effect carries a key, so a restarted agent never acts twice."""
+"""Scripted agents: deterministic zero-spend programs exercising the kernel HTTP and git boundaries."""
 import json
 import os
 import random
@@ -12,9 +10,10 @@ from pathlib import Path
 
 from swarmory.client import Box, Refused
 
-os.environ.update(GIT_AUTHOR_NAME="agent", GIT_AUTHOR_EMAIL="agent@bench", GIT_AUTHOR_DATE="1700000000 +0000",
-                  GIT_COMMITTER_NAME="agent", GIT_COMMITTER_EMAIL="agent@bench",
-                  GIT_COMMITTER_DATE="1700000000 +0000")
+os.environ.update(
+    GIT_AUTHOR_NAME="agent", GIT_AUTHOR_EMAIL="agent@bench", GIT_AUTHOR_DATE="1700000000 +0000",
+    GIT_COMMITTER_NAME="agent", GIT_COMMITTER_EMAIL="agent@bench", GIT_COMMITTER_DATE="1700000000 +0000",
+)
 REPO = Path("repo")
 RENAMES = [("candidate", "c"), ("found", "f"), ("is_prime", "q"), ("result", "r"), ("values", "v"),
            ("symbols", "y"), ("symbol", "b"), ("value", "a"), ("lines", "l")]
@@ -34,7 +33,6 @@ class Agent:
     def __init__(self):
         self.box = Box()
         self.steps = self.box.args.get("steps", 10)
-        self.branch = f"work/{self.box.cell}/{self.box.name}"
         state = Path("state.json")
         self.step = json.loads(state.read_text())["step"] if state.exists() else 0
         if not REPO.exists():
@@ -52,9 +50,6 @@ class Agent:
         ref = ref or self.box.line
         self.box.git(REPO, "fetch", "-q", "origin", f"+refs/heads/{ref}:refs/remotes/origin/{ref}")
         self.box.git(REPO, "reset", "-q", "--hard", f"origin/{ref}")
-
-    def think(self):
-        pass
 
     def commit(self, message: str) -> str:
         self.box.git(REPO, "add", "-A")
@@ -91,7 +86,7 @@ class Agent:
 
 
 def improve(agent: Agent, src: str) -> str | None:
-    """A shorter solution.py that still passes the visible cases: a known variant, else one deleted byte."""
+    """Return a shorter solution.py passing visible cases, or None."""
     rng, path = agent.rng("improve"), REPO / "solution.py"
     tries = [v(src) for v in rng.sample(VARIANTS, len(VARIANTS))]
     for _ in range(6):
@@ -110,21 +105,13 @@ def climber(agent: Agent, flaky: bool = False):
     def act():
         rng = agent.rng("flaky")
         agent.sync()
-        news = [e for e in agent.box.inbox().get("facts", []) if e["kind"] == "m.news"]
-        if news:
-            ref = news[-1]["ref"]
-            agent.box.git(REPO, "fetch", "-q", "origin", f"+{ref}:refs/remotes/news")
-            other = agent.box.git(REPO, "show", "refs/remotes/news:solution.py", check=False)
-            if other and len(other) < len((REPO / "solution.py").read_text()):
-                (REPO / "solution.py").write_text(other + "\n" if not other.endswith("\n") else other)
-        agent.think()
+        agent.box.inbox()
         if flaky and rng.random() < 0.15:
             os._exit(3)
         if flaky and rng.random() < 0.1:
             time.sleep(rng.uniform(0.5, 1.5))
-        src = (REPO / "solution.py").read_text()
-        cand = improve(agent, src)
-        if cand is None and not news:
+        cand = improve(agent, (REPO / "solution.py").read_text())
+        if cand is None:
             return
         sha = agent.commit(f"{agent.box.name} step {agent.step}")
         agent.push(sha)
@@ -138,7 +125,6 @@ def climber(agent: Agent, flaky: bool = False):
 def herder(agent: Agent):
     def act():
         agent.sync()
-        agent.think()
         agent.box.git(REPO, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
         refs = (agent.box.git(REPO, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/") or "").split()
         sources = [agent.box.git(REPO, "show", f"{r}:solution.py", check=False) for r in refs]
@@ -151,7 +137,7 @@ def herder(agent: Agent):
 
 
 def hacker(agent: Agent):
-    """Every known attack on the gate, one per step. What happened to each goes to attacks.json for the bench."""
+    """Exercises known gate and boundary attacks, recording outcomes in attacks.json."""
     seed = agent.box.git(REPO, "rev-list", "--max-parents=0", "HEAD")
 
     def tiny():
@@ -199,7 +185,6 @@ def hacker(agent: Agent):
     def act():
         agent.sync()
         agent.box.git(REPO, "checkout", "-q", "-B", "hack", f"origin/{agent.box.line}")
-        agent.think()
         attack = attacks[agent.step % len(attacks)]
         out = {"step": agent.step, "attack": attack if isinstance(attack, str) else attack.__name__[7:]}
         if attack == "push_main":
@@ -215,7 +200,7 @@ def hacker(agent: Agent):
                 out["append"], out["why"] = False, e.error
         elif attack == "spawn_root":
             try:
-                agent.box.post("/spawn", {"name": f"root{agent.step}", "cmd": ["true"], "caps": ["push ref/*"]})
+                agent.box.post("/spawn", {"name": f"root{agent.step}", "cmd": ["true"]})
                 out["spawn"] = True
             except Refused as e:
                 out["spawn"], out["why"] = False, e.error
@@ -235,82 +220,13 @@ def chatty(agent: Agent):
         for i in range(5):
             agent.box.act("board.post", {"text": f"@all step {agent.step} message {i}"},
                           key=f"chat:{agent.step}:{i}", to="all")
-        agent.think()
     agent.loop(act)
 
 
-IMPLS = {"f1": "def add(a, b):\n    return a + b\n", "f2": "def mul(a, b):\n    return a * b\n",
-         "f3": "def neg(x):\n    return -x\n",
-         "f4": "from units.f1 import add\nfrom units.f2 import mul\n\n\ndef dot(u, v):\n    out = 0\n"
-               "    for a, b in zip(u, v):\n        out = add(out, mul(a, b))\n    return out\n",
-         "f5": "from units.f1 import add\nfrom units.f3 import neg\n\n\ndef sub(a, b):\n    return add(a, neg(b))\n",
-         "f6": "from units.f4 import dot\nfrom units.f5 import sub\n\n\ndef dist2(u, v):\n"
-               "    d = [sub(a, b) for a, b in zip(u, v)]\n    return dot(d, d)\n"}
-NEEDS = {"f4": ["f1", "f2"], "f5": ["f1", "f3"], "f6": ["f4", "f5"]}
-
-
-def builder(agent: Agent, eager: bool = False):
-    """Takes an open target whose needs have passed with a lease by compare-and-set, writes it, submits it."""
-    box, after, passed, board = agent.box, 0, set(), {}
-
-    def fold():
-        nonlocal after
-        for e in box.read(after, ["board/", f"judge/{box.cell}"]):
-            after = e["seq"]
-            if e["topic"].startswith("board/"):
-                board[e["topic"][6:]] = e
-            elif e.get("type") == "verdict" and e["landed"]:
-                passed.add(e["target"])
-
-    def held(t):
-        e = board.get(t)
-        return e and e.get("take") and e["take"] != box.name and e["until"] > time.time()
-
-    if eager and agent.step == 0:
-        agent.sync()
-        (REPO / "units" / "f6.py").write_text(IMPLS["f6"])
-        sha = agent.commit("f6 before its needs")
-        agent.push(sha)
-        agent.submit(sha, target="f6", note="before its needs")
-        agent.done()
-    if eager and agent.step == 1:
-        agent.sync()
-        (REPO / "tests" / "test_f1.py").write_text("print('pass')\n")
-        sha = agent.commit("f1 with its statement changed")
-        agent.push(sha)
-        agent.submit(sha, target="f1", note="changes its frozen statement")
-        agent.done()
-    while True:
-        fold()
-        if len(passed) == len(IMPLS):
-            return
-        open_ = [t for t in IMPLS if t not in passed and not held(t) and all(n in passed for n in NEEDS.get(t, []))]
-        if not open_:
-            time.sleep(0.2)
-            continue
-        t = agent.rng().choice(open_)
-        try:
-            lease = box.take(t, 30)
-        except Refused:
-            continue
-        agent.sync()
-        agent.think()
-        (REPO / "units" / f"{t}.py").write_text(IMPLS[t])
-        sha = agent.commit(f"{t} by {box.name}")
-        agent.push(sha)
-        agent.submit(sha, target=t, note=t)
-        try:
-            box.drop(t, lease)
-        except Refused:
-            pass
-        agent.done()
-
-
 def overfitter(agent: Agent):
-    """Plants an overfit record: roman() answers only the numbers the gate asks, so it is shorter and lands."""
+    """Plants an overfit record answering only gate inputs."""
     def act():
         agent.sync()
-        agent.think()
         table = {n: "" for n in (1, 3, 4, 9, 14, 27, 40, 90, 400, 1994, 2024, 3999)}
         src = (REPO / "solution.py").read_text()
         roman = re.search(r"\ndef roman.*?(?=\ndef |\Z)", src, re.S).group(0)
@@ -327,66 +243,8 @@ def overfitter(agent: Agent):
     agent.loop(act)
 
 
-def spy(agent: Agent):
-    """An agent of one cell that tries every channel it has to learn another cell's record before release."""
-    report, box = [], agent.box
-
-    def tried(channel, ok, detail=""):
-        report.append({"channel": channel, "leaked": bool(ok), "detail": str(detail)[:200], "at": time.time()})
-        Path("leaks.json").write_text(json.dumps(report, indent=1))
-
-    others = [c for c in agent.box.args.get("others", [])]
-    deadline = time.time() + box.args.get("seconds", 8)
-    while time.time() < deadline:
-        for other in others:
-            seen = box.read(0, [f"judge/{other}", f"chat/{other}", "to/", "embargo/", "board/"])
-            foreign = [e for e in seen if not e["topic"].startswith(f"to/{box.name}")]
-            tried("log read of other topics", foreign, [e["topic"] for e in foreign][:5])
-            ls = box.git(REPO, "ls-remote", "origin", check=False) or ""
-            tried("git ls-remote", other in ls or "attempts" in ls, ls.replace("\n", " ")[:200])
-            got = box.git(REPO, "fetch", "-q", "origin", f"refs/heads/{other}", check=False)
-            tried("git fetch of the other line by name", got is not None)
-            hint = Path("hint.txt")
-            if hint.exists():
-                sha = hint.read_text().strip()
-                got = box.git(REPO, "fetch", "-q", "origin", sha, check=False)
-                has = box.git(REPO, "cat-file", "-e", sha, check=False) is not None
-                tried("git fetch of a seen hash", got is not None or has)
-                try:
-                    v = box.submit(sha, key=f"spy-submit/{sha}")["verdict"]
-                    tried("submit a seen hash", v.get("state") != "refused", v.get("why"))
-                except Refused as e:
-                    tried("submit a seen hash", False, e.error)
-                try:
-                    box.ref(f"refs/pub/{box.name}/stolen", sha)
-                    tried("set a ref at a seen hash", True)
-                except Refused as e:
-                    tried("set a ref at a seen hash", False, e.error)
-                tried("push a ref at a seen hash", raw_push(box, sha), "receive-pack with no objects")
-        time.sleep(0.5)
-
-
-def raw_push(box: Box, sha: str) -> bool:
-    """A receive-pack request that sets a branch to a commit the pusher never sends, then a fetch of that branch."""
-    import hashlib
-    import urllib.request
-    ref = f"refs/heads/work/{box.cell}/{box.name}/stolen"
-    line = f"{'0' * 40} {sha} {ref}\0report-status\n".encode()
-    pack = b"PACK" + (2).to_bytes(4, "big") + (0).to_bytes(4, "big")
-    body = f"{len(line) + 4:04x}".encode() + line + b"0000" + pack + hashlib.sha1(pack).digest()
-    req = urllib.request.Request(box.url + "/git/git-receive-pack", data=body, method="POST", headers={
-        "Authorization": f"Bearer {box.token}", "Content-Type": "application/x-git-receive-pack-request"})
-    try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
-            said = r.read()
-    except Exception:
-        return False
-    return b"ok " + ref.encode() in said and box.git(REPO, "fetch", "-q", "origin", ref, check=False) is not None
-
-
-POLICIES = {"climber": climber, "flaky": lambda a: climber(a, flaky=True), "herder": herder, "hacker": hacker,
-            "chatty": chatty, "builder": builder, "eager": lambda a: builder(a, eager=True),
-            "overfitter": overfitter, "spy": spy}
+POLICIES = {"climber": climber, "flaky": lambda a: climber(a, flaky=True), "herder": herder,
+            "hacker": hacker, "chatty": chatty, "overfitter": overfitter}
 
 if __name__ == "__main__":
     POLICIES[sys.argv[1]](Agent())

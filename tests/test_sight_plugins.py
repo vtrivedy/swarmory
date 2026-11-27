@@ -394,7 +394,7 @@ def test_r6_twin_world_non_interference_and_remaining_scope(tmp_path):
             if red_noise:
                 assert len(objs) > len(view_objs), "positive control: store.git has red objects absent from blue view"
             obs.append((n0, b1["body"], b2["body"], r_on.value.kind, r_on.value.status,
-                        k.judge.seq_to_aid[sub_b["seq"]], inb, view_objs))
+                        sub_b["attempt"], inb, view_objs))
         finally:
             k.close()
     assert obs[0] == obs[1], "R6 twin-world non-interference violated for blue-1"

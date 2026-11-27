@@ -254,8 +254,13 @@ def test_modal_box_invariants_seat_candidate_readoption_and_sync(tmp_path):
     assert "volumes" not in cand_sb.kwargs
     assert cand_sb.terminated is True
     with tarfile.open(fileobj=io.BytesIO(cand_sb.staged_tar), mode="r") as tf:
-        names = set(tf.getnames())
+        members = tf.getmembers()
+        names = {m.name for m in members}
+        assert all((m.mode & 0o222) == 0 and m.uid == 0 and m.gid == 0 for m in members)
     assert "work/solution.py" in names and "judge/runner.py" in names
+    assert any("chmod -R a-w /work /judge" in " ".join(args) for args, _ in cand_sb.exec_calls)
+    assert any(args[:6] == ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--")
+               for args, _ in cand_sb.exec_calls)
 
     # Creation failure raises BoxStartError (for Judge seed canary)
     bad_mod, _ = _make_fake_modal(fail_create=True)

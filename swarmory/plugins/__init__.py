@@ -47,14 +47,7 @@ KITS_DIR = Path(__file__).resolve().parents[2] / "kits"
 def load_plugins(design: dict, registry: dict = None, kits_dir: Path = None) -> tuple[dict, list[tuple[str, dict]]]:
     reg = REGISTRY if registry is None else registry
     kdir = KITS_DIR if kits_dir is None else kits_dir
-    resolved = load_design(design, kits_dir=kdir, registry=reg)
-    loaded = []
-    for pl in resolved["plugin"]:
-        name = pl["use"]
-        if name not in reg:
-            raise SpecError(f"plugin.{name}: not in trusted registry")
-        params = {k: v for k, v in pl.items() if k != "use"}
-        loaded.append((name, reg[name](**params)))
+    resolved, loaded = load_design(design, kits_dir=kdir, registry=reg, return_loaded=True)
     has_sees = any("sees" in decl for _, decl in loaded)
     if has_sees and not resolved.get("allow_shared_line", False):
         groups = resolved.get("group") or resolved.get("cell") or []

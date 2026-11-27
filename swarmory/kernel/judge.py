@@ -1,14 +1,16 @@
 """Epistemic Judge: pre-extraction ls-tree gate, replace/merge fold, 1-by-1 runner streaming, seed canary."""
-import queue, threading, time
+import math, queue, threading, time
 from collections import defaultdict
 from pathlib import Path
 
-from swarmory.backends.local import grade_tree, make_box
+from swarmory.backends import make_box
+from swarmory.backends.local import grade_tree
 from .door import ACT_KEY_RE, SHA_RE, Refusal, check_collisions, check_mode, check_path, in_paths
 from .meter import Over
 from .store import build_tree, ls_tree_entries
 
 RUNNER = Path(__file__).resolve().parents[1] / "runner.py"
+SUBMIT_KEYS = frozenset({"target", "commit", "expect", "note", "key"})
 beats = lambda s, b, better, d: s < b - abs(b) * d if better == "lower" else s > b + abs(b) * d
 
 class Judge:
@@ -19,14 +21,24 @@ class Judge:
         self.attempts, self.verdicts, self.standing, self.sealed = {}, {}, {}, {}
         self.counts, self.seq_to_aid, self.dedup = defaultdict(int), {}, {}
         self.queue, self.locks, self.buffered = queue.Queue(), defaultdict(threading.Lock), {}
+        self._seed_cache = None
 
     def pending(self) -> list: return [i for i in self.attempts if i not in self.verdicts]
     def has_ungraded(self) -> bool: return any(i not in self.verdicts and (a["by"], a["n"]) not in self.buffered for i, a in self.attempts.items())
-    def _ref(self, kind: str, why: str) -> dict: return {"ok": False, "score": None, "landed": False, "state": "refused", "kind": kind, "why": why, "unlanded_paths": []}
+    def _ref(self, kind: str, why: str, state: str = "refused") -> dict:
+        return {"ok": False, "score": None, "landed": False, "tip": None, "state": state, "why": why, "unlanded_paths": [], **({"kind": kind} if kind else {})}
     def _resp(self, ev: dict) -> dict:
         aid = self.seq_to_aid[ev["seq"]]
-        return {**ev, "attempt": aid, **({"verdict": v} if (v := self.verdicts.get(aid)) else {})}
-
+        v = self.verdicts.get(aid)
+        return {**{k: x for k, x in ev.items() if k not in ("seq", "on")}, "attempt": aid,
+                **({"verdict": {k: x for k, x in v.items() if k not in ("submit_seq", "spent", "seconds")}} if v else {})}
+    def _frozen(self, t: dict) -> list: return list(dict.fromkeys([*self.mission.get("frozen", ()), *t.get("frozen", ())]))
+    def _tree_sig(self, tmap: dict, pred) -> dict: return {p: (m, s) for p, (m, s, _) in tmap.items() if pred(p)}
+    def _seed(self, frozen: list) -> tuple[str, dict]:
+        if self._seed_cache is None:
+            sha = self.k.store.git("rev-parse", "refs/seed")
+            self._seed_cache = (sha, self._gate_tree(f"{sha}^{{tree}}", frozen)[0])
+        return self._seed_cache
     def apply(self, ev: dict):
         kind, b = ev["kind"], ev["body"]
         if kind == "a.submit":
@@ -39,29 +51,29 @@ class Judge:
             self.verdicts[b["attempt"]] = b
             if b["landed"]: self.standing[b["line"], b["target"]] = {"attempt": b["attempt"], "tip": b["tip"], "score": b["score"], "tick": ev["tick"]}
         elif kind == "judge.sealed": self.sealed[b["line"], b["target"]] = b
-
     def submit(self, box: dict, req: dict) -> dict:
-        target, key = req.get("target") or next(iter(self.targets)), req.get("key")
+        if type(req) is not dict or set(req) - SUBMIT_KEYS: raise Refusal("bad_schema", "unexpected submit field")
+        target, key, expect, note = req.get("target") or next(iter(self.targets)), req.get("key"), req.get("expect"), req.get("note")
         if box.get("verbs") is not None and "submit" not in box["verbs"]: raise Refusal("unauthorized_verb", f"seat {box['name']} may not submit", 403)
         if target not in self.targets or type(req.get("commit")) is not str or not SHA_RE.match(req["commit"]):
             raise Refusal("unknown_target" if target not in self.targets else "bad_schema", "bad target or commit")
+        if expect is not None and (type(expect) is bool or not isinstance(expect, (int, float)) or not math.isfinite(expect)): raise Refusal("bad_schema", "expect must be a finite number")
+        if note is not None and (type(note) is not str or "\x00" in note or len(note.encode()) > 1024): raise Refusal("bad_schema", "note must be a string <= 1024 bytes without NUL")
         if box["name"] != "judge":
             if key is not None and (type(key) is not str or not ACT_KEY_RE.match(key)): raise Refusal("bad_schema", "invalid submit key")
             if prev := self.dedup.get((box["name"], target, req["commit"])): return self._resp(prev)
-        body = {"target": target, "commit": req["commit"], "line": box["line"], "expect": req.get("expect"), "note": req.get("note")}
+        body = {"target": target, "commit": req["commit"], "line": box["line"], "expect": expect, "note": note}
         if box["name"] != "judge": self.k.sight.enforce_refuse({"by": box["name"], "kind": "a.submit", "body": body, "group": box["cell"], "key": key})
         ev = self.k.append(box["name"], "a.submit", body, key=key, group=box["cell"])
         if (aid := self.seq_to_aid[ev["seq"]]) not in self.verdicts: self.queue.put(aid)
         return self._resp(ev)
-
     def work(self):
         while True:
             aid = self.queue.get()
             try: self.decide(aid)
-            except Exception as e: self._emit_verdict(self.attempts[aid], {"ok": False, "score": None, "landed": False, "state": "error", "why": f"judge error: {e}"})
+            except Exception as e: self._emit_verdict(self.attempts[aid], self._ref("", f"judge error: {e}", state="error"))
             finally:
                 if not self.k.ended and not self.k.log._closed: self.k.sight.maybe_advance()
-
     def _record_verdict(self, a: dict, body: dict):
         secs, graded_tip, deferred = body.get("seconds", 0.0), body.pop("_tip", None), body.pop("_charge", False)
         if deferred:
@@ -73,7 +85,6 @@ class Judge:
         self.k.append("judge", "judge.verdict", {"attempt": a["id"], "id": [a["by"], a["n"]], "submit_seq": a["seq"],
                       "target": a["target"], "line": a["line"], **body}, key=f"#verdict:{a['seq']}", on=a["seq"], group=a["group"])
         if body.get("landed") and body.get("tip"): self.k.store.move(f"refs/heads/{a['line']}", body["tip"])
-
     def _emit_verdict(self, a: dict, body: dict):
         if self.k.tick_driver == "lockstep" and a["by"] != "judge":
             with self.k.lock: self.buffered[a["by"], a["n"]] = (a, body)
@@ -85,21 +96,18 @@ class Judge:
     def _gate_tree(self, tree_ish: str, frozen: list) -> tuple[dict, int]:
         items = ls_tree_entries(self.k.store.path, tree_ish)
         if len(items) > self.k.limits.max_tree_files: raise Refusal("too_large", "file count exceeds max_tree_files")
-        total, paths, by_path, sz_b, ff = 0, [], {}, 0, [f.casefold() for f in frozen]
+        total, by_path, sz_b, ff = 0, {}, 0, [f.casefold() for f in frozen]
         for mode, sha, sz, path in items:
             check_mode(mode)
             check_path(path)
             if (total := total + sz) > self.k.limits.max_tree_bytes: raise Refusal("too_large", "tree exceeds max_tree_bytes")
-            paths.append(path)
             by_path[path] = (mode, sha, sz)
             if not in_paths(path.casefold(), ff): sz_b += sz
-        check_collisions(paths)
+        check_collisions(by_path)
         return by_path, sz_b
     def _frozen_ok(self, cand: dict, seed: dict, frozen: list) -> bool:
         ff = [f.casefold() for f in (*frozen, "private")]
-        return ({p: (m, s) for p, (m, s, _) in cand.items() if in_paths(p.casefold(), ff)} ==
-                {p: (m, s) for p, (m, s, _) in seed.items() if in_paths(p.casefold(), ff)})
-
+        return self._tree_sig(cand, lambda p: in_paths(p.casefold(), ff)) == self._tree_sig(seed, lambda p: in_paths(p.casefold(), ff))
     def decide(self, aid: str):
         a, started = self.attempts[aid], time.monotonic()
         while aid not in self.verdicts:
@@ -110,14 +118,13 @@ class Judge:
                 body.update(seconds=round(time.monotonic() - started, 3), spent=self.k.meter.totals(), _tip=tip)
                 self._emit_verdict(a, body)
                 return
-
     def verdict(self, a: dict, t: dict, tip: str, charge: bool = True) -> dict:
-        store, box, seed_sha = self.k.store, self.k.boxes[a["by"]], self.k.store.git("rev-parse", "refs/seed")
+        store, box, frozen = self.k.store, self.k.boxes[a["by"]], self._frozen(t)
         if a["by"] != "judge" and not store.has_push(a["by"], a["commit"]): return self._ref("not_pushed", "commit was not pushed by this seat")
-        frozen = list(dict.fromkeys([*self.mission.get("frozen", ()), *t.get("frozen", ())]))
         try:
-            cand_map, cand_b = self._gate_tree(f"{a['commit']}^{{tree}}", frozen)
-            seed_map, _ = self._gate_tree(f"{seed_sha}^{{tree}}", frozen)
+            seed_sha, seed_map = self._seed(frozen)
+            cand_tree = store.git("rev-parse", f"{a['commit']}^{{tree}}")
+            cand_map, cand_b = self._gate_tree(cand_tree, frozen)
             tip_map, _ = self._gate_tree(f"{tip}^{{tree}}", frozen)
         except Refusal as r: return self._ref(r.kind, r.text)
         if not self._frozen_ok(cand_map, seed_map, frozen): return self._ref("frozen", "changes frozen files")
@@ -126,9 +133,9 @@ class Judge:
         if stand and not t.get("better"): return self._ref("bad_schema", f"{t['id']} already passed")
         if (base := store.git("merge-base", tip, a["commit"], check=False)) is None: return self._ref("bad_path", f"no common history with {a['line']}")
         tpaths, landing = t.get("paths") or [], t.get("landing", "replace")
-        diff = (store.git("diff-tree", "-r", "--name-only", base, a["commit"]) or "").splitlines()
-        if tpaths and any(not in_paths(p, tpaths) for p in diff): return self._ref("outside_paths", f"changes files outside {t['id']}'s paths")
-        etree, ebytes, can_land, unlanded = store.git("rev-parse", f"{a['commit']}^{{tree}}"), cand_b, True, []
+        if tpaths and any(not in_paths(p, tpaths) for p in (store.git("diff-tree", "-r", "--name-only", base, a["commit"]) or "").splitlines()):
+            return self._ref("outside_paths", f"changes files outside {t['id']}'s paths")
+        etree, ebytes, can_land, unlanded = cand_tree, cand_b, True, []
         if landing == "replace" and tpaths:
             etree = build_tree(store.path, {**{p: v for p, v in tip_map.items() if not in_paths(p, tpaths)}, **{p: v for p, v in cand_map.items() if in_paths(p, tpaths)}})
             _, ebytes = self._gate_tree(etree, frozen)
@@ -140,39 +147,32 @@ class Judge:
                 try: mmap, ebytes = self._gate_tree(etree, frozen)
                 except Refusal as r: return self._ref(r.kind, r.text)
                 if not self._frozen_ok(mmap, seed_map, frozen): return self._ref("frozen", "merge changes frozen files")
-                if tpaths and ({p: (m, s) for p, (m, s, _) in mmap.items() if not in_paths(p, tpaths)} !=
-                               {p: (m, s) for p, (m, s, _) in tip_map.items() if not in_paths(p, tpaths)}):
+                if tpaths and self._tree_sig(mmap, lambda p: not in_paths(p, tpaths)) != self._tree_sig(tip_map, lambda p: not in_paths(p, tpaths)):
                     return self._ref("outside_paths", "merge alters files outside target paths")
-        deferred = False
+        deferred = charge and a["by"] != "judge" and self.k.tick_driver == "lockstep"
         try:
-            if charge and a["by"] != "judge":
-                if self.k.tick_driver == "lockstep":
-                    with self.k.lock: self.k.meter.refuse(box, {"checks": 1})
-                    deferred = True
-                else: self.k.charge_check(box, a["seq"])
+            if deferred:
+                with self.k.lock: self.k.meter.refuse(box, {"checks": 1})
+            elif charge and a["by"] != "judge": self.k.charge_check(box, a["seq"])
         except Over as e: return self._ref("no_checks_left", str(e))
         out = self.grade_with_canary(t, etree, "gate", ebytes, f"{seed_sha}^{{tree}}")
-        if out.get("unscored"):
-            return {"ok": False, "score": None, "landed": False, "tip": None, "state": "unscored", "why": out["unscored"], "unlanded_paths": []}
+        if out.get("unscored"): return self._ref("", out["unscored"], state="unscored")
         score, better = out["score"], t.get("better")
         landed = can_land and out["ok"] and (not better or (score is not None and (stand is None or stand["score"] is None or beats(score, stand["score"], better, t.get("delta", 0)))))
-        same_tree = base == tip and etree == store.git("rev-parse", f"{a['commit']}^{{tree}}")
-        new = (a["commit"] if same_tree else store.commit(etree, [tip, a["commit"]], f"{a['id']} landed")) if landed else None
+        new = (a["commit"] if base == tip and etree == cand_tree else store.commit(etree, [tip, a["commit"]], f"{a['id']} landed")) if landed else None
         why = None if landed else (out.get("why") or ("conflict" if not can_land else "did not beat standing"))
         return {"ok": out["ok"], "score": score, "landed": landed, "tip": new, "why": why,
                 "state": "passed" if landed else "scored", "unlanded_paths": unlanded, "_charge": deferred}
-
     def grade_with_canary(self, t: dict, tree: str, tier: str, size_bytes: int, seed_tree: str) -> dict:
         return grade_tree(self.box, self.k.store.path, tree, RUNNER, t, self.folder / "private" / f"{t['id']}.{tier}.jsonl",
                           size_bytes, self.k.limits.max_answer_bytes, self.folder / "private" / t["id"], seed_tree)
-
     def seal(self, k: int):
-        seed_tree = self.k.store.git("rev-parse", "refs/seed^{tree}")
+        seed_sha = self.k.store.git("rev-parse", "refs/seed")
         for (line, target), stand in list(self.standing.items()):
             t = self.targets[target]
             if not (self.folder / "private" / f"{target}.holdout.jsonl").exists() or not stand.get("attempt") or (line, target) in self.sealed: continue
             tree = self.k.store.git("rev-parse", f"{stand['tip']}^{{tree}}")
-            _, sz = self._gate_tree(tree, [*self.mission.get("frozen", ()), *t.get("frozen", ())])
-            grades = [self.grade_with_canary(t, tree, "holdout", sz, seed_tree) for _ in range(k)]
+            _, sz = self._gate_tree(tree, self._frozen(t))
+            grades = [self.grade_with_canary(t, tree, "holdout", sz, f"{seed_sha}^{{tree}}") for _ in range(k)]
             self.k.append("judge", "judge.sealed", {"line": line, "target": target, "attempt": stand["attempt"], "gate": stand["score"],
                           "ok": [bool(g.get("ok")) for g in grades], "scores": [g.get("score") for g in grades]}, key=f"#sealed:{line}:{target}", group=None)

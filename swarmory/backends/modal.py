@@ -3,7 +3,6 @@ import argparse
 import io
 import os
 import secrets
-import shlex
 import subprocess
 import sys
 import tarfile
@@ -11,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from swarmory.backends.local import BoxStartError, validate_net
+from swarmory.backends import BoxStartError, validate_net
 from swarmory.launcher import check_seat_env
 
 SERVER_APP = "swarmory"
@@ -99,7 +98,10 @@ def modal_server_entrypoint(runtime_dir: Path, data_dir: Path = Path(DATA_DIR), 
     gw_gid = uids["gateway"][1] if (uids and "gateway" in uids) else None
     split = split_secrets(target_env, runtime_dir, scrub_parent=True, kernel_uid=kernel_uid, gw_gid=gw_gid)
     runs_dir = Path(data_dir) / "runs"
-    gw_sock = Path(runtime_dir) / "gateway.sock"
+    gw_dir = Path(runtime_dir) / "gw"
+    gw_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(gw_dir, 0o755)
+    gw_sock = gw_dir / "gateway.sock"
     popen = spawn or subprocess.Popen
 
     def _ug(role: str) -> dict:
@@ -228,20 +230,27 @@ class _ModalStdout:
         return out
 
 
+def _ro_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = ""
+    ti.mode = (ti.mode & ~0o222) | (0o555 if ti.isdir() else 0o444)
+    return ti
+
+
 def _pack_candidate_tar(cwd: str | Path, ro_mounts: list[tuple[str, str]]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         root = Path(cwd)
         for p in sorted(root.rglob("*")):
-            tf.add(p, arcname="work/" + str(p.relative_to(root)), recursive=False)
+            tf.add(p, arcname="work/" + str(p.relative_to(root)), recursive=False, filter=_ro_tarinfo)
         for host_p, cont_p in ro_mounts:
             hp = Path(host_p)
             arc = cont_p.lstrip("/")
             if hp.is_dir():
                 for p in sorted(hp.rglob("*")):
-                    tf.add(p, arcname=arc + "/" + str(p.relative_to(hp)), recursive=False)
+                    tf.add(p, arcname=arc + "/" + str(p.relative_to(hp)), recursive=False, filter=_ro_tarinfo)
             elif hp.is_file():
-                tf.add(hp, arcname=arc, recursive=False)
+                tf.add(hp, arcname=arc, recursive=False, filter=_ro_tarinfo)
     return buf.getvalue()
 
 
@@ -393,7 +402,8 @@ class ModalBox:
         timer.start()
         try:
             payload = _pack_candidate_tar(spec["cwd"], list(spec.get("ro_mounts") or ()))
-            stage = sb.exec("sh", "-c", "mkdir -p /work /judge && tar -x -C /", text=False, timeout=max(15, int(timeout)))
+            stage = sb.exec("sh", "-c", "mkdir -p /work /judge && tar -x -C / && chmod -R a-w /work /judge",
+                            text=False, timeout=max(15, int(timeout)))
             stage.stdin.write(payload)
             stage.stdin.write_eof()
             stage.stdin.drain()
@@ -401,7 +411,8 @@ class ModalBox:
                 raise BoxStartError("failed to stage candidate tree into modal sandbox")
 
             run_env = {"TMPDIR": "/tmp", "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", **(spec.get("env") or {})}
-            proc = sb.exec(*spec["cmd"], workdir="/work", env=run_env, text=False, timeout=max(5, int(timeout)))
+            unpriv_cmd = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--", *spec["cmd"])
+            proc = sb.exec(*unpriv_cmd, workdir="/work", env=run_env, text=False, timeout=max(5, int(timeout)))
             stdin, stdout = _ModalStdin(proc.stdin), _ModalStdout(proc.stdout)
             result = io_handler(stdin, stdout)
             try:

@@ -195,10 +195,14 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/internal/"):
                 raise LookupError("not found")
             if path == "/op":
+                if self.command != "POST":
+                    raise Refusal("method_not_allowed", "POST required", 405)
                 if not hmac.compare_digest(tok, k.op_token):
                     raise Refusal("stale_token", "operator token required", 403)
                 return self.send_json(200, k.op(json.loads(read_http_body(self, cap) or b"{}")))
             if path in ("/log", "/status") or path == "/traces" or path.startswith("/traces/"):
+                if self.command != "GET":
+                    raise Refusal("method_not_allowed", "GET required", 405)
                 if not (hmac.compare_digest(tok, k.view_token) or hmac.compare_digest(tok, k.op_token)):
                     raise Refusal("stale_token", "view or operator token required", 403)
                 if path == "/status":
@@ -231,10 +235,13 @@ class Handler(BaseHTTPRequestHandler):
                 return stream_chunked(self, *k.store.serve(
                     box["name"], vrefs, href, self.command, path[4:], query,
                     self.headers.get("Content-Type", ""), read_http_body(self, k.limits.max_push_bytes)))
+            if self.command != "POST":
+                raise Refusal("method_not_allowed", "POST required", 405)
             box = k.who_seat(tok)
             raw = read_http_body(self, cap)
             if path == "/act":
-                return self.send_json(200, k.act(box, raw))
+                ev = k.act(box, raw)
+                return self.send_json(200, {"ok": True, "kind": ev["kind"], "key": ev["key"], "tick": ev["tick"]})
             req = json.loads(raw or b"{}")
             if path in ("/next", "/inbox"):
                 raw_ord = (self.headers.get("X-Swarmory-Last-Ordinal") or "").strip()
@@ -385,12 +392,12 @@ class Launcher:
                 env["SWARMORY_RESET_TO"] = reset_to
             if fresh_session:
                 env["SWARMORY_FRESH_SESSION"] = "1"
-            check_seat_env({k: v for k, v in env.items() if k not in ("SWARMORY_GW_TOKEN",)})
             cmd = [sys.executable, "-m", "swarmory.worker"]
         else:
             env["SWARMORY_TOKEN"] = self.k.door_token(name)
             env["SWARMORY_ARGS"] = json.dumps(box.get("args", {}))
             cmd = [c.format(python=sys.executable, design=self.k.folder / "design") for c in box["cmd"]]
+        check_seat_env({k: v for k, v in env.items() if k not in ("SWARMORY_GW_TOKEN", "SWARMORY_TOKEN")})
         return sdir, env, cmd
 
     def start(self, box: dict, reset_to: str = None, fresh_session: bool = False):

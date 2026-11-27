@@ -27,12 +27,14 @@ from attacks.corpus import (
     build_ref_delta_thin_pack,
 )
 from swarmory import lab
-from swarmory.backends.local import BoxStartError, ContainerBox, ProcessBox, detect_oci_cli, validate_net
+from swarmory.backends import BoxStartError, validate_net
+from swarmory.backends.local import ContainerBox, ProcessBox, detect_oci_cli
 from swarmory.client import Box
-from swarmory.kernel.door import load_secrets, make_token
+from swarmory.kernel.door import make_token
 from swarmory.kernel.judge import Judge
 from swarmory.kernel.kernel import Kernel
 from swarmory.kernel.store import Store, git
+from swarmory.launcher import load_secrets
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLF = ROOT / "missions" / "golf"
@@ -329,6 +331,9 @@ def test_r3_container_argv_and_live_containment(tmp_path):
     with pytest.raises(ValueError):
         validate_net(["*"])
     cb = ContainerBox(cli="docker")
+    # Fail-closed: net allow-list without --internal bridge network MUST raise ValueError (never default bridge!)
+    with pytest.raises(ValueError, match="bridge network"):
+        cb.start({"net": ["example.com"], "cmd": ["true"]})
     argv = cb.build_run_argv({"cwd": str(tmp_path), "net": "none", "cmd": ["python3", "-I"]}, "sw-test")
     for flag in ("--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges", "--pids-limit", "--memory", "--cpus"):
         assert flag in argv
@@ -463,7 +468,7 @@ def test_r4_absence_store_thin_pack_quarantine_and_concurrency(tmp_path, monkeyp
 
 def test_mid_check_sigkill_reruns_under_same_check_key(tmp_path, monkeypatch):
     spec = {**tomllib.loads((ROOT / "designs" / "flat" / "design.toml").read_text()),
-            "seat": [{"name": "s1", "role": "agent", "cell": "all", "cmd": ["sleep", "60"]}]}
+            "seat": [{"name": "s1", "group": "all", "cmd": ["sleep", "60"]}]}
     run = lab.prepare(tmp_path / "run", GOLF, ROOT / "designs" / "flat", spec, seconds=60,
                       state_dir=tmp_path / "state")
     k = lab.start(run)
@@ -480,7 +485,8 @@ def test_mid_check_sigkill_reruns_under_same_check_key(tmp_path, monkeypatch):
         sha = box.git(work, "rev-parse", "HEAD")
         box.git(work, "push", "-q", "-f", "origin", "HEAD:refs/heads/seat/s1")
         sub = box.submit(sha, key="sub-slow", wait=False)
-        sseq = sub["seq"]
+        assert "seq" not in sub and "on" not in sub and sub["attempt"] == "s1-1"
+        sseq = next(e["seq"] for e in lab.events(run) if e["kind"] == "a.submit" and e["by"] == "s1")
         # Wait until meter.check is logged (check is in flight), then SIGKILL kernel!
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -507,5 +513,17 @@ def test_mid_check_sigkill_reruns_under_same_check_key(tmp_path, monkeypatch):
         verdicts = [e for e in evs if e["kind"] == "judge.verdict" and e["body"]["submit_seq"] == sseq]
         assert len(checks) == 1, f"must charge check exactly once across SIGKILL: {checks}"
         assert len(verdicts) == 1 and verdicts[0]["body"]["ok"], f"rerun must complete verdict: {verdicts}"
+        # Dedup-repeat /submit must strip internal seq/on/submit_seq/spent/seconds fields
+        box2 = _as_box(run, "s1", monkeypatch)
+        rep = box2.submit(sha, key="sub-slow", wait=True)
+        assert "seq" not in rep and "on" not in rep and rep["attempt"] == "s1-1"
+        assert "verdict" in rep and rep["verdict"]["ok"] is True
+        for secret_k in ("submit_seq", "spent", "seconds"):
+            assert secret_k not in rep["verdict"], f"leaked {secret_k} in {rep}"
+        # Unknown extra fields in /submit body must be rejected
+        from swarmory.client import Refused
+        with pytest.raises(Refused) as ei:
+            box2.post("/submit", {"commit": sha, "key": "sub-bad", "evil": 1})
+        assert ei.value.code == 400 and ei.value.kind == "bad_schema"
     finally:
         k2.kill()

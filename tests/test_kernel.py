@@ -12,8 +12,9 @@ import pytest
 
 from swarmory import lab
 from swarmory.client import Box, Refused
-from swarmory.kernel.door import in_paths, load_secrets, make_token
+from swarmory.kernel.door import in_paths, make_token
 from swarmory.kernel.log import Log
+from swarmory.launcher import load_secrets
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLF = ROOT / "missions" / "golf"
@@ -21,7 +22,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def seat(policy, name=None, cell="all", **args):
-    return {"name": name or policy, "role": "agent", "cell": cell, "cmd": ["{python}", "-m", "bench.agents", policy],
+    return {"name": name or policy, "group": cell, "cmd": ["{python}", "-m", "bench.agents", policy],
             "args": args}
 
 
@@ -83,9 +84,9 @@ def test_a_killed_kernel_continues_to_the_state_an_unkilled_run_reaches(tmp_path
 
 def test_a_box_cannot_reach_another_cells_commit_by_name_or_by_hash(tmp_path, monkeypatch):
     cells = [{"name": "red", "line": "red"}, {"name": "blue", "line": "blue"}]
-    spec = design("embargo", cell=cells, seat=[
-        {"name": "red", "role": "agent", "cell": "red", "cmd": ["sleep", "60"]},
-        {"name": "blue", "role": "agent", "cell": "blue", "cmd": ["sleep", "60"]}])
+    spec = design("embargo", group=cells, seat=[
+        {"name": "red", "group": "red", "cmd": ["sleep", "60"]},
+        {"name": "blue", "group": "blue", "cmd": ["sleep", "60"]}])
     run = lab.prepare(tmp_path / "run", GOLF, ROOT / "designs" / "embargo", spec, seconds=60,
                       state_dir=tmp_path / "state")
     k = lab.start(run)
@@ -125,7 +126,7 @@ def test_a_box_cannot_reach_another_cells_commit_by_name_or_by_hash(tmp_path, mo
 
 
 def test_holdout_reader_prefix_bypass_and_dumb_http_fail(tmp_path, monkeypatch):
-    spec = design("flat", seat=[{"name": "attacker", "role": "agent", "cell": "all", "cmd": ["sleep", "60"]}])
+    spec = design("flat", seat=[{"name": "attacker", "group": "all", "cmd": ["sleep", "60"]}])
     run = lab.prepare(tmp_path / "run", GOLF, ROOT / "designs" / "flat", spec, seconds=60,
                       state_dir=tmp_path / "state")
     k = lab.start(run)

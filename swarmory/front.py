@@ -12,9 +12,13 @@ ALLOWED_METHODS = frozenset({"GET", "POST"})
 ALLOWED_VERSIONS = frozenset({"HTTP/1.0", "HTTP/1.1"})
 
 
+def _has_ctl(s: str) -> bool:
+    return any(c in s for c in ("\r", "\n", "\x00"))
+
+
 def _bad_path(path: str) -> bool:
     low = path.lower()
-    if "//" in path or "\\" in path or "\x00" in path or "%2e" in low or "%2f" in low or "%5c" in low:
+    if "//" in path or "\\" in path or _has_ctl(path) or "%2e" in low or "%2f" in low or "%5c" in low:
         return True
     return any(seg in (".", "..") for seg in path.split("/"))
 
@@ -51,7 +55,14 @@ class FrontRouter:
             req_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
             if not req_line:
                 return
-            parts = req_line.decode("latin-1").strip().split(" ")
+            req_str = req_line.decode("latin-1")
+            if req_str.endswith("\r\n"):
+                req_str = req_str[:-2]
+            elif req_str.endswith("\n"):
+                req_str = req_str[:-1]
+            if _has_ctl(req_str):
+                return await _send_err(writer, 400, "invalid control character in request line")
+            parts = req_str.split(" ")
             if len(parts) != 3:
                 return await _send_err(writer, 400, "bad request line")
             method, raw_target, version = parts
@@ -67,7 +78,11 @@ class FrontRouter:
                     break
                 if b":" not in line:
                     return await _send_err(writer, 400, "malformed header")
-                k, _, v = line.decode("latin-1").strip().partition(":")
+                hdr_str = line.decode("latin-1")
+                hdr_str = hdr_str[:-2] if hdr_str.endswith("\r\n") else hdr_str.rstrip("\n")
+                if _has_ctl(hdr_str):
+                    return await _send_err(writer, 400, "invalid control character in header")
+                k, _, v = hdr_str.partition(":")
                 kl, vv = k.strip().lower(), v.strip()
                 if kl == "content-length":
                     if seen_cl or not vv.isascii() or not vv.isdigit():
@@ -110,9 +125,9 @@ class FrontRouter:
                 total = 0
                 while True:
                     sz_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
-                    if not sz_line:
+                    if not sz_line or not sz_line.endswith(b"\r\n"):
                         return await _send_err(writer, 400, "truncated chunk")
-                    sz_tok = sz_line.split(b";", 1)[0].strip()
+                    sz_tok = sz_line[:-2].split(b";", 1)[0].strip()
                     if not CHUNK_HEX_RE.match(sz_tok):
                         return await _send_err(writer, 400, "invalid chunk size")
                     sz = int(sz_tok, 16)
@@ -121,15 +136,21 @@ class FrontRouter:
                     total += sz
                     up_w.write(sz_line)
                     if sz:
-                        up_w.write(await reader.readexactly(sz + 2))
+                        data = await asyncio.wait_for(reader.readexactly(sz + 2), timeout=30.0)
+                        if not data.endswith(b"\r\n"):
+                            return await _send_err(writer, 400, "malformed chunk terminator")
+                        up_w.write(data)
                     else:
-                        up_w.write(await reader.readline())
+                        tr = await asyncio.wait_for(reader.readline(), timeout=30.0)
+                        if tr != b"\r\n":
+                            return await _send_err(writer, 400, "chunked trailers not allowed")
+                        up_w.write(tr)
                         break
                     await up_w.drain()
             elif cl:
                 rem = cl
                 while rem > 0:
-                    chunk = await reader.read(min(65536, rem))
+                    chunk = await asyncio.wait_for(reader.read(min(65536, rem)), timeout=30.0)
                     if not chunk:
                         break
                     up_w.write(chunk)

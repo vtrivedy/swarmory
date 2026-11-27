@@ -90,17 +90,17 @@ class Box:
             req["on"] = on
         return self.post("/act", req)
 
-    def next(self, wait: float = 0) -> dict:
+    def _poll(self, path: str, wait: float = 0) -> dict:
         cur = max(self.last_ordinal, self._read_ordinal())
-        res = self.post("/next", {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
+        res = self.post(path, {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
         self._record_ordinals(res)
         return res
 
+    def next(self, wait: float = 0) -> dict:
+        return self._poll("/next", wait)
+
     def inbox(self, wait: float = 0) -> dict:
-        cur = max(self.last_ordinal, self._read_ordinal())
-        res = self.post("/inbox", {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
-        self._record_ordinals(res)
-        return res
+        return self._poll("/inbox", wait)
 
     def turn_end(self, turn: int = 0, status: str = "ok", check_model: bool = False) -> dict:
         return self.post("/turn-end", {"turn": turn, "status": status, "check_model": check_model})

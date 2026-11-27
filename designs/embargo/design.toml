@@ -1,32 +1,31 @@
-# Two cells on their own lines. A cell sees only its own line, attempts and chat. Each cell has its own check quota.
+# Two embargoed island groups on separate lines with periodic conference sync (`embargo-islands` kit).
 
-[roles]
-agent = ["read log/chat/{cell}", "append log/chat/{cell}", "read log/to/{self}", "read log/judge/{cell}",
-         "fetch ref/heads/{line}", "fetch ref/heads/work/{cell}/*", "push ref/heads/work/{cell}/{self}/*",
-         "fetch ref/pub/{self}/*", "submit target/*"]
+kit = "embargo-islands"
 
-[[cell]]
+[tick]
+driver = "wall"
+period = 30
+
+[[group]]
 name = "red"
 line = "red"
 budget = {checks = 30}
 
-[[cell]]
+[[group]]
 name = "blue"
 line = "blue"
 budget = {checks = 30}
 
 [[seat]]
 name = "red"
-role = "agent"
-cell = "red"
+group = "red"
 count = 2
 cmd = ["{python}", "-m", "bench.agents", "climber"]
 args = {steps = 10}
 
 [[seat]]
 name = "blue"
-role = "agent"
-cell = "blue"
+group = "blue"
 count = 2
 cmd = ["{python}", "-m", "bench.agents", "climber"]
 args = {steps = 10}

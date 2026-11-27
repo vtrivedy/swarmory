@@ -32,10 +32,13 @@ GEMINI_FIELDS = frozenset({
     "safetySettings", "safety_settings", "tools", "toolConfig", "tool_config", "cachedContent", "cached_content",
 })
 GEMINI_MODEL_RE = re.compile(r"^(v1beta/models/)([^/:]+)(:(?:generateContent|streamGenerateContent|countTokens))\Z")
-SEALED_TOOL_PREFIXES = ("web_search", "web_fetch", "mcp")
+SEALED_TOOL_PREFIXES = (
+    "web_search", "web_fetch", "mcp",
+    "code_execution", "code_interpreter", "file_search", "computer_use", "image_generation",
+)
 GEMINI_SEALED_KEYS = frozenset({
     "google_search", "googleSearch", "google_search_retrieval", "googleSearchRetrieval",
-    "url_context", "urlContext",
+    "url_context", "urlContext", "code_execution", "codeExecution",
 })
 
 
@@ -123,8 +126,7 @@ class AnthropicRoute:
                 hdrs.pop("anthropic-beta", None)
         hdrs["content-type"] = "application/json"
         hdrs["accept-encoding"] = "identity"
-        up_path = path + (f"?{query}" if query else "")
-        hdrs, up_path = sign_fn(hdrs, up_path)
+        hdrs, up_path = sign_fn(hdrs, path)
         return json.dumps(clean).encode(), hdrs, up_path
 
     def usage(self, body: bytes) -> tuple[str, dict]:
@@ -184,14 +186,16 @@ class OpenAIRoute:
         if route_key == "v1/chat/completions" and clean.get("stream"):
             opts = clean.get("stream_options") if isinstance(clean.get("stream_options"), dict) else {}
             clean["stream_options"] = {**opts, "include_usage": True}
-        if sealed and isinstance(clean.get("tools"), list):
-            clean["tools"] = _strip_tools(clean["tools"], SEALED_TOOL_PREFIXES)
-        hdrs = {k.lower(): v for k, v in headers.items()
-                if k.lower() in ("content-type", "openai-beta", "originator", "session_id", "session-id", "user-agent")}
+        if sealed:
+            clean.pop("store", None)
+            clean.pop("previous_response_id", None)
+            if isinstance(clean.get("tools"), list):
+                clean["tools"] = _strip_tools(clean["tools"], SEALED_TOOL_PREFIXES)
+        allow_h = ("content-type", "originator", "session_id", "session-id", "user-agent") + (() if sealed else ("openai-beta",))
+        hdrs = {k.lower(): v for k, v in headers.items() if k.lower() in allow_h}
         hdrs["content-type"] = "application/json"
         hdrs["accept-encoding"] = "identity"
-        up_path = path + (f"?{query}" if query else "")
-        hdrs, up_path = sign_fn(hdrs, up_path)
+        hdrs, up_path = sign_fn(hdrs, path)
         return json.dumps(clean).encode(), hdrs, up_path
 
     def usage(self, body: bytes) -> tuple[str, dict]:
@@ -244,14 +248,17 @@ class GeminiRoute:
 
     def forward(self, route_key: str, req: dict, headers: dict, path: str, query: str, sealed: bool, sign_fn: Callable):
         clean = {k: v for k, v in req.items() if k in GEMINI_FIELDS}
-        if sealed and isinstance(clean.get("tools"), list):
-            kept = []
-            for t in clean["tools"]:
-                if isinstance(t, dict):
-                    nt = {k: v for k, v in t.items() if k not in GEMINI_SEALED_KEYS}
-                    if nt:
-                        kept.append(nt)
-            clean["tools"] = kept
+        if sealed:
+            clean.pop("cachedContent", None)
+            clean.pop("cached_content", None)
+            if isinstance(clean.get("tools"), list):
+                kept = []
+                for t in clean["tools"]:
+                    if isinstance(t, dict):
+                        nt = {k: v for k, v in t.items() if k not in GEMINI_SEALED_KEYS}
+                        if nt:
+                            kept.append(nt)
+                clean["tools"] = kept
         hdrs = {"content-type": "application/json", "accept-encoding": "identity"}
         safe_q = urlencode([(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k == "alt"])
         up_path = path + (f"?{safe_q}" if safe_q else "")

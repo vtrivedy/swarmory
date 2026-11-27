@@ -125,13 +125,9 @@ def load_limits(raw: dict = None) -> Limits:
 
 
 def _paths_overlap(a: list, b: list) -> bool:
-    def norm(x: str) -> str:
-        s = x.strip("/")
-        while s.startswith("./"):
-            s = s[2:]
-        return "" if s == "." else s
-    for p in (norm(x) for x in a):
-        for q in (norm(x) for x in b):
+    from swarmory.kernel.door import norm_rel_path
+    for p in (norm_rel_path(x) for x in a):
+        for q in (norm_rel_path(x) for x in b):
             if not p or not q or p == q or p.startswith(q + "/") or q.startswith(p + "/"):
                 return True
     return False
@@ -199,9 +195,10 @@ def expand_kits(design: dict, kits_dir: Path = None) -> list:
     return expanded + plugins
 
 
-def load_design(src: Path | dict, kits_dir: Path = None, registry: dict = None) -> dict:
+def load_design(src: Path | dict, kits_dir: Path = None, registry: dict = None, *,
+                return_loaded: bool = False):
     data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
-    _strict(data, {"tick", "group", "cell", "seat", "roles", "budget", "kit", "kits", "plugin",
+    _strict(data, {"tick", "group", "cell", "seat", "budget", "kit", "kits", "plugin",
                    "mechanism", "hooks_midturn", "allow_shared_line", "limits"}, set(), "design")
     if "tick" in data:
         _strict(data["tick"], {"driver", "period"}, {"driver"}, "design.tick")
@@ -217,21 +214,23 @@ def load_design(src: Path | dict, kits_dir: Path = None, registry: dict = None) 
         uname = pl["use"]
         if type(uname) is not str or not IDENT_RE.match(uname) or uname in RESERVED_PLUGINS:
             raise SpecError(f"design.plugin[{i}].use: invalid plugin name {uname!r}")
-    resolved_acts, validated = {}, {}
+    resolved_acts, validated, loaded = {}, {}, []
     if registry is not None:
         for pl in plugins:
             uname = pl["use"]
             if uname not in registry:
                 raise SpecError(f"design.plugin: unknown plugin {uname!r}")
             params = {k: v for k, v in pl.items() if k != "use"}
-            info = validate_plugin_decl(uname, registry[uname](**params))
+            decl = registry[uname](**params)
+            info = validate_plugin_decl(uname, decl)
             validated[uname] = info
             resolved_acts.update(info["acts"])
+            loaded.append((uname, decl))
         check_plugin_needs(validated)
     out = dict(data)
     out["plugin"] = plugins
     out["acts"] = resolved_acts
-    return out
+    return (out, loaded) if return_loaded else out
 
 
 def load_experiment(src: Path | dict) -> dict:

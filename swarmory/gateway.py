@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from swarmory.gateway_routes import ROUTES_LIST, resolve_route
+from swarmory.gateway_routes import resolve_route
 from swarmory.pricing import BUCKETS, estimate_usd, is_model_snapshot, strip_provider
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
@@ -381,10 +381,10 @@ def start_gateway_server(gateway: Gateway, socket_path: Path = None, host: str =
         sp.parent.mkdir(parents=True, exist_ok=True)
         if sp.exists() or sp.is_symlink():
             sp.unlink()
-        old_umask = os.umask(0o117)
+        old_umask = os.umask(0o111)
         try:
             srv = GatewayUnixServer(str(sp), _GatewayHandler)
-            os.chmod(sp, 0o660)
+            os.chmod(sp, 0o666)
         finally:
             os.umask(old_umask)
     else:

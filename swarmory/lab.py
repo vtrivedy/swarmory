@@ -57,6 +57,7 @@ def _trusted_only_ast_paths() -> list[Path]:
         SWARMORY_DIR / "pricing.py",
         SWARMORY_DIR / "guide.py",
         SWARMORY_DIR / "runner.py",
+        SWARMORY_DIR / "backends" / "__init__.py",
         SWARMORY_DIR / "backends" / "local.py",
         SWARMORY_DIR / "backends" / "modal.py",
         SWARMORY_DIR / "plugins" / "view.py",

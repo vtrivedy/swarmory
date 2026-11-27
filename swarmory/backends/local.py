@@ -10,18 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-
-class BoxStartError(RuntimeError):
-    pass
-
-
-def validate_net(net):
-    if net == "none":
-        return "none"
-    if isinstance(net, list) and net and all(
-            isinstance(h, str) and h and "*" not in h and "/" not in h and " " not in h for h in net):
-        return list(net)
-    raise ValueError(f"fail-closed net policy rejected: {net!r}")
+from swarmory.backends import BoxStartError, make_box, validate_net
 
 
 def detect_oci_cli() -> str | None:
@@ -62,15 +51,6 @@ def build_runner_spec(box_kind: str, cwd: Path, runner_path: Path, mode: str,
     spec = {"cwd": str(cwd), "net": "none", "ro_mounts": ro_mounts,
             "cmd": [py, "-I", runner, mode, str(max_bytes)]}
     return spec, py, tests_dir
-
-
-def make_box(box_kind: str):
-    if box_kind == "container":
-        return ContainerBox()
-    if box_kind == "modal":
-        from swarmory.backends.modal import ModalBox
-        return ModalBox()
-    return ProcessBox()
 
 
 def run_box_cases(box, store_path: Path, tree: str, runner_path: Path, t: dict,
@@ -277,7 +257,7 @@ class ContainerBox:
         return argv
 
     def start(self, spec: dict) -> str:
-        validate_net(spec.get("net", "none"))
+        net = validate_net(spec.get("net", "none"))
         cname = f"sw-seat-{secrets.token_hex(6)}"
         argv = [self.cli, "run", "-d", "--name", cname, "--read-only",
                 "--tmpfs", f"/tmp:rw,noexec,nosuid,size={spec.get('tmpfs_size', '128m')}",
@@ -289,8 +269,10 @@ class ContainerBox:
             argv += ["--label", f"swarmory.{k}={v}"]
         if spec.get("network"):
             argv += ["--network", spec["network"]]
-        elif spec.get("net") == "none":
+        elif net == "none":
             argv += ["--network", "none"]
+        else:
+            raise ValueError("container seat with net allow-list requires an --internal bridge network")
         for host_p, cont_p in spec.get("ro_mounts", ()):
             argv += ["-v", f"{host_p}:{cont_p}:ro"]
         for host_p, cont_p in spec.get("rw_mounts", ()):
