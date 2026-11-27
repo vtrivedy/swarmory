@@ -1,6 +1,6 @@
 # Design research behind the swarmory rebuild
 
-This folder holds the design work that picked what swarmory becomes. Start with `ARCH.md`, the architecture of
+This folder holds the design work that picked what swarmory becomes. New agents start with `HANDOFF.md`. Then read `ARCH.md`, the architecture of
 record, then `final-approach.html` for the one-page picture.
 
 | Path | What it is |
