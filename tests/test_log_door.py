@@ -231,12 +231,13 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
                                                          "body": {"text": "reply"}})
             assert c == 404 and r["kind"] == "not_found"
 
-        # After reading, on=1 resolves to the first shown global seq.
-        c, shown = http_req(url + "/read", "POST", tok1, {"after": 0})
-        assert c == 200 and len(shown) >= 1
-        c, reply = http_req(url + "/act", "POST", tok1, {"verb": "board.post", "key": "on-ok", "on": 1,
+        # After reading, on=<ordinal of post> resolves to ev's global seq.
+        c, shown = http_req(url + "/inbox", "POST", tok1, {})
+        assert c == 200 and len(shown["facts"]) >= 1
+        post_ord = next(f["ordinal"] for f in shown["facts"] if f["kind"] == "a.board.post")
+        c, reply = http_req(url + "/act", "POST", tok1, {"verb": "board.post", "key": "on-ok", "on": post_ord,
                                                          "body": {"text": "reply"}})
-        assert c == 200 and reply["on"] == shown[0]["seq"]
+        assert c == 200 and reply["on"] == ev["seq"]
 
         # Closed refusals + duplicate retry logged once.
         cases = [
@@ -269,8 +270,9 @@ def test_door_plugin_verbs_caps_on_and_refusal_logging(tmp_path):
         r2 = [e for e in full_log if e["kind"] == "sys.refusal" and e["key"] == "#refusal:s2:r-inj"]
         assert len(r1) == 1 and r1[0]["body"]["kinds"] == ["unknown_verb"] and r1[0]["to"] == "s1"
         assert len(r2) == 1 and r2[0]["to"] == "s2"
-        _, s1_seen = http_req(url + "/read", "POST", tok1, {"after": 0, "kinds": ["sys.refusal"]})
-        assert all(e["body"]["seat"] == "s1" for e in s1_seen), "peer refusals must never leak to s1"
+        _, s1_seen = http_req(url + "/inbox", "POST", tok1, {})
+        refs = [e for e in s1_seen["facts"] if e["kind"] == "sys.refusal"]
+        assert refs and all(e["body"]["seat"] == "s1" for e in refs), "peer refusals must never leak to s1"
     finally:
         k.kill()
 

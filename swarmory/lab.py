@@ -23,7 +23,16 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
     for root in (mission, design_dir):
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
             h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
-    h.update(json.dumps([design, budget, seconds], sort_keys=True).encode())
+    norm = dict(design)
+    if "kit" in norm or "kits" in norm:
+        from swarmory.plugins import KITS_DIR
+        from swarmory.spec import expand_kits
+        norm["plugin"] = expand_kits(norm, KITS_DIR)
+        norm.pop("kit", None)
+        norm.pop("kits", None)
+    if "plugin" in norm and isinstance(norm["plugin"], list):
+        norm["plugin"] = sorted(norm["plugin"], key=lambda p: (p.get("use", ""), json.dumps(p, sort_keys=True)))
+    h.update(json.dumps([norm, budget, seconds], sort_keys=True).encode())
     return h.hexdigest()[:12]
 
 
@@ -51,7 +60,7 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
 
 
 def start(folder: Path) -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, "-m", "swarmory.kernel", str(folder)],
+    return subprocess.Popen([sys.executable, "-m", "swarmory.launcher", str(folder)],
                             cwd=Path(__file__).resolve().parents[1], stdout=(folder / "kernel.log").open("a"),
                             stderr=subprocess.STDOUT)
 
@@ -70,15 +79,28 @@ def ended(folder: Path) -> bool:
     return any(e["kind"] == "sys.end" for e in events(folder))
 
 
+def kernel_state(k) -> dict:
+    j = k.judge
+    return {
+        "attempts": {i: [a["by"], a["target"], a["commit"], a["line"], a.get("expect")] for i, a in j.attempts.items()},
+        "verdicts": {i: [v["state"], v["score"], v["landed"], v.get("tip"), v.get("why")] for i, v in j.verdicts.items()},
+        "standing": {f"{l}/{t}": s for (l, t), s in j.standing.items()},
+        "spent": k.meter.totals(),
+        "sealed": {f"{l}/{t}": [s["ok"], s["scores"]] for (l, t), s in j.sealed.items()},
+        "boxes": sorted(k.boxes),
+        "lines": {l: k.store.tip(l) for l in k.lines},
+    }
+
+
 def replay(folder: Path) -> dict:
     """Folds a copy of a run's export from nothing and returns the kernel's state."""
-    from swarmory.kernel.run import Kernel
+    from swarmory.kernel.kernel import Kernel
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "run"
         shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "views", "server.lock", "internal.sock"))
         k = Kernel(copy)
         try:
-            return k.state()
+            return kernel_state(k)
         finally:
             k.close()
 
@@ -104,6 +126,8 @@ def row(folder: Path) -> dict:
     sealed_score = statistics.mean(best["scores"]) if best and all(best["ok"]) else None
     landed = [(verdicts[a["seq"]].get("spent", {}).get("usd", 0), verdicts[a["seq"]]["score"]) for a in attempts
               if verdicts.get(a["seq"], {}).get("landed")]
+    fault = any(e["kind"] == "sys.fault" for e in evs)
+    exclude = ["fault"] if fault else []
     return {
         "run": folder.name, "cid": boot["cid"], "replicate": boot["replicate"], "seed": boot["seed"],
         "outcome": {"gate": best["gate"] if best else None, "sealed": sealed_score,
@@ -113,7 +137,8 @@ def row(folder: Path) -> dict:
         "attempts": len(attempts), "landed": len(landed),
         "refused": sum(verdicts.get(a["seq"], {}).get("state") == "refused" for a in attempts),
         "curve": landed, "forecast": calibration(evs),
-        "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None},
+        "exclude": exclude,
+        "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None, "fault": fault},
     }
 
 

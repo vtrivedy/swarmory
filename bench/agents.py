@@ -110,7 +110,7 @@ def climber(agent: Agent, flaky: bool = False):
     def act():
         rng = agent.rng("flaky")
         agent.sync()
-        news = [e for e in agent.box.read(0, [f"to/{agent.box.name}"]) if e.get("type") == "news"]
+        news = [e for e in agent.box.inbox().get("facts", []) if e["kind"] == "m.news"]
         if news:
             ref = news[-1]["ref"]
             agent.box.git(REPO, "fetch", "-q", "origin", f"+{ref}:refs/remotes/news")

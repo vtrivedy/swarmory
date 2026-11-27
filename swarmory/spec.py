@@ -242,3 +242,51 @@ def load_experiment(src: Path | dict) -> dict:
     if not isinstance(data["arms"], dict) or not data["arms"]:
         raise SpecError("experiment.arms: expected non-empty table")
     return data
+
+
+def norm_acts(raw: dict) -> dict:
+    def fix(s):
+        if s[0] in ("opt", "list"):
+            return (s[0], fix(s[1]), *s[2:])
+        return (s[0], tuple(s[1])) if s[0] == "enum" else tuple(s)
+    return {v: {f: fix(sp) for f, sp in fields.items()} for v, fields in raw.items()}
+
+
+def design_lines(design: dict) -> list[str]:
+    groups = design.get("group") or design.get("cell") or [{"name": "all", "line": "main"}]
+    return sorted({c.get("line", c["name"] if c["name"] != "all" else "main") for c in groups} or {"main"})
+
+
+def design_cell_of(design: dict, line: str) -> str:
+    groups = design.get("group") or design.get("cell") or []
+    return next((c["name"] for c in groups if c.get("line", c["name"]) == line), "all")
+
+
+def expand_seats(design: dict) -> list[dict]:
+    groups = design.get("group") or design.get("cell") or []
+    cells = {c["name"]: c for c in groups}
+    out = []
+    for s in design.get("seat", []):
+        count = s.get("count", 1)
+        for i in range(1, count + 1):
+            name = f"{s['name']}-{i}" if count > 1 else s["name"]
+            cell = s.get("group") or s.get("cell", "all")
+            line = cells.get(cell, {}).get("line", cell if cell != "all" else "main")
+            out.append({"name": name, "cmd": s.get("cmd"), "cell": cell, "line": line,
+                        "verbs": s.get("verbs"), "budget": s.get("budget", {}), "args": s.get("args", {})})
+    return out
+
+
+def build_boot_batch(boot: dict, design: dict, limits, lines: list, acts: dict, tick_cfg: dict, seed: str) -> list:
+    seats = [{"name": "judge", "cell": "all", "line": "main", "verbs": None,
+              "cmd": None, "budget": {}, "args": {}}, *expand_seats(design)]
+    boot_body = {
+        "cid": boot["cid"], "seed": seed, "seats": seats,
+        "groups": sorted({b["cell"] for b in seats}), "lines": lines,
+        "assign": boot.get("assign", {}), "limits": limits.to_dict(),
+        "prices": boot.get("prices", {}), "acts": acts, "tick": tick_cfg,
+    }
+    return [("kernel", "sys.boot", boot_body, "#boot", 0, None, None, None)] + [
+        ("kernel", "sys.session", {"seat": b["name"], "n": 1, "state": "started", "box": b["name"]},
+         f"#session:{b['name']}:1", 0, None, None, b["cell"]) for b in seats
+    ]

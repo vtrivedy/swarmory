@@ -1,9 +1,11 @@
 """Local execution backends: unsealed ProcessBox (dev only) and sealed OCI ContainerBox (docker/podman/container)."""
+import json
 import os
 import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -29,6 +31,122 @@ def detect_oci_cli() -> str | None:
             if p.returncode == 0:
                 return cli
     return None
+
+
+def extract_tree(store_path: Path, tree: str) -> Path:
+    folder = Path(tempfile.mkdtemp(prefix="check-"))
+    os.chmod(folder, 0o755)
+    ar = subprocess.Popen(["git", "--git-dir", str(store_path), "archive", tree], stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-x", "-C", str(folder)], stdin=ar.stdout, check=True)
+    if ar.wait() != 0:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise RuntimeError("git archive failed")
+    for root, dirs, files in os.walk(folder):
+        for d in dirs:
+            os.chmod(os.path.join(root, d), 0o755)
+        for f in files:
+            fp = os.path.join(root, f)
+            os.chmod(fp, 0o755 if os.stat(fp).st_mode & 0o111 else 0o644)
+    return folder
+
+
+def build_runner_spec(box_kind: str, cwd: Path, runner_path: Path, mode: str,
+                      max_bytes: int, tests_host: Path = None) -> tuple[dict, str, str]:
+    ro_mounts = [(str(runner_path), "/judge/runner.py")]
+    tests_dir = "/judge/tests" if box_kind == "container" else str(tests_host or "")
+    if mode == "command" and tests_host and tests_host.exists():
+        ro_mounts.append((str(tests_host), "/judge/tests"))
+    py = "python3" if box_kind == "container" else sys.executable
+    runner = "/judge/runner.py" if box_kind == "container" else str(runner_path)
+    spec = {"cwd": str(cwd), "net": "none", "ro_mounts": ro_mounts,
+            "cmd": [py, "-I", runner, mode, str(max_bytes)]}
+    return spec, py, tests_dir
+
+
+def run_box_cases(box, store_path: Path, tree: str, runner_path: Path, t: dict,
+                  cases: list[dict], max_b: int, tests_host: Path, eq_fn) -> tuple:
+    mode, metric = t.get("runner", "python-call"), t.get("metric", "pass")
+    folder = extract_tree(store_path, tree)
+    try:
+        spec, py, tests_dir = build_runner_spec(box.kind, folder, runner_path, mode, max_b, tests_host)
+
+        def io_handler(stdin, stdout):
+            if mode == "command":
+                cmd = [s.format(tests_dir=tests_dir, python=py)
+                       for s in (t.get("cmd") or [py, "-I", f"{tests_dir}/run_tests.py"])]
+                stdin.write((json.dumps({"cmd": cmd, "tests_dir": tests_dir}) + "\n").encode())
+                stdin.flush()
+                stdin.close()
+                raw = stdout.readline(max_b + 1)
+                if not raw or not raw.endswith(b"\n") or len(raw) > max_b or stdout.read(1):
+                    return None
+                ans = json.loads(raw.decode("utf-8"))
+                want_ids = [c["id"] for c in cases]
+                got = ans.get("cases") if isinstance(ans, dict) and isinstance(ans.get("cases"), dict) else {}
+                passed = sum(got.get(w) is True for w in want_ids)
+                return passed, (ans.get("code") == 0 and bool(want_ids) and passed == len(want_ids))
+            passed = 0
+            for c in cases:
+                req = ({"call": c["call"], "args": c.get("args", [])} if mode == "python-call"
+                       else {"argv": c["argv"], "stdin": c.get("stdin", "")})
+                stdin.write((json.dumps(req, separators=(",", ":")) + "\n").encode())
+                stdin.flush()
+                raw = stdout.readline(max_b + 1)
+                if not raw or not raw.endswith(b"\n") or len(raw) > max_b:
+                    return None
+                ans = json.loads(raw.decode("utf-8"))
+                if not isinstance(ans, dict) or "error" in ans:
+                    return passed, False
+                ok = (("answer" in ans and eq_fn(ans["answer"], c["want"])) if mode == "python-call"
+                      else (ans.get("code") == c.get("want_code", 0) and ans.get("stdout") == c.get("want_stdout", "")))
+                if ok:
+                    passed += 1
+                elif metric != "fraction":
+                    return passed, False
+            stdin.close()
+            return None if stdout.read(1) else (passed, passed == len(cases))
+
+        return box.run(spec, io_handler, timeout=float(t.get("seconds", 30)), max_bytes=max_b)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def json_eq(a, b) -> bool:
+    if type(a) is not type(b):
+        return (isinstance(a, (int, float)) and isinstance(b, (int, float))
+                and type(a) is not bool and type(b) is not bool and a == b)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(json_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(json_eq(a[k], b[k]) for k in a)
+    return a == b
+
+
+def grade_tree(box, store_path: Path, tree: str, runner_path: Path, t: dict, cases: list[dict] | Path,
+               size_bytes: int, max_b: int, tests_host: Path, seed_tree: str, eq_fn=json_eq) -> dict:
+    if isinstance(cases, Path):
+        cases = [json.loads(ln) for ln in cases.read_text().splitlines() if ln.strip()] if cases.exists() else []
+    def _once(tr: str, cs: list[dict]) -> dict:
+        code, res = run_box_cases(box, store_path, tr, runner_path, t, cs, max_b, tests_host, eq_fn)
+        if code != 0 or res is None:
+            return {"ok": False, "score": None, "why": "candidate failed or timed out"}
+        passed, all_ok, metric = res[0], res[1], t.get("metric", "pass")
+        if metric == "bytes":
+            return {"ok": all_ok, "score": float(size_bytes) if all_ok else None, "why": None if all_ok else "case failed"}
+        if metric == "fraction":
+            return {"ok": passed > 0, "score": round(passed / max(1, len(cs)), 6), "why": None}
+        return {"ok": all_ok, "score": 1.0 if all_ok else 0.0, "why": None if all_ok else "case failed"}
+
+    for attempt in range(2):
+        try:
+            return _once(tree, cases)
+        except BoxStartError:
+            if attempt == 1:
+                try:
+                    _once(seed_tree, cases[:1])
+                    return {"ok": False, "score": None, "why": "candidate box start failed"}
+                except BoxStartError:
+                    return {"unscored": "box_failed"}
 
 
 class ProcessBox:

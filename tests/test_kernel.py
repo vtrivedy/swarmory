@@ -112,7 +112,7 @@ def test_a_box_cannot_reach_another_cells_commit_by_name_or_by_hash(tmp_path, mo
         with pytest.raises(Refused) as err:
             blue.act("judge.verdict", {"attempt": "a1"}, key="b-forge")
         assert err.value.kind == "kernel_namespace"
-        assert not [e for e in blue.read(0) if e["group"] == "red"], "blue reads none of red's facts"
+        assert not [e for e in blue.inbox()["facts"] if e["by"] == "red"], "blue reads none of red's facts"
         line = f"{'0' * 40} {sha} refs/heads/seat/blue\0report-status\n".encode()
         pack = b"PACK" + (2).to_bytes(4, "big") + (0).to_bytes(4, "big")
         push = f"{len(line) + 4:04x}".encode() + line + b"0000" + pack + hashlib.sha1(pack).digest()

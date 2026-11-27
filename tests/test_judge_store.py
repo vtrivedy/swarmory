@@ -31,7 +31,7 @@ from swarmory.backends.local import BoxStartError, ContainerBox, ProcessBox, det
 from swarmory.client import Box
 from swarmory.kernel.door import load_secrets, make_token
 from swarmory.kernel.judge import Judge
-from swarmory.kernel.run import Kernel
+from swarmory.kernel.kernel import Kernel
 from swarmory.kernel.store import Store, git
 
 ROOT = Path(__file__).resolve().parents[1]

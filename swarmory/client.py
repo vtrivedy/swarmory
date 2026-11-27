@@ -1,5 +1,4 @@
-"""What a box uses to talk to its kernel: the agent CLI and scripted agents all go through this. A box exits when the
-kernel that started it is gone, so a restarted kernel never runs two copies of a box."""
+"""Client for a box talking to its kernel over HTTP (/next, /inbox, /turn-end, /act, /submit, /git/)."""
 import json
 import os
 import subprocess
@@ -55,18 +54,27 @@ class Box:
             req["on"] = on
         return self.post("/act", req)
 
-    def read(self, after: int = 0, kinds=(), wait: float = 0) -> list:
-        return self.post("/read", {"after": after, "kinds": list(kinds), "wait": wait}, timeout=wait + 30)
+    def next(self, wait: float = 0) -> dict:
+        return self.post("/next", {"wait": wait}, timeout=wait + 30)
 
-    def submit(self, commit: str, target: str = None, expect=None, note=None, key: str = None, wait=True) -> dict:
+    def inbox(self, wait: float = 0) -> dict:
+        return self.post("/inbox", {"wait": wait}, timeout=wait + 30)
+
+    def turn_end(self, turn: int = 0, status: str = "ok") -> dict:
+        return self.post("/turn-end", {"turn": turn, "status": status})
+
+    def submit(self, commit: str, target: str = None, expect=None, note=None, key=None, wait=True) -> dict:
         a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})
-        after, sseq = a["seq"], a["seq"]
-        while wait:
-            for ev in self.read(after, ["judge.verdict"], wait=10):
-                after = ev["seq"]
-                if ev["body"].get("submit_seq") == sseq:
-                    return {**a, "verdict": ev["body"]}
-        return a
+        if "verdict" in a or not wait:
+            return a
+        aid = a.get("attempt")
+        while True:
+            res = self.inbox(wait=5)
+            for f in res.get("facts", ()):
+                if f["kind"] == "judge.verdict" and f["body"].get("attempt") == aid:
+                    return {**a, "verdict": f["body"]}
+            if res.get("status") == "ended":
+                return a
 
     def git(self, repo, *args, check=True) -> str:
         self.alive()
