@@ -51,6 +51,7 @@ def _core_ast_paths() -> list[Path]:
 def _trusted_only_ast_paths() -> list[Path]:
     return [
         SWARMORY_DIR / "gateway.py",
+        SWARMORY_DIR / "gateway_routes.py",
         SWARMORY_DIR / "front.py",
         SWARMORY_DIR / "launcher.py",
         SWARMORY_DIR / "pricing.py",
@@ -237,11 +238,13 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
             provenance: dict = None, mission_name: str = None) -> Path:
     from swarmory.guide import write_guides
     from swarmory.plugins import REGISTRY, load_plugins
+    from swarmory.pricing import default_prices, model_meta_for
     from swarmory.spec import expand_seats, load_limits, load_mission
 
     design = design or tomllib.loads((design_dir / "design.toml").read_text())
     budget = budget or {}
-    price_map = PRICES if prices is None else prices
+    raw_models = [s.get("model") for s in expand_seats(design) if s.get("model")]
+    price_map = {**PRICES, **default_prices(raw_models)} if prices is None else prices
     lim_dict = load_limits(limits if limits is not None else design.get("limits")).to_dict()
     cid = condition(mission, design_dir, design, budget, seconds, box_kind=box_kind, limits=lim_dict,
                     prices=price_map, acts=acts)
@@ -262,7 +265,7 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
     boot = {
         "run_id": secrets.token_hex(8), "cid": cid, "replicate": replicate, "seed": seed,
         "mission": mission_name or mission.name, "design": design, "budget": budget, "seconds": seconds,
-        "prices": price_map, "checkers": mc, "max_checkers": mc,
+        "prices": price_map, "model_meta": model_meta_for(raw_models), "checkers": mc, "max_checkers": mc,
         "box_kind": box_kind, "isolation": box_kind, "sealed": box_kind != "process",
         "limits": lim_dict,
         "provenance": collect_provenance(r_design, seats) if provenance is None else provenance,

@@ -1,4 +1,4 @@
-"""Trusted Model Gateway: sole key/OAuth boundary, atomic /internal/hold, 5-bucket usage, outage pause."""
+"""Trusted Model Gateway: route-agnostic dispatcher over native Routes, atomic /internal/hold, outage pause."""
 import argparse
 import http.client
 import json
@@ -17,29 +17,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from swarmory.harness.claude_code import ClaudeCode
-from swarmory.pricing import BUCKETS, estimate_usd
+from swarmory.gateway_routes import ROUTES_LIST, resolve_route
+from swarmory.pricing import BUCKETS, estimate_usd, strip_provider
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 DAY = 24 * 3600
 MAX_BODY = 32 << 20
 RATE_WINDOW, RATE_LIMIT = 60.0, 30
-ALLOWED_HEADERS = frozenset({"content-type", "anthropic-version", "anthropic-beta"})
-SAFE_SEALED_BETAS = frozenset({
-    "prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14",
-    "context-1m-2025-08-07", "fine-grained-tool-streaming-2025-05-14", "output-128k-2025-02-19",
-})
 HOP_RESP = frozenset({"connection", "transfer-encoding", "keep-alive", "proxy-connection", "te", "upgrade", "content-length"})
-ALLOWED_FIELDS = frozenset({
-    "model", "messages", "system", "max_tokens", "stream", "temperature", "top_p", "top_k",
-    "stop_sequences", "tools", "tool_choice", "thinking", "output_config", "metadata",
-})
-SEALED_TOOL_PREFIXES = ("web_search", "web_fetch", "mcp")
-ROUTES = {
-    ("POST", "v1/messages"): True,
-    ("POST", "v1/messages/count_tokens"): False,
-    ("GET", "v1/models"): False,
-}
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -99,55 +84,8 @@ def retry_delay(resp, body: bytes, default_s: float = 60.0) -> float:
     return min(max(1.0, wait), DAY) if math.isfinite(wait) else default_s
 
 
-def parse_anthropic_usage(body: bytes) -> tuple[str, dict]:
-    try:
-        parsed = json.loads(body)
-        events = parsed if isinstance(parsed, list) else [parsed]
-    except (ValueError, RecursionError):
-        events = []
-        for line in (x[5:] for x in body.splitlines() if x.startswith(b"data:")):
-            try:
-                events.append(json.loads(line))
-            except (ValueError, RecursionError):
-                pass
-    model = ""
-    raw_in = raw_cached = raw_cc = raw_1h = raw_out = 0
-    for e in events:
-        if not isinstance(e, dict):
-            continue
-        r = e.get("message") if isinstance(e.get("message"), dict) else e
-        model = r.get("model") or model
-        u = r.get("usage") or e.get("usage") or {}
-        if not isinstance(u, dict):
-            continue
-        split = u.get("cache_creation")
-        if isinstance(split, dict) and split.get("ephemeral_1h_input_tokens"):
-            raw_1h = max(raw_1h, int(split["ephemeral_1h_input_tokens"]))
-        raw_in = max(raw_in, int(u.get("input_tokens") or 0))
-        raw_cached = max(raw_cached, int(u.get("cache_read_input_tokens") or 0))
-        raw_cc = max(raw_cc, int(u.get("cache_creation_input_tokens") or 0))
-        raw_out = max(raw_out, int(u.get("output_tokens") or 0))
-    written_5m = max(0, raw_cc - raw_1h) if raw_cc else 0
-    return model, {"input": raw_in, "cached": raw_cached, "written": written_5m, "written_1h": raw_1h, "output": raw_out}
-
-
-def sanitize_request(req: dict, sealed: bool) -> dict:
-    out = {k: v for k, v in req.items() if k in ALLOWED_FIELDS}
-    if sealed and isinstance(out.get("tools"), list):
-        kept = []
-        for t in out["tools"]:
-            if not isinstance(t, dict):
-                continue
-            ttype, tname = str(t.get("type") or "").lower(), str(t.get("name") or "").lower()
-            if ttype.startswith(SEALED_TOOL_PREFIXES) or tname.startswith(SEALED_TOOL_PREFIXES):
-                continue
-            kept.append(t)
-        out["tools"] = kept
-    return out
-
-
-def send_error(h, status: int, message: str):
-    data = json.dumps({"type": "error", "error": {"type": "proxy_error", "message": message}}).encode()
+def send_json(h, status: int, obj: dict):
+    data = json.dumps(obj).encode()
     h.send_response(status)
     h.send_header("Content-Type", "application/json")
     h.send_header("Content-Length", str(len(data)))
@@ -174,15 +112,19 @@ class Gateway:
         self.upstream_timeout = upstream_timeout
         self.charge_retries = charge_retries
         self.outage_base_s = outage_base_s
-        self.upstream = (self.env.get("SWARMORY_PROXY_ANTHROPIC") or "https://api.anthropic.com").rstrip("/")
-        self.api_key = self.env.get("ANTHROPIC_API_KEY") or ""
-        oauth = self.env.get("CLAUDE_CODE_OAUTH_TOKEN") or ""
-        self.login = ClaudeCode().signin(oauth) if (subscription and oauth) else None
         self.lock = threading.Lock()
         self.boot_cache: dict[str, dict] = {}
         self.streak: dict[str, int] = {}
         self.rate_hist: dict[str, deque] = {}
         self.avg_usd: dict[str, tuple[float, int]] = {}
+
+    @property
+    def upstream(self) -> str:
+        return (self.env.get("SWARMORY_PROXY_ANTHROPIC") or "https://api.anthropic.com").rstrip("/")
+
+    @upstream.setter
+    def upstream(self, value: str):
+        self.env["SWARMORY_PROXY_ANTHROPIC"] = value
 
     def register_run(self, run_id: str, internal_sock: str, gw_auth: str):
         with self.lock:
@@ -247,119 +189,110 @@ class Gateway:
         except OSError:
             pass
 
+    def _extract_token(self, h) -> str:
+        auth = h.headers.get("Authorization") or ""
+        return (h.headers.get("x-api-key") or h.headers.get("x-goog-api-key")
+                or (auth[7:] if auth.startswith("Bearer ") else "")).strip()
+
+    def _canonical_hold_model(self, boot: dict, seat_hint: str, route_name: str, asked: str) -> str:
+        # Multi-provider harnesses send bare model on route, and CLIs may send dated snapshot of the configured model.
+        for s in boot.get("seats") or ():
+            if s.get("name") == seat_hint and (cfg := s.get("model")):
+                bare_cfg = strip_provider(cfg)
+                if cfg in (asked, f"{route_name}/{asked}", f"gemini/{asked}"):
+                    return cfg
+                if re.fullmatch(re.escape(bare_cfg) + r"-\d{8}", asked):
+                    return cfg
+        return asked
+
     def handle(self, h):
         raw_path, _, query = h.path.partition("?")
         run_id = (h.headers.get("X-Swarmory-Run") or self.default_run or "").strip()
         target = self._run_target(run_id)
         if not target:
-            return send_error(h, 404, "unknown run")
+            return send_json(h, 404, {"error": "unknown run"})
         sock, auth = target
-        route = raw_path.strip("/")
-        for prefix in ("model/", "anthropic/"):
-            if route.startswith(prefix):
-                route = route[len(prefix):]
-        model_call = ROUTES.get((h.command, route))
-        if model_call is None:
-            return send_error(h, 404, f"gateway does not serve {h.command} /{route}")
+        resolved = resolve_route(h.command, raw_path)
+        if not resolved:
+            return send_json(h, 404, {"error": f"gateway does not serve {h.command} {raw_path}"})
+        route, model_call, route_key, subpath, path_model = resolved
         raw_cl = (h.headers.get("Content-Length") or "0").strip()
         if not raw_cl.isdigit() or h.headers.get("Transfer-Encoding"):
-            return send_error(h, 411, "Content-Length required")
+            return send_json(h, 411, route.error_body(411, "Content-Length required"))
         cl = int(raw_cl)
         if cl > MAX_BODY:
-            return send_error(h, 413, "request exceeds 32 MB")
+            return send_json(h, 413, route.error_body(413, "request exceeds 32 MB"))
         body = h.rfile.read(cl) if cl else b""
-        token = (h.headers.get("x-api-key") or (h.headers.get("Authorization") or "").removeprefix("Bearer ")).strip()
+        token = self._extract_token(h)
         if not token:
-            return send_error(h, 401, "missing gateway token")
+            return send_json(h, 401, route.error_body(401, "missing gateway token"))
         try:
             boot = self._boot_info(run_id)
         except Exception as e:
-            return send_error(h, 503, f"kernel unavailable: {e}")
+            return send_json(h, 503, route.error_body(503, f"kernel unavailable: {e}"))
 
         if not model_call:
             code, info = unix_json(sock, "POST", "/internal/hold", auth,
                                    {"gw_token": token, "call": f"chk-{secrets.token_hex(6)}", "est": 0, "check_only": True})
             if code != 200:
-                return send_error(h, 403 if code == 403 else code, info.get("error", "unauthorized"))
+                return send_json(h, 403 if code == 403 else code, route.error_body(code, info.get("error", "unauthorized")))
             seat = info["seat"]
-            if not self._rate_ok(f"{run_id}:{seat}:{route}"):
-                return send_error(h, 429, "non-model route rate limit exceeded")
-            if route == "v1/models":
-                models = [info["model"]] if info.get("model") else sorted(boot.get("prices", {}))
-                payload = json.dumps({"data": [{"id": m, "type": "model"} for m in models]}).encode()
-                h.send_response(200)
-                h.send_header("Content-Type", "application/json")
-                h.send_header("Content-Length", str(len(payload)))
-                h.end_headers()
-                h.wfile.write(payload)
-                return
-            payload = json.dumps({"input_tokens": max(1, len(body) // 4)}).encode()
-            h.send_response(200)
-            h.send_header("Content-Type", "application/json")
-            h.send_header("Content-Length", str(len(payload)))
-            h.end_headers()
-            h.wfile.write(payload)
-            return
+            if not self._rate_ok(f"{run_id}:{seat}:{route_key}"):
+                return send_json(h, 429, route.error_body(429, "non-model route rate limit exceeded"))
+            if route_key.endswith("/models"):
+                models = [strip_provider(info["model"])] if info.get("model") else sorted(boot.get("prices", {}))
+                return send_json(h, 200, route.static_models(models))
+            return send_json(h, 200, {"input_tokens": max(1, len(body) // 4), "totalTokens": max(1, len(body) // 4)})
 
         try:
             req = json.loads(body) if body else None
         except (ValueError, RecursionError):
             req = None
         if not isinstance(req, dict):
-            return send_error(h, 400, "JSON object body required")
-        asked = req.get("model") if isinstance(req.get("model"), str) else ""
+            return send_json(h, 400, route.error_body(400, "JSON object body required"))
+        asked = (req.get("model") if isinstance(req.get("model"), str) else "") or (path_model or "")
         if not asked:
-            return send_error(h, 400, "model is required")
-        if self.subscription:
-            if not self.login:
-                return send_error(h, 503, "gateway holds no Anthropic subscription login")
-            if self.login.expires and self.login.expires < time.time():
-                return send_error(h, 503, "Anthropic subscription login expired")
-        elif not self.api_key:
-            return send_error(h, 503, "gateway holds no ANTHROPIC_API_KEY")
+            return send_json(h, 400, route.error_body(400, "model is required"))
+        signed = route.signin(self.env, self.subscription)
+        if not signed:
+            what = route.login_var if self.subscription else route.env_key
+            return send_json(h, 503, route.error_body(503, f"gateway holds no {route.name} credential ({what})"))
+        sign_fn, base_url, expires = signed
+        if expires is not None and expires < time.time():
+            return send_json(h, 503, route.error_body(503, f"{route.name} subscription login expired"))
 
+        seat_hint = token.rsplit(".", 2)[0] if "." in token else ""
+        hold_model = self._canonical_hold_model(boot, seat_hint, route.name, asked)
         call_id = f"c-{secrets.token_hex(8)}"
         with self.lock:
             tot_u, tot_n = self.avg_usd.get(run_id, (0.0, 0))
-        est = estimate_usd(boot.get("prices", {}), asked, len(body), (tot_u / tot_n) if tot_n else 0.0)
+        est = estimate_usd(boot.get("prices", {}), hold_model, len(body), (tot_u / tot_n) if tot_n else 0.0)
         try:
             code, hold = unix_json(sock, "POST", "/internal/hold", auth,
-                                   {"gw_token": token, "call": call_id, "est": est, "gw_pid": os.getpid(), "model": asked})
+                                   {"gw_token": token, "call": call_id, "est": est, "gw_pid": os.getpid(), "model": hold_model})
         except OSError as e:
-            return send_error(h, 503, f"kernel hold failed: {e}")
+            return send_json(h, 503, route.error_body(503, f"kernel hold failed: {e}"))
         if code != 200:
             err_code = 429 if code == 402 else (403 if code == 403 else code)
-            return send_error(h, err_code, hold.get("error", "hold refused"))
+            return send_json(h, err_code, route.error_body(err_code, hold.get("error", "hold refused")))
+
         seat, sealed = hold["seat"], bool(hold.get("sealed", boot.get("sealed")))
-        clean_req = sanitize_request(req, sealed)
-        out_body = json.dumps(clean_req).encode()
-        up_headers = {k.lower(): v for k, v in h.headers.items() if k.lower() in ALLOWED_HEADERS}
-        if sealed and "anthropic-beta" in up_headers:
-            safe = [b.strip() for b in up_headers["anthropic-beta"].split(",") if b.strip() in SAFE_SEALED_BETAS]
-            if safe:
-                up_headers["anthropic-beta"] = ",".join(safe)
-            else:
-                up_headers.pop("anthropic-beta", None)
-        up_headers["content-type"] = "application/json"
-        up_headers["accept-encoding"] = "identity"
-        up_path = route + (f"?{query}" if query else "")
-        if self.subscription:
-            up_headers, up_path = self.login.sign(up_headers, up_path)
-        else:
-            up_headers["x-api-key"] = self.api_key
-        up = urlsplit(self.upstream)
+        out_body, up_headers, up_path = route.forward(route_key, req, dict(h.headers.items()), subpath, query, sealed, sign_fn)
+        up = urlsplit(base_url)
         conn_cls = http.client.HTTPConnection if up.scheme == "http" else http.client.HTTPSConnection
         conn = conn_cls(up.hostname, up.port, timeout=self.upstream_timeout)
         t0, status, seen, stream_err, settled = time.monotonic(), None, bytearray(), None, False
         try:
             try:
-                conn.request(h.command, up.path.rstrip("/") + "/" + up_path, out_body, up_headers)
+                conn.request(h.command, up.path.rstrip("/") + "/" + up_path.lstrip("/"), out_body, up_headers)
                 resp = conn.getresponse()
                 status = resp.status
+                h.close_connection = True
                 h.send_response(status)
                 for k, v in resp.getheaders():
                     if k.lower() not in HOP_RESP:
                         h.send_header(k, v)
+                h.send_header("Connection", "close")
                 caller = relay(h.end_headers)
                 while True:
                     chunk = resp.read1(65536)
@@ -378,7 +311,7 @@ class Gateway:
                     wait_s = min(self.outage_base_s * (2 ** streak), 3600.0)
                     self._post_pause(sock, auth, seat, "outage", wait_s, call_id)
                     settled = True
-                    return send_error(h, 502, f"upstream unreachable: {e}")
+                    return send_json(h, 502, route.error_body(502, f"upstream unreachable: {e}"))
             finally:
                 conn.close()
             ms = int((time.monotonic() - t0) * 1000)
@@ -393,15 +326,15 @@ class Gateway:
                 settled = True
                 return
             if not 200 <= status < 300:
-                self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": asked, "aborted": True, "ms": ms})
+                self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": hold_model, "aborted": True, "ms": ms})
                 settled = True
                 return
-            resp_model, used = parse_anthropic_usage(decoded)
+            resp_model, used = route.usage(decoded)
             if stream_err is None:
                 with self.lock:
                     self.streak[seat] = 0
             self._post_charge(sock, auth, {
-                "call": call_id, "seat": seat, "model": resp_model or asked,
+                "call": call_id, "seat": seat, "model": resp_model or hold_model, "asked_model": hold_model,
                 **{k: used[k] for k in BUCKETS}, "ms": ms, "incomplete": stream_err is not None,
             }, run_id=run_id)
             settled = True
@@ -409,10 +342,10 @@ class Gateway:
             if not settled:
                 ms = int((time.monotonic() - t0) * 1000)
                 if status is None:
-                    self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": asked, "aborted": True, "ms": ms})
+                    self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": hold_model, "aborted": True, "ms": ms})
                 else:
                     self._post_charge(sock, auth, {
-                        "call": call_id, "seat": seat, "model": asked,
+                        "call": call_id, "seat": seat, "model": hold_model, "asked_model": hold_model,
                         **dict.fromkeys(BUCKETS, 0), "ms": ms, "incomplete": True,
                     })
 

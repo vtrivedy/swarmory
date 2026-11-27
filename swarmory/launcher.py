@@ -1,4 +1,5 @@
 """Trusted launcher: starts, restarts (with session bump), supervises seats, and manages run server lifecycle."""
+import base64
 import hmac
 import json
 import os
@@ -57,18 +58,18 @@ def preflight(design: dict, env: dict = None, box_kind: str = "process", seat_en
         if not hname:
             continue
         try:
-            h = get_harness(hname)
+            h = get_harness(hname, seat)
         except ValueError as e:
             raise PreflightError(str(e)) from None
         if hooks_midturn and not h.hooks:
             raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support hooks_midturn=True")
-        if not h.can_resume:
+        if design.get("resume") and not h.can_resume:
             raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support session resume")
         if model := seat.get("model"):
             prov = model_provider(model)
-            if prov and prov not in h.providers:
+            if h.providers and prov and prov not in h.providers:
                 raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support provider {prov!r} for model {model!r}")
-        if check_cli and box_kind == "process" and not shutil.which(h.cli):
+        if check_cli and box_kind == "process" and h.cli and not shutil.which(h.cli):
             raise PreflightError(f"seat {seat['name']}: CLI {h.cli!r} not found on PATH")
         if subscription and h.login and not host_env.get(h.login):
             raise PreflightError(f"seat {seat['name']}: subscription mode requires {h.login} in gateway environment")
@@ -150,7 +151,14 @@ class Handler(BaseHTTPRequestHandler):
         from swarmory.kernel.meter import Over, nodes
         k = self.server.kernel
         path, _, query = self.path.partition("?")
-        tok = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        auth_hdr = self.headers.get("Authorization") or ""
+        if path.startswith("/git/") and auth_hdr.startswith("Basic "):
+            try:
+                tok = base64.b64decode(auth_hdr[6:]).decode().partition(":")[2].strip()
+            except Exception:
+                tok = ""
+        else:
+            tok = auth_hdr.removeprefix("Bearer ").strip()
         cap = k.limits.max_act_bytes
         try:
             if self.server.internal:
@@ -186,12 +194,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, {"ended": k.ended, "tick": k.tick, "events": len(k.log.events)})
                 after = int((parse_qs(query).get("after") or ["0"])[0])
                 return self.send_json(200, k.log.events[after:])
-            box = k.who_seat(tok)
             if path.startswith("/git/"):
+                if not tok:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="swarmory"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                box = k.who_seat(tok)
                 vrefs, href = k.visible_refs(box)
                 return stream_chunked(self, *k.store.serve(
                     box["name"], vrefs, href, self.command, path[4:], query,
                     self.headers.get("Content-Type", ""), read_http_body(self, k.limits.max_push_bytes)))
+            box = k.who_seat(tok)
             raw = read_http_body(self, cap)
             if path == "/act":
                 return self.send_json(200, k.act(box, raw))
@@ -307,12 +322,15 @@ class Launcher:
                 shutil.copyfile(src_guide, dst_guide)
             raw_args = box.get("args")
             cli_args = raw_args if isinstance(raw_args, list) else []
+            model_name = box.get("model") or ""
+            mmeta = (self.k.boot.get("model_meta") or {}).get(model_name)
             env.update(
                 SWARMORY_TOKEN_FILE=str(tok_file),
                 SWARMORY_GW_TOKEN=self.k.gw_token(name),
                 SWARMORY_GATEWAY_URL=getattr(self.k, "gateway_url", self.k.url.rstrip("/") + "/model"),
                 SWARMORY_HARNESS=box["harness"],
-                SWARMORY_MODEL=box.get("model") or "",
+                SWARMORY_MODEL=model_name,
+                **({"SWARMORY_MODEL_META": json.dumps(mmeta)} if mmeta else {}),
                 SWARMORY_DIR=str(sdir),
                 SWARMORY_GUIDE=str(dst_guide),
                 SWARMORY_ARGS=json.dumps(cli_args),

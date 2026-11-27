@@ -48,6 +48,15 @@ class Harness(Protocol):
     def parse(self, lines: Iterable[str]) -> Iterator[dict]: ...
 
 
+def gateway_env(llm: Endpoint) -> dict[str, str]:
+    base = llm.url.rstrip("/")
+    return {
+        "ANTHROPIC_BASE_URL": f"{base}/anthropic", "ANTHROPIC_API_KEY": llm.token,
+        "OPENAI_BASE_URL": f"{base}/openai/v1", "OPENAI_API_KEY": llm.token,
+        "GOOGLE_GEMINI_BASE_URL": f"{base}/gemini", "GEMINI_API_KEY": llm.token,
+    }
+
+
 def context(text: str) -> dict:
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 
