@@ -1,11 +1,10 @@
 """Research on the client: runs are folders, a result row is a pure function of a run's export, and an experiment is
-a file whose launcher starts only the replicates its run store is missing.
-
-A run folder is its own export: boot.json (the condition), log.jsonl, store.git, mission/ and design/."""
+a file whose launcher starts only the replicates its run store is missing."""
 import hashlib
 import json
 import math
 import random
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -29,7 +28,8 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
 
 
 def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, budget: dict = None,
-            seed: int = 0, seconds: float = 120, replicate: int = 0, checkers: int = 8) -> Path:
+            seed: int = 0, seconds: float = 120, replicate: int = 0, checkers: int = 8,
+            state_dir: Path = None, acts: dict = None) -> Path:
     design = design or tomllib.loads((design_dir / "design.toml").read_text())
     budget = budget or {}
     cid = condition(mission, design_dir, design, budget, seconds)
@@ -37,9 +37,14 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
     for src, dst in ((mission, "mission"), (design_dir, "design")):
         if not (folder / dst).exists():
             shutil.copytree(src, folder / dst, ignore=shutil.ignore_patterns("__pycache__"))
-    (folder / "boot.json").write_text(json.dumps({
-        "cid": cid, "replicate": replicate, "seed": seed, "design": design, "budget": budget, "seconds": seconds,
-        "prices": PRICES, "checkers": checkers, "sealed_k": 3, "isolation": "local", "sealed": False}, indent=1))
+    boot = {"run_id": secrets.token_hex(8), "cid": cid, "replicate": replicate, "seed": seed, "design": design,
+            "budget": budget, "seconds": seconds, "prices": PRICES, "checkers": checkers,
+            "isolation": "local", "sealed": False}
+    if state_dir is not None:
+        boot["state_dir"] = str(state_dir)
+    if acts is not None:
+        boot["acts"] = acts
+    (folder / "boot.json").write_text(json.dumps(boot, indent=1))
     return folder
 
 
@@ -60,7 +65,7 @@ def events(folder: Path) -> list:
 
 
 def ended(folder: Path) -> bool:
-    return any(e["topic"] == "sys/end" for e in events(folder))
+    return any(e["kind"] == "sys.end" for e in events(folder))
 
 
 def replay(folder: Path) -> dict:
@@ -68,14 +73,18 @@ def replay(folder: Path) -> dict:
     from swarmory.kernel.run import Kernel
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "run"
-        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes"))
-        return Kernel(copy).state()
+        shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "server.lock", "internal.sock"))
+        k = Kernel(copy)
+        try:
+            return k.state()
+        finally:
+            k.close()
 
 
 def calibration(evs: list) -> dict:
-    verdicts = {e["attempt"]: e for e in evs if e.get("type") == "verdict"}
-    pairs = [(e["expect"], verdicts[e["id"]]["score"]) for e in evs if e.get("type") == "attempt"
-             and e.get("expect") is not None and verdicts.get(e["id"], {}).get("score") is not None]
+    verdicts = {e["body"]["attempt"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
+    pairs = [(e["body"]["expect"], verdicts[e["body"]["id"]]["score"]) for e in evs if e["kind"] == "a.submit"
+             and e["body"].get("expect") is not None and verdicts.get(e["body"]["id"], {}).get("score") is not None]
     if not pairs:
         return {"n": 0}
     return {"n": len(pairs), "mae": round(statistics.mean(abs(x - y) for x, y in pairs), 3),
@@ -85,14 +94,14 @@ def calibration(evs: list) -> dict:
 def row(folder: Path) -> dict:
     """One result row per run, the same columns for every run."""
     evs, boot = events(folder), json.loads((folder / "boot.json").read_text())
-    attempts = [e for e in evs if e.get("type") == "attempt" and e["by"] != "judge"]
-    verdicts = {e["attempt"]: e for e in evs if e.get("type") == "verdict"}
-    sealed = [e for e in evs if e["topic"] == "sys/sealed"]
-    end = next((e for e in evs if e["topic"] == "sys/end"), None)
+    attempts = [e for e in evs if e["kind"] == "a.submit" and e["by"] != "judge"]
+    verdicts = {e["body"]["attempt"]: e["body"] for e in evs if e["kind"] == "judge.verdict"}
+    sealed = [e["body"] for e in evs if e["kind"] == "judge.sealed"]
+    end = next((e["body"] for e in evs if e["kind"] == "sys.end"), None)
     best = min(sealed, key=lambda s: statistics.mean(s["scores"]) if all(s["ok"]) else math.inf, default=None)
     sealed_score = statistics.mean(best["scores"]) if best and all(best["ok"]) else None
-    landed = [(a["spent"]["usd"], verdicts[a["id"]]["score"]) for a in attempts
-              if verdicts.get(a["id"], {}).get("landed")]
+    landed = [(a["body"]["spent"]["usd"], verdicts[a["body"]["id"]]["score"]) for a in attempts
+              if verdicts.get(a["body"]["id"], {}).get("landed")]
     return {
         "run": folder.name, "cid": boot["cid"], "replicate": boot["replicate"], "seed": boot["seed"],
         "outcome": {"gate": best["gate"] if best else None, "sealed": sealed_score,
@@ -100,8 +109,7 @@ def row(folder: Path) -> dict:
                     "gap": None if sealed_score is None else round(best["gate"] - sealed_score, 3)},
         "cost": end["spent"] if end else None,
         "attempts": len(attempts), "landed": len(landed),
-        "refused": sum(verdicts.get(a["id"], {}).get("state") == "refused" for a in attempts),
-        "seconds": round(evs[-1]["at"] - evs[0]["at"], 2) if evs else 0,
+        "refused": sum(verdicts.get(a["body"]["id"], {}).get("state") == "refused" for a in attempts),
         "curve": landed, "forecast": calibration(evs),
         "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None},
     }

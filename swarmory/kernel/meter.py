@@ -1,5 +1,4 @@
-"""The meter: every model call and every check is a charge on the log, against budgets on usd, tokens and checks for
-the run, the box's cell and the box. A charge that would pass any budget is refused, so no arm can outspend another."""
+"""Meter: budgets on usd, tokens and checks across run, group and seat, with durable holds."""
 from collections import Counter, defaultdict
 
 AXES = ("usd", "tokens", "checks")
@@ -15,24 +14,33 @@ def nodes(box) -> list:
 
 class Meter:
     def __init__(self, prices: dict, limits: dict):
-        self.prices, self.limits, self.spent = prices, limits, defaultdict(Counter)
+        self.prices, self.limits = prices, limits
+        self.spent, self.holds = defaultdict(Counter), {}
 
     def apply(self, ev: dict):
-        for node in ev["nodes"]:
-            for axis in AXES:
-                self.spent[node][axis] += ev.get(axis, 0)
+        b, kind = ev["body"], ev["kind"]
+        if kind == "meter.hold":
+            self.holds[b["call"]] = (b["nodes"], float(b.get("est", 0)))
+        elif kind == "meter.charge":
+            self.holds.pop(b.get("call"), None)
+            usd = b["usd"] if b.get("usd") is not None else (b.get("held_usd") or 0)
+            toks = sum(b.get(k, 0) for k in ("input", "cached", "written", "written_1h", "output"))
+            for node in b.get("nodes", ()):
+                self.spent[node]["usd"] += usd
+                self.spent[node]["tokens"] += toks
+        elif kind == "meter.check":
+            for node in b["nodes"]:
+                self.spent[node]["checks"] += b.get("checks", 1)
 
-    def price(self, model: str, tokens_in: int, tokens_out: int) -> dict:
-        if model not in self.prices:
-            raise ValueError(f"the meter has no price for {model}")
-        p = self.prices[model]
-        return {"usd": round(tokens_in * p["in"] + tokens_out * p["out"], 6), "tokens": tokens_in + tokens_out}
+    def _held_usd(self, node: str) -> float:
+        return sum(est for ns, est in self.holds.values() if node in ns)
 
     def refuse(self, box: dict, amounts: dict):
         for node in nodes(box):
             limit = self.limits.get(node, {})
             for axis, amount in amounts.items():
-                if axis in limit and self.spent[node][axis] + amount > limit[axis]:
+                held = self._held_usd(node) if axis == "usd" else 0
+                if axis in limit and self.spent[node][axis] + held + amount > limit[axis]:
                     raise Over(f"{node} has spent its {axis} budget ({limit[axis]:g})")
 
     def totals(self) -> dict:

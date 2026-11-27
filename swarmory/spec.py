@@ -1,0 +1,241 @@
+"""Strict TOML spec loaders, Limits, plugin/verb schema validation, needs check, and kits/*.toml expansion."""
+import re
+import tomllib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
+RESERVED_PLUGINS = frozenset({"submit", "push", "core", "sys", "judge", "meter", "op"})
+RESERVED_FIELDS = frozenset({"to", "on"})
+SCALAR_TAGS = frozenset({"str", "int", "enum", "seat", "target"})
+
+
+class SpecError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_answer_bytes: int = 65536
+    max_act_bytes: int = 16384
+    max_str_bytes: int = 4096
+    max_tree_bytes: int = 32 * 1024 * 1024
+    max_tree_files: int = 1000
+    max_push_bytes: int = 16 * 1024 * 1024
+    max_emit_per_fact: int = 16
+    sealed_k: int = 3
+    sealed_sd_tol: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _strict(data: dict, allowed: set, required: set, path: str):
+    if not isinstance(data, dict):
+        raise SpecError(f"{path}: expected table")
+    for k in data:
+        if k not in allowed:
+            raise SpecError(f"{path}.{k}: unknown key")
+    for k in required:
+        if k not in data:
+            raise SpecError(f"{path}.{k}: missing required key")
+
+
+def _check_scalar(spec, path: str):
+    if not isinstance(spec, (tuple, list)) or not spec or spec[0] not in SCALAR_TAGS:
+        raise SpecError(f"{path}: invalid scalar spec {spec!r}")
+    tag = spec[0]
+    if tag == "str":
+        if len(spec) != 2 or type(spec[1]) is not int or spec[1] <= 0:
+            raise SpecError(f"{path}: str spec requires positive int max_bytes")
+    elif tag == "int":
+        if len(spec) != 3 or type(spec[1]) is not int or type(spec[2]) is not int or spec[1] > spec[2]:
+            raise SpecError(f"{path}: int spec requires (lo, hi) ints with lo <= hi")
+    elif tag == "enum":
+        if len(spec) != 2 or not isinstance(spec[1], (tuple, list)) or not spec[1] or not all(
+                type(v) is str and v for v in spec[1]):
+            raise SpecError(f"{path}: enum spec requires non-empty tuple of strings")
+    elif len(spec) != 1:
+        raise SpecError(f"{path}: {tag} spec takes no arguments")
+
+
+def _norm_spec(spec, path: str) -> tuple:
+    if not isinstance(spec, (tuple, list)) or not spec:
+        raise SpecError(f"{path}: invalid field spec {spec!r}")
+    tag = spec[0]
+    if tag == "opt":
+        if len(spec) != 2:
+            raise SpecError(f"{path}: opt spec takes one scalar spec")
+        _check_scalar(spec[1], f"{path}.opt")
+        return ("opt", _norm_spec(spec[1], f"{path}.opt"))
+    if tag == "list":
+        if len(spec) != 3 or type(spec[2]) is not int or not (1 <= spec[2] <= 32):
+            raise SpecError(f"{path}: list spec requires (scalar, 1..32)")
+        _check_scalar(spec[1], f"{path}.list")
+        return ("list", _norm_spec(spec[1], f"{path}.list"), spec[2])
+    _check_scalar(spec, path)
+    return ("enum", tuple(spec[1])) if tag == "enum" else tuple(spec)
+
+
+def validate_plugin_decl(name: str, decl: dict) -> dict:
+    if not isinstance(name, str) or not IDENT_RE.match(name) or name in RESERVED_PLUGINS:
+        raise SpecError(f"plugin.{name}: invalid or reserved plugin name")
+    if "public" in decl:
+        raise SpecError(f"plugin.{name}.public: public verbs are forbidden")
+    _strict(decl, {"acts", "needs", "sees", "wakes", "refuse", "emit"}, set(), f"plugin.{name}")
+    acts_out = {}
+    for verb, fields in (decl.get("acts") or {}).items():
+        if not isinstance(verb, str) or not IDENT_RE.match(verb):
+            raise SpecError(f"plugin.{name}.acts.{verb}: invalid verb name")
+        if not isinstance(fields, dict):
+            raise SpecError(f"plugin.{name}.acts.{verb}: expected field dict")
+        norm_fields = {}
+        for fname, fspec in fields.items():
+            if not isinstance(fname, str) or not IDENT_RE.match(fname) or fname in RESERVED_FIELDS:
+                raise SpecError(f"plugin.{name}.acts.{verb}.{fname}: invalid or reserved field name")
+            norm_fields[fname] = _norm_spec(fspec, f"plugin.{name}.acts.{verb}.{fname}")
+        acts_out[f"{name}.{verb}"] = norm_fields
+    needs = list(decl.get("needs") or [])
+    for dep in needs:
+        if not isinstance(dep, str) or not IDENT_RE.match(dep):
+            raise SpecError(f"plugin.{name}.needs: invalid dependency {dep!r}")
+    return {"acts": acts_out, "needs": needs}
+
+
+def check_plugin_needs(plugins: dict):
+    present = set(plugins)
+    for name, info in plugins.items():
+        for dep in info.get("needs", ()):
+            if dep not in present:
+                raise SpecError(f"plugin.{name}: missing required plugin {dep!r}")
+
+
+def load_limits(raw: dict = None) -> Limits:
+    raw = raw or {}
+    fields = set(Limits.__dataclass_fields__)
+    _strict(raw, fields, set(), "limits")
+    for k, v in raw.items():
+        if k == "sealed_sd_tol":
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0:
+                raise SpecError(f"limits.{k}: expected non-negative number")
+        elif type(v) is not int or v <= 0:
+            raise SpecError(f"limits.{k}: expected positive int")
+    return Limits(**raw)
+
+
+def _paths_overlap(a: list, b: list) -> bool:
+    for p in a:
+        p = p.strip("/")
+        for q in b:
+            q = q.strip("/")
+            if p == q or p.startswith(q + "/") or q.startswith(p + "/"):
+                return True
+    return False
+
+
+def load_mission(src: Path | dict) -> dict:
+    data = tomllib.loads((src / "mission.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    _strict(data, {"brief", "seed", "frozen", "aggregate", "target"}, {"target"}, "mission")
+    agg = data.get("aggregate", "mean")
+    if agg not in ("mean", "worst", "pass_all"):
+        raise SpecError(f"mission.aggregate: invalid value {agg!r}")
+    targets = data["target"]
+    if not isinstance(targets, list) or not targets:
+        raise SpecError("mission.target: expected non-empty list")
+    seen_ids, replace_paths = set(), []
+    for i, t in enumerate(targets):
+        p = f"mission.target[{i}]"
+        _strict(t, {"id", "says", "paths", "frozen", "needs", "landing", "metric", "better", "delta",
+                    "runner", "seconds", "check"}, {"id"}, p)
+        tid = t["id"]
+        if type(tid) is not str or not tid or tid in seen_ids:
+            raise SpecError(f"{p}.id: duplicate or invalid target id {tid!r}")
+        seen_ids.add(tid)
+        landing = t.get("landing", "replace")
+        if landing not in ("replace", "merge"):
+            raise SpecError(f"{p}.landing: invalid landing {landing!r}")
+        if "metric" in t and t["metric"] not in ("pass", "fraction", "bytes"):
+            raise SpecError(f"{p}.metric: invalid metric {t['metric']!r}")
+        if "better" in t and t["better"] not in ("lower", "higher"):
+            raise SpecError(f"{p}.better: invalid better {t['better']!r}")
+        if "runner" in t and t["runner"] not in ("python-call", "stdio", "command"):
+            raise SpecError(f"{p}.runner: invalid runner {t['runner']!r}")
+        if landing == "replace" and t.get("paths"):
+            for prev_id, prev_paths in replace_paths:
+                if _paths_overlap(t["paths"], prev_paths):
+                    raise SpecError(f"{p}.paths: overlaps replace target {prev_id!r}")
+            replace_paths.append((tid, t["paths"]))
+    for i, t in enumerate(targets):
+        for dep in t.get("needs", ()):
+            if dep not in seen_ids:
+                raise SpecError(f"mission.target[{i}].needs: unknown target {dep!r}")
+    return data
+
+
+def expand_kits(design: dict, kits_dir: Path = None) -> list:
+    plugins = list(design.get("plugin") or design.get("mechanism") or [])
+    kits = []
+    if "kit" in design:
+        kits.append(design["kit"])
+    kits.extend(design.get("kits") or [])
+    if not kits:
+        return plugins
+    if kits_dir is None:
+        raise SpecError("design.kit: kits_dir required to expand kits")
+    expanded = []
+    for kname in kits:
+        if type(kname) is not str or not IDENT_RE.match(kname):
+            raise SpecError(f"design.kit: invalid kit name {kname!r}")
+        kfile = kits_dir / f"{kname}.toml"
+        if not kfile.is_file():
+            raise SpecError(f"design.kit: unknown kit {kname!r}")
+        kdata = tomllib.loads(kfile.read_text())
+        _strict(kdata, {"plugin"}, {"plugin"}, f"kit.{kname}")
+        expanded.extend(kdata["plugin"])
+    return expanded + plugins
+
+
+def load_design(src: Path | dict, kits_dir: Path = None, registry: dict = None) -> dict:
+    data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    _strict(data, {"tick", "group", "cell", "seat", "roles", "budget", "kit", "kits", "plugin",
+                   "mechanism", "hooks_midturn", "allow_shared_line", "limits"}, set(), "design")
+    if "tick" in data:
+        _strict(data["tick"], {"driver", "period"}, {"driver"}, "design.tick")
+        if data["tick"]["driver"] not in ("wall", "lockstep"):
+            raise SpecError(f"design.tick.driver: invalid driver {data['tick']['driver']!r}")
+        if "period" in data["tick"] and (type(data["tick"]["period"]) is not int or data["tick"]["period"] <= 0):
+            raise SpecError("design.tick.period: expected positive int")
+    load_limits(data.get("limits"))
+    plugins = expand_kits(data, kits_dir)
+    for i, pl in enumerate(plugins):
+        if not isinstance(pl, dict) or "use" not in pl:
+            raise SpecError(f"design.plugin[{i}]: missing 'use'")
+        uname = pl["use"]
+        if type(uname) is not str or not IDENT_RE.match(uname) or uname in RESERVED_PLUGINS:
+            raise SpecError(f"design.plugin[{i}].use: invalid plugin name {uname!r}")
+    resolved_acts, validated = {}, {}
+    if registry is not None:
+        for pl in plugins:
+            uname = pl["use"]
+            if uname not in registry:
+                raise SpecError(f"design.plugin: unknown plugin {uname!r}")
+            params = {k: v for k, v in pl.items() if k != "use"}
+            info = validate_plugin_decl(uname, registry[uname](**params))
+            validated[uname] = info
+            resolved_acts.update(info["acts"])
+        check_plugin_needs(validated)
+    out = dict(data)
+    out["plugin"] = plugins
+    out["acts"] = resolved_acts
+    return out
+
+
+def load_experiment(src: Path | dict) -> dict:
+    data = tomllib.loads(src.read_text()) if isinstance(src, Path) else dict(src)
+    _strict(data, {"question", "predict", "mission", "missions", "base", "arms", "solo", "replicates",
+                   "budget", "seconds", "contrast", "spend", "primary"}, {"question", "arms"}, "experiment")
+    if "mission" not in data and "missions" not in data:
+        raise SpecError("experiment: requires mission or missions")
+    if not isinstance(data["arms"], dict) or not data["arms"]:
+        raise SpecError("experiment.arms: expected non-empty table")
+    return data

@@ -1,5 +1,4 @@
-"""The judge: merges each submitted commit onto its line, enforces frozen/path/needs rules, runs gate and holdout checks
-without copying private/ into candidate cwd, and advances line refs on qualifying verdicts."""
+"""The judge: merges submitted commits, enforces frozen/path/needs rules, runs gate/holdout without private/ in cwd."""
 import json
 import os
 import queue
@@ -14,6 +13,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from .door import ACT_KEY_RE, Refusal, in_paths
 from .meter import Over
 from .store import need
 
@@ -25,11 +25,6 @@ def beats(score: float, best: float, better: str, delta: float) -> bool:
     return score < best - need_ if better == "lower" else score > best + need_
 
 
-def in_paths(path: str, prefixes) -> bool:
-    p = path.strip("/")
-    return any(p == q or p.startswith(q + "/") for q in (x.strip("/") for x in prefixes))
-
-
 class Judge:
     def __init__(self, kernel, mission: dict, folder: Path):
         self.k, self.folder = kernel, folder
@@ -38,16 +33,15 @@ class Judge:
         self.queue, self.locks = queue.Queue(), defaultdict(threading.Lock)
 
     def apply(self, ev: dict):
-        kind = ev.get("type")
-        if kind == "attempt":
-            self.attempts[ev["id"]] = ev
-        elif kind == "verdict":
-            self.verdicts[ev["attempt"]] = ev
-            a = self.attempts[ev["attempt"]]
-            if ev["landed"]:
-                self.standing[a["line"], a["target"]] = {"attempt": a["id"], "tip": ev["tip"], "score": ev["score"]}
-        elif kind == "sealed":
-            self.sealed[ev["line"], ev["target"]] = ev
+        kind, b = ev["kind"], ev["body"]
+        if kind == "a.submit":
+            self.attempts[b["id"]] = {**b, "by": ev["by"], "seq": ev["seq"], "group": ev["group"]}
+        elif kind == "judge.verdict":
+            self.verdicts[b["attempt"]] = b
+            if b["landed"]:
+                self.standing[b["line"], b["target"]] = {"attempt": b["attempt"], "tip": b["tip"], "score": b["score"]}
+        elif kind == "judge.sealed":
+            self.sealed[b["line"], b["target"]] = b
 
     def pending(self) -> list:
         return [i for i in self.attempts if i not in self.verdicts]
@@ -55,15 +49,20 @@ class Judge:
     def submit(self, box: dict, req: dict) -> dict:
         target = req.get("target") or next(iter(self.targets))
         need(box["caps"], "submit", f"target/{target}")
-        if target not in self.targets or not isinstance(req.get("commit"), str):
-            raise ValueError("give a target this mission has and the commit to check")
+        if box.get("verbs") is not None and "submit" not in box["verbs"]:
+            raise Refusal("unauthorized_verb", f"seat {box['name']} may not submit", 403)
+        if target not in self.targets or type(req.get("commit")) is not str:
+            raise Refusal("unknown_target" if target not in self.targets else "bad_schema", "bad target or commit")
+        key = req.get("key")
+        if box["name"] != "judge" and key is not None and (type(key) is not str or not ACT_KEY_RE.match(key)):
+            raise Refusal("bad_schema", "invalid submit key")
         with self.k.lock:
-            ev = self.k.append(box["name"], f"judge/{box['cell']}", {
-                "type": "attempt", "id": f"a{len(self.attempts)}", "target": target, "commit": req["commit"],
-                "line": box["line"], "cell": box["cell"], "expect": req.get("expect"), "note": req.get("note"),
-                "spent": self.k.meter.totals()}, key=req.get("key"))
-            if ev["id"] not in self.verdicts:
-                self.queue.put(ev["id"])
+            aid = f"a{len(self.attempts)}"
+            body = {"id": aid, "target": target, "commit": req["commit"], "line": box["line"],
+                    "expect": req.get("expect"), "note": req.get("note"), "spent": self.k.meter.totals()}
+        ev = self.k.append(box["name"], "a.submit", body, key=key, group=box["cell"])
+        if ev["body"]["id"] not in self.verdicts:
+            self.queue.put(ev["body"]["id"])
         return ev
 
     def work(self):
@@ -73,10 +72,10 @@ class Judge:
                 self.decide(aid)
             except Exception as e:
                 a = self.attempts[aid]
-                self.k.append("judge", f"judge/{a['cell']}", {
-                    "type": "verdict", "attempt": aid, "target": a["target"], "line": a["line"], "ok": False,
-                    "score": None, "landed": False, "state": "error", "why": f"the judge failed: {e}"},
-                    key=f"verdict/{aid}")
+                self.k.append("judge", "judge.verdict", {
+                    "attempt": aid, "submit_seq": a["seq"], "target": a["target"], "line": a["line"],
+                    "ok": False, "score": None, "landed": False, "state": "error", "why": f"the judge failed: {e}"},
+                    key=f"#verdict:{aid}", on=a["seq"], group=a["group"])
 
     def decide(self, aid: str):
         a, started = self.attempts[aid], time.monotonic()
@@ -87,9 +86,9 @@ class Judge:
                 if aid in self.verdicts or body["landed"] and tip != self.k.store.tip(a["line"]):
                     continue
                 body["seconds"] = round(time.monotonic() - started, 3)
-                self.k.append("judge", f"judge/{a['cell']}", {
-                    "type": "verdict", "attempt": aid, "target": a["target"], "line": a["line"], **body},
-                    key=f"verdict/{aid}")
+                self.k.append("judge", "judge.verdict", {
+                    "attempt": aid, "submit_seq": a["seq"], "target": a["target"], "line": a["line"], **body},
+                    key=f"#verdict:{aid}", on=a["seq"], group=a["group"])
                 if body["landed"]:
                     self.k.store.move(f"refs/heads/{a['line']}", body["tip"])
 
@@ -98,7 +97,7 @@ class Judge:
         refused = lambda why: {"ok": False, "score": None, "landed": False, "state": "refused", "why": why}
         if not store.reachable(a["commit"], box["caps"]):
             return refused("no commit by that name that you can read: push it to your branch first")
-        store.move(f"refs/attempts/{a['cell']}/{a['id']}", a["commit"])
+        store.move(f"refs/attempts/{a['group']}/{a['id']}", a["commit"])
         seed_diff = (store.git("diff-tree", "-r", "--name-only", "refs/seed", a["commit"]) or "").splitlines()
         frozen = [p for p in seed_diff if in_paths(p, (*t.get("frozen", []), "private"))
                   or p == ".gitattributes" or p.endswith("/.gitattributes")]
@@ -125,7 +124,7 @@ class Judge:
             tree = merged.split()[0]
         try:
             if a["by"] != "judge":
-                self.k.charge(box, {"checks": 1}, key=f"check/{a['id']}")
+                self.k.charge_check(box, a["id"], a["seq"])
         except Over as e:
             return refused(f"no checks left: {e}")
         out = self.check(t, tree, "gate")
@@ -178,7 +177,7 @@ class Judge:
                 continue
             tree = self.k.store.git("rev-parse", f"{stand['tip']}^{{tree}}")
             grades = [self.check(t, tree, "holdout") for _ in range(k)]
-            self.k.append("judge", "sys/sealed", {
-                "type": "sealed", "line": line, "target": target, "attempt": stand["attempt"],
-                "gate": stand["score"], "ok": [g["ok"] for g in grades], "scores": [g["score"] for g in grades]},
-                key=f"sealed/{line}/{target}")
+            self.k.append("judge", "judge.sealed", {
+                "line": line, "target": target, "attempt": stand["attempt"], "gate": stand["score"],
+                "ok": [g["ok"] for g in grades], "scores": [g["score"] for g in grades]},
+                key=f"#sealed:{line}:{target}", group=None)

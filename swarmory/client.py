@@ -12,9 +12,9 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Refused(Exception):
-    def __init__(self, code: int, error: str):
+    def __init__(self, code: int, error: str, kind: str = None):
         super().__init__(f"{code}: {error}")
-        self.code, self.error = code, error
+        self.code, self.error, self.kind = code, error, kind
 
 
 class Box:
@@ -40,26 +40,32 @@ class Box:
                 with OPENER.open(req, timeout=timeout) as r:
                     return json.loads(r.read())
             except urllib.error.HTTPError as err:
-                raise Refused(err.code, json.loads(err.read() or b"{}").get("error", "")) from None
+                d = json.loads(err.read() or b"{}")
+                raise Refused(err.code, d.get("error", ""), d.get("kind")) from None
             except (urllib.error.URLError, ConnectionError, TimeoutError):
                 self.alive()
                 time.sleep(min(0.05 * 2 ** attempt, 1))
         raise ConnectionError("the kernel does not answer")
 
-    def append(self, topic: str, body: dict, key: str = None) -> dict:
-        return self.post("/append", {"topic": topic, "body": body, "key": key})
+    def act(self, verb: str, body: dict, key: str, to: str = None, on: int = None) -> dict:
+        req = {"verb": verb, "key": key, "body": body}
+        if to is not None:
+            req["to"] = to
+        if on is not None:
+            req["on"] = on
+        return self.post("/act", req)
 
-    def read(self, after: int = 0, topics=(), wait: float = 0) -> list:
-        return self.post("/read", {"after": after, "topics": list(topics), "wait": wait}, timeout=wait + 30)
+    def read(self, after: int = 0, kinds=(), wait: float = 0) -> list:
+        return self.post("/read", {"after": after, "kinds": list(kinds), "wait": wait}, timeout=wait + 30)
 
-    def submit(self, commit: str, target: str = None, expect=None, note=None, key=None, wait=True) -> dict:
+    def submit(self, commit: str, target: str = None, expect=None, note=None, key: str = None, wait=True) -> dict:
         a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})
-        after = a["seq"]
+        after, aid = a["seq"], a["body"]["id"]
         while wait:
-            for ev in self.read(after, [f"judge/{a['cell']}"], wait=10):
+            for ev in self.read(after, ["judge.verdict"], wait=10):
                 after = ev["seq"]
-                if ev.get("type") == "verdict" and ev["attempt"] == a["id"]:
-                    return {**a, "verdict": ev}
+                if ev["body"].get("attempt") == aid:
+                    return {**a, "verdict": ev["body"]}
         return a
 
     def ref(self, ref: str, sha: str) -> dict:

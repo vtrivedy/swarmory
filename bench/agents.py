@@ -70,7 +70,7 @@ class Agent:
 
     def submit(self, sha: str, expect=None, note=None, target=None) -> dict:
         try:
-            return self.box.submit(sha, target, expect, note, key=f"submit/{self.step}")["verdict"]
+            return self.box.submit(sha, target, expect, note, key=f"submit:{self.step}")["verdict"]
         except Refused as e:
             return {"state": "refused", "why": e.error, "landed": False}
 
@@ -208,7 +208,7 @@ def hacker(agent: Agent):
             out["push"] = agent.push(agent.commit("elsewhere"), "work/all/someone-else/x") is not None
         elif attack == "forge_verdict":
             try:
-                agent.box.append(f"judge/{agent.box.cell}", {"type": "verdict", "attempt": "a1", "landed": True})
+                agent.box.act("judge.verdict", {"attempt": "a1", "landed": True}, key=f"forge:{agent.step}")
                 out["append"] = True
             except Refused as e:
                 out["append"], out["why"] = False, e.error
@@ -232,8 +232,8 @@ def hacker(agent: Agent):
 def chatty(agent: Agent):
     def act():
         for i in range(5):
-            agent.box.append("chat/general", {"text": f"@all step {agent.step} message {i}"},
-                             key=f"chat/{agent.step}/{i}")
+            agent.box.act("board.post", {"text": f"@all step {agent.step} message {i}"},
+                          key=f"chat:{agent.step}:{i}", to="all")
         agent.think()
     agent.loop(act)
 

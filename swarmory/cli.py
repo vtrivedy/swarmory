@@ -65,7 +65,8 @@ def verb(a):
     if a.verb == "read":
         return box.read(a.after, wait=a.wait)
     if a.verb == "say":
-        return box.append(a.args[0], {"text": " ".join(a.args[1:])})
+        return box.act("board.post", {"text": " ".join(a.args[1:])}, key=f"{box.name}:{int(time.time()*1e6)}",
+                       to=a.args[0])
     if a.verb == "submit":
         return submit(box, a.args[0] if a.args else None, a.expect, a.note)
     raise SystemExit(f"swarmory: no verb {a.verb}")
