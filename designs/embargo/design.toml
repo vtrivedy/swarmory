@@ -1,10 +1,9 @@
-# Two cells on their own lines. A cell sees only its own line, attempts and chat; the other cell's records arrive
-# through the embargo program at conferences. Each cell has its own check quota. No direct messages across cells.
+# Two cells on their own lines. A cell sees only its own line, attempts and chat. Each cell has its own check quota.
 
 [roles]
 agent = ["read log/chat/{cell}", "append log/chat/{cell}", "read log/to/{self}", "read log/judge/{cell}",
          "fetch ref/heads/{line}", "fetch ref/heads/work/{cell}/*", "push ref/heads/work/{cell}/{self}/*",
-         "fetch ref/pub/{self}/*", "submit target/*", "call model/*"]
+         "fetch ref/pub/{self}/*", "submit target/*"]
 
 [[cell]]
 name = "red"
@@ -31,10 +30,3 @@ cell = "blue"
 count = 2
 cmd = ["{python}", "-m", "bench.agents", "climber"]
 args = {steps = 10}
-
-[[program]]
-name = "embargo"
-cmd = ["{python}", "{design}/programs/embargo.py"]
-caps = ["read log/sys/boot", "read log/sys/box", "read log/judge/*", "read log/to/*", "append log/to/*",
-        "read log/embargo/*", "append log/embargo/*", "ref ref/pub/*", "fetch ref/heads/*"]
-args = {every = 3, delay = 2}

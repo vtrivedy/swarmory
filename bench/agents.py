@@ -54,7 +54,7 @@ class Agent:
         self.box.git(REPO, "reset", "-q", "--hard", f"origin/{ref}")
 
     def think(self):
-        self.box.call("scripted", 20000, 1000, key=f"call/{self.step}")
+        pass
 
     def commit(self, message: str) -> str:
         self.box.git(REPO, "add", "-A")

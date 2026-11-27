@@ -1,27 +1,44 @@
-"""The store: one bare git repo per run, served over smart HTTP. A box sees only the refs its `fetch` capabilities name,
-may move only the refs its `push` capabilities name, and may not push a ref at objects it could not already read.
-Lines (refs/heads/<line>) and attempts (refs/attempts/...) are moved only by the kernel.
-
-The store speaks git protocol v0 only, by not passing the client's Git-Protocol header to http-backend: under v2,
-upload-pack serves any object a client names by sha, hidden ref or not (git 2.39, tested). Pushes keep their pack
-whole (receive.unpackLimit=1), so the hook can tell objects the pusher sent from objects it only named."""
+"""Bare git store served over hardened smart HTTP with capability-filtered refs and streaming responses."""
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from urllib.parse import parse_qs
 
-from .caps import allows
+ZERO, DATE = "0" * 40, "1700000000 +0000"
+GIT_PATHS = {"/info/refs", "/git-upload-pack", "/git-receive-pack"}
+GIT_SERVICES = {"git-upload-pack", "git-receive-pack"}
+GIT_HARDEN = (("http.getanyfile", "false"), ("uploadpack.allowAnySHA1InWant", "false"),
+              ("uploadpack.allowReachableSHA1InWant", "false"),
+              ("transfer.fsckObjects", "true"), ("receive.fsckObjects", "true"))
+HARDEN_PARAMS = " ".join(f"'{k}={v}'" for k, v in (*GIT_HARDEN, ("http.receivepack", "true"),
+                                                   ("receive.unpackLimit", "1")))
 
-ZERO = "0" * 40
-DATE = "1700000000 +0000"
+
+class Denied(Exception):
+    pass
+
+
+def allows(caps: list, verb: str, path: str) -> bool:
+    return any(v == verb and (path.startswith(p[:-1]) if p.endswith("*") else path == p)
+               for v, _, p in (c.partition(" ") for c in caps))
+
+
+def need(caps: list, verb: str, path: str):
+    if not allows(caps, verb, path):
+        raise Denied(f"no capability `{verb} {path}`")
+
+
 HOOK = '''#!{python}
 import json, os, subprocess, sys
 sys.path.insert(0, {package!r})
-from swarmory.kernel.caps import allows
+from swarmory.kernel.store import allows
 caps = json.load(open("caps.json")).get(os.environ.get("REMOTE_USER", ""))
 if caps is None:
-    sys.exit(0)
+    print("swarmory: unknown user", file=sys.stderr)
+    sys.exit(1)
 def git(*args, env=None, input=None):
     return subprocess.run(["git", *args], capture_output=True, text=True, env=env, input=input).stdout
 refs = git("for-each-ref", "--format=%(objectname) %(refname)").split("\\n")
@@ -66,6 +83,8 @@ class Store:
     def init(self, seed: Path, lines: list) -> str:
         if not self.path.exists():
             subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.path)], check=True)
+            for k, v in GIT_HARDEN:
+                self.git("config", k, v)
             hook = self.path / "hooks" / "pre-receive"
             hook.write_text(HOOK.format(python=sys.executable, zero=ZERO,
                                         package=str(Path(__file__).resolve().parents[2])))
@@ -101,20 +120,37 @@ class Store:
         return [r for r in refs if allows(caps, "fetch", "ref/" + r[5:])]
 
     def reachable(self, commit: str, caps: list) -> bool:
-        if self.git("cat-file", "-e", f"{commit}^{{commit}}", check=False) is None:
-            return False
-        return self.git("rev-list", "-n1", commit, "--not", *self.readable(caps), check=False) == ""
+        return (self.git("cat-file", "-e", f"{commit}^{{commit}}", check=False) is not None
+                and self.git("rev-list", "-n1", commit, "--not", *self.readable(caps), check=False) == "")
 
     def serve(self, box: str, caps: list, method: str, rest: str, query: str, ctype: str, body: bytes):
+        if rest not in GIT_PATHS:
+            raise LookupError(f"no such git path {rest}")
+        svc = parse_qs(query).get("service")
+        if (rest == "/info/refs" and (method != "GET" or not svc or len(svc) != 1 or svc[0] not in GIT_SERVICES)) \
+                or (rest != "/info/refs" and method != "POST"):
+            raise Denied("disallowed git request")
         hide = ["refs"] + ["!" + ref_path(p) for v, p in (c.split(" ", 1) for c in caps) if v == "fetch"]
-        params = " ".join(f"'transfer.hideRefs={h}'" for h in hide)
-        env = {"PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": str(self.path.parent), "GIT_HTTP_EXPORT_ALL": "1",
+        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_PROJECT_ROOT": str(self.path.parent), "GIT_HTTP_EXPORT_ALL": "1",
                "PATH_INFO": f"/{self.path.name}{rest}", "REQUEST_METHOD": method, "QUERY_STRING": query,
                "CONTENT_TYPE": ctype, "CONTENT_LENGTH": str(len(body)), "REMOTE_USER": box,
                "REMOTE_ADDR": "127.0.0.1",
-               "GIT_CONFIG_PARAMETERS": params + " 'http.receivepack=true' 'receive.unpackLimit=1'"}
-        out = subprocess.run(["git", "http-backend"], input=body, capture_output=True, env=env).stdout
-        head, _, payload = out.partition(b"\r\n\r\n")
-        headers = dict(h.split(": ", 1) for h in head.decode().split("\r\n") if ": " in h)
+               "GIT_CONFIG_PARAMETERS": " ".join(f"'transfer.hideRefs={h}'" for h in hide) + " " + HARDEN_PARAMS}
+        proc = subprocess.Popen(["git", "http-backend"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=env)
+        def feed():
+            with proc.stdin:
+                if body:
+                    try:
+                        proc.stdin.write(body)
+                    except OSError:
+                        pass
+        threading.Thread(target=feed, daemon=True).start() if len(body) > 65536 else feed()
+        headers = {}
+        while (line := proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
+            if b":" in line:
+                k, v = line.decode("latin-1").split(":", 1)
+                headers[k.strip()] = v.strip()
         status = int(headers.pop("Status", "200").split()[0])
-        return status, headers, payload
+        return (500 if not headers and proc.poll() not in (None, 0) else status), headers, proc

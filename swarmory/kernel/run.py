@@ -1,8 +1,4 @@
-"""A run: the kernel's five parts over one run folder. `Kernel(folder)` folds the log, so starting it again on the
-same folder after a crash continues the run: it puts refs back where the log says, queues attempts that have no
-verdict and restarts boxes that had not finished.
-
-The folder holds boot.json (the condition), mission/ and design/ (frozen copies), log.jsonl and store.git."""
+"""A run: folds log.jsonl into store, judge and meter state, supervises seats, and seals on end."""
 import hashlib
 import hmac
 import json
@@ -16,15 +12,13 @@ import time
 import tomllib
 from pathlib import Path
 
-from .caps import Denied, need, within
 from .judge import Judge
 from .log import Log
 from .meter import Meter, nodes
-from .store import Store
+from .store import Denied, Store
 
 KERNEL = ("sys/", "judge/", "meter/")
-ROOT = ["read log/*", "append log/*", "fetch ref/*", "push ref/*", "ref ref/*", "submit target/*",
-        "challenge target/*", "call model/*", "spawn box/*"]
+ROOT = ["read log/*", "append log/*", "fetch ref/*", "push ref/*", "ref ref/*", "submit target/*"]
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
 
 
@@ -39,7 +33,7 @@ class Kernel:
         self.store = Store(folder / "store.git")
         self.meter = Meter(self.boot.get("prices", {}), {"run": self.boot.get("budget", {}),
                            **{f"cell/{c['name']}": c.get("budget", {}) for c in self.design.get("cell", [])}})
-        self.judge = Judge(self, self.mission, folder / "mission", self.design.get("judge", {}))
+        self.judge = Judge(self, self.mission, folder / "mission")
         secret = folder / "secret"
         if not secret.exists():
             secret.write_text(secrets.token_hex(16))
@@ -50,17 +44,18 @@ class Kernel:
         self.folded = len(self.log.events)
         seed = self.store.init(folder / "mission" / "seed", sorted(self.lines()))
         self.store.share({n: b["caps"] for n, b in self.boxes.items()})
-        for line, tip in self.judge.tips.items():
+        tips = {ev["line"]: ev["tip"] for ev in self.log.events
+                if ev.get("type") == "verdict" and ev.get("landed") and ev.get("tip")}
+        for line, tip in tips.items():
             if self.store.tip(line) != tip:
                 self.store.move(f"refs/heads/{line}", tip)
         self.ended = any(e["topic"] == "sys/end" for e in self.log.events)
-
         if not self.log.events:
             self.append("kernel", "sys/boot", {"cid": self.boot["cid"], "seed": seed, "lines": sorted(self.lines())})
-            self.spawn(None, {"name": "judge", "caps": ROOT, "cmd": None})
-            self.spawn(None, {"name": "operator", "caps": ROOT, "cmd": None})
-            for box in self.manifest():
-                self.spawn(None, box)
+            for spec in ({"name": "judge", "caps": ROOT, "cmd": None},
+                         {"name": "operator", "caps": ROOT, "cmd": None}, *self.manifest()):
+                self.append("kernel", "sys/box", {"cell": "all", "line": "main", "budget": {}, "args": {}, **spec})
+            self.store.share({n: b["caps"] for n, b in self.boxes.items()})
             for line in sorted(self.lines()):
                 for t in self.mission["target"]:
                     if t.get("better"):
@@ -77,20 +72,17 @@ class Kernel:
         return next((c["name"] for c in self.design.get("cell", []) if c.get("line", "main") == line), "all")
 
     def manifest(self) -> list:
-        """The design's seats and programs as box specs, with each role's capabilities filled in for the box."""
         cells = {c["name"]: c for c in self.design.get("cell", [])}
         out = []
-        for kind in ("seat", "program"):
-            for s in self.design.get(kind, []):
-                count = s.get("count", 1)
-                for i in range(1, count + 1):
-                    name = f"{s['name']}-{i}" if count > 1 else s["name"]
-                    cell = s.get("cell", "all")
-                    line = cells.get(cell, {}).get("line", "main")
-                    caps = self.design.get("roles", {}).get(s["role"], []) if "role" in s else s.get("caps", [])
-                    out.append({"name": name, "cmd": s["cmd"], "cell": cell, "line": line, "program": kind == "program",
-                                "caps": [c.format(self=name, cell=cell, line=line) for c in caps],
-                                "budget": s.get("budget", {}), "args": s.get("args", {})})
+        for s in self.design.get("seat", []):
+            count = s.get("count", 1)
+            for i in range(1, count + 1):
+                name, cell = (f"{s['name']}-{i}" if count > 1 else s["name"]), s.get("cell", "all")
+                line = cells.get(cell, {}).get("line", "main")
+                caps = self.design.get("roles", {}).get(s["role"], []) if "role" in s else s.get("caps", [])
+                out.append({"name": name, "cmd": s["cmd"], "cell": cell, "line": line,
+                            "caps": [c.format(self=name, cell=cell, line=line) for c in caps],
+                            "budget": s.get("budget", {}), "args": s.get("args", {})})
         return out
 
     def apply(self, ev: dict):
@@ -106,9 +98,9 @@ class Kernel:
         elif topic == "sys/proc" and ev["event"] == "exit":
             self.exits.setdefault(ev["box"], []).append(ev["code"])
 
-    def append(self, by: str, topic: str, body: dict, expect: int = None, key: str = None) -> dict:
+    def append(self, by: str, topic: str, body: dict, key: str = None) -> dict:
         with self.lock:
-            ev = self.log.append(by, topic, body, expect, key)
+            ev = self.log.append(by, topic, body, key)
             if ev["seq"] > self.folded:
                 self.folded = ev["seq"]
                 self.apply(ev)
@@ -129,20 +121,6 @@ class Kernel:
             raise Denied("unknown token")
         return self.boxes[name]
 
-    def spawn(self, parent: dict, spec: dict) -> dict:
-        if parent is not None:
-            need(parent["caps"], "spawn", f"box/{spec['name']}")
-            if not within(spec.get("caps", []), parent["caps"]):
-                raise Denied("a box gets only capabilities its parent has")
-            spec = {**spec, "cell": spec.get("cell", parent["cell"]), "line": spec.get("line", parent["line"])}
-        with self.lock:
-            if spec["name"] in self.boxes:
-                raise ValueError(f"a box named {spec['name']} exists")
-            box = {"cell": "all", "line": "main", "budget": {}, "program": False, "args": {}, **spec}
-            self.append("kernel", "sys/box", box)
-        self.store.share({n: b["caps"] for n, b in self.boxes.items()})
-        return box
-
     def start(self, box: dict):
         home = self.folder / "boxes" / box["name"]
         home.mkdir(parents=True, exist_ok=True)
@@ -158,14 +136,13 @@ class Kernel:
         self.append("kernel", "sys/proc", {"box": box["name"], "event": "start", "pid": p.pid})
 
     def state(self) -> dict:
-        """The folded state, without times: what a replay of the log must reproduce exactly."""
         j = self.judge
         return {"attempts": {i: [a["by"], a["target"], a["commit"], a["line"], a.get("expect")]
                              for i, a in j.attempts.items()},
                 "verdicts": {i: [v["state"], v["score"], v["landed"], v.get("tip"), v.get("why")]
                              for i, v in j.verdicts.items()},
                 "standing": {f"{line}/{t}": s for (line, t), s in j.standing.items()},
-                "struck": sorted(j.struck), "cases": dict(j.cases), "spent": self.meter.totals(),
+                "spent": self.meter.totals(),
                 "sealed": {f"{line}/{t}": [s["ok"], s["scores"]] for (line, t), s in j.sealed.items()},
                 "boxes": sorted(self.boxes), "lines": {line: self.store.tip(line) for line in sorted(self.lines())}}
 
@@ -174,8 +151,6 @@ class Kernel:
         return bool(codes) and (codes[-1] == 0 or len(codes) > 5)
 
     def supervise(self):
-        """Starts every box that has not finished, restarts one that crashed, and ends the run when every seat has
-        finished and the judge is idle, or when the run's time is up."""
         deadline = time.time() + self.boot.get("seconds", 600)
         for name, box in list(self.boxes.items()):
             if box["cmd"] and not self.finished(name):
@@ -189,9 +164,8 @@ class Kernel:
                     if not self.finished(name):
                         time.sleep(0.2 * len(self.exits[name]))
                         self.start(self.boxes[name])
-            seats = [n for n, b in self.boxes.items() if b["cmd"] and not b["program"]]
-            if (seats and all(self.finished(n) for n in seats) and not self.judge.pending()) \
-                    or time.time() > deadline:
+            seats = [n for n, b in self.boxes.items() if b["cmd"]]
+            if (seats and all(self.finished(n) for n in seats) and not self.judge.pending()) or time.time() > deadline:
                 self.end()
 
     def end(self):

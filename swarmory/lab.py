@@ -16,8 +16,6 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from swarmory import EPOCH
-
 PRICES = {"scripted": {"in": 3e-6, "out": 15e-6}}
 
 
@@ -26,7 +24,7 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
     for root in (mission, design_dir):
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
             h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
-    h.update(json.dumps([design, budget, seconds, EPOCH], sort_keys=True).encode())
+    h.update(json.dumps([design, budget, seconds], sort_keys=True).encode())
     return h.hexdigest()[:12]
 
 
@@ -103,7 +101,6 @@ def row(folder: Path) -> dict:
         "cost": end["spent"] if end else None,
         "attempts": len(attempts), "landed": len(landed),
         "refused": sum(verdicts.get(a["id"], {}).get("state") == "refused" for a in attempts),
-        "struck": sum(e.get("type") == "strike" for e in evs),
         "seconds": round(evs[-1]["at"] - evs[0]["at"], 2) if evs else 0,
         "curve": landed, "forecast": calibration(evs),
         "flags": {"sealed": boot["sealed"], "isolation": boot["isolation"], "ended": end is not None},

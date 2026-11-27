@@ -4,7 +4,7 @@
 [roles]
 agent = ["read log/chat/*", "append log/chat/*", "read log/to/{self}", "append log/to/*", "read log/judge/{cell}",
          "read log/board/*", "append log/board/*", "fetch ref/heads/{line}", "fetch ref/heads/work/{cell}/*",
-         "push ref/heads/work/{cell}/{self}/*", "submit target/*", "call model/*"]
+         "push ref/heads/work/{cell}/{self}/*", "submit target/*"]
 
 [[seat]]
 name = "climber"

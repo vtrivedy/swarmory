@@ -6,7 +6,7 @@ SWARMORY_TOKEN is set) talks to its kernel.
   swarmory ask EXPERIMENT.toml [--go]
 
   swarmory whoami | read [--after N] [--wait S] | say TOPIC TEXT
-  swarmory take TARGET | submit [TARGET] [--expect X] [--note TEXT] | challenge ATTEMPT CASE_JSON"""
+  swarmory submit [TARGET] [--expect X] [--note TEXT]"""
 import argparse
 import json
 import sys
@@ -66,10 +66,6 @@ def verb(a):
         return box.read(a.after, wait=a.wait)
     if a.verb == "say":
         return box.append(a.args[0], {"text": " ".join(a.args[1:])})
-    if a.verb == "take":
-        return box.take(a.args[0])
     if a.verb == "submit":
         return submit(box, a.args[0] if a.args else None, a.expect, a.note)
-    if a.verb == "challenge":
-        return box.challenge(a.args[0], json.loads(a.args[1]))
     raise SystemExit(f"swarmory: no verb {a.verb}")

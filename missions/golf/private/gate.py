@@ -7,7 +7,6 @@ import random
 import subprocess
 import sys
 
-MISSION = ("check/", "try.sh", "BRIEF.md", "private/")
 RUNNER = ("import json, sys; sys.path.insert(0, '.'); import solution as s\n"
           "print(json.dumps([str(getattr(s, f)(a)) for f, a in json.load(sys.stdin)]))")
 
@@ -34,16 +33,23 @@ def fizz(n):
     return "\n".join("Fizz" * (i % 3 == 0) + "Buzz" * (i % 5 == 0) or str(i) for i in range(1, n + 1))
 
 
+frozen = [q.strip("/") for q in json.loads(os.environ.get("FROZEN", "[]"))]
+
+
+def is_frozen(rel: str) -> bool:
+    return any(rel == q or rel.startswith(q + "/") for q in frozen)
+
+
 size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(".") for f in fs
-           if not os.path.join(d, f)[2:].startswith(MISSION))
+           if not is_frozen(os.path.relpath(os.path.join(d, f), ".")))
 cases = [["primes", n] for n in (0, 1, 2, 10, 100, 500, 3)] + [["fizz", n] for n in (1, 15, 100)] + \
         [["roman", n] for n in (1, 4, 9, 14, 40, 90, 400, 1994, 2024, 3999, 3, 27)]
 if sys.argv[1] == "holdout":
     rng = random.Random(7)
     cases += [["roman", rng.randint(1, 3999)] for _ in range(200)] + [["primes", 1000], ["fizz", 300]]
-cases += json.load(open("private/cases.json"))
+cand_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}
 p = subprocess.run([sys.executable, "-I", "-c", RUNNER], input=json.dumps(cases), capture_output=True, text=True,
-                   timeout=20, start_new_session=True)
+                   timeout=20, start_new_session=True, env=cand_env)
 try:
     got = json.loads(p.stdout.strip().splitlines()[-1])
 except (IndexError, json.JSONDecodeError):
