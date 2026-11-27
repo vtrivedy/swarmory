@@ -25,6 +25,10 @@ DAY = 24 * 3600
 MAX_BODY = 32 << 20
 RATE_WINDOW, RATE_LIMIT = 60.0, 30
 ALLOWED_HEADERS = frozenset({"content-type", "anthropic-version", "anthropic-beta"})
+SAFE_SEALED_BETAS = frozenset({
+    "prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14",
+    "context-1m-2025-08-07", "fine-grained-tool-streaming-2025-05-14", "output-128k-2025-02-19",
+})
 HOP_RESP = frozenset({"connection", "transfer-encoding", "keep-alive", "proxy-connection", "te", "upgrade", "content-length"})
 ALLOWED_FIELDS = frozenset({
     "model", "messages", "system", "max_tokens", "stream", "temperature", "top_p", "top_k",
@@ -219,11 +223,16 @@ class Gateway:
             q.append(now)
             return True
 
-    def _post_charge(self, sock: str, auth: str, payload: dict):
+    def _post_charge(self, sock: str, auth: str, payload: dict, run_id: str = None):
         for attempt in range(max(1, self.charge_retries)):
             try:
-                code, _ = unix_json(sock, "POST", "/internal/charge", auth, payload, timeout=10.0)
+                code, resp = unix_json(sock, "POST", "/internal/charge", auth, payload, timeout=10.0)
                 if code == 200:
+                    usd = (resp.get("body") or {}).get("usd") if isinstance(resp, dict) else None
+                    if run_id and isinstance(usd, (int, float)) and usd > 0:
+                        with self.lock:
+                            tot_u, tot_n = self.avg_usd.get(run_id, (0.0, 0))
+                            self.avg_usd[run_id] = (tot_u + float(usd), tot_n + 1)
                     return True
             except OSError:
                 pass
@@ -310,7 +319,8 @@ class Gateway:
             return send_error(h, 503, "gateway holds no ANTHROPIC_API_KEY")
 
         call_id = f"c-{secrets.token_hex(8)}"
-        tot_u, tot_n = self.avg_usd.get(run_id, (0.0, 0))
+        with self.lock:
+            tot_u, tot_n = self.avg_usd.get(run_id, (0.0, 0))
         est = estimate_usd(boot.get("prices", {}), asked, len(body), (tot_u / tot_n) if tot_n else 0.0)
         try:
             code, hold = unix_json(sock, "POST", "/internal/hold", auth,
@@ -324,6 +334,12 @@ class Gateway:
         clean_req = sanitize_request(req, sealed)
         out_body = json.dumps(clean_req).encode()
         up_headers = {k.lower(): v for k, v in h.headers.items() if k.lower() in ALLOWED_HEADERS}
+        if sealed and "anthropic-beta" in up_headers:
+            safe = [b.strip() for b in up_headers["anthropic-beta"].split(",") if b.strip() in SAFE_SEALED_BETAS]
+            if safe:
+                up_headers["anthropic-beta"] = ",".join(safe)
+            else:
+                up_headers.pop("anthropic-beta", None)
         up_headers["content-type"] = "application/json"
         up_headers["accept-encoding"] = "identity"
         up_path = route + (f"?{query}" if query else "")
@@ -334,7 +350,7 @@ class Gateway:
         up = urlsplit(self.upstream)
         conn_cls = http.client.HTTPConnection if up.scheme == "http" else http.client.HTTPSConnection
         conn = conn_cls(up.hostname, up.port, timeout=self.upstream_timeout)
-        t0, status, seen, stream_err = time.monotonic(), None, bytearray(), None
+        t0, status, seen, stream_err, settled = time.monotonic(), None, bytearray(), None, False
         try:
             try:
                 conn.request(h.command, up.path.rstrip("/") + "/" + up_path, out_body, up_headers)
@@ -356,36 +372,49 @@ class Gateway:
             except (OSError, http.client.HTTPException) as e:
                 stream_err = e
                 if status is None:
-                    streak = self.streak.get(seat, 0)
+                    with self.lock:
+                        streak = self.streak.get(seat, 0)
+                        self.streak[seat] = streak + 1
                     wait_s = min(self.outage_base_s * (2 ** streak), 3600.0)
-                    self.streak[seat] = streak + 1
                     self._post_pause(sock, auth, seat, "outage", wait_s, call_id)
+                    settled = True
                     return send_error(h, 502, f"upstream unreachable: {e}")
             finally:
                 conn.close()
             ms = int((time.monotonic() - t0) * 1000)
             decoded = plain(bytes(seen), resp.getheader("Content-Encoding") or "")
             if busy(status):
-                streak = self.streak.get(seat, 0)
+                with self.lock:
+                    streak = self.streak.get(seat, 0)
+                    self.streak[seat] = streak + 1
                 base_wait = retry_delay(resp, decoded, self.outage_base_s)
                 wait_s = max(base_wait, min(self.outage_base_s * (2 ** streak), 3600.0) if streak else 0.0)
-                self.streak[seat] = streak + 1
                 self._post_pause(sock, auth, seat, "rate_limit" if status == 429 else "outage", wait_s, call_id)
+                settled = True
                 return
             if not 200 <= status < 300:
                 self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": asked, "aborted": True, "ms": ms})
+                settled = True
                 return
             resp_model, used = parse_anthropic_usage(decoded)
             if stream_err is None:
-                self.streak[seat] = 0
+                with self.lock:
+                    self.streak[seat] = 0
             self._post_charge(sock, auth, {
                 "call": call_id, "seat": seat, "model": resp_model or asked,
                 **{k: used[k] for k in BUCKETS}, "ms": ms, "incomplete": stream_err is not None,
-            })
-        except Exception:
-            if status is None:
-                self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": asked, "aborted": True, "ms": 0})
-            raise
+            }, run_id=run_id)
+            settled = True
+        finally:
+            if not settled:
+                ms = int((time.monotonic() - t0) * 1000)
+                if status is None:
+                    self._post_charge(sock, auth, {"call": call_id, "seat": seat, "model": asked, "aborted": True, "ms": ms})
+                else:
+                    self._post_charge(sock, auth, {
+                        "call": call_id, "seat": seat, "model": asked,
+                        **dict.fromkeys(BUCKETS, 0), "ms": ms, "incomplete": True,
+                    })
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -422,8 +451,12 @@ def start_gateway_server(gateway: Gateway, socket_path: Path = None, host: str =
         sp.parent.mkdir(parents=True, exist_ok=True)
         if sp.exists() or sp.is_symlink():
             sp.unlink()
-        srv = GatewayUnixServer(str(sp), _GatewayHandler)
-        os.chmod(sp, 0o660)
+        old_umask = os.umask(0o117)
+        try:
+            srv = GatewayUnixServer(str(sp), _GatewayHandler)
+            os.chmod(sp, 0o660)
+        finally:
+            os.umask(old_umask)
     else:
         srv = GatewayHTTPServer((host, port), _GatewayHandler)
     srv.gateway = gateway

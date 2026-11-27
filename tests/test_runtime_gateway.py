@@ -288,7 +288,7 @@ def test_r5_pricing_tokens_spoofing_stripping_and_oauth(tmp_path):
         assert code == 403
         assert len(mock.received) == before_calls
 
-        # 3. 5-bucket (written_1h) pricing + sealed tool stripping + OAuth subscription headers
+        # 3. 5-bucket (written_1h) pricing + sealed tool stripping + sealed anthropic-beta filter + OAuth headers
         req_body = {
             "model": "claude-sonnet-4-6",
             "messages": [{"role": "user", "content": "hi"}],
@@ -302,13 +302,33 @@ def test_r5_pricing_tokens_spoofing_stripping_and_oauth(tmp_path):
             "forbidden_extra": True,
         }
         code, _ = _http(fp, "POST", f"/r/{rid}/model/anthropic/v1/messages",
-                        {"x-api-key": gw_s1, "Content-Type": "application/json"}, json.dumps(req_body).encode())
+                        {"x-api-key": gw_s1, "Content-Type": "application/json",
+                         "anthropic-beta": "prompt-caching-2024-07-31,web-search-2025-03-05,mcp-client-2025-04-04,code-execution-2025-05-22"},
+                        json.dumps(req_body).encode())
         assert code == 200
         up = mock.received[-1]
         assert up["headers"].get("authorization") == "Bearer fake-oauth-token"
-        assert "oauth-2025-04-20" in up["headers"].get("anthropic-beta", "")
+        beta_hdr = up["headers"].get("anthropic-beta", "")
+        assert "oauth-2025-04-20" in beta_hdr and "prompt-caching-2024-07-31" in beta_hdr
+        for bad_beta in ("web-search", "mcp-client", "code-execution"):
+            assert bad_beta not in beta_hdr
         assert "mcp_servers" not in up["body"] and "forbidden_extra" not in up["body"]
         assert [t["name"] for t in up["body"]["tools"]] == ["bash"]
+
+        # Front smuggling & path normalization probes
+        for bad_path in (f"/r/{rid}//internal/boot", f"/r/{rid}/./internal/boot", f"/r/{rid}/x/../internal/boot"):
+            assert _http(fp, "POST", bad_path, {"Authorization": f"Bearer {k.gw_auth}"})[0] in (400, 404)
+        assert _http(fp, "DELETE", f"/r/{rid}/status")[0] == 405
+        # Raw socket CL+TE smuggling, duplicate CL, non-digit CL -> 400
+        for raw_req in (
+            f"POST /r/{rid}/status HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            f"POST /r/{rid}/status HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}",
+            f"POST /r/{rid}/status HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", fp), timeout=5) as sock:
+                sock.sendall(raw_req.encode())
+                first_line = sock.recv(128).decode(errors="replace").splitlines()[0]
+                assert " 400 " in first_line, f"expected 400, got {first_line}"
         charges = [e["body"] for e in k.log.events if e["kind"] == "meter.charge"]
         assert len(charges) == 1
         c0 = charges[0]
@@ -423,6 +443,30 @@ def test_r5_outage_pause_lockstep_and_broken_stream_crash_settlement(tmp_path):
         assert broken["usd"] is None and broken["incomplete"] is True and broken["held_usd"] > 0
         assert k.meter.spent["run"]["usd"] == pytest.approx(spent_before + broken["held_usd"], abs=1e-9)
 
+        # Idempotent /internal/charge retry on incomplete charge (never raises 409 KeyMismatch)
+        c_retry_1 = k.internal_charge({"call": broken["call"], "seat": "s1", "model": "claude-sonnet-4-6", "incomplete": True})
+        assert c_retry_1["body"]["call"] == broken["call"] and c_retry_1["body"]["held_usd"] == broken["held_usd"]
+
+        # Concurrent hold race test: 10 threads racing for $0.02 holds cannot exceed $0.10 budget
+        race_results = []
+        race_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+        def _race(i):
+            barrier.wait()
+            c, _ = unix_json(str(st["int_sock"]), "POST", "/internal/hold", k.gw_auth,
+                             {"gw_token": gw_s1, "call": f"c-race-{i}", "est": 0.02, "gw_pid": os.getpid(), "model": "claude-sonnet-4-6"})
+            with race_lock:
+                race_results.append((i, c))
+        ts = [threading.Thread(target=_race, args=(i,)) for i in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert k.meter.spent["run"]["usd"] + k.meter._held("run", "usd") <= 0.10 + 1e-9
+        for i, c in race_results:
+            if c == 200:
+                k.internal_charge({"call": f"c-race-{i}", "seat": "s1", "model": "claude-sonnet-4-6", "aborted": True})
+
         mock.mode = "zero_usage"
         _http(fp, "POST", f"/r/{rid}/model/anthropic/v1/messages",
               {"x-api-key": gw_s1, "Content-Type": "application/json"},
@@ -522,11 +566,38 @@ def test_preflight_harness_guide_and_step5_plugins(tmp_path, monkeypatch):
     os.chmod(tok_p, 0o400)
     assert read_door_token({"SWARMORY_TOKEN_FILE": str(tok_p)}) == "s1.1.door"
 
-    # Guide generation + cid integration
+    # Guide generation + cid integration (expanded kits & acts hashed into cid)
     g1 = generate_guide({"name": "a", "cell": "g1", "line": "main", "verbs": None},
                         {"target": [{"id": "t1", "paths": ["x.py"]}]},
                         {"board.post": {"text": ("str", 100)}}, [{"use": "board"}], REGISTRY)
     assert "swarmory board post --text" in g1 and "swarmory submit" in g1
+    d_base = tmp_path / "d_cid"
+    d_base.mkdir()
+    (d_base / "design.toml").write_text("")
+    cid_board = lab.condition(GOLF, d_base, {"seat": [{"name": "a"}], "plugin": [{"use": "board"}]}, {}, 60)
+    cid_kit = lab.condition(GOLF, d_base, {"seat": [{"name": "a"}], "kit": "standard"}, {}, 60)
+    assert cid_board != cid_kit
+
+    # Seat isolation (outside run folder, isolated 0o700 HOME, copied guide.md, SWARMORY_ARGS never ["{}"])
+    from swarmory.launcher import Launcher
+    from swarmory.worker import parse_cli_args
+    assert parse_cli_args("{}") == [] and parse_cli_args('["--effort","high"]') == ["--effort", "high"]
+    run_iso = tmp_path / "run_iso"
+    lab.prepare(run_iso, GOLF, d_base,
+                design={"seat": [{"name": "s1", "harness": "claude-code", "model": "claude-sonnet-4-6"}],
+                        "plugin": [{"use": "board"}]},
+                state_dir=tmp_path / "iso_state")
+    ki = Kernel(run_iso)
+    try:
+        ki.url = "http://127.0.0.1:9999"
+        sdir, senv, scmd = Launcher(ki).build_seat_env(ki.boxes["s1"])
+        assert not sdir.is_relative_to(run_iso)
+        assert senv["HOME"] == str(sdir / "home") and (os.stat(sdir / "home").st_mode & 0o777) == 0o700
+        assert not Path(senv["SWARMORY_GUIDE"]).is_relative_to(run_iso) and Path(senv["SWARMORY_GUIDE"]).is_file()
+        assert parse_cli_args(senv["SWARMORY_ARGS"]) == []
+        assert scmd[-1] == "swarmory.worker"
+    finally:
+        ki.close()
 
     # Step 5 plugins: comms, winddown, stagger
     design_dir = tmp_path / "d"

@@ -26,6 +26,7 @@ def _trusted_ast_paths() -> list[Path]:
     return [
         *sorted((SWARMORY_DIR / "kernel").glob("*.py")),
         SWARMORY_DIR / "pricing.py",
+        SWARMORY_DIR / "guide.py",
         SWARMORY_DIR / "runner.py",
         SWARMORY_DIR / "backends" / "local.py",
         SWARMORY_DIR / "plugins" / "view.py",
@@ -49,18 +50,22 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
         norm["plugin"] = expand_kits(norm, KITS_DIR)
         norm.pop("kit", None)
         norm.pop("kits", None)
-    if "plugin" in norm and isinstance(norm["plugin"], list):
-        norm["plugin"] = sorted(norm["plugin"], key=lambda p: (p.get("use", ""), json.dumps(p, sort_keys=True)))
     from swarmory.guide import generate_guide
-    from swarmory.plugins import REGISTRY
+    from swarmory.plugins import KITS_DIR, REGISTRY, load_plugins
     from swarmory.spec import expand_seats, load_mission
+    try:
+        resolved_d, _ = load_plugins(norm, registry=REGISTRY, kits_dir=KITS_DIR)
+        r_acts, r_plugins = resolved_d.get("acts") or {}, resolved_d.get("plugin") or []
+    except Exception:
+        r_acts, r_plugins = norm.get("acts") or {}, norm.get("plugin") or []
+    if r_plugins:
+        norm["plugin"] = sorted(r_plugins, key=lambda p: (p.get("use", ""), json.dumps(p, sort_keys=True)))
     mission_d = load_mission(mission) if (mission / "mission.toml").is_file() else {"target": []}
-    acts = norm.get("acts") or {}
     g_hashes = {
-        s["name"]: hashlib.sha256(generate_guide(s, mission_d, acts, norm.get("plugin") or [], REGISTRY).encode()).hexdigest()
+        s["name"]: hashlib.sha256(generate_guide(s, mission_d, r_acts, norm.get("plugin") or [], REGISTRY).encode()).hexdigest()
         for s in expand_seats(norm)
     }
-    h.update(json.dumps([norm, budget, seconds, g_hashes], sort_keys=True).encode())
+    h.update(json.dumps([norm, r_acts, budget, seconds, g_hashes], sort_keys=True).encode())
     return h.hexdigest()[:12]
 
 

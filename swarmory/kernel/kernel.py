@@ -93,8 +93,9 @@ class Kernel:
         return self.append("kernel", "sys.session", {"seat": seat, "n": n, "state": state, "box": seat, "fresh_session": fresh_session, **({"reset_to": reset_to} if reset_to else {})},
                            key=f"#session:{seat}:{n}", group=self.boxes[seat]["cell"])
     def charge_check(self, box: dict, submit_seq: int):
-        with self.lock: self.meter.refuse(box, {"checks": 1})
-        return self.append("judge", "meter.check", {"seat": box["name"], "submit_seq": submit_seq, "nodes": nodes(box), "checks": 1}, key=f"#check:{submit_seq}", group=box["cell"])
+        with self.lock:
+            self.meter.refuse(box, {"checks": 1})
+            return self.append("judge", "meter.check", {"seat": box["name"], "submit_seq": submit_seq, "nodes": nodes(box), "checks": 1}, key=f"#check:{submit_seq}", group=box["cell"])
     def log_refusal(self, seat: str, act_kind: str, kinds: list, act_key: str):
         if type(act_key) is str and ACT_KEY_RE.match(act_key):
             try: self.append("kernel", "sys.refusal", {"seat": seat, "act_kind": act_kind, "kinds": sorted(kinds)}, key=f"#refusal:{seat}:{act_key}", to=seat, group=self.boxes[seat]["cell"])
@@ -143,11 +144,13 @@ class Kernel:
         call, est, asked = req.get("call"), req.get("est", 0), req.get("model")
         if type(call) is not str or not call or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0: raise Refusal("bad_schema", "hold requires non-empty call and finite non-negative est")
         if box.get("model") and asked != box["model"]: raise Refusal("model_mismatch", f"seat {seat} may only call {box['model']}", 403)
-        self.settle_holds(max_age=900.0)
-        with self.lock: self.meter.refuse(box, {"usd": float(est)})
-        ev = self.append("gateway", "meter.hold", {"call": call, "seat": seat, "est": float(est), "gw_pid": req.get("gw_pid"), "at": round(time.time(), 3), "model": asked or "", "nodes": nodes(box)}, key=f"#hold:{call}", group=box["cell"])
+        with self.lock:
+            self.settle_holds(max_age=900.0)
+            self.meter.refuse(box, {"usd": float(est)})
+            ev = self.append("gateway", "meter.hold", {"call": call, "seat": seat, "est": float(est), "gw_pid": req.get("gw_pid"), "at": round(time.time(), 3), "model": asked or "", "nodes": nodes(box)}, key=f"#hold:{call}", group=box["cell"])
         return {**ev, "seat": seat, "model": box.get("model"), "sealed": bool(self.boot.get("sealed"))}
     def internal_charge(self, req: dict) -> dict:
+        if prev := self.log.keys.get(("gateway", "meter.charge", f"#charge:{req['call']}")): return prev[0]
         box = self.boxes[req["seat"]]
         return self.append("gateway", "meter.charge", build_charge_body(self.meter, box, req, nodes(box)), key=f"#charge:{req['call']}", group=box["cell"])
     def internal_push(self, req: dict) -> dict:

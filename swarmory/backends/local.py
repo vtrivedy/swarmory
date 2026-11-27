@@ -296,14 +296,15 @@ class ContainerBox:
         return cname
 
     def start_seat_bridge(self, run_id: str, public_upstream: str, gateway_upstream: str,
-                          sock_mounts: list[tuple[str, str]] = (), port: int = 8080) -> dict:
+                          sock_mounts: list[tuple[str, str]] = (), port: int = 8080,
+                          sock_gid: int | None = None) -> dict:
         """Creates an --internal Docker network and starts a zero-secret front.py bridge container on it."""
         net_name = f"sw-net-{run_id}-{secrets.token_hex(3)}"
         front_name = f"sw-front-{run_id}-{secrets.token_hex(3)}"
         p = subprocess.run([self.cli, "network", "create", "--internal", net_name], capture_output=True, text=True)
         if p.returncode != 0:
             raise BoxStartError(f"docker network create --internal failed: {p.stderr.strip()}")
-        pkg_root = str(Path(__file__).resolve().parents[2])
+        pkg_dir = str(Path(__file__).resolve().parents[1])  # swarmory/ package ONLY (never repo root or .git/.env!)
         uses_host_tcp = "host.docker.internal" in public_upstream or "host.docker.internal" in gateway_upstream
         argv = [
             self.cli, "run", "-d", "--name", front_name, "--read-only",
@@ -311,10 +312,13 @@ class ContainerBox:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "64", "--memory", "256m", "--cpus", "1",
             "--user", "65534:65534",
-            "-v", f"{pkg_root}:/opt/swarmory:ro",
+            "-v", f"{pkg_dir}:/opt/swarmory/swarmory:ro",
             "-e", "PYTHONPATH=/opt/swarmory",
             "-e", "PYTHONDONTWRITEBYTECODE=1",
         ]
+        if not uses_host_tcp and sock_mounts:
+            gid = os.getgid() if sock_gid is None else sock_gid
+            argv += ["--group-add", str(gid)]
         for host_p, cont_p in sock_mounts:
             argv += ["-v", f"{host_p}:{cont_p}:rw"]
         if uses_host_tcp:

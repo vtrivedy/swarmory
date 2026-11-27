@@ -78,6 +78,14 @@ def state_dir(run_id: str, base: Path = None) -> Path:
     return (base or Path(os.environ.get("SWARMORY_STATE_DIR") or Path.home() / ".swarmory" / "state")) / run_id
 
 
+def seats_dir(run_id: str, state_base: Path = None) -> Path:
+    if env_dir := os.environ.get("SWARMORY_SEATS_DIR"):
+        return Path(env_dir) / run_id
+    if state_base is not None:
+        return state_base.parent / "seats" / run_id
+    return Path.home() / ".swarmory" / "seats" / run_id
+
+
 def load_secrets(run_id: str, base: Path = None) -> dict:
     d, out = state_dir(run_id, base), {}
     d.mkdir(parents=True, exist_ok=True)
@@ -266,33 +274,48 @@ class Launcher:
         codes = self.k.exits.get(name, [])
         return bool(codes) and (codes[-1] == 0 or len(codes) > self.max_restarts)
 
-    def start(self, box: dict, reset_to: str = None, fresh_session: bool = False):
+    def seat_dir(self, name: str) -> Path:
+        run_id = self.k.boot.get("run_id") or self.k.folder.name
+        sbase = Path(self.k.boot["state_dir"]) if self.k.boot.get("state_dir") else None
+        return seats_dir(run_id, sbase) / name
+
+    def build_seat_env(self, box: dict, reset_to: str = None, fresh_session: bool = False) -> tuple[Path, dict, list[str]]:
         name = box["name"]
-        home = self.k.folder / "boxes" / name
-        home.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k in SAFE_ENV}
+        sdir = self.seat_dir(name)
+        shome = sdir / "home"
+        sdir.mkdir(parents=True, exist_ok=True)
+        shome.mkdir(parents=True, exist_ok=True)
+        os.chmod(shome, 0o700)
+        env = {k: v for k, v in os.environ.items() if k in SAFE_ENV and k != "HOME"}
+        env["HOME"] = str(shome)
         env.update(
             SWARMORY_URL=self.k.url,
             SWARMORY_NAME=name,
             SWARMORY_CELL=box["cell"],
             SWARMORY_LINE=box["line"],
             SWARMORY_SEED=str(self.k.boot["seed"]),
-            SWARMORY_ARGS=json.dumps(box.get("args", {})),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
         if box.get("harness"):
-            tok_file = home / ".door_token"
+            tok_file = sdir / ".door_token"
             with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400), "w") as f:
                 f.write(self.k.door_token(name))
             os.chmod(tok_file, 0o400)
+            src_guide = self.k.folder / "guides" / f"{name}.md"
+            dst_guide = sdir / "guide.md"
+            if src_guide.is_file():
+                shutil.copyfile(src_guide, dst_guide)
+            raw_args = box.get("args")
+            cli_args = raw_args if isinstance(raw_args, list) else []
             env.update(
                 SWARMORY_TOKEN_FILE=str(tok_file),
                 SWARMORY_GW_TOKEN=self.k.gw_token(name),
                 SWARMORY_GATEWAY_URL=getattr(self.k, "gateway_url", self.k.url.rstrip("/") + "/model"),
                 SWARMORY_HARNESS=box["harness"],
                 SWARMORY_MODEL=box.get("model") or "",
-                SWARMORY_DIR=str(home),
-                SWARMORY_GUIDE=str(self.k.folder / "guides" / f"{name}.md"),
+                SWARMORY_DIR=str(sdir),
+                SWARMORY_GUIDE=str(dst_guide),
+                SWARMORY_ARGS=json.dumps(cli_args),
                 SWARMORY_HOOKS_MIDTURN="1" if self.k.design.get("hooks_midturn") else "0",
             )
             if reset_to:
@@ -303,9 +326,15 @@ class Launcher:
             cmd = [sys.executable, "-m", "swarmory.worker"]
         else:
             env["SWARMORY_TOKEN"] = self.k.door_token(name)
+            env["SWARMORY_ARGS"] = json.dumps(box.get("args", {}))
             cmd = [c.format(python=sys.executable, design=self.k.folder / "design") for c in box["cmd"]]
-        with (home / "out.log").open("a") as out:
-            p = subprocess.Popen(cmd, cwd=home, env=env, stdout=out, stderr=subprocess.STDOUT,
+        return sdir, env, cmd
+
+    def start(self, box: dict, reset_to: str = None, fresh_session: bool = False):
+        name = box["name"]
+        sdir, env, cmd = self.build_seat_env(box, reset_to=reset_to, fresh_session=fresh_session)
+        with (sdir / "out.log").open("a") as out:
+            p = subprocess.Popen(cmd, cwd=sdir, env=env, stdout=out, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=True)
         self.procs[name] = p
         self.k.append("kernel", "sys.proc", {"box": name, "event": "start", "pid": p.pid}, group=box["cell"])

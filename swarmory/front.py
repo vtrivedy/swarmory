@@ -5,8 +5,18 @@ import re
 from urllib.parse import urlsplit
 
 RUN_PATH_RE = re.compile(r"^/r/([A-Za-z0-9_-]{1,64})(/.*)?\Z")
+CHUNK_HEX_RE = re.compile(rb"^[0-9a-fA-F]{1,8}\Z")
 MAX_BODY = 32 << 20
 HOP = frozenset({"connection", "keep-alive", "proxy-connection", "te", "upgrade"})
+ALLOWED_METHODS = frozenset({"GET", "POST"})
+ALLOWED_VERSIONS = frozenset({"HTTP/1.0", "HTTP/1.1"})
+
+
+def _bad_path(path: str) -> bool:
+    low = path.lower()
+    if "//" in path or "\\" in path or "\x00" in path or "%2e" in low or "%2f" in low or "%5c" in low:
+        return True
+    return any(seg in (".", "..") for seg in path.split("/"))
 
 
 async def _open_upstream(target: str):
@@ -42,26 +52,41 @@ class FrontRouter:
             if not req_line:
                 return
             parts = req_line.decode("latin-1").strip().split(" ")
-            if len(parts) < 3:
+            if len(parts) != 3:
                 return await _send_err(writer, 400, "bad request line")
-            method, raw_target, version = parts[0], parts[1], parts[2]
+            method, raw_target, version = parts
+            if method not in ALLOWED_METHODS:
+                return await _send_err(writer, 405, "method not allowed")
+            if version not in ALLOWED_VERSIONS:
+                return await _send_err(writer, 400, "unsupported http version")
             headers = []
-            cl, chunked = 0, False
+            cl, seen_cl, chunked = 0, False, False
             while True:
                 line = await asyncio.wait_for(reader.readline(), timeout=30.0)
                 if not line or line in (b"\r\n", b"\n"):
                     break
+                if b":" not in line:
+                    return await _send_err(writer, 400, "malformed header")
                 k, _, v = line.decode("latin-1").strip().partition(":")
                 kl, vv = k.strip().lower(), v.strip()
                 if kl == "content-length":
-                    if not vv.isdigit() or int(vv) > MAX_BODY:
-                        return await _send_err(writer, 413, "body too large")
+                    if seen_cl or not vv.isascii() or not vv.isdigit():
+                        return await _send_err(writer, 400, "invalid content-length")
+                    seen_cl = True
                     cl = int(vv)
-                elif kl == "transfer-encoding" and "chunked" in vv.lower():
+                    if cl > MAX_BODY:
+                        return await _send_err(writer, 413, "body too large")
+                elif kl == "transfer-encoding":
+                    if vv.lower() != "chunked":
+                        return await _send_err(writer, 400, "unsupported transfer-encoding")
                     chunked = True
                 if kl not in HOP and kl != "x-swarmory-run":
                     headers.append((k.strip(), vv))
+            if seen_cl and chunked:
+                return await _send_err(writer, 400, "ambiguous content-length and transfer-encoding")
             path, qsep, query = raw_target.partition("?")
+            if _bad_path(path):
+                return await _send_err(writer, 400, "invalid path")
             m = RUN_PATH_RE.match(path)
             if not m:
                 return await _send_err(writer, 404, "not found")
@@ -84,11 +109,14 @@ class FrontRouter:
             if chunked:
                 total = 0
                 while True:
-                    sz_line = await reader.readline()
+                    sz_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
                     if not sz_line:
-                        break
-                    sz = int(sz_line.split(b";", 1)[0], 16)
-                    if total + sz > MAX_BODY:
+                        return await _send_err(writer, 400, "truncated chunk")
+                    sz_tok = sz_line.split(b";", 1)[0].strip()
+                    if not CHUNK_HEX_RE.match(sz_tok):
+                        return await _send_err(writer, 400, "invalid chunk size")
+                    sz = int(sz_tok, 16)
+                    if sz < 0 or total + sz > MAX_BODY:
                         return await _send_err(writer, 413, "body too large")
                     total += sz
                     up_w.write(sz_line)

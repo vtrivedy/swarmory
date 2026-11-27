@@ -18,6 +18,19 @@ STUCK = ("Your clone is in the middle of a rebase or merge. Run `git status`, th
          "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`).")
 
 
+def parse_cli_args(raw: str) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if str(x)]
+        if isinstance(parsed, dict):
+            val = parsed.get("cli_args")
+            return [str(x) for x in val if str(x)] if isinstance(val, list) else []
+        return []
+    except ValueError:
+        return [a for a in raw.split("\n") if a]
 def _clean_env(env: dict) -> dict:
     drop = {"PYTHONPATH", "SWARMORY_TOKEN", "SWARMORY_GW_TOKEN"}
     return {k: v for k, v in env.items() if k not in drop}
@@ -61,7 +74,7 @@ class Worker:
         self.conversations = (Path.home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.model_meta = json.loads(self.env["SWARMORY_MODEL_META"]) if self.env.get("SWARMORY_MODEL_META") else {}
-        self.args = [a for a in self.env.get("SWARMORY_ARGS", "").split("\n") if a]
+        self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
         self.hooks_midturn = self.env.get("SWARMORY_HOOKS_MIDTURN", "0") in ("1", "true", "True")
         self.deadline = float(self.env.get("SWARMORY_DEADLINE") or (time.time() + 3600))
         self.gateway_url = (self.env.get("SWARMORY_GATEWAY_URL") or self.box.url.rstrip("/") + "/model").rstrip("/")
@@ -215,7 +228,16 @@ class Worker:
                 pending_prompt = "Provider outage/limit has passed. Continue your turn."
                 continue
             if est == "budget_spent":
-                self.nap(min(30.0, self.left()))
+                pending_turn = None
+                while self.left() > 0:
+                    nxt = self.box.next(wait=30)
+                    if nxt.get("status") == "ended":
+                        return
+                    self.nap(min(30.0, self.left()))
+                    if nxt.get("status") == "ok":
+                        pending_turn = int(nxt.get("turn", 1))
+                        pending_prompt = format_facts(nxt.get("facts") or []) or "Continue your work."
+                        break
                 continue
             if est == "ok" and code == 0:
                 fails = pauses = 0
