@@ -34,7 +34,8 @@ class Command:
     def prepare(self, work: str, llm: Endpoint, model: str | None = None,
                 meta: dict | None = None, hooks_midturn: bool = False) -> None:
         if self.setup:
-            r = subprocess.run(["sh", "-c", self.setup], cwd=work, env={**os.environ, **self.env(llm)},
+            base = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "SWARMORY_TOKEN", "SWARMORY_GW_TOKEN")}
+            r = subprocess.run(["sh", "-c", self.setup], cwd=work, env={**base, **self.env(llm)},
                                capture_output=True, text=True)
             if r.returncode:
                 detail = (r.stderr or r.stdout).strip()

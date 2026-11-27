@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+from swarmory.pricing import model_provider
 from .base import Endpoint, Login, cut, gateway_env, other, records, short, text_of
 
 API = {
@@ -46,7 +47,7 @@ class Pi:
                 meta: dict | None = None, hooks_midturn: bool = False) -> None:
         provider, slash, name = (model or "").partition("/")
         if not slash:
-            provider, name = "anthropic", (model or "")
+            provider, name = (model_provider(model) or "anthropic"), (model or "")
         api, route, key_var = API[provider]
         spec = {"id": name}
         meta = meta or {}
@@ -72,6 +73,8 @@ class Pi:
         return {"text": text}
 
     def command(self, prompt: str, resume: bool, model: str | None, args: list[str]) -> list[str]:
+        if model and "/" not in model:
+            model = f"{model_provider(model) or 'anthropic'}/{model}"
         return [
             self.cli, "--print", "--mode", "json", "--no-context-files",
             *(["--continue"] if resume else []),

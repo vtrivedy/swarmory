@@ -3,6 +3,7 @@ import re
 
 BUCKETS = ("input", "cached", "written", "written_1h", "output")
 TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
+SNAPSHOT_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{3})\Z")
 
 # Static pricing rows (USD per token) + context metadata — no runtime network fetches.
 STATIC_PRICES: dict[str, dict] = {
@@ -128,20 +129,25 @@ def default_prices(models: list[str]) -> dict[str, dict]:
     return out
 
 
+def is_model_snapshot(observed: str, configured: str) -> bool:
+    """True if observed equals configured or adds a strict dated/versioned snapshot suffix."""
+    ob, cb = strip_provider(observed), strip_provider(configured)
+    return bool(cb) and (ob == cb or (ob.startswith(cb + "-") and bool(SNAPSHOT_RE.fullmatch(ob[len(cb):]))))
+
+
 def _lookup_price(prices: dict, model: str, asked_model: str = "") -> dict | None:
     if model in prices and isinstance(prices[model], dict):
         return prices[model]
     bare = strip_provider(model)
     if bare in prices and isinstance(prices[bare], dict):
         return prices[bare]
-    # Provider-returned dated snapshot (e.g. claude-haiku-4-5-20251001) prices from its pinned requested model row.
-    if asked_model:
+    # Provider-returned dated/versioned snapshot prices from its pinned requested model row.
+    if asked_model and is_model_snapshot(bare, asked_model):
         ab = strip_provider(asked_model)
-        if bare == ab or bare.startswith(ab + "-"):
-            if asked_model in prices and isinstance(prices[asked_model], dict):
-                return prices[asked_model]
-            if ab in prices and isinstance(prices[ab], dict):
-                return prices[ab]
+        if asked_model in prices and isinstance(prices[asked_model], dict):
+            return prices[asked_model]
+        if ab in prices and isinstance(prices[ab], dict):
+            return prices[ab]
     return None
 
 

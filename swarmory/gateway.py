@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from swarmory.gateway_routes import ROUTES_LIST, resolve_route
-from swarmory.pricing import BUCKETS, estimate_usd, strip_provider
+from swarmory.pricing import BUCKETS, estimate_usd, is_model_snapshot, strip_provider
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 DAY = 24 * 3600
@@ -195,13 +195,10 @@ class Gateway:
                 or (auth[7:] if auth.startswith("Bearer ") else "")).strip()
 
     def _canonical_hold_model(self, boot: dict, seat_hint: str, route_name: str, asked: str) -> str:
-        # Multi-provider harnesses send bare model on route, and CLIs may send dated snapshot of the configured model.
+        # Multi-provider harnesses send bare model on route, and CLIs may send a strict dated/versioned snapshot.
         for s in boot.get("seats") or ():
             if s.get("name") == seat_hint and (cfg := s.get("model")):
-                bare_cfg = strip_provider(cfg)
-                if cfg in (asked, f"{route_name}/{asked}", f"gemini/{asked}"):
-                    return cfg
-                if re.fullmatch(re.escape(bare_cfg) + r"-\d{8}", asked):
+                if cfg in (asked, f"{route_name}/{asked}", f"gemini/{asked}") or is_model_snapshot(asked, cfg):
                     return cfg
         return asked
 

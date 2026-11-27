@@ -29,8 +29,21 @@ def emit(**event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
+def _infer_provider(name: str) -> str:
+    low = name.lower()
+    if low.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex")):
+        return "openai"
+    if low.startswith("gemini"):
+        return "google"
+    if low.startswith("claude"):
+        return "anthropic"
+    raise KeyError(f"cannot infer provider for bare model {name!r}; use provider/model")
+
+
 def model(name: str):
-    provider, _, rest = name.partition("/")
+    provider, slash, rest = name.partition("/")
+    if not slash:
+        provider, rest = _infer_provider(name), name
     lc, url, key = PROVIDERS[provider]
     return init_chat_model(f"{lc}:{rest}", base_url=os.environ[url], api_key=os.environ[key])
 

@@ -324,11 +324,13 @@ class Launcher:
             cli_args = raw_args if isinstance(raw_args, list) else []
             model_name = box.get("model") or ""
             mmeta = (self.k.boot.get("model_meta") or {}).get(model_name)
+            hspec = {k: box[k] for k in ("run", "resume", "setup") if k in box}
             env.update(
                 SWARMORY_TOKEN_FILE=str(tok_file),
                 SWARMORY_GW_TOKEN=self.k.gw_token(name),
                 SWARMORY_GATEWAY_URL=getattr(self.k, "gateway_url", self.k.url.rstrip("/") + "/model"),
                 SWARMORY_HARNESS=box["harness"],
+                **({"SWARMORY_HARNESS_SPEC": json.dumps(hspec)} if hspec else {}),
                 SWARMORY_MODEL=model_name,
                 **({"SWARMORY_MODEL_META": json.dumps(mmeta)} if mmeta else {}),
                 SWARMORY_DIR=str(sdir),

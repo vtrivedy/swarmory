@@ -66,7 +66,8 @@ class Worker:
     def __init__(self, env: dict = None, box: Box = None):
         self.env = dict(os.environ if env is None else env)
         self.box = box or Box()
-        self.harness = get_harness(self.env["SWARMORY_HARNESS"])
+        spec = json.loads(self.env["SWARMORY_HARNESS_SPEC"]) if self.env.get("SWARMORY_HARNESS_SPEC") else None
+        self.harness = get_harness(self.env["SWARMORY_HARNESS"], spec)
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
         self.work = self.dir / "work"
         self.sessions = self.dir / "sessions"

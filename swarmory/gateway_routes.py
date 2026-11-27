@@ -2,6 +2,7 @@
 import json
 import re
 from typing import Callable, Protocol
+from urllib.parse import parse_qsl, urlencode
 
 from swarmory.harness.claude_code import ClaudeCode
 from swarmory.harness.codex import Codex
@@ -252,7 +253,8 @@ class GeminiRoute:
                         kept.append(nt)
             clean["tools"] = kept
         hdrs = {"content-type": "application/json", "accept-encoding": "identity"}
-        up_path = path + (f"?{query}" if query else "")
+        safe_q = urlencode([(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k == "alt"])
+        up_path = path + (f"?{safe_q}" if safe_q else "")
         hdrs, up_path = sign_fn(hdrs, up_path)
         return json.dumps(clean).encode(), hdrs, up_path
 

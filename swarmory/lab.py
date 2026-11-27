@@ -119,9 +119,13 @@ def collect_provenance(design: dict, seats: list[dict] = None) -> dict:
         hname = s.get("harness")
         if not hname:
             continue
-        mod_file = SWARMORY_DIR / "harness" / f"{hname.replace('-', '_')}.py"
-        if mod_file.is_file():
-            driver_ast[s["name"]] = _ast_hash(mod_file)
+        hmod = hname.replace("-", "_")
+        mod_files = [SWARMORY_DIR / "harness" / f"{hmod}.py"]
+        if hmod == "deepagents":
+            mod_files.append(SWARMORY_DIR / "harness" / "deepagents_session.py")
+        existing = [p for p in mod_files if p.is_file()]
+        if existing:
+            driver_ast[s["name"]] = _ast_hash(existing[0]) if len(existing) == 1 else _hash_paths_ast(existing)
         if hname not in harness_cli:
             try:
                 cli = get_harness(hname).cli
@@ -183,6 +187,7 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
     """Identity-only condition hash (excludes git_sha, dirty, max_checkers, and unused price rows)."""
     from swarmory.guide import generate_guide
     from swarmory.plugins import REGISTRY
+    from swarmory.pricing import default_prices
     from swarmory.spec import expand_seats, load_limits, load_mission, norm_acts
 
     h = hashlib.sha256()
@@ -216,13 +221,14 @@ def condition(mission: Path, design_dir: Path, design: dict, budget: dict, secon
     lim_dict = load_limits(limits if limits is not None else norm.get("limits")).to_dict()
     tick_cfg = norm.get("tick", {"driver": "wall", "period": 30})
 
-    price_map = PRICES if prices is None else prices
+    active_models = sorted({s["model"] for s in seats if s.get("model")})
+    price_map = {**PRICES, **default_prices(active_models)} if prices is None else prices
     active_prices = {}
     if _usd_budget_active(budget or {}, norm) and price_map:
-        active_models = sorted({s["model"] for s in seats if s.get("model")})
-        if not active_models and any(s.get("cmd") for s in seats):
-            active_models = ["scripted"]
-        active_prices = {m: price_map[m] for m in active_models if m in price_map}
+        models_for_price = active_models
+        if not models_for_price and any(s.get("cmd") for s in seats):
+            models_for_price = ["scripted"]
+        active_prices = {m: price_map[m] for m in models_for_price if m in price_map}
 
     h.update(json.dumps([
         norm, _canonical_acts(r_acts), budget or {}, seconds, box_kind,
