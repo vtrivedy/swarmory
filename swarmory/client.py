@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -33,17 +34,43 @@ class Box:
             int(e.get("SWARMORY_SEED", "0"))
         self.args = json.loads(e.get("SWARMORY_ARGS") or "{}")
         self.parent = os.getppid()
+        self._ord_path = Path(e["SWARMORY_DIR"]) / ".last_ordinal" if e.get("SWARMORY_DIR") else None
+        self.last_ordinal = self._read_ordinal()
+
+    def _read_ordinal(self) -> int:
+        if self._ord_path and self._ord_path.is_file():
+            try:
+                raw = self._ord_path.read_text().strip()
+                if raw.isdigit():
+                    return int(raw)
+            except OSError:
+                pass
+        return 0
+
+    def _record_ordinals(self, res: dict):
+        mx = max(self.last_ordinal, self._read_ordinal())
+        for f in res.get("facts") or ():
+            o = f.get("ordinal")
+            if type(o) is int and o > mx:
+                mx = o
+        self.last_ordinal = mx
+        if self._ord_path and mx > 0:
+            try:
+                self._ord_path.parent.mkdir(parents=True, exist_ok=True)
+                self._ord_path.write_text(str(mx))
+            except OSError:
+                pass
 
     def alive(self):
         if os.getppid() != self.parent:
             sys.exit(0)
 
-    def post(self, path: str, body: dict = None, timeout: float = 60):
+    def post(self, path: str, body: dict = None, timeout: float = 60, headers: dict = None):
         self.alive()
         data = json.dumps(body or {}).encode()
+        hdrs = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", **(headers or {})}
         for attempt in range(200):
-            req = urllib.request.Request(self.url + path, data=data, method="POST", headers={
-                "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
+            req = urllib.request.Request(self.url + path, data=data, method="POST", headers=hdrs)
             try:
                 with OPENER.open(req, timeout=timeout) as r:
                     return json.loads(r.read())
@@ -64,10 +91,16 @@ class Box:
         return self.post("/act", req)
 
     def next(self, wait: float = 0) -> dict:
-        return self.post("/next", {"wait": wait}, timeout=wait + 30)
+        cur = max(self.last_ordinal, self._read_ordinal())
+        res = self.post("/next", {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
+        self._record_ordinals(res)
+        return res
 
     def inbox(self, wait: float = 0) -> dict:
-        return self.post("/inbox", {"wait": wait}, timeout=wait + 30)
+        cur = max(self.last_ordinal, self._read_ordinal())
+        res = self.post("/inbox", {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
+        self._record_ordinals(res)
+        return res
 
     def turn_end(self, turn: int = 0, status: str = "ok", check_model: bool = False) -> dict:
         return self.post("/turn-end", {"turn": turn, "status": status, "check_model": check_model})

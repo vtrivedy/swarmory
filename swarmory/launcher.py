@@ -236,10 +236,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/act":
                 return self.send_json(200, k.act(box, raw))
             req = json.loads(raw or b"{}")
-            if path == "/next":
-                return self.send_json(200, k.sight.deliver(box["name"], "turn", float(req.get("wait", 0))))
-            if path == "/inbox":
-                return self.send_json(200, k.sight.deliver(box["name"], "hook", float(req.get("wait", 0))))
+            if path in ("/next", "/inbox"):
+                raw_ord = (self.headers.get("X-Swarmory-Last-Ordinal") or "").strip()
+                if raw_ord.isdigit():
+                    k.check_gap(box, int(raw_ord))
+                trig = "turn" if path == "/next" else "hook"
+                return self.send_json(200, k.sight.deliver(box["name"], trig, float(req.get("wait", 0))))
             if path == "/turn-end":
                 return self.send_json(200, k.turn_end(box, req))
             if path == "/submit":

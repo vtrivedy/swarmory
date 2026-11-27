@@ -79,7 +79,7 @@ class Kernel:
                 ("kernel", "sys.end", {"why": "fault", "spent": self.meter.totals()}, "#end", self.tick, None, None, None)])
     def append(self, by: str, kind: str, body: dict, key: str = None, on: int = None, to: str = None, group: str = None):
         t = int(body["n"]) if kind == "sys.tick" else self.tick
-        emitted = ([] if kind.startswith(("sys.boot", "sys.end", "sys.fault", "sys.deliver", "sys.proc", "m."))
+        emitted = ([] if kind.startswith(("sys.boot", "sys.end", "sys.fault", "sys.deliver", "sys.proc", "sys.gap", "m."))
                    else self.sight.run_emit({"tick": t, "by": by, "kind": kind, "key": key, "on": on, "to": to, "group": group, "body": body}))
         evs = self.append_batch([(by, kind, body, key, t, on, to, group), *emitted])
         if self.pending_stop and not self.ended: self.end(self.pending_stop)
@@ -92,6 +92,9 @@ class Kernel:
         n = self.sessions.get(seat, 0) + 1
         return self.append("kernel", "sys.session", {"seat": seat, "n": n, "state": state, "box": seat, "fresh_session": fresh_session, **({"reset_to": reset_to} if reset_to else {})},
                            key=f"#session:{seat}:{n}", group=self.boxes[seat]["cell"])
+    def check_gap(self, box: dict, acked: int):
+        if acked > (last := len(self.sight.shown.get(box["name"], ()))):
+            return self.append("kernel", "sys.gap", {"seat": box["name"], "acked": acked, "last": last}, key=f"#gap:{box['name']}:{acked}:{last}", group=box["cell"])
     def charge_check(self, box: dict, submit_seq: int):
         with self.lock:
             self.meter.refuse(box, {"checks": 1})

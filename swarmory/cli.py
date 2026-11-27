@@ -73,6 +73,7 @@ def _render_help(acts: dict) -> str:
         "  swarmory try",
         "  swarmory run MISSION [DESIGN] [--team harness:model=N] [--kit standard] [--budget 5] [--dry-run]",
         "  swarmory view RUN_OR_URL [--steer] [--port 8765]",
+        "  swarmory export RUN_ID [--out DIR] [--volume NAME]",
         "  swarmory plugins | kits",
         "  swarmory row RUN | replay RUN | status RUN | ask EXPERIMENT.toml [--go]",
         "  swarmory calibrate RUN [RUN ...] | versus --team RUN... --solo RUN... [--claim effect|soundness]",
@@ -150,7 +151,7 @@ def _cmd_run(rest: list[str]) -> dict:
     ap.add_argument("--seconds", type=float, default=600)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--budget", default="")
-    ap.add_argument("--box", default="process", choices=("process", "container"))
+    ap.add_argument("--box", default="process", choices=("process", "container", "modal"))
     ap.add_argument("--dry-run", action="store_true")
     ns = ap.parse_args(rest)
     m = Path(ns.mission).resolve()
@@ -217,6 +218,14 @@ def main(argv=None):
             return
         if verb == "run":
             out = _cmd_run(rest)
+        elif verb == "export":
+            from swarmory.backends.modal import VOLUME_NAME, export_run
+            ap = argparse.ArgumentParser(prog="swarmory export")
+            ap.add_argument("run_id")
+            ap.add_argument("--out", default=None)
+            ap.add_argument("--volume", default=VOLUME_NAME)
+            ns = ap.parse_args(rest)
+            out = export_run(ns.run_id, Path(ns.out) if ns.out else Path("runs") / ns.run_id, volume_name=ns.volume)
         elif verb in ("row", "replay"):
             out = (lab.row if verb == "row" else lab.replay)(Path(rest[0]))
         elif verb == "status":

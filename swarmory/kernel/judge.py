@@ -3,7 +3,7 @@ import queue, threading, time
 from collections import defaultdict
 from pathlib import Path
 
-from swarmory.backends.local import ContainerBox, ProcessBox, grade_tree
+from swarmory.backends.local import grade_tree, make_box
 from .door import ACT_KEY_RE, SHA_RE, Refusal, check_collisions, check_mode, check_path, in_paths
 from .meter import Over
 from .store import build_tree, ls_tree_entries
@@ -14,7 +14,7 @@ beats = lambda s, b, better, d: s < b - abs(b) * d if better == "lower" else s >
 class Judge:
     def __init__(self, kernel, mission: dict, folder: Path, box=None):
         self.k, self.folder, self.mission = kernel, folder, mission
-        self.box = box or (ContainerBox() if kernel.boot.get("box_kind") == "container" else ProcessBox())
+        self.box = box or make_box(kernel.boot.get("box_kind", "process"))
         self.targets = {t["id"]: t for t in mission["target"]}
         self.attempts, self.verdicts, self.standing, self.sealed = {}, {}, {}, {}
         self.counts, self.seq_to_aid, self.dedup = defaultdict(int), {}, {}

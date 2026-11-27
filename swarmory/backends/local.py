@@ -52,15 +52,25 @@ def extract_tree(store_path: Path, tree: str) -> Path:
 
 def build_runner_spec(box_kind: str, cwd: Path, runner_path: Path, mode: str,
                       max_bytes: int, tests_host: Path = None) -> tuple[dict, str, str]:
+    remote = box_kind in ("container", "modal")
     ro_mounts = [(str(runner_path), "/judge/runner.py")]
-    tests_dir = "/judge/tests" if box_kind == "container" else str(tests_host or "")
+    tests_dir = "/judge/tests" if remote else str(tests_host or "")
     if mode == "command" and tests_host and tests_host.exists():
         ro_mounts.append((str(tests_host), "/judge/tests"))
-    py = "python3" if box_kind == "container" else sys.executable
-    runner = "/judge/runner.py" if box_kind == "container" else str(runner_path)
+    py = "python3" if remote else sys.executable
+    runner = "/judge/runner.py" if remote else str(runner_path)
     spec = {"cwd": str(cwd), "net": "none", "ro_mounts": ro_mounts,
             "cmd": [py, "-I", runner, mode, str(max_bytes)]}
     return spec, py, tests_dir
+
+
+def make_box(box_kind: str):
+    if box_kind == "container":
+        return ContainerBox()
+    if box_kind == "modal":
+        from swarmory.backends.modal import ModalBox
+        return ModalBox()
+    return ProcessBox()
 
 
 def run_box_cases(box, store_path: Path, tree: str, runner_path: Path, t: dict,
