@@ -8,6 +8,12 @@ architecture of record. Three judges ruled. Where they disagreed, the ruling and
 The answer, from a sketch of both shapes and three judges, is no for the core and yes at the edges. Its nine changes
 are folded in below and listed in section 7.1. Full verdict: `design/plugins/VERDICT.md`.
 
+**Revision 3 (plugin verbs), proposed.** Plugins declare their own agent verbs (`acts` with field schemas parsed at
+the door, `public`, `needs`). The core keeps `submit` and `push`; `post`, `take` and `note` become the `board`, `lease`
+and `notes` plugins. About 40 more core lines, landing at step 3 (door) and step 7 (ports). Section 7.2 and
+`design/plugin-acts/PLAN.md` have the contract, the three composition laws and the sketch evidence. The verb lists in
+sections 3, 5.2 and 10 still show the revision-2 verbs until this is accepted.
+
 **Where the research lives.** This file sits in `design/` of branch `worktree-swarmory-final`. The `SP/` paths
 below were the session scratchpad; their copies are: `SP/compare/` is `design/architecture/`, `SP/protos/` is
 `design/tournament/`, `SP/plugin/` is `design/plugins/`, `SP/redesign/` is `design/redesign/`,
@@ -582,6 +588,17 @@ The derived fact carries `on` = the tick's seq and an idempotent key, so a repla
 mechanisms in the library use the same four hooks: quota and lease are `refuse` (leases keyed by (line, target), so separated groups never contend), legion's comms budget
 (`max_posts`, `min_post_gap`, `max_len`, `no_group_mentions`) is a `refuse` on ticks, the default wake rule and the
 notice digest are `wakes`, and knockout is a `sees` over `run.draw`.
+
+### 7.2 Plugin verbs (revision 3, proposed)
+
+A plugin's factory may also return `acts: {verb: {field: Type}}`, `public: {verb}` and `needs: [plugin]`. Agents call
+`a.<plugin>.<verb>`; the door parses the body with the closed field types (`Str`, `Int`, `Enum`, `Seat`, `Target`,
+`Ref`, `Opt`, `List`, each capped), then runs every `refuse`. Three laws: a plugin writes only its own namespace
+(`a.<plugin>.*`, `m.<plugin>.*`) and reads any fact; plugins combine only by the order-free rules of section 7, with
+`acts` as a disjoint union; no plugin writes `sys.*`, `judge.*`, `meter.*` or `op.*`. The sketch
+(`design/plugin-acts/sketch.py`, ran) gives one log digest across all 720 orders of six plugins, and 2 digests when
+derived facts are appended unsorted. Under an embargo, a lease is per group unless its acts are `public`, because a
+refusal may use only facts delivered to the acting seat. Details: `design/plugin-acts/PLAN.md`.
 
 ## 8. What is taken from legion and msgboard, and how
 
