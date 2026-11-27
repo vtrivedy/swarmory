@@ -12,7 +12,7 @@ from pathlib import Path
 
 from swarmory.spec import load_limits
 
-from .door import ACT_KEY_RE, Refusal, load_secrets, make_token, parse_act, verify_seat
+from .door import ACT_KEY_RE, SHA_RE, Refusal, load_secrets, make_token, parse_act, verify_seat
 from .judge import Judge
 from .log import KeyMismatch, Log
 from .meter import Meter, nodes
@@ -190,7 +190,7 @@ class Kernel:
 
     def internal_push(self, req: dict) -> dict:
         seat, ref, sha = req.get("seat"), req.get("ref"), req.get("sha")
-        if seat not in self.boxes or ref != f"refs/heads/seat/{seat}" or type(sha) is not str or len(sha) != 40:
+        if seat not in self.boxes or ref != f"refs/heads/seat/{seat}" or type(sha) is not str or not SHA_RE.match(sha):
             raise Refusal("bad_schema", "invalid push report")
         return self.append(seat, "a.push", {"ref": ref, "sha": sha},
                            key=f"#push:{seat}:{sha}", group=self.boxes[seat]["cell"])

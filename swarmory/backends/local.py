@@ -74,7 +74,7 @@ class ProcessBox:
                "PYTHONDONTWRITEBYTECODE": "1", **(spec.get("env") or {})}
         try:
             proc = subprocess.Popen(spec["cmd"], cwd=spec["cwd"], env=env, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:
             shutil.rmtree(tmp, ignore_errors=True)
             raise BoxStartError(str(e)) from e
@@ -179,9 +179,11 @@ class ContainerBox:
     def run(self, spec: dict, io_handler, timeout: float, max_bytes: int = 65536):
         cname = f"sw-cand-{secrets.token_hex(8)}"
         argv = self.build_run_argv(spec, cname)
+        err_f = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_f)
         except OSError as e:
+            err_f.close()
             raise BoxStartError(str(e)) from e
         timed_out = threading.Event()
 
@@ -203,7 +205,8 @@ class ContainerBox:
                 pass
             code = proc.wait(timeout=max(2.0, timeout))
             if code in (125, 126, 127) and not timed_out.is_set() and result is None:
-                raise BoxStartError(proc.stderr.read().decode(errors="replace")[:200])
+                err_f.seek(0)
+                raise BoxStartError(err_f.read(200).decode(errors="replace"))
             return (None if timed_out.is_set() else code), result
         except BoxStartError:
             raise
@@ -221,3 +224,4 @@ class ContainerBox:
                 proc.wait(timeout=5)
             except Exception:
                 pass
+            err_f.close()

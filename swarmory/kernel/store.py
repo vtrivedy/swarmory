@@ -27,27 +27,30 @@ if len(lines) != 1 or lines[0][2] != f"refs/heads/seat/{{user}}" or lines[0][1] 
     sys.exit(f"swarmory: only non-delete pushes to refs/heads/seat/{{user}} allowed")
 old, new, ref = lines[0]
 qdir, cap = os.environ.get("GIT_QUARANTINE_PATH", ""), int(os.environ.get("SWARMORY_MAX_UNCOMPRESSED", "33554432"))
-if qdir:
-    qenv = {{k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
-    qenv["GIT_OBJECT_DIRECTORY"] = qdir
-    out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
-                         capture_output=True, text=True, env=qenv, check=True).stdout
-    if sum(int(x) for x in out.split() if x.isdigit()) > cap:
-        sys.exit("swarmory: quarantine exceeds uncompressed size cap")
+if not qdir:
+    sys.exit("swarmory: missing GIT_QUARANTINE_PATH")
+qenv = {{k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
+qenv["GIT_OBJECT_DIRECTORY"] = qdir
+out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
+                     capture_output=True, text=True, env=qenv, check=True).stdout
+if sum(int(x) for x in out.split() if x.isdigit()) > cap:
+    sys.exit("swarmory: quarantine exceeds uncompressed size cap")
 store = os.environ["SWARMORY_STORE"]
-pk = subprocess.run(["git", "pack-objects", "--revs", "--stdout"], input=(new + "\\n").encode(),
-                    capture_output=True, check=True).stdout
+revs = (f"{{new}}\\n" + (f"^{{old}}\\n" if old != "{zero}" else "")).encode()
+pk = subprocess.run(["git", "pack-objects", "--revs", "--stdout"], input=revs, capture_output=True, check=True).stdout
 senv = {{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}}
 subprocess.run(["git", "--git-dir", store, "unpack-objects", "-q"], input=pk, env=senv, check=True)
 subprocess.run(["git", "--git-dir", store, "update-ref", f"refs/seats/{{user}}/{{new}}", new], env=senv, check=True)
-if sock := os.environ.get("SWARMORY_INTERNAL_SOCK", ""):
-    c = http.client.HTTPConnection("localhost")
-    c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.sock.connect(sock)
-    c.request("POST", "/internal/push", json.dumps({{"seat": user, "ref": ref, "sha": new}}).encode(),
-              {{"Authorization": f"Bearer {{os.environ['SWARMORY_GW_AUTH']}}", "Content-Type": "application/json"}})
-    r = c.getresponse(); r.read(); c.close()
-    if r.status != 200:
-        sys.exit(f"swarmory: push log failed ({{r.status}})")
+sock = os.environ.get("SWARMORY_INTERNAL_SOCK", "")
+if not sock:
+    sys.exit("swarmory: missing SWARMORY_INTERNAL_SOCK")
+c = http.client.HTTPConnection("localhost")
+c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.sock.connect(sock)
+c.request("POST", "/internal/push", json.dumps({{"seat": user, "ref": ref, "sha": new}}).encode(),
+          {{"Authorization": f"Bearer {{os.environ['SWARMORY_GW_AUTH']}}", "Content-Type": "application/json"}})
+r = c.getresponse(); r.read(); c.close()
+if r.status != 200:
+    sys.exit(f"swarmory: push log failed ({{r.status}})")
 '''
 
 
@@ -140,6 +143,7 @@ class Store:
                 or (rest != "/info/refs" and method != "POST"):
             raise Refusal("unauthorized_verb", "disallowed git request", 403)
         lock = self.locks[seat]; lock.acquire()
+        proc = None
         try:
             self._sync_unlocked(seat, visible_refs, head_ref)
             params = " ".join(f"'{k}={v}'" for k, v in (*GIT_HARDEN, ("http.receivepack", "true"), ("receive.maxInputSize", str(self.max_push))))
@@ -167,4 +171,9 @@ class Store:
             status = int(headers.pop("Status", "200").split()[0])
             return (500 if not headers and proc.poll() not in (None, 0) else status), headers, proc, lock.release
         except BaseException:
+            if proc is not None:
+                proc.stdout.close()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
             lock.release(); raise

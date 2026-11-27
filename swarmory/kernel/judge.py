@@ -13,7 +13,7 @@ from pathlib import Path
 
 from swarmory.backends.local import BoxStartError, ContainerBox, ProcessBox
 
-from .door import ACT_KEY_RE, Refusal, check_collisions, check_mode, check_path, in_paths
+from .door import ACT_KEY_RE, SHA_RE, Refusal, check_collisions, check_mode, check_path, in_paths
 from .meter import Over
 
 RUNNER = Path(__file__).resolve().parents[1] / "runner.py"
@@ -63,7 +63,7 @@ class Judge:
         target = req.get("target") or next(iter(self.targets))
         if box.get("verbs") is not None and "submit" not in box["verbs"]:
             raise Refusal("unauthorized_verb", f"seat {box['name']} may not submit", 403)
-        if target not in self.targets or type(req.get("commit")) is not str:
+        if target not in self.targets or type(req.get("commit")) is not str or not SHA_RE.match(req["commit"]):
             raise Refusal("unknown_target" if target not in self.targets else "bad_schema", "bad target or commit")
         key = req.get("key")
         if box["name"] != "judge" and key is not None and (type(key) is not str or not ACT_KEY_RE.match(key)):
@@ -210,7 +210,10 @@ class Judge:
     def _extract(self, tree: str) -> Path:
         folder = Path(tempfile.mkdtemp(prefix="check-")); os.chmod(folder, 0o755)
         ar = subprocess.Popen(["git", "--git-dir", str(self.k.store.path), "archive", tree], stdout=subprocess.PIPE)
-        subprocess.run(["tar", "-x", "-C", str(folder)], stdin=ar.stdout, check=True); ar.wait()
+        subprocess.run(["tar", "-x", "-C", str(folder)], stdin=ar.stdout, check=True)
+        if ar.wait() != 0:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise RuntimeError("git archive failed")
         for root, dirs, files in os.walk(folder):
             for d in dirs:
                 os.chmod(os.path.join(root, d), 0o755)
@@ -222,10 +225,27 @@ class Judge:
         mode, metric, max_b = t.get("runner", "python-call"), t.get("metric", "pass"), self.k.limits.max_answer_bytes
         folder = self._extract(tree)
         try:
-            spec = {"cwd": str(folder), "net": "none", "ro_mounts": [(str(RUNNER), "/judge/runner.py")],
+            ro_mounts = [(str(RUNNER), "/judge/runner.py")]
+            tests_host = self.folder / "private" / t["id"]
+            tests_dir = "/judge/tests" if self.box.kind == "container" else str(tests_host)
+            if mode == "command" and tests_host.exists():
+                ro_mounts.append((str(tests_host), "/judge/tests"))
+            spec = {"cwd": str(folder), "net": "none", "ro_mounts": ro_mounts,
                     "cmd": ["python3", "-I", "/judge/runner.py", mode, str(max_b)]} if self.box.kind == "container" else \
                    {"cwd": str(folder), "net": "none", "cmd": [sys.executable, "-I", str(RUNNER), mode, str(max_b)]}
             def io_handler(stdin, stdout):
+                if mode == "command":
+                    py = "python3" if self.box.kind == "container" else sys.executable
+                    cmd = [s.format(tests_dir=tests_dir, python=py) for s in (t.get("cmd") or [py, "-I", f"{tests_dir}/run_tests.py"])]
+                    stdin.write((json.dumps({"cmd": cmd, "tests_dir": tests_dir}) + "\n").encode()); stdin.flush(); stdin.close()
+                    raw = stdout.readline(max_b + 1)
+                    if not raw or not raw.endswith(b"\n") or len(raw) > max_b or stdout.read(1):
+                        return None
+                    ans = json.loads(raw.decode("utf-8"))
+                    want_ids = [c["id"] for c in cases]
+                    got = ans.get("cases") if isinstance(ans, dict) and isinstance(ans.get("cases"), dict) else {}
+                    passed = sum(got.get(wid) is True for wid in want_ids)
+                    return (passed, ans.get("code") == 0 and bool(want_ids) and passed == len(want_ids))
                 passed = 0
                 for c in cases:
                     req = {"call": c["call"], "args": c.get("args", [])} if mode == "python-call" else {"argv": c["argv"], "stdin": c.get("stdin", "")}

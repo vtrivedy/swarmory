@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path
 
 ACT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 KERNEL_NS = ("sys.", "judge.", "meter.", "op.")
 RESERVED_FIELDS = frozenset({"to", "on"})
 ALLOWED_MODES = frozenset({"100644", "100755"})

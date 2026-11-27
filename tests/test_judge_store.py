@@ -247,8 +247,78 @@ def test_r2_tree_gate_zip_bomb_collisions_modes_and_merge_scope(tmp_path):
         v_bad = bk.judge.verdict({"id": "s1-3", "by": "s1", "seq": 12, "group": "all",
                                   "target": "f3", "commit": c_bad, "line": "main"}, bk.judge.targets["f3"], v2["tip"])
         assert v_bad["state"] == "refused" and v_bad["kind"] == "outside_paths"
+
+        # Merge conflict: conflicting edit to units/f1.py from bseed against v1["tip"] -> scored(..., landed=False, unlanded_paths=["units/f1.py"]).
+        alt_f1 = bk.store.git("hash-object", "-w", "--stdin", input="# alt\ndef add(a, b):\n    return b + a\n")
+        c_conf = _commit_tree(bk.store, bseed, [(m, alt_f1 if p == "units/f1.py" else s, p) for m, s, p in bents], "conf")
+        bk.store.move(f"refs/seats/s1/{c_conf}", c_conf)
+        f1_better = {**bk.judge.targets["f1"], "better": "higher"}
+        v_conf = bk.judge.verdict({"id": "s1-4", "by": "s1", "seq": 13, "group": "all",
+                                   "target": "f1", "commit": c_conf, "line": "main"}, f1_better, v2["tip"])
+        assert v_conf["state"] == "scored" and v_conf["ok"] is True and v_conf["landed"] is False
+        assert v_conf["unlanded_paths"] == ["units/f1.py"]
+
+        # 40-hex SHA validation on submit and internal_push.
+        from swarmory.kernel.door import Refusal
+        for bad_sha in ("--all", "refs/seed", "z" * 40, "abc123"):
+            with pytest.raises(Refusal) as err:
+                bk.judge.submit(bk.boxes["s1"], {"target": "f1", "commit": bad_sha, "key": "badsha"})
+            assert err.value.kind == "bad_schema"
+            with pytest.raises(Refusal) as err2:
+                bk.internal_push({"seat": "s1", "ref": "refs/heads/seat/s1", "sha": bad_sha})
+            assert err2.value.kind == "bad_schema"
     finally:
         bk.close()
+
+
+def test_stdio_command_modes_and_large_stdout_no_deadlock(tmp_path):
+    # 1. >200KB candidate stdout redirected to stderr must NOT deadlock on either process or container box.
+    spec = {**tomllib.loads((ROOT / "designs" / "flat" / "design.toml").read_text()), "seat": []}
+    for kind in ["process"] + (["container"] if OCI_CLI else []):
+        folder = lab.prepare(tmp_path / f"bigout-{kind}", GOLF, ROOT / "designs" / "flat", spec,
+                             state_dir=tmp_path / "state", box_kind=kind)
+        k = Kernel(folder)
+        try:
+            seed = k.store.git("rev-parse", "refs/seed")
+            noisy = "print('X' * 200000, flush=True)\n" + (folder / "mission" / "seed" / "solution.py").read_text()
+            blob = k.store.git("hash-object", "-w", "--stdin", input=noisy)
+            ents = [(m, blob if p == "solution.py" else s, p) for m, s, p in _base_entries(k.store)]
+            c = _commit_tree(k.store, seed, ents, "noisy")
+            t = {**k.judge.targets["golf"], "seconds": 10}
+            out = k.judge.grade_with_canary(t, f"{c}^{{tree}}", "gate", len(noisy), f"{seed}^{{tree}}")
+            assert out["ok"] and out["score"] == float(len(noisy))
+        finally:
+            k.close()
+
+    # 2. stdio and command (gate_custom) modes, including missing want_id refusal.
+    m = tmp_path / "custom_mission"
+    (m / "seed").mkdir(parents=True)
+    (m / "private" / "cmdt").mkdir(parents=True)
+    (m / "seed" / "prog.py").write_text("import sys; print(sys.stdin.read().strip().upper())\n")
+    (m / "seed" / "lib.py").write_text("def double(x): return x * 2\n")
+    (m / "private" / "stdt.gate.jsonl").write_text(
+        json.dumps({"id": "s1", "argv": ["python3", "-I", "prog.py"], "stdin": "hi\n", "want_code": 0, "want_stdout": "HI\n"}) + "\n")
+    (m / "private" / "cmdt.gate.jsonl").write_text(
+        json.dumps({"id": "c1"}) + "\n" + json.dumps({"id": "c2"}) + "\n")
+    (m / "private" / "cmdt" / "run_tests.py").write_text(
+        "import sys; sys.path.insert(0, '.'); import lib\n"
+        "print('CASE c1', 'PASS' if lib.double(3) == 6 else 'FAIL')\n"
+        "print('CASE c2', 'PASS' if lib.double(0) == 0 else 'FAIL')\n")
+    (m / "mission.toml").write_text(
+        '[[target]]\nid = "stdt"\nrunner = "stdio"\nmetric = "pass"\nseconds = 10\n\n'
+        '[[target]]\nid = "cmdt"\nrunner = "command"\nmetric = "pass"\nseconds = 10\n')
+    folder = lab.prepare(tmp_path / "cm-run", m, ROOT / "designs" / "flat", spec,
+                         state_dir=tmp_path / "state", box_kind="container" if OCI_CLI else "process")
+    k = Kernel(folder)
+    try:
+        seed = k.store.git("rev-parse", "refs/seed")
+        assert k.judge.grade_with_canary(k.judge.targets["stdt"], f"{seed}^{{tree}}", "gate", 0, f"{seed}^{{tree}}")["ok"]
+        assert k.judge.grade_with_canary(k.judge.targets["cmdt"], f"{seed}^{{tree}}", "gate", 0, f"{seed}^{{tree}}")["ok"]
+        # Missing want_id (c2 omitted) must fail even when test script exits 0.
+        (folder / "mission" / "private" / "cmdt" / "run_tests.py").write_text("print('CASE c1 PASS')\n")
+        assert not k.judge.grade_with_canary(k.judge.targets["cmdt"], f"{seed}^{{tree}}", "gate", 0, f"{seed}^{{tree}}")["ok"]
+    finally:
+        k.close()
 
 
 # ---------------- R3: Sealed Candidate Container Containment ----------------
@@ -344,13 +414,18 @@ def test_r4_absence_store_thin_pack_quarantine_and_concurrency(tmp_path, monkeyp
         assert blue.git(bwork, "push", "-q", "origin", "HEAD:refs/heads/blue", check=False) is None
         assert blue.git(bwork, "push", "-q", "origin", "HEAD:refs/heads/seat/red", check=False) is None
 
-        # 3. Missing REMOTE_USER fails closed when pre-receive is invoked directly.
+        # 3. Missing REMOTE_USER or missing GIT_QUARANTINE_PATH fails closed when pre-receive is invoked directly.
         hook = blue_view / "hooks" / "pre-receive"
         p_nouser = subprocess.run([str(hook)], input=f"{'0'*40} {red_sha} refs/heads/seat/blue\n",
                                   text=True, capture_output=True, cwd=blue_view,
                                   env={"PATH": os.environ["PATH"], "SWARMORY_SEAT": "blue",
                                        "SWARMORY_STORE": str(run / "store.git")})
         assert p_nouser.returncode != 0
+        p_noq = subprocess.run([str(hook)], input=f"{'0'*40} {red_sha} refs/heads/seat/blue\n",
+                               text=True, capture_output=True, cwd=blue_view,
+                               env={"PATH": os.environ["PATH"], "REMOTE_USER": "blue", "SWARMORY_SEAT": "blue",
+                                    "SWARMORY_STORE": str(run / "store.git")})
+        assert p_noq.returncode != 0 and "GIT_QUARANTINE_PATH" in p_noq.stderr
 
         # 4. Quarantine uncompressed zip-bomb (> max_tree_bytes=100KB) refused by pre-receive!
         (bwork / "bomb.bin").write_bytes(b"\x00" * 300_000)
