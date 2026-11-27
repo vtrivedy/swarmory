@@ -178,17 +178,21 @@ def _canonical_acts(acts: dict) -> dict:
 
 
 def condition(mission: Path, design_dir: Path, design: dict, budget: dict, seconds: float, *,
-              box_kind: str = "process", limits: dict = None, prices: dict = None) -> str:
+              box_kind: str = "process", limits: dict = None, prices: dict = None, acts: dict = None) -> str:
     """Identity-only condition hash (excludes git_sha, dirty, max_checkers, and unused price rows)."""
     from swarmory.guide import generate_guide
     from swarmory.plugins import REGISTRY
-    from swarmory.spec import expand_seats, load_limits, load_mission
+    from swarmory.spec import expand_seats, load_limits, load_mission, norm_acts
 
     h = hashlib.sha256()
     for root in (mission, design_dir):
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+            if root == design_dir and f == design_dir / "design.toml":
+                continue
             h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
     norm, r_acts = _resolve_design(design)
+    if acts is not None:
+        r_acts = norm_acts(acts)
     plugin_paths = [
         SWARMORY_DIR / "plugins" / f"{p['use']}.py"
         for p in (norm.get("plugin") or ())
@@ -239,7 +243,8 @@ def prepare(folder: Path, mission: Path, design_dir: Path, design: dict = None, 
     budget = budget or {}
     price_map = PRICES if prices is None else prices
     lim_dict = load_limits(limits if limits is not None else design.get("limits")).to_dict()
-    cid = condition(mission, design_dir, design, budget, seconds, box_kind=box_kind, limits=lim_dict, prices=price_map)
+    cid = condition(mission, design_dir, design, budget, seconds, box_kind=box_kind, limits=lim_dict,
+                    prices=price_map, acts=acts)
     folder.mkdir(parents=True, exist_ok=True)
     for src, dst in ((mission, "mission"), (design_dir, "design")):
         if not (folder / dst).exists():
@@ -451,7 +456,7 @@ def _compute_comms(evs: list[dict], seat_groups: dict[str, str]) -> tuple[dict[s
                     lat_s.append(max(0.0, tick_wall[r["tick"]] - tick_wall[p["tick"]]))
 
     comms = {
-        "posts": acts_by_kind.get("a.board.post", sum(acts_by_kind.values())),
+        "posts": acts_by_kind.get("a.board.post", 0),
         "acts_by_kind": acts_by_kind,
         "latency_ticks_median": round(statistics.median(lat_ticks), 3) if lat_ticks else None,
         "latency_s_median": round(statistics.median(lat_s), 3) if lat_s else None,
@@ -559,7 +564,8 @@ def row(folder: Path) -> dict:
     cost_unknown = any(e["body"].get("usd") is None or bool(e["body"].get("incomplete")) for e in charges)
     outcome_unknown = (
         any(v.get("state") == "unscored" for v in verdicts.values())
-        or any(any(sc is None for sc in s.get("scores", ())) for s in sealed_list)
+        or any((not all(s.get("ok", ()))) or not s.get("scores") or any(sc is None for sc in s.get("scores", ()))
+               for s in sealed_list)
     )
     gate_custom = any(t.get("runner") == "command" for t in targets.values()) or bool(boot.get("gate_custom"))
     dirty = bool((boot.get("provenance") or {}).get("dirty", False))
@@ -715,24 +721,14 @@ def _perm_test_best_of_k(team: list[float], solo: list[float], k: float, better:
 
 
 def _contrast_stats(team: list[float], solo: list[float], k: float, better: str, n_perm: int, seed: int) -> dict:
-    point = statistics.mean(team) - best_of_k(solo, k, better)
+    k_eff = min(float(k), float(len(solo)))
+    point = statistics.mean(team) - best_of_k(solo, k_eff, better)
     var_t = statistics.variance(team) / len(team) if len(team) >= 2 else 0.0
-    var_s = _jackknife_best_of_k_var(solo, k, better)
+    var_s = _jackknife_best_of_k_var(solo, k_eff, better)
     se = math.sqrt(max(0.0, var_t + var_s))
     df = max(1, min(len(team), len(solo)) - 1)
     tc = _t_crit(df)
-    _, p_two = _perm_test_best_of_k(team, solo, k, better, n_perm, seed)
-    rng = random.Random(seed + 1)
-    pool = list(team) + list(solo)
-    nt = len(team)
-    p_team_better = sum(
-        1 for _ in range(n_perm)
-        if (lambda perm: (statistics.mean(perm[:nt]) - best_of_k(perm[nt:], k, better)) < 0
-            if better == "lower" else (statistics.mean(perm[:nt]) - best_of_k(perm[nt:], k, better)) > 0)(
-                rng.sample(pool, len(pool))
-            )
-    )
-    # Use sign-coherent probability of superiority via jackknife normal tail for CI consistency
+    _, p_two = _perm_test_best_of_k(team, solo, k_eff, better, n_perm, seed)
     if se > 0:
         z = (-point / se) if better == "lower" else (point / se)
         prob_better = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
@@ -741,9 +737,47 @@ def _contrast_stats(team: list[float], solo: list[float], k: float, better: str,
     return {
         "delta": round(point, 4), "se": round(se, 4),
         "interval": [round(point - tc * se, 4), round(point + tc * se, 4)],
-        "k": round(float(k), 4), "p_value": p_two, "p_team_better": round(prob_better, 4),
+        "k": round(float(k), 4), "k_effective": round(k_eff, 4),
+        "p_value": p_two, "p_team_better": round(prob_better, 4),
         "n_team": len(team), "n_solo": len(solo),
     }
+
+
+def _paired_mission_contrast(t_by_m: dict, s_by_m: dict, shared: list[str], k_fixed: float | None,
+                             better: str, n: int, seed: int) -> tuple[dict, int]:
+    deltas, per_mission, clamped_cnt = [], {}, 0
+    k_effs = []
+    for m in shared:
+        tm_vals = [x[0] for x in t_by_m[m]]
+        sm_vals = [x[0] for x in s_by_m[m]]
+        tm_sp = [x[1] for x in t_by_m[m] if x[1] is not None]
+        sm_sp = [x[1] for x in s_by_m[m] if x[1] is not None and x[1] > 0]
+        km = k_fixed if k_fixed is not None else (
+            max(1.0, statistics.mean(tm_sp) / statistics.mean(sm_sp)) if (tm_sp and sm_sp) else 1.0
+        )
+        km_eff = min(float(km), float(len(sm_vals)))
+        if km > len(sm_vals):
+            clamped_cnt += 1
+        k_effs.append(km_eff)
+        dm = statistics.mean(tm_vals) - best_of_k(sm_vals, km_eff, better)
+        deltas.append(dm)
+        per_mission[m] = {"delta": round(dm, 4), "k": round(km, 4), "k_effective": round(km_eff, 4),
+                          "n_team": len(tm_vals), "n_solo": len(sm_vals)}
+    M = len(deltas)
+    est = statistics.mean(deltas)
+    se = statistics.stdev(deltas) / math.sqrt(M) if M >= 2 else 0.0
+    rng = random.Random(seed)
+    boots = sorted(statistics.mean(rng.choices(deltas, k=M)) for _ in range(n))
+    ci = [round(boots[int(n * 0.025)], 4), round(boots[int(n * 0.975)], 4)]
+    hits = sum(1 for _ in range(n) if abs(statistics.mean(rng.choice((-1, 1)) * d for d in deltas)) >= abs(est) - 1e-12)
+    p_val = round((hits + 1) / (n + 1), 4)
+    prob_better = round(sum((b < 0) if better == "lower" else (b > 0) for b in boots) / n, 4)
+    return {
+        "delta": round(est, 4), "se": round(se, 4), "interval": ci,
+        "k": round(statistics.mean([v["k"] for v in per_mission.values()]), 4),
+        "k_effective": round(statistics.mean(k_effs), 4),
+        "p_value": p_val, "p_team_better": prob_better, "paired": True, "n_missions": M, "per_mission": per_mission,
+    }, clamped_cnt
 
 
 def _row_score(r: dict, outcome_key: str = "sealed") -> float | None:
@@ -833,46 +867,36 @@ def versus(team: list, solo: list, k: float = None, better: str = "lower", n: in
     shared_missions = sorted(set(t_by_m) & set(s_by_m))
 
     if len(shared_missions) > 1:
-        deltas, per_mission = [], {}
-        for m in shared_missions:
-            tm_vals = [x[0] for x in t_by_m[m]]
-            sm_vals = [x[0] for x in s_by_m[m]]
-            tm_sp = [x[1] for x in t_by_m[m] if x[1] is not None]
-            sm_sp = [x[1] for x in s_by_m[m] if x[1] is not None and x[1] > 0]
-            km = k_val if k is not None else (max(1.0, statistics.mean(tm_sp) / statistics.mean(sm_sp)) if (tm_sp and sm_sp) else 1.0)
-            dm = statistics.mean(tm_vals) - best_of_k(sm_vals, km, better)
-            deltas.append(dm)
-            per_mission[m] = {"delta": round(dm, 4), "k": round(km, 4), "n_team": len(tm_vals), "n_solo": len(sm_vals)}
-        M = len(deltas)
-        est = statistics.mean(deltas)
-        se = statistics.stdev(deltas) / math.sqrt(M) if M >= 2 else 0.0
-        rng = random.Random(seed)
-        boots = sorted(statistics.mean(rng.choices(deltas, k=M)) for _ in range(n))
-        ci = [round(boots[int(n * 0.025)], 4), round(boots[int(n * 0.975)], 4)]
-        # Paired sign-flip permutation p-value
-        hits = sum(1 for _ in range(n) if abs(statistics.mean(rng.choice((-1, 1)) * d for d in deltas)) >= abs(est) - 1e-12)
-        p_val = round((hits + 1) / (n + 1), 4)
-        prob_better = round(sum((b < 0) if better == "lower" else (b > 0) for b in boots) / n, 4)
-        width = {
-            "delta": round(est, 4), "se": round(se, 4), "interval": ci, "k": round(k_val, 4),
-            "p_value": p_val, "p_team_better": prob_better, "paired": True, "n_missions": M, "per_mission": per_mission,
-        }
+        width, clamped = _paired_mission_contrast(t_by_m, s_by_m, shared_missions, k, better, n, seed)
+        width["k"] = round(k_val, 4)
+        if clamped or k_val > len(s_rows):
+            caveats["insufficient_solo_for_k"] = max(clamped, 1)
     else:
         t_scores = [sc for r in t_rows if (sc := _row_score(r, outcome_key)) is not None]
         s_scores = [sc for r in s_rows if (sc := _row_score(r, outcome_key)) is not None]
+        if k_val > len(s_scores):
+            caveats["insufficient_solo_for_k"] = 1
         width = {**_contrast_stats(t_scores, s_scores, k_val, better, n, seed), "paired": False, "n_missions": len(shared_missions)}
 
-    # Depth baseline: Solo-at-B (if provided, else k=1 solo mean contrast)
+    # Depth baseline: Solo-at-B (if provided, else k=1 solo mean contrast); pair by mission when multi-mission
     depth_rows = included.get("solo_depth") or s_rows
-    t_scores_all = [sc for r in t_rows if (sc := _row_score(r, outcome_key)) is not None]
-    d_scores_all = [sc for r in depth_rows if (sc := _row_score(r, outcome_key)) is not None]
-    depth = _contrast_stats(t_scores_all, d_scores_all, 1.0, better, n, seed + 17)
+    d_by_m = defaultdict(list)
+    for r in depth_rows:
+        if (sc := _row_score(r, outcome_key)) is not None:
+            d_by_m[r.get("mission", "default")].append((sc, _row_spend(r, spend)))
+    shared_depth = sorted(set(t_by_m) & set(d_by_m))
+    if len(shared_depth) > 1:
+        depth, _ = _paired_mission_contrast(t_by_m, d_by_m, shared_depth, 1.0, better, n, seed + 17)
+    else:
+        t_scores_all = [sc for r in t_rows if (sc := _row_score(r, outcome_key)) is not None]
+        d_scores_all = [sc for r in depth_rows if (sc := _row_score(r, outcome_key)) is not None]
+        depth = {**_contrast_stats(t_scores_all, d_scores_all, 1.0, better, n, seed + 17), "paired": False, "n_missions": len(shared_depth)}
     depth["baseline"] = "solo_depth" if solo_depth else "solo_mean"
 
     return {
         "question": question, "claim": claim, "spend_scalar": spend, "better": better,
-        "k": width["k"], "delta": width["delta"], "estimate": width["delta"], "se": width["se"],
-        "interval": width["interval"], "ci": width["interval"], "p_value": width["p_value"],
+        "k": width["k"], "k_effective": width["k_effective"], "delta": width["delta"], "estimate": width["delta"],
+        "se": width["se"], "interval": width["interval"], "ci": width["interval"], "p_value": width["p_value"],
         "p_team_better": width["p_team_better"], "paired": width["paired"], "n_missions": width["n_missions"],
         "n": {"team": len(t_rows), "solo": len(s_rows), **({"solo_depth": len(included["solo_depth"])} if solo_depth else {})},
         "width_contrast": width, "depth_contrast": depth,
@@ -933,10 +957,16 @@ def assign(units: list[str], arms: list[str], seed: int = 0, design: dict = None
             raise ValueError("SUTVA violation: allow_shared_line=True breaks within-run unit isolation")
         groups = design.get("group") or design.get("cell") or []
         line_of = {g["name"]: g.get("line", g["name"]) for g in groups}
-        unit_lines = [line_of[u] for u in units if u in line_of]
+        unit_lines = [line_of.get(u, "main") for u in units]
         if len(unit_lines) != len(set(unit_lines)):
             raise ValueError("SUTVA violation: assigned units share a line")
-        for pl in design.get("plugin") or ():
+        norm_d, _ = _resolve_design(design)
+        plugins = norm_d.get("plugin") or ()
+        plugin_names = {pl.get("use") for pl in plugins if isinstance(pl, dict)}
+        comms_plugins = plugin_names & {"board", "vote", "review", "lease", "comms"}
+        if len(units) > 1 and comms_plugins and "embargo" not in plugin_names:
+            raise ValueError(f"SUTVA violation: peer-comms plugins {sorted(comms_plugins)} require embargo for isolation")
+        for pl in plugins:
             if pl.get("use") == "embargo" and pl.get("exempt_kinds"):
                 raise ValueError("SUTVA violation: embargo exempt_kinds breaks cross-unit isolation")
 
@@ -1029,7 +1059,8 @@ def plan(path: Path) -> list[dict]:
                 cfg = arm_cfgs[arm]
                 if r >= cfg["replicates"]:
                     continue
-                cid = condition(mission, cfg["design_dir"], cfg["design"], cfg["budget"], cfg["seconds"], box_kind=cfg["box_kind"])
+                cid = condition(mission, cfg["design_dir"], cfg["design"], cfg["budget"], cfg["seconds"],
+                                box_kind=cfg["box_kind"], limits=cfg["design"].get("limits"))
                 folder = root / "runs" / path.stem / mission.name / cid / str(r)
                 seed = int(hashlib.sha256(f"{cid}/{r}".encode()).hexdigest()[:8], 16)
                 out.append({
@@ -1077,7 +1108,7 @@ def plan_diff(path: Path) -> dict:
     return diffs
 
 
-def ask(path: Path, go: bool = False, parallel: int = 4) -> dict:
+def ask(path: Path, go: bool = False, parallel: int = 4, checkers: int = 2) -> dict:
     """Block-interleaved launcher: resumes unfinished replicates (never deletes!) and reports rows + arm diffs."""
     items = plan(path)
     diffs = plan_diff(path)
@@ -1087,7 +1118,8 @@ def ask(path: Path, go: bool = False, parallel: int = 4) -> dict:
         def launch(p):
             if not (p["folder"] / "boot.json").is_file():
                 prepare(p["folder"], p["mission"], p["design_dir"], p["design"], p["budget"], p["seed"],
-                        p["seconds"], p["replicate"], checkers=2, box_kind=p["box_kind"], mission_name=p["mission_name"])
+                        p["seconds"], p["replicate"], checkers=p.get("checkers", checkers),
+                        box_kind=p["box_kind"], mission_name=p["mission_name"])
             run(p["folder"])
         if parallel <= 1:
             for p in todo:

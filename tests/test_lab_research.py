@@ -102,6 +102,23 @@ def test_cid_excludes_max_checkers_and_unused_prices_but_hashes_active_prices_an
     design_alt = {**design, "plugin": [{"use": "board"}, {"use": "vote", "window": 4, "choices": ["x", "z"]}]}
     assert lab.condition(GOLF, d, design_alt, {"ticks": 10}, 120, prices=p1) != c_nousd1
 
+    # On-disk design.toml kit expansion, plugin order, and custom acts in prepare()
+    dk1, dk2 = tmp_path / "dk1", tmp_path / "dk2"
+    dk1.mkdir()
+    dk2.mkdir()
+    (dk1 / "design.toml").write_text('kit = "standard"\n[[seat]]\nname = "a"\n')
+    (dk2 / "design.toml").write_text(
+        '[[seat]]\nname = "a"\n'
+        '[[plugin]]\nuse = "wake"\nsettle = 0\n'
+        '[[plugin]]\nuse = "lease"\n'
+        '[[plugin]]\nuse = "board"\n'
+    )
+    rk1 = lab.prepare(tmp_path / "rk1", GOLF, dk1, checkers=2, state_dir=tmp_path / "s")
+    rk2 = lab.prepare(tmp_path / "rk2", GOLF, dk2, checkers=12, state_dir=tmp_path / "s")
+    assert json.loads((rk1 / "boot.json").read_text())["cid"] == json.loads((rk2 / "boot.json").read_text())["cid"]
+    ra1 = lab.prepare(tmp_path / "ra1", GOLF, dk1, acts={"custom.ping": {"msg": ("str", 32)}}, state_dir=tmp_path / "s")
+    assert json.loads((ra1 / "boot.json").read_text())["cid"] != json.loads((rk1 / "boot.json").read_text())["cid"]
+
 
 def test_row_flags_multiline_gate_selection_comms_and_aggregate(tmp_path):
     # 1) Multi-line run where red wins standing gate (100 < 110) despite worse sealed (180 > 115):
@@ -192,6 +209,19 @@ def test_row_flags_multiline_gate_selection_comms_and_aggregate(tmp_path):
     assert lab.row(_write_synthetic_run(tmp_path / "mt_worst", events=mt_evs, targets=mt_targets, aggregate="worst"))["outcome"]["sealed"] == pytest.approx(0.4)
     assert lab.row(_write_synthetic_run(tmp_path / "mt_pass", events=mt_evs, targets=mt_targets, aggregate="pass_all"))["outcome"]["sealed"] == pytest.approx(1.0)
 
+    # 4) sealed.ok containing False sets outcome_unknown, and non-board acts do not inflate comms["posts"]
+    partial_ok_evs = [
+        _ev(1, 0, "kernel", "sys.boot", {"cid": "c", "lines": ["main"],
+                                         "seats": [{"name": "s1", "cell": "g", "line": "main"}], "acts": {}}),
+        _ev(2, 1, "s1", "a.vote.cast", {"choice": "tables"}, group="g"),
+        _ev(3, 1, "judge", "judge.sealed", {"line": "main", "target": "golf", "gate": 100.0,
+                                            "ok": [True, False, True], "scores": [100.0, 100.0, 100.0]}),
+        _ev(4, 1, "kernel", "sys.end", {"why": "completed", "spent": {"usd": 0.1}}),
+    ]
+    pr = lab.row(_write_synthetic_run(tmp_path / "partial_ok", events=partial_ok_evs))
+    assert "outcome_unknown" in pr["exclude"]
+    assert pr["comms"]["posts"] == 0 and pr["acts_by_kind"] == {"a.vote.cast": 1}
+
 
 def test_versus_fractional_best_of_k_soundness_cross_arm_provenance_and_multimission(tmp_path):
     # Fractional best_of_k interpolation check
@@ -231,16 +261,25 @@ def test_versus_fractional_best_of_k_soundness_cross_arm_provenance_and_multimis
     assert cmp_res["delta"] < 0 and cmp_res["depth_contrast"]["delta"] < 0
     assert cmp_res["depth_contrast"]["baseline"] == "solo_depth"
 
-    # Multi-mission paired contrast with mission-clustered SE / block bootstrap
-    t_mm, s_mm = [], []
+    # Multi-mission paired contrast with mission-clustered SE / block bootstrap (both width AND depth paired!)
+    t_mm, s_mm, d_mm = [], [], []
     for mi in range(8):
         base = 50.0 + mi * 25.0  # huge between-mission variance, consistent -8.0 team advantage
         for r in range(2):
             t_mm.append(mk_row(f"tm{mi}_{r}", base - 8.0 + r * 0.2, 2.0, mission=f"m{mi}"))
             s_mm.append(mk_row(f"sm{mi}_{r}", base + r * 0.2, 1.0, mission=f"m{mi}"))
-    mm_res = lab.versus(t_mm, s_mm, better="lower", seed=0)
+            d_mm.append(mk_row(f"dm{mi}_{r}", base - 2.0 + r * 0.2, 2.0, mission=f"m{mi}"))
+    mm_res = lab.versus(t_mm, s_mm, solo_depth=d_mm, better="lower", seed=0)
     assert mm_res["paired"] is True and mm_res["n_missions"] == 8
     assert mm_res["delta"] < -5.0 and mm_res["interval"][1] < 0 and mm_res["p_value"] < 0.05
+    assert mm_res["depth_contrast"]["paired"] is True and mm_res["depth_contrast"]["interval"][1] < 0
+    assert mm_res["depth_contrast"]["se"] < 1.0  # paired SE removes huge between-mission variance
+
+    # Clamped k > len(solo) reports k_effective and flags insufficient_solo_for_k
+    clamp_res = lab.versus([mk_row("t1", 10.0, 10.0), mk_row("t2", 12.0, 10.0)],
+                           [mk_row("s1", 20.0, 1.0), mk_row("s2", 22.0, 1.0)], better="lower", seed=0)
+    assert clamp_res["k"] == pytest.approx(10.0) and clamp_res["k_effective"] == pytest.approx(2.0)
+    assert "insufficient_solo_for_k" in clamp_res["caveats"]
 
 
 def test_calibrate_and_b10_planted_effect_detection():
@@ -272,6 +311,13 @@ def test_assign_sutva_refusal_and_ipw_inference():
     bad_shared = {"group": [{"name": "g1", "line": "main"}, {"name": "g2", "line": "main"}]}
     with pytest.raises(ValueError, match="SUTVA"):
         lab.assign(["g1", "g2"], ["treat", "ctrl"], seed=0, design=bad_shared)
+    # Flat design omitting [[group]] defaults all units to shared "main" -> violates SUTVA
+    with pytest.raises(ValueError, match="SUTVA"):
+        lab.assign(["g1", "g2"], ["treat", "ctrl"], seed=0, design={"seat": [{"name": "a"}]})
+    # Unembargoed peer-comms plugin violates SUTVA across >1 assigned units
+    bad_comms = {"group": [{"name": "g1", "line": "g1"}, {"name": "g2", "line": "g2"}], "plugin": [{"use": "board"}]}
+    with pytest.raises(ValueError, match="SUTVA"):
+        lab.assign(["g1", "g2"], ["treat", "ctrl"], seed=0, design=bad_comms)
     # Embargo exempt_kinds violates SUTVA
     bad_exempt = {
         "group": [{"name": "g1", "line": "g1"}, {"name": "g2", "line": "g2"}],
@@ -279,6 +325,12 @@ def test_assign_sutva_refusal_and_ipw_inference():
     }
     with pytest.raises(ValueError, match="SUTVA"):
         lab.assign(["g1", "g2"], ["treat", "ctrl"], seed=0, design=bad_exempt)
+    # Isolated groups with embargo + board pass SUTVA
+    good_emb = {
+        "group": [{"name": "g1", "line": "g1"}, {"name": "g2", "line": "g2"}],
+        "plugin": [{"use": "board"}, {"use": "embargo", "every": 4}],
+    }
+    assert len(lab.assign(["g1", "g2"], ["treat", "ctrl"], seed=0, design=good_emb)["units"]) == 2
 
     # Isolated groups pass SUTVA and produce unbiased Hajek IPW estimate
     units = [f"g{i}" for i in range(16)]
@@ -299,7 +351,7 @@ def test_ask_interleaving_diffs_and_resume_without_delete(tmp_path, monkeypatch)
     d1.mkdir()
     d2.mkdir()
     (d1 / "design.toml").write_text('[[seat]]\nname = "a"\n[[plugin]]\nuse = "board"\n')
-    (d2 / "design.toml").write_text('[[seat]]\nname = "a"\n[[plugin]]\nuse = "board"\n[[plugin]]\nuse = "vote"\n')
+    (d2 / "design.toml").write_text('[limits]\nsealed_k = 5\n[[seat]]\nname = "a"\n[[plugin]]\nuse = "board"\n[[plugin]]\nuse = "vote"\n')
     exp = tmp_path / "exp.toml"
     exp.write_text(
         'question = "multi-mission test"\n'
@@ -315,7 +367,13 @@ def test_ask_interleaving_diffs_and_resume_without_delete(tmp_path, monkeypatch)
     assert "vote.cast" in res["diffs"]["treat"]["verbs_added"]
 
     # Create an unfinished replicate with a sentinel marker and verify ask(go=True) resumes WITHOUT deleting it!
-    first = lab.plan(exp)[0]
+    planned = lab.plan(exp)
+    treat_item = next(p for p in planned if p["arm"] == "treat")
+    tf = lab.prepare(tmp_path / "chk_treat", treat_item["mission"], treat_item["design_dir"], treat_item["design"],
+                     treat_item["budget"], treat_item["seed"], treat_item["seconds"], treat_item["replicate"],
+                     state_dir=tmp_path / "st")
+    assert json.loads((tf / "boot.json").read_text())["cid"] == treat_item["cid"]
+    first = planned[0]
     lab.prepare(first["folder"], first["mission"], first["design_dir"], first["design"], first["budget"],
                 first["seed"], first["seconds"], first["replicate"], state_dir=tmp_path / "st")
     sentinel = first["folder"] / "partial.marker"
