@@ -400,7 +400,7 @@
         const sendBtn = el("button", {
           async onclick() {
             const r = await fetch("/api/op", {
-              method: "POST", headers: { "Content-Type": "application/json" },
+              method: "POST", headers: { "Content-Type": "application/json", "X-Swarmory-Viewer": "1" },
               body: JSON.stringify({ verb: "steer", to: toInput.value || null, text: textInput.value }),
             });
             msg.textContent = r.ok ? "steered" : `err ${r.status}`;
@@ -411,7 +411,7 @@
           class: "danger",
           async onclick() {
             const r = await fetch("/api/op", {
-              method: "POST", headers: { "Content-Type": "application/json" },
+              method: "POST", headers: { "Content-Type": "application/json", "X-Swarmory-Viewer": "1" },
               body: JSON.stringify({ verb: "stop", why: "viewer_operator" }),
             });
             msg.textContent = r.ok ? "stopped" : `err ${r.status}`;

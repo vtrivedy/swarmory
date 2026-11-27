@@ -19,6 +19,8 @@ from urllib.parse import parse_qs
 
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
 TRACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+MAX_TRACE_FILES = 64
+MAX_TRACE_BYTES_PER_SEAT = 4 * 1024 * 1024
 
 
 def _safe_trace_name(name: str) -> str:
@@ -202,7 +204,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/status":
                     return self.send_json(200, {"ended": k.ended, "tick": k.tick, "events": len(k.log.events)})
                 if path == "/log":
-                    after = int((parse_qs(query).get("after") or ["0"])[0])
+                    raw_after = (parse_qs(query).get("after") or ["0"])[0]
+                    try:
+                        after = max(0, int(raw_after))
+                    except ValueError:
+                        raise Refusal("bad_schema", "invalid after") from None
                     return self.send_json(200, k.log.events[after:])
                 troot = k.folder / "traces"
                 if path == "/traces":
@@ -245,11 +251,17 @@ class Handler(BaseHTTPRequestHandler):
                 data = req.get("data", "")
                 if type(data) is not str:
                     raise Refusal("bad_schema", "trace data must be string")
+                raw_b = data.encode("utf-8")
                 tdir = k.folder / "traces" / _safe_trace_name(box["name"])
                 tdir.mkdir(parents=True, exist_ok=True)
-                with (tdir / fname).open("a", encoding="utf-8") as tf:
-                    tf.write(data)
-                return self.send_json(200, {"ok": True, "bytes": len(data.encode("utf-8"))})
+                existing = [f for f in tdir.iterdir() if f.is_file()]
+                target_f = tdir / fname
+                if (not target_f.exists() and len(existing) >= MAX_TRACE_FILES) or (
+                        sum(f.stat().st_size for f in existing) + len(raw_b) > MAX_TRACE_BYTES_PER_SEAT):
+                    raise Refusal("too_large", "seat trace storage cap exceeded", 413)
+                with target_f.open("ab") as tf:
+                    tf.write(raw_b)
+                return self.send_json(200, {"ok": True, "bytes": len(raw_b)})
             raise LookupError(f"no such call {path}")
         except (BrokenPipeError, ConnectionResetError):
             self.gone()

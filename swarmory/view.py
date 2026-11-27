@@ -1,5 +1,6 @@
 """Pure-reader Viewer server: ViewToken read-only default, opt-in local OpToken --steer, strict CSP."""
 import json
+import os
 import secrets
 import urllib.error
 import urllib.request
@@ -58,6 +59,10 @@ class ViewerState:
                     self.op_token = sec["op"]
             if (url_p := self.folder / "url").is_file():
                 self.live_url = url_p.read_text().strip().rstrip("/")
+        if not self.view_token:
+            self.view_token = os.environ.get("SWARMORY_VIEW_TOKEN", "")
+        if self.steer and not self.op_token:
+            self.op_token = os.environ.get("SWARMORY_OP_TOKEN", "")
 
     def _proxy(self, method: str, path: str, token: str, body: dict = None) -> tuple[int, dict | list]:
         data = json.dumps(body).encode() if body is not None else None
@@ -130,7 +135,12 @@ class _ViewHandler(BaseHTTPRequestHandler):
             return self._json(200, {"run": st.name, "mode": "live" if st.live_url else "folder",
                                     "can_steer": bool(st.steer and st.op_token and st.live_url)})
         if path == "/api/log":
-            return self._json(200, st.get_log(int((parse_qs(query).get("after") or ["0"])[0])))
+            raw_after = (parse_qs(query).get("after") or ["0"])[0]
+            try:
+                after = max(0, int(raw_after))
+            except ValueError:
+                return self._json(400, {"error": "invalid after"})
+            return self._json(200, st.get_log(after))
         if path == "/api/traces":
             return self._json(200, st.get_traces())
         if path.startswith("/api/traces/"):
@@ -149,6 +159,12 @@ class _ViewHandler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not found"})
         if not st.steer or not st.op_token:
             return self._json(403, {"error": "steering disabled"})
+        if self.headers.get("X-Swarmory-Viewer") != "1":
+            return self._json(403, {"error": "missing X-Swarmory-Viewer header"})
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+            return self._json(403, {"error": "disallowed Origin"})
         cl = int(self.headers.get("Content-Length") or "0")
         if cl > 16384:
             return self._json(413, {"error": "body too large"})

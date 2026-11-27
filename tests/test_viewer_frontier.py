@@ -26,9 +26,9 @@ FLAT = ROOT / "designs" / "flat"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _http(url: str, method: str = "GET", token: str = None, body: dict = None) -> tuple[int, bytes, dict]:
+def _http(url: str, method: str = "GET", token: str = None, body: dict = None, extra_headers: dict = None) -> tuple[int, bytes, dict]:
     data = json.dumps(body).encode() if body is not None else None
-    hdrs = {"Content-Type": "application/json"}
+    hdrs = {"Content-Type": "application/json", **(extra_headers or {})}
     if token:
         hdrs["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
@@ -135,8 +135,24 @@ def test_viewer_non_interference_tokens_steer_seat_view_and_traces(tmp_path):
                 # Direct kernel token split: ViewToken allowed on /log, /status, /traces, REFUSED on /op!
                 assert _http(kurl + "/status", "GET", v_tok)[0] == 200
                 assert _http(kurl + "/log?after=0", "GET", v_tok)[0] == 200
+                assert _http(kurl + "/log?after=-5", "GET", v_tok)[0] == 200
+                assert _http(kurl + "/log?after=abc", "GET", v_tok)[0] == 400
+                assert _http(vurl + "/api/log?after=abc", "GET")[0] == 400
+                assert _http(vurl + "/api/log?after=-2", "GET")[0] == 200
                 assert _http(kurl + "/traces", "GET", v_tok)[0] == 200
                 assert _http(kurl + "/op", "POST", v_tok, {"verb": "steer", "key": "v1", "to": "red-1", "text": "x"})[0] == 403
+                # Live-URL ViewerState env fallback (SWARMORY_VIEW_TOKEN)
+                from swarmory.view import ViewerState
+                old_vt = os.environ.get("SWARMORY_VIEW_TOKEN")
+                try:
+                    os.environ["SWARMORY_VIEW_TOKEN"] = v_tok
+                    url_st = ViewerState(kurl)
+                    assert len(url_st.get_log(0)) >= 1
+                finally:
+                    if old_vt is None:
+                        os.environ.pop("SWARMORY_VIEW_TOKEN", None)
+                    else:
+                        os.environ["SWARMORY_VIEW_TOKEN"] = old_vt
 
             # Seat acts & trace upload (trace upload ONLY in attach_viewer=True to prove zero log/cid impact!)
             assert _http(kurl + "/act", "POST", r_tok, {"verb": "board.post", "key": "r1", "to": "all", "body": {"text": "embargoed-secret"}})[0] == 200
@@ -190,10 +206,23 @@ def test_viewer_non_interference_tokens_steer_seat_view_and_traces(tmp_path):
         b_tok = make_token(sec["secret"].encode(), "blue-1", 1, "door")
         vs_steer = create_viewer_server(run_s, steer=True)
         threading.Thread(target=vs_steer.serve_forever, daemon=True).start()
-        vurl = f"http://127.0.0.1:{vs_steer.server_address[1]}"
+        vport = vs_steer.server_address[1]
+        vurl = f"http://127.0.0.1:{vport}"
         assert json.loads(_http(vurl + "/api/meta")[1])["can_steer"] is True
-        code, _, _ = _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "focus-red"})
+        # CSRF guards: missing X-Swarmory-Viewer or foreign Origin MUST return 403!
+        assert _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "csrf"})[0] == 403
+        assert _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "csrf"},
+                     extra_headers={"X-Swarmory-Viewer": "1", "Origin": "http://evil.example"})[0] == 403
+        # Valid same-origin + X-Swarmory-Viewer succeeds
+        ok_hdrs = {"X-Swarmory-Viewer": "1", "Origin": f"http://127.0.0.1:{vport}"}
+        code, _, _ = _http(vurl + "/api/op", "POST", body={"verb": "steer", "to": "red-1", "text": "focus-red"},
+                           extra_headers=ok_hdrs)
         assert code == 200
+        # Trace per-seat cap returns 413 when exceeded (seed 4MB file on disk then upload 1 more byte)
+        tdir = run_s / "traces" / "red-1"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "fill.jsonl").write_bytes(b"x" * (4 * 1024 * 1024))
+        assert _http(kurl + "/trace", "POST", r_tok, {"file": "over.jsonl", "data": "y"})[0] == 413
         r_in = json.loads(_http(kurl + "/inbox", "POST", r_tok, {})[1])["facts"]
         b_in = json.loads(_http(kurl + "/inbox", "POST", b_tok, {})[1])["facts"]
         assert any(f["kind"] == "op.steer" and f["body"]["text"] == "focus-red" for f in r_in)
@@ -202,7 +231,7 @@ def test_viewer_non_interference_tokens_steer_seat_view_and_traces(tmp_path):
         evs = lab.events(run_s)
         assert any(f["kind"] == "op.steer" for f in seat_view(evs, "red-1"))
         assert not any(f["kind"] == "op.steer" for f in seat_view(evs, "blue-1"))
-        _http(vurl + "/api/op", "POST", body={"verb": "stop", "why": "steer_done"})
+        assert _http(vurl + "/api/op", "POST", body={"verb": "stop", "why": "steer_done"}, extra_headers=ok_hdrs)[0] == 200
         proc_s.wait(timeout=15)
     finally:
         if vs_steer:
@@ -321,6 +350,50 @@ def test_brief_only_quick_run_dry_run_and_discovery_cli(tmp_path, capsys):
         assert out["budget"] == {"usd": 5.0}
         assert out["seats"] == ["claude_code-1", "claude_code-2"]
         assert out["plugins"] == ["board", "lease", "wake"]
+
+    # Multi-model same-harness --team produces disambiguated unique seat names!
+    cli_main(["run", str(tmp_path / "task-True"), "--team",
+              "claude-code:claude-haiku-4-5=1,claude-code:claude-sonnet-4-6=1", "--dry-run"])
+    out_mm = json.loads(capsys.readouterr().out)
+    assert out_mm["seats"] == ["claude_code_1", "claude_code_2"]
+
+    # Synthesized BRIEF.md + check.sh mission ACTUALLY grades cleanly through Kernel/Judge (both PASS and FAIL)!
+    from swarmory.spec import synthesize_brief_mission
+    brief_src = tmp_path / "brief-gradable"
+    brief_src.mkdir()
+    (brief_src / "BRIEF.md").write_text("# Make answer.txt say 42\n")
+    (brief_src / "answer.txt").write_text("0\n")
+    (brief_src / "check.sh").write_text("#!/bin/sh\ngrep -qx 42 answer.txt\n")
+    synth = synthesize_brief_mission(brief_src, tmp_path / "synth-mission")
+    d = {"tick": {"driver": "lockstep", "period": 1}, "group": [{"name": "all", "line": "main"}],
+         "seat": [{"name": "s1", "group": "all", "cmd": None}], "kit": "standard"}
+    kb = Kernel(lab.prepare(tmp_path / "brief-run", synth, FLAT, d, state_dir=tmp_path / "state-b"))
+    try:
+        seed_sha = kb.store.git("rev-parse", "refs/heads/main")
+        t = kb.judge.targets["check"]
+        # Seed ("0") fails check.sh -> ok=False
+        v_fail = kb.judge.grade_with_canary(t, f"{seed_sha}^{{tree}}", "gate", 0, f"{seed_sha}^{{tree}}")
+        assert v_fail["ok"] is False
+        # Commit with answer.txt="42" passes check.sh -> ok=True and lands!
+        blob = kb.store.git("hash-object", "-w", "--stdin", input="42\n")
+        lines = []
+        for ln in kb.store.git("ls-tree", f"{seed_sha}^{{tree}}").splitlines():
+            if ln.endswith("\tanswer.txt"):
+                meta, path = ln.split("\t", 1)
+                parts = meta.split()
+                lines.append(f"{parts[0]} {parts[1]} {blob}\t{path}")
+            else:
+                lines.append(ln)
+        tree = kb.store.git("mktree", input="\n".join(lines) + "\n")
+        sha_ok = kb.store.commit(tree, [seed_sha], "solve")
+        kb.store.git("update-ref", f"refs/seats/s1/{sha_ok}", sha_ok)
+        kb.internal_push({"seat": "s1", "ref": "refs/heads/seat/s1", "sha": sha_ok})
+        kb.judge.submit(kb.boxes["s1"], {"target": "check", "commit": sha_ok, "key": "k-ok"})
+        _drain(kb)
+        kb.judge.flush_lockstep()
+        assert kb.judge.verdicts["s1-1"]["ok"] is True and kb.judge.verdicts["s1-1"]["landed"] is True
+    finally:
+        kb.close()
 
     # `swarmory plugins` & `swarmory kits` discovery tables
     ptbl = render_plugins_table()

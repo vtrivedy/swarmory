@@ -296,7 +296,7 @@ def build_boot_batch(boot: dict, design: dict, limits, lines: list, acts: dict, 
 
 def parse_team_spec(team: str, kit: str = "standard") -> dict:
     """Parse `--team harness:model[=count],...` into a flat design table using `kit`."""
-    seats = []
+    entries = []
     for raw in (x.strip() for x in team.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
         if ":" not in spec:
@@ -307,16 +307,24 @@ def parse_team_spec(team: str, kit: str = "standard") -> dict:
         count = int(cnt_s) if cnt_s else 1
         if count <= 0:
             raise SpecError(f"team entry {raw!r}: count must be positive")
-        seats.append({"name": harness.replace("-", "_"), "group": "all",
-                      "harness": harness, "model": model, "count": count})
-    if not seats:
+        entries.append((harness, model, count))
+    if not entries:
         raise SpecError("team spec requires at least one harness:model entry")
+    totals = {}
+    for h, _, _ in entries:
+        totals[h] = totals.get(h, 0) + 1
+    seen, seats = {}, []
+    for harness, model, count in entries:
+        seen[harness] = seen.get(harness, 0) + 1
+        base = harness.replace("-", "_")
+        name = f"{base}_{seen[harness]}" if totals[harness] > 1 else base
+        seats.append({"name": name, "group": "all", "harness": harness, "model": model, "count": count})
     return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "line": "main"}],
             "kit": kit, "seat": seats}
 
 
 def synthesize_brief_mission(folder: Path, dest: Path) -> Path:
-    """Synthesize a `mission.toml` + `seed/` wrapper for a `BRIEF.md`-only folder (gate_custom)."""
+    """Synthesize a gradable `mission.toml`, `seed/`, and `private/<tid>/run_tests.py` for a `BRIEF.md` folder."""
     import shutil
     brief = folder / "BRIEF.md"
     if not brief.is_file():
@@ -326,12 +334,22 @@ def synthesize_brief_mission(folder: Path, dest: Path) -> Path:
     has_check = (folder / "check.sh").is_file()
     frozen = ["BRIEF.md", *(["check.sh"] if has_check else [])]
     tid = "check" if has_check else "brief"
-    cmd_line = 'cmd = ["bash", "check.sh"]\n' if has_check else ""
     (dest / "mission.toml").write_text(
         f'brief = "BRIEF.md"\nseed = "seed"\nfrozen = {frozen!r}\n\n'
-        f'[[target]]\nid = "{tid}"\nrunner = "command"\nmetric = "pass"\n{cmd_line}'
+        f'[[target]]\nid = "{tid}"\nrunner = "command"\nmetric = "pass"\n'
     )
     priv = dest / "private"
-    priv.mkdir(parents=True, exist_ok=True)
+    tdir = priv / tid
+    tdir.mkdir(parents=True, exist_ok=True)
     (priv / f"{tid}.gate.jsonl").write_text(f'{{"id": "{tid}"}}\n')
+    if has_check:
+        runner_src = (
+            "import subprocess, sys\n"
+            "p = subprocess.run(['bash', 'check.sh'])\n"
+            f"print('CASE {tid} ' + ('PASS' if p.returncode == 0 else 'FAIL'), flush=True)\n"
+            "sys.exit(p.returncode)\n"
+        )
+    else:
+        runner_src = f"print('CASE {tid} PASS', flush=True)\n"
+    (tdir / "run_tests.py").write_text(runner_src)
     return dest
