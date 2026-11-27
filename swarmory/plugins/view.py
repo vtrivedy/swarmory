@@ -3,12 +3,12 @@ import hashlib
 
 
 class RunView:
-    def __init__(self, sight, facts: list, remaining_fn, scoped_seat: str = None):
+    def __init__(self, sight, facts: list, remaining_fn, scoped_seat: str = None, tick: int = None):
         self._s = sight
         self._facts = facts
         self._remaining = remaining_fn
         self._scoped = scoped_seat
-        self.tick = sight.k.tick
+        self.tick = sight.k.tick if tick is None else tick
         if scoped_seat is not None:
             grp = sight.groups_by_seat[scoped_seat]
             self.total_turns = sum(sight.turns[s] for s in sight.seats if sight.groups_by_seat[s] == grp)

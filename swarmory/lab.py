@@ -1,5 +1,6 @@
 """Research on the client: runs are folders, a result row is a pure function of a run's export, and an experiment is
 a file whose launcher starts only the replicates its run store is missing."""
+import ast
 import hashlib
 import json
 import math
@@ -18,11 +19,28 @@ from pathlib import Path
 PRICES = {"scripted": {"in": 3e-6, "out": 15e-6}}
 
 
+SWARMORY_DIR = Path(__file__).resolve().parent
+
+
+def _trusted_ast_paths() -> list[Path]:
+    return [
+        *sorted((SWARMORY_DIR / "kernel").glob("*.py")),
+        SWARMORY_DIR / "runner.py",
+        SWARMORY_DIR / "backends" / "local.py",
+        SWARMORY_DIR / "plugins" / "view.py",
+        SWARMORY_DIR / "git_hook.py",
+    ]
+
+
 def condition(mission: Path, design_dir: Path, design: dict, budget: dict, seconds: float) -> str:
     h = hashlib.sha256()
     for root in (mission, design_dir):
         for f in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
             h.update(str(f.relative_to(root)).encode() + b"\0" + f.read_bytes())
+    for p in _trusted_ast_paths():
+        if p.is_file():
+            h.update(str(p.relative_to(SWARMORY_DIR)).encode() + b"\0"
+                     + ast.dump(ast.parse(p.read_text()), include_attributes=False).encode())
     norm = dict(design)
     if "kit" in norm or "kits" in norm:
         from swarmory.plugins import KITS_DIR

@@ -63,7 +63,12 @@ class Judge:
                 if not self.k.ended and not self.k.log._closed: self.k.sight.maybe_advance()
 
     def _record_verdict(self, a: dict, body: dict):
-        if body.pop("_charge", False): self.k.charge_check(self.k.boxes[a["by"]], a["seq"])
+        secs, graded_tip, deferred = body.get("seconds", 0.0), body.pop("_tip", None), body.pop("_charge", False)
+        if deferred:
+            try: self.k.charge_check(self.k.boxes[a["by"]], a["seq"])
+            except Over as e: body = {**self._ref("no_checks_left", str(e)), "seconds": secs}
+        if body.get("landed") and graded_tip is not None and graded_tip != self.k.store.tip(a["line"]):
+            body = {**self.verdict(a, self.targets[a["target"]], self.k.store.tip(a["line"]), charge=False), "seconds": secs}
         body["spent"] = self.k.meter.totals()
         self.k.append("judge", "judge.verdict", {"attempt": a["id"], "id": [a["by"], a["n"]], "submit_seq": a["seq"],
                       "target": a["target"], "line": a["line"], **body}, key=f"#verdict:{a['seq']}", on=a["seq"], group=a["group"])
@@ -73,12 +78,10 @@ class Judge:
         if self.k.tick_driver == "lockstep" and a["by"] != "judge":
             with self.k.lock: self.buffered[a["by"], a["n"]] = (a, body)
         else: self._record_verdict(a, body)
-
     def flush_lockstep(self):
         with self.k.lock: items = [self.buffered.pop(k) for k in sorted(self.buffered)]
         for a, body in items:
             if a["id"] not in self.verdicts: self._record_verdict(a, body)
-
     def _gate_tree(self, tree_ish: str, frozen: list) -> tuple[dict, int]:
         items = ls_tree_entries(self.k.store.path, tree_ish)
         if len(items) > self.k.limits.max_tree_files: raise Refusal("too_large", "file count exceeds max_tree_files")
@@ -92,7 +95,6 @@ class Judge:
             if not in_paths(path.casefold(), ff): sz_b += sz
         check_collisions(paths)
         return by_path, sz_b
-
     def _frozen_ok(self, cand: dict, seed: dict, frozen: list) -> bool:
         ff = [f.casefold() for f in (*frozen, "private")]
         return ({p: (m, s) for p, (m, s, _) in cand.items() if in_paths(p.casefold(), ff)} ==
@@ -105,11 +107,11 @@ class Judge:
             body = self.verdict(a, self.targets[a["target"]], tip)
             with self.locks[a["line"]]:
                 if aid in self.verdicts or (body["landed"] and tip != self.k.store.tip(a["line"])): continue
-                body.update(seconds=round(time.monotonic() - started, 3), spent=self.k.meter.totals())
+                body.update(seconds=round(time.monotonic() - started, 3), spent=self.k.meter.totals(), _tip=tip)
                 self._emit_verdict(a, body)
                 return
 
-    def verdict(self, a: dict, t: dict, tip: str) -> dict:
+    def verdict(self, a: dict, t: dict, tip: str, charge: bool = True) -> dict:
         store, box, seed_sha = self.k.store, self.k.boxes[a["by"]], self.k.store.git("rev-parse", "refs/seed")
         if a["by"] != "judge" and not store.has_push(a["by"], a["commit"]): return self._ref("not_pushed", "commit was not pushed by this seat")
         frozen = list(dict.fromkeys([*self.mission.get("frozen", ()), *t.get("frozen", ())]))
@@ -143,7 +145,7 @@ class Judge:
                     return self._ref("outside_paths", "merge alters files outside target paths")
         deferred = False
         try:
-            if a["by"] != "judge":
+            if charge and a["by"] != "judge":
                 if self.k.tick_driver == "lockstep":
                     with self.k.lock: self.k.meter.refuse(box, {"checks": 1})
                     deferred = True

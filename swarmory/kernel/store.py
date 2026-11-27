@@ -63,11 +63,9 @@ class Store:
         for line in lines:
             if self.tip(line) is None: self.git("update-ref", f"refs/heads/{line}", seed_commit)
         return seed_commit
-
     def commit(self, tree: str, parents: list, message: str) -> str:
         env = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "judge"), ("EMAIL", "judge@swarmory"), ("DATE", DATE))}
         return self.git("commit-tree", tree, *sum((["-p", p] for p in parents), []), "-m", message, env=env)
-
     def _sync_unlocked(self, seat: str, visible_refs: dict, head_ref: str = None):
         vp, synced = self.view_path(seat), self._synced[seat]
         if not vp.exists():
@@ -83,7 +81,6 @@ class Store:
         cmds = [f"update {r} {s}" for r, s in visible_refs.items() if s and cur.get(r) != s] + [f"delete {r}" for r in cur if r not in visible_refs]
         if cmds: git(vp, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
         if head_ref and head_ref in visible_refs: git(vp, "symbolic-ref", "HEAD", head_ref)
-
     def rebuild_view(self, seat: str, visible_refs: dict, pushed_shas: list = (), head_ref: str = None):
         with self.locks[seat]:
             if (vp := self.view_path(seat)).exists(): shutil.rmtree(vp)

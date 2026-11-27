@@ -16,6 +16,7 @@ from swarmory import lab
 from swarmory.cli import _render_help, _run_plugin_verb
 from swarmory.kernel.door import Refusal, make_token
 from swarmory.kernel.kernel import Kernel
+from swarmory.kernel.log import KeyMismatch
 from swarmory.kernel.sight import WAIT, HookFault, max_sees
 from swarmory.launcher import Launcher
 from swarmory.plugins import REGISTRY, load_plugins
@@ -56,9 +57,9 @@ def _drain_judge(k: Kernel, workers: int = 1):
     raise TimeoutError("judge did not drain")
 
 
-def _push_variant(k: Kernel, seat: str, line: str, suffix: str) -> str:
+def _push_variant(k: Kernel, seat: str, line: str, suffix: str, code: str = None) -> str:
     seed_sha = k.store.git("rev-parse", f"refs/heads/{line}")
-    blob_src = k.store.git("show", f"{seed_sha}:solution.py") + f"\n# {suffix}\n"
+    blob_src = code if code is not None else (k.store.git("show", f"{seed_sha}:solution.py") + f"\n# {suffix}\n")
     blob_sha = k.store.git("hash-object", "-w", "--stdin", input=blob_src)
     raw = k.store.git("ls-tree", f"{seed_sha}^{{tree}}")
     lines = []
@@ -152,7 +153,7 @@ def test_lockstep_determinism_quiescent_and_paused_retry(tmp_path):
     finally:
         ke.close()
 
-    # Stall emit hook also prevents premature quiescent exit.
+    # Stall emit hook also prevents premature quiescent exit AND fires on exact tick 2 (not tick 3!).
     st_design = {
         "tick": {"driver": "lockstep", "period": 1},
         "group": [{"name": "all", "line": "main"}],
@@ -165,8 +166,74 @@ def test_lockstep_determinism_quiescent_and_paused_retry(tmp_path):
         ks.sight.deliver("s1", "turn")
         ks.turn_end(ks.boxes["s1"], {"turn": 1, "status": "ok"})
         assert not ks.ended and ks.tick == 1, "active emit hook must prevent premature quiescent exit"
+        t2 = ks.step_tick()
+        assert t2["tick"] == 2 and t2["body"]["n"] == 2, f"sys.tick must stamp new tick, got {t2}"
+        notices = [e for e in ks.log.events if e["kind"] == "m.stall.notice"]
+        assert len(notices) == 1 and notices[0]["tick"] == 2, f"stall(after=2) must emit on tick 2, got {notices}"
     finally:
         ks.close()
+
+    # Lockstep same-line concurrency: (a) worse s2 MUST NOT clobber better s1 on flush; (b) checks=1 cap refuses s2 cleanly.
+    seed_sol = (GOLF / "seed" / "solution.py").read_text()
+    shorter_s1 = "\n".join(ln for ln in seed_sol.splitlines() if not ln.strip().startswith('"""') and ln.strip()) + "\n"
+    shorter_s2 = seed_sol.replace("    ", "  ")
+    assert len(shorter_s1) < len(shorter_s2) < len(seed_sol)
+    for tag, grp_budget in (("no_clobber", {"checks": 10}), ("checks_cap", {"checks": 1})):
+        cd = {
+            "tick": {"driver": "lockstep", "period": 1},
+            "group": [{"name": "all", "line": "main", "budget": grp_budget}],
+            "seat": [{"name": "s1", "group": "all", "cmd": None}, {"name": "s2", "group": "all", "cmd": None}],
+            "plugin": [{"use": "board"}],
+        }
+        kc = Kernel(lab.prepare(tmp_path / f"ls-{tag}", GOLF, FLAT, cd, budget={"ticks": 2}, state_dir=tmp_path / "state"))
+        try:
+            _drain_judge(kc, 1)
+            kc.sight.deliver("s1", "turn")
+            kc.sight.deliver("s2", "turn")
+            sha1 = _push_variant(kc, "s1", "main", "s1-best", code=shorter_s1)
+            sha2 = _push_variant(kc, "s2", "main", "s2-worse", code=shorter_s2)
+            kc.judge.submit(kc.boxes["s2"], {"commit": sha2, "key": "sub-2"})
+            kc.judge.submit(kc.boxes["s1"], {"commit": sha1, "key": "sub-1"})
+            _drain_judge(kc, 2)
+            kc.turn_end(kc.boxes["s1"], {"turn": 1, "status": "ok"})
+            kc.turn_end(kc.boxes["s2"], {"turn": 1, "status": "ok"})
+            v1, v2 = kc.judge.verdicts["s1-1"], kc.judge.verdicts["s2-1"]
+            assert v1["landed"] is True and kc.store.tip("main") == sha1
+            assert v2["landed"] is False
+            if tag == "checks_cap":
+                assert v2["state"] == "refused" and v2["kind"] == "no_checks_left"
+            else:
+                assert v2["state"] == "scored" and v2["why"] == "did not beat standing"
+            # Verify deliver() right when budget.ticks ends returns status='ended' and NEVER appends sys.deliver after sys.end.
+            kc.step_tick()
+            assert kc.tick == 2
+            d_end = kc.sight.deliver("s1", "turn")
+            assert d_end["status"] == "ended" and kc.ended
+            end_seq = next(e["seq"] for e in kc.log.events if e["kind"] == "sys.end")
+            assert not any(e["kind"] == "sys.deliver" and e["seq"] > end_seq for e in kc.log.events)
+        finally:
+            kc.close()
+
+    # HTTP retry of an already-accepted act under quota(max_acts=1) must return stored fact (NOT refuse), while mismatched payload raises KeyMismatch.
+    qd = {
+        "tick": {"driver": "lockstep", "period": 1},
+        "group": [{"name": "all", "line": "main"}],
+        "seat": [{"name": "s1", "group": "all", "cmd": None}],
+        "plugin": [{"use": "board"}, {"use": "quota", "max_acts": 1, "kind": "a."}],
+    }
+    kq2 = Kernel(lab.prepare(tmp_path / "retry-quota", GOLF, FLAT, qd, state_dir=tmp_path / "state"))
+    try:
+        raw_ok = json.dumps({"verb": "board.post", "key": "k-idem", "body": {"text": "first"}}).encode()
+        ev1 = kq2.act(kq2.boxes["s1"], raw_ok)
+        ev2 = kq2.act(kq2.boxes["s1"], raw_ok)
+        assert ev2["seq"] == ev1["seq"], "idempotent retry under full quota must return stored fact"
+        with pytest.raises(KeyMismatch):
+            kq2.act(kq2.boxes["s1"], json.dumps({"verb": "board.post", "key": "k-idem", "body": {"text": "mutated"}}).encode())
+        with pytest.raises(Refusal) as over_q:
+            kq2.act(kq2.boxes["s1"], json.dumps({"verb": "board.post", "key": "k-new", "body": {"text": "second"}}).encode())
+        assert over_q.value.kind == "budget"
+    finally:
+        kq2.close()
 
     # WAIT in sees: total order int < WAIT < None, re-evaluated strictly on sys.tick (not on intermediate appends),
     # and WAIT prevents premature quiescent exit in lockstep.
@@ -421,6 +488,8 @@ def test_r8_lease_embargo_fact_on_effects_kits_and_cli(tmp_path):
     assert [n for n, _ in loaded] == ["board", "lease", "wake"]
     assert lab.condition(GOLF, FLAT, {"kit": "standard"}, {}, 60) == lab.condition(
         GOLF, FLAT, {"plugin": [{"use": "board"}, {"use": "lease"}, {"use": "wake", "settle": 0}]}, {}, 60)
+    ast_names = {p.name for p in lab._trusted_ast_paths()}
+    assert {"runner.py", "local.py", "view.py", "git_hook.py", "sight.py", "judge.py", "store.py"} <= ast_names
     help_txt = _render_help(resolved["acts"])
     assert "swarmory board post --text str [--tag opt]" in help_txt
     assert "swarmory lease give --target target --recipient seat" in help_txt
@@ -471,8 +540,21 @@ def test_r8_lease_embargo_fact_on_effects_kits_and_cli(tmp_path):
         with pytest.raises(Refusal) as unshown_err:
             k.act(k.boxes["red-1"], json.dumps({"verb": "board.post", "key": "rp-unshown", "on": 1, "body": {"text": "too-early"}}).encode())
         assert unshown_err.value.status == 404 and unshown_err.value.kind == "not_found"
-        # Push a red-only commit and post a shared message referencing it; Fact.on must NEVER sync undelivered commits to blue's view!
+        # Push a red-only commit (unsubmitted) AND land a shorter red record; before embargo tick 4, blue's view lacks BOTH;
+        # after embargo conference tick 4 delivers red's judge.verdict, blue's view contains red's landed record (and STILL lacks sha_secret!).
         sha_secret = _push_variant(k, "red-1", "red", "red-undelivered-commit")
+        seed_sol = (GOLF / "seed" / "solution.py").read_text()
+        sha_red_landed = _push_variant(k, "red-1", "red", "red-landed", code=seed_sol.replace("    ", "  "))
+        k.judge.submit(k.boxes["red-1"], {"commit": sha_red_landed, "key": "r-land-1"})
+        _drain_judge(k, 1)
+        k.judge.flush_lockstep()
+        assert k.judge.verdicts["red-1-1"]["landed"] is True
+        vrefs_pre, href_pre = k.visible_refs(k.boxes["blue-1"])
+        assert sha_red_landed not in vrefs_pre.values() and sha_secret not in vrefs_pre.values()
+        with k.store.locks["blue-1"]:
+            k.store._sync_unlocked("blue-1", vrefs_pre, href_pre)
+        assert subprocess.run(["git", "--git-dir", str(k.store.view_path("blue-1")), "cat-file", "-e", sha_red_landed],
+                              capture_output=True).returncode != 0, "embargoed red record must not exist in blue view before tick 4"
         p_shared = k.act(k.boxes["red-1"], json.dumps({"verb": "board.post", "key": "rp-shared", "to": "all", "body": {"text": "shared-parent"}}).encode())
         k.sight.deliver("red-1", "hook")
         r_ord = k.sight.seq_to_ord["red-1"][p1["seq"]]
@@ -484,10 +566,10 @@ def test_r8_lease_embargo_fact_on_effects_kits_and_cli(tmp_path):
             with pytest.raises(Refusal) as err:
                 k.act(k.boxes["blue-1"], json.dumps({"verb": "board.post", "key": f"bad-{bad}", "on": bad, "body": {"text": "x"}}).encode())
             assert err.value.status == 404 and err.value.kind == "not_found"
-        # Advance to embargo conference tick 4 so blue-1 receives rp2 & rp3:
+        # Advance to embargo conference tick 4 so blue-1 receives rp2, rp3, and red's landed judge.verdict:
         # - rp2's `on` MUST be None (unseen parent never leaks raw global seq)
         # - rp3's `on` MUST be blue-1's own ordinal for shared-parent (NOT red-1's ordinal and NOT raw seq)
-        # - blue-1's view repo MUST NOT contain red's undelivered commit sha_secret!
+        # - blue-1's view repo MUST contain red's released landed commit sha_red_landed, and STILL NOT contain sha_secret!
         for _ in range(4):
             k.step_tick()
         b_in = k.sight.deliver("blue-1", "hook")
@@ -497,9 +579,11 @@ def test_r8_lease_embargo_fact_on_effects_kits_and_cli(tmp_path):
         assert pub_reply["on"] is None, f"unseen parent must reverse-translate to None, got {pub_reply['on']}"
         assert shared_reply["on"] == shared_msg["ordinal"] and shared_reply["on"] != p_shared["seq"]
         vrefs_b, href_b = k.visible_refs(k.boxes["blue-1"])
-        assert sha_secret not in vrefs_b.values()
+        assert sha_red_landed in vrefs_b.values() and sha_secret not in vrefs_b.values()
         with k.store.locks["blue-1"]:
             k.store._sync_unlocked("blue-1", vrefs_b, href_b)
+        assert subprocess.run(["git", "--git-dir", str(k.store.view_path("blue-1")), "cat-file", "-e", sha_red_landed],
+                              capture_output=True).returncode == 0, "embargo-released judge.verdict commit must enter blue view"
         assert subprocess.run(["git", "--git-dir", str(k.store.view_path("blue-1")), "cat-file", "-e", sha_secret],
                               capture_output=True).returncode != 0, "Fact.on must never grant git access to undelivered commits"
 

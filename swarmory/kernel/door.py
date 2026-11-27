@@ -40,7 +40,6 @@ def check_path(path: str):
 
 def check_mode(mode: str):
     if mode not in ALLOWED_MODES: raise Refusal("disallowed_mode", f"disallowed git mode: {mode}")
-
 def check_collisions(paths: list):
     seen = {}
     for p in paths:

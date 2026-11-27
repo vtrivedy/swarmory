@@ -6,7 +6,7 @@ from swarmory.plugins import load_plugins
 from swarmory.spec import build_boot_batch, design_cell_of, design_lines, load_limits, norm_acts
 from .door import ACT_KEY_RE, SHA_RE, Refusal, load_secrets, make_token, parse_act, verify_seat
 from .judge import Judge
-from .log import KeyMismatch, Log
+from .log import KeyMismatch, Log, payload_hash
 from .meter import Meter, nodes
 from .sight import HookFault, Sight
 from .store import Store
@@ -82,9 +82,10 @@ class Kernel:
                 ("kernel", "sys.end", {"why": "fault", "spent": self.meter.totals()}, "#end", self.tick, None, None, None)])
 
     def append(self, by: str, kind: str, body: dict, key: str = None, on: int = None, to: str = None, group: str = None):
+        t = int(body["n"]) if kind == "sys.tick" else self.tick
         emitted = ([] if kind.startswith(("sys.boot", "sys.end", "sys.fault", "sys.deliver", "sys.proc", "m."))
-                   else self.sight.run_emit({"tick": self.tick, "by": by, "kind": kind, "key": key, "on": on, "to": to, "group": group, "body": body}))
-        evs = self.append_batch([(by, kind, body, key, self.tick, on, to, group), *emitted])
+                   else self.sight.run_emit({"tick": t, "by": by, "kind": kind, "key": key, "on": on, "to": to, "group": group, "body": body}))
+        evs = self.append_batch([(by, kind, body, key, t, on, to, group), *emitted])
         if self.pending_stop and not self.ended: self.end(self.pending_stop)
         return evs[0]
 
@@ -117,6 +118,9 @@ class Kernel:
             except ValueError: req = {}
             if type(req) is dict: self.log_refusal(box["name"], str(req.get("verb", "")), [r.kind], req.get("key"))
             raise
+        if prev := self.log.keys.get((box["name"], p["kind"], p["key"])):
+            if prev[1] != payload_hash(p["to"], p["on"], p["body"]): raise KeyMismatch("key mismatch")
+            return prev[0]
         self.sight.enforce_refuse({**p, "by": box["name"]})
         return self.append(box["name"], p["kind"], p["body"], key=p["key"], on=p["on"], to=p["to"], group=p["group"])
 

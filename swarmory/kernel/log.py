@@ -101,9 +101,7 @@ class Log:
         done.wait()
         if box[1] is not None: raise box[1]
         return box[0]
-
     def append(self, by, kind, body, key=None, tick=0, on=None, to=None, group=None): return self.append_batch([(by, kind, body, key, tick, on, to, group)])[0]
-
     def close(self):
         if self._closed: return
         self._closed = True

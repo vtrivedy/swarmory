@@ -31,7 +31,7 @@ class Sight:
     def _view(self, seat: str = None, at_tick: int = None) -> RunView:
         tick = self.k.tick if at_tick is None else at_tick
         facts = list(self.k.log.events) if seat is None else [f for dt, f in self.visible_at[seat] if dt <= tick]
-        return RunView(self, facts, lambda node, axis=None: self._remaining(seat, node, axis), scoped_seat=seat)
+        return RunView(self, facts, lambda node, axis=None: self._remaining(seat, node, axis), scoped_seat=seat, tick=tick)
 
     def _fault(self, pname: str, hname: str, err: str):
         hf = HookFault(pname, hname, err)
@@ -84,8 +84,8 @@ class Sight:
                     self.shown[seat].append(seq)
                     self.seq_to_ord[seat][seq] = len(self.shown[seat])
                     f = evs[seq - 1] if 1 <= seq <= len(evs) and evs[seq - 1]["seq"] == seq else None
-                    if f and f["kind"].startswith("m."):
-                        for fld in ("commit", "reset_to"): self._sync_sha(seat, f["body"].get(fld))
+                    if f and (f["kind"].startswith("m.") or f["kind"] == "judge.verdict"):
+                        for fld in ("commit", "reset_to", "tip"): self._sync_sha(seat, f["body"].get(fld))
         else:
             view = self._view()
             if kind == "sys.tick":
@@ -115,7 +115,7 @@ class Sight:
 
     def run_emit(self, trigger: dict) -> list:
         if trigger["kind"].startswith("m."): return []
-        view, out, valid_groups = self._view(), [], self.groups | {None}
+        view, out, valid_groups = self._view(at_tick=trigger["tick"]), [], self.groups | {None}
         for pname, decl in self.plugins:
             if fn := decl.get("emit"):
                 for item in (self._call(pname, "emit", fn, trigger, view) or ()):
@@ -135,11 +135,13 @@ class Sight:
                 w = self._call(pname, "wakes", fn, seat, pending, view)
                 wt = None if (wt is None or w is None) else max(wt, w)
         return wt
-
     def _pop_due(self, seat: str) -> list[int]:
         h, out = self.heaps[seat], []
         while h and h[0][0] <= self.k.tick:
             if (seq := heapq.heappop(h)[1]) not in self.seq_to_ord[seat]: out.append(seq)
+        return out
+    def pop_restarts(self) -> list:
+        out, self.restarts = list(self.restarts), []
         return out
 
     def deliver(self, seat: str, trigger: str = "turn", wait: float = 0) -> dict:
@@ -151,6 +153,7 @@ class Sight:
             if trigger == "turn":
                 self.seat_state[seat] = "waiting"
                 self.maybe_advance()
+                if self.k.ended: return {"tick": self.k.tick, "status": "ended", "facts": []}
                 ready = (wt := self._wake_tick(seat)) is not None and wt <= self.k.tick
                 seqs, tn = (self._pop_due(seat), self.turns[seat] + 1) if ready else ([], self.turns[seat])
             else: seqs, tn, ready = self._pop_due(seat), self.turns[seat], False
@@ -164,10 +167,6 @@ class Sight:
                 return {"tick": self.k.tick, "status": "ok", "facts": facts, **({"turn": tn} if trigger == "turn" else {})}
             if (left := end - time.monotonic()) <= 0: return {"tick": self.k.tick, "status": "wait", "facts": []}
             with self.cond: self.cond.wait(min(left, 0.25))
-
-    def pop_restarts(self) -> list:
-        out, self.restarts = list(self.restarts), []
-        return out
 
     def maybe_advance(self):
         if self.k.tick_driver != "lockstep" or self.k.ended or not self.seats: return
