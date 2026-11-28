@@ -437,6 +437,58 @@ def test_modal_1_app_2_function_disjoint_topology_and_images():
 
 
 @pytest.mark.asyncio
+async def test_modal_default_proxy_and_server_asgi_entrypoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: invoking default Modal proxy & server ASGI factories boots real Starlette apps with extensions."""
+    import httpx
+    from starlette.applications import Starlette
+
+    fake_modal = _FakeModalModule()
+    nvme_dir = tmp_path / "nvme"
+    data_dir = tmp_path / "volume"
+    run_id = "modal-boot-check"
+    (data_dir / "runs" / run_id).mkdir(parents=True)
+    (data_dir / "runs" / run_id / "design.toml").write_text(
+        'kit = "chat"\n[[seat]]\nname = "alice"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("SWARMORY_RUN_ID", run_id)
+    monkeypatch.setenv("SWARMORY_SERVER_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("SWARMORY_GW_AUTH", SECRETS["gateway"])
+    monkeypatch.setenv("SWARMORY_SECRET", SECRETS["secret"])
+    monkeypatch.setenv("SWARMORY_OP_TOKEN", SECRETS["op"])
+    monkeypatch.setenv("SWARMORY_VIEW_TOKEN", SECRETS["view"])
+    monkeypatch.setenv("SWARMORY_NVME_DIR", str(nvme_dir))
+    monkeypatch.setenv("SWARMORY_DATA_DIR", str(data_dir))
+
+    built = create_modal_app(app_name="swarmory-test-default-asgi", modal_mod=fake_modal)
+
+    # 1. Default proxy ASGI entrypoint builds a real Starlette app answering /healthz
+    proxy_app = built["proxy"]["fn"]()
+    assert isinstance(proxy_app, Starlette)
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy") as pc:
+            hr = await pc.get("/healthz")
+            assert hr.status_code == 200 and hr.json() == {"ok": True}
+
+    # 2. Default server ASGI entrypoint loads design.toml + chat kit extensions onto NVMe with Volume backup_dir
+    server_app = built["server"]["fn"]()
+    assert isinstance(server_app, Starlette)
+    srt = server_app.state.server_runtime
+    try:
+        assert "channels" in srt.rt.exts.by_name
+        assert "issues" in srt.rt.exts.by_name
+        assert srt.backup_dir == data_dir / "runs" / run_id
+        async with server_app.router.lifespan_context(server_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server_app), base_url="http://server") as sc:
+                sr = await sc.get("/status", headers={"Authorization": f"Bearer {SECRETS['view']}"})
+                assert sr.status_code == 200
+                assert "alice" in sr.json()["seats"]
+    finally:
+        srt.rt.close()
+
+
+@pytest.mark.asyncio
 async def test_modal_sandbox_ephemeral_seats_setpriv_candidates_and_bounded_batch(tmp_path: Path):
     def fake_exec(cmd: tuple[str, ...], kwargs: dict[str, Any]) -> _FakeExecHandle:
         if cmd[0] == "sh":

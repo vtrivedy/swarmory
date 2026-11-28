@@ -224,30 +224,62 @@ def create_modal_app(
         proxy_fn_kw["max_containers"] = 1
 
     def _default_proxy_app() -> Any:
-        from swarmory.proxy.server import create_proxy_app
-        return create_proxy_app(
-            server_url=os.environ["SWARMORY_SERVER_URL"],
-            gw_auth=os.environ["SWARMORY_GW_AUTH"],
+        from swarmory.proxy.server import ProxyServer, create_app as create_proxy_asgi
+
+        run_id = os.environ.get("SWARMORY_RUN_ID", "default")
+        server_url = os.environ["SWARMORY_SERVER_URL"]
+        gw_auth = os.environ["SWARMORY_GW_AUTH"]
+        proxy = ProxyServer(
+            runs={run_id: (server_url, gw_auth)},
+            default_run=run_id,
             subscription=oauth_mode,
+            upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None,
         )
+        return create_proxy_asgi(proxy)
 
     def _default_server_app() -> Any:
+        import json
+        import shutil
+        from swarmory.config import load_design
         from swarmory.core import Runtime
+        from swarmory.registry import load_extensions
         from swarmory.server import create_app
 
         run_id = os.environ.get("SWARMORY_RUN_ID", "default")
-        nvme_run = Path(NVME_DIR) / "runs" / run_id
-        backup_run = Path(DATA_DIR) / "runs" / run_id
+        nvme_base = Path(os.environ.get("SWARMORY_NVME_DIR", NVME_DIR))
+        data_base = Path(os.environ.get("SWARMORY_DATA_DIR", DATA_DIR))
+        nvme_run = nvme_base / "runs" / run_id
+        backup_run = data_base / "runs" / run_id
         nvme_run.mkdir(parents=True, exist_ok=True)
+
+        if not (nvme_run / "events.sqlite").exists() and (backup_run / "events.sqlite").is_file():
+            shutil.copy2(backup_run / "events.sqlite", nvme_run / "events.sqlite")
+
+        config: dict[str, Any] = {"run_id": run_id}
+        base_dir: Path | None = None
+        for cand_dir in (nvme_run, backup_run):
+            if (cand_dir / "config.json").is_file():
+                config = json.loads((cand_dir / "config.json").read_text(encoding="utf-8"))
+                config.setdefault("run_id", run_id)
+                base_dir = cand_dir
+                break
+            if (cand_dir / "design.toml").is_file():
+                config = load_design(cand_dir / "design.toml")
+                config["run_id"] = run_id
+                base_dir = cand_dir
+                break
+
+        exts, _hashes = load_extensions(config.get("extension") or [], base_dir=base_dir)
         rt = Runtime(
             nvme_run,
-            {"run_id": run_id},
+            config,
             {
                 "secret": os.environ["SWARMORY_SECRET"],
                 "op": os.environ["SWARMORY_OP_TOKEN"],
                 "view": os.environ["SWARMORY_VIEW_TOKEN"],
                 "gateway": os.environ["SWARMORY_GW_AUTH"],
             },
+            extensions=exts,
         )
         return create_app(rt, backup_dir=backup_run, backup_interval=45.0)
 
