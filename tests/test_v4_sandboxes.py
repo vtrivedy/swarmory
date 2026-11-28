@@ -21,13 +21,13 @@ from swarmory.sandboxes import (
     Sandbox,
     SandboxError,
     agent_image,
-    build_modal_app_spec,
     check_seat_env,
     create_modal_app,
     export_run,
     grade_tree,
     make_sandbox,
     proxy_image,
+    run_modal_swarm,
     server_image,
     split_disjoint_env,
     validate_net,
@@ -76,12 +76,17 @@ class _FakeImage:
 
 
 class _FakeSecret:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, values: dict[str, str] | None = None) -> None:
         self.name = name
+        self.values = dict(values or {})
 
     @classmethod
     def from_name(cls, name: str) -> "_FakeSecret":
         return cls(name)
+
+    @classmethod
+    def from_dict(cls, values: dict[str, str]) -> "_FakeSecret":
+        return cls("inline", values)
 
 
 class _FakeVolume:
@@ -93,6 +98,21 @@ class _FakeVolume:
     def from_name(cls, name: str, **kw: Any) -> "_FakeVolume":
         return cls(name)
 
+    def batch_upload(self, force: bool = True):
+        vol = self
+
+        class _Batch:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def put_file(self, local_path: str, remote_path: str) -> None:
+                vol.files[remote_path.lstrip("/")] = Path(local_path).read_bytes()
+
+        return _Batch()
+
     def listdir(self, prefix: str, recursive: bool = True) -> list[str]:
         return [k for k in sorted(self.files) if k.startswith(prefix + "/")]
 
@@ -101,9 +121,11 @@ class _FakeVolume:
 
 
 class _FakeProcStdin:
-    def __init__(self) -> None:
+    def __init__(self, drain_delay: float = 0.0) -> None:
         self.buf = bytearray()
         self.eof = False
+        self.drain_calls = 0
+        self._drain_delay = drain_delay
 
     def write(self, data: bytes) -> None:
         self.buf.extend(data)
@@ -112,12 +134,14 @@ class _FakeProcStdin:
         self.eof = True
 
     def drain(self) -> None:
-        return None
+        self.drain_calls += 1
+        if self._drain_delay > 0:
+            time.sleep(self._drain_delay)
 
 
 class _FakeExecHandle:
-    def __init__(self, stdout_chunks: list[bytes], rc: int = 0) -> None:
-        self.stdin = _FakeProcStdin()
+    def __init__(self, stdout_chunks: list[bytes], rc: int = 0, drain_delay: float = 0.0) -> None:
+        self.stdin = _FakeProcStdin(drain_delay=drain_delay)
         self.stdout = iter(stdout_chunks)
         self._rc = rc
 
@@ -131,10 +155,13 @@ class _FakeSandboxHandle:
         self.cmd = cmd
         self.kwargs = dict(kwargs)
         self.terminated = False
+        self.exit_code: int | None = None
         self.exec_calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
         self._on_exec = on_exec
 
     def poll(self) -> int | None:
+        if self.exit_code is not None:
+            return self.exit_code
         return 0 if self.terminated else None
 
     def get_tags(self) -> dict[str, str]:
@@ -150,17 +177,40 @@ class _FakeSandboxHandle:
         return _FakeExecHandle([], rc=0)
 
 
+class _FakeFnHandle(dict):
+    def __init__(self, app_name: str, fn_name: str, fn: Any, kwargs: dict[str, Any]) -> None:
+        super().__init__(fn=fn, kwargs=dict(kwargs))
+        self._url = f"https://fakews--{app_name}-{fn_name}.us-east.modal.run"
+
+        class _Url:
+            @staticmethod
+            async def aio() -> str:
+                return f"https://fakews--{app_name}-{fn_name}.us-east.modal.run"
+
+        self.get_web_url = _Url()
+
+
 class _FakeApp:
     def __init__(self, name: str) -> None:
         self.name = name
         self.app_id = f"ap-fake-{name}"
         self.functions: dict[str, dict[str, Any]] = {}
+        self.deploy_count = 0
+        app = self
+
+        class _Deploy:
+            @staticmethod
+            async def aio() -> None:
+                app.deploy_count += 1
+
+        self.deploy = _Deploy()
 
     def function(self, **kwargs: Any):
         def _dec(fn: Any) -> Any:
             fn_name = getattr(fn, "__name__", f"fn_{len(self.functions)}")
-            self.functions[fn_name] = {"fn": fn, "kwargs": dict(kwargs)}
-            return {"fn": fn, "kwargs": dict(kwargs)}
+            h = _FakeFnHandle(self.name, fn_name, fn, kwargs)
+            self.functions[fn_name] = h
+            return h
 
         return _dec
 
@@ -427,14 +477,6 @@ def test_modal_1_app_2_function_disjoint_topology_and_images():
     assert "/usr/local/bin/swarmory" in joined
     assert "pi-coding-agent" not in joined
     assert "deepagents" not in joined
-
-    # Spec asserts ephemeral NVMe seats (zero Volume, zero Secrets)
-    spec = build_modal_app_spec(app_name="swarmory-test-ephemeral")
-    assert spec["functions"]["proxy"]["volumes"] == {}
-    assert spec["functions"]["server"]["max_containers"] == 1
-    assert spec["seat_sandboxes"]["ephemeral_nvme"] is True
-    assert spec["seat_sandboxes"]["volumes"] == {}
-    assert spec["seat_sandboxes"]["secrets"] == []
 
 
 @pytest.mark.asyncio
@@ -745,3 +787,214 @@ async def test_async_launcher_waves_liveness_and_live_ops_modal_and_local(tmp_pa
     finally:
         await launcher_l.stop_all()
         rt_l.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression Tests: poll_exit, Default agent_image, 224-Case Pipelining, Live reconcile_op, run_modal_swarm
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_modal_sandbox_poll_exit_and_default_agent_image(tmp_path: Path):
+    """Regression: seat sandboxes default to agent_image() and crashed Modal seats restart instead of looking clean."""
+    fake_modal = _FakeModalModule()
+    sb = ModalSandbox(app_name="swarmory-test-poll", modal_mod=fake_modal)
+
+    # Default seat image is agent_image() (has claude-code, codex, agy, swarmory CLI)
+    seat_img = sb._resolve_image(None, for_candidate=False)
+    seat_steps = "\n".join(seat_img.steps)
+    assert "@anthropic-ai/claude-code" in seat_steps and "@openai/codex" in seat_steps and "/usr/local/bin/swarmory" in seat_steps
+    # Default candidate image is lightweight debian_slim
+    cand_img = sb._resolve_image(None, for_candidate=True)
+    assert cand_img.steps == ["debian_slim:3.12"]
+
+    rt = Runtime(
+        tmp_path / "modal-poll-run",
+        {
+            "run_id": "run-poll-check",
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [{"name": "crasher", "harness": "mock"}, {"name": "cleaner", "harness": "mock"}],
+        },
+        SECRETS,
+    )
+    launcher = AsyncLauncher(rt, sb, server_url="https://srv.modal.run", proxy_url="https://prx.modal.run")
+    try:
+        await launcher.start_waves()
+        crash_sid = launcher.sandbox_ids["crasher"]
+        clean_sid = launcher.sandbox_ids["cleaner"]
+        assert sb.poll_exit(crash_sid) is None
+
+        # Simulate OOM/crash (rc=137) on crasher and clean exit (rc=0) on cleaner
+        fake_modal.sandboxes[crash_sid].exit_code = 137
+        fake_modal.sandboxes[clean_sid].exit_code = 0
+        assert sb.poll_exit(crash_sid) == 137
+        assert sb.poll_exit(clean_sid) == 0
+
+        res = await launcher.check_liveness()
+        # crasher MUST be restarted (NOT marked exited_clean!), cleaner marked exited_clean
+        assert "crasher" in res["restarted"]
+        assert "crasher" not in launcher.exited_clean
+        assert launcher.sandbox_ids["crasher"] != crash_sid
+        assert "cleaner" in launcher.exited_clean
+        assert "cleaner" not in launcher.sandbox_ids
+    finally:
+        await launcher.stop_all()
+        rt.close()
+
+
+def test_pipelined_224_case_holdout_beats_sequential_drain_latency(tmp_path: Path):
+    """Regression: 224-case holdout over high-latency Modal drain() pipelines writes and finishes in <1.0s (not 5.6s+)."""
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "sol.py").write_text("def id_(x):\n    return x\n", encoding="utf-8")
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    seed_sha = git_ext.init_store(tmp_path / "run", groups=[{"name": "all", "branch": "main"}])
+    seed_tree = f"{seed_sha}^{{tree}}"
+    runner_py = Path(__file__).resolve().parents[1] / "swarmory" / "runner.py"
+
+    drain_counts: list[int] = []
+
+    def fake_exec(cmd: tuple[str, ...], kwargs: dict[str, Any]) -> _FakeExecHandle:
+        if cmd[0] == "sh":
+            return _FakeExecHandle([], rc=0)
+        # Respond with 224 passing NDJSON lines; each drain() incurs 25ms simulated gRPC latency
+        lines = [json.dumps({"answer": i}).encode() + b"\n" for i in range(224)]
+        h = _FakeExecHandle(lines, rc=0, drain_delay=0.025)
+        drain_counts.append(0)
+        orig_drain = h.stdin.drain
+
+        def _counted_drain() -> None:
+            orig_drain()
+            drain_counts[-1] += 1
+
+        h.stdin.drain = _counted_drain  # type: ignore[method-assign]
+        return h
+
+    fake_modal = _FakeModalModule(on_exec=fake_exec)
+    sb = ModalSandbox(app_name="swarmory-test-pipe", modal_mod=fake_modal)
+    cases = [{"call": "sol:id_", "args": [i], "want": i} for i in range(224)]
+    target = {"id": "t224", "runner": "python-call", "metric": "fraction", "seconds": 30}
+
+    t0 = time.monotonic()
+    res = grade_tree(sb, git_ext.store_path, seed_tree, runner_py, target, cases, 64, 65536, tmp_path, seed_tree)
+    elapsed = time.monotonic() - t0
+    assert res["ok"] is True and res["score"] == 1.0
+    # 224 sequential drains @ 25ms = 5.6s; pipelined chunked writes use <= 3 drains and finish well under 1.0s!
+    assert drain_counts and drain_counts[-1] <= 5
+    assert elapsed < 1.0, f"expected pipelined 224 cases < 1.0s, took {elapsed:.2f}s"
+
+
+@pytest.mark.asyncio
+async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: Path):
+    """Regression: live op.add/op.restart reconcile via reconcile_op & check_liveness, and run_modal_swarm resolves regional URLs."""
+    fake_modal = _FakeModalModule()
+    sb = ModalSandbox(app_name="swarmory-test-rec", modal_mod=fake_modal)
+    rt = Runtime(
+        tmp_path / "rec-run",
+        {
+            "run_id": "run-rec",
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [{"name": "s0", "harness": "mock"}],
+        },
+        SECRETS,
+    )
+    launcher = AsyncLauncher(rt, sb, server_url="https://srv.modal.run", proxy_url="https://prx.modal.run")
+    try:
+        await launcher.start_waves()
+        assert set(launcher.sandbox_ids) == {"s0"}
+
+        # 1. Direct rt.op (simulating POST /op -> op_callback=launcher.reconcile_op) spawns & restarts seats
+        ev_add = rt.op({"verb": "add", "key": "live-add-1", "seat": {"name": "s1", "group": "all", "harness": "mock"}})
+        await launcher.reconcile_op(ev_add)
+        assert "s1" in launcher.sandbox_ids
+
+        old_s0 = launcher.sandbox_ids["s0"]
+        ev_rst = rt.op({"verb": "restart", "key": "live-rst-1", "seat": "s0", "fresh_session": True})
+        await launcher.reconcile_op(ev_rst)
+        assert launcher.sandbox_ids["s0"] != old_s0
+        assert fake_modal.sandboxes[old_s0].terminated is True
+
+        # 2. check_liveness() also catches direct rt.op add + restart (session bump) even without callback
+        rt.op({"verb": "add", "key": "live-add-2", "seat": {"name": "s2", "group": "all", "harness": "mock"}})
+        prev_s1 = launcher.sandbox_ids["s1"]
+        rt.op({"verb": "restart", "key": "live-rst-2", "seat": "s1"})
+        res = await launcher.check_liveness()
+        assert "s2" in res["restarted"] and "s2" in launcher.sandbox_ids
+        assert "s1" in res["restarted"] and launcher.sandbox_ids["s1"] != prev_s1
+    finally:
+        await launcher.stop_all()
+        rt.close()
+
+    # 3. Offline run_modal_swarm(): regional URLs (never 127.0.0.1), SWARMORY_MODAL_APP, live.json, export, teardown
+    vol_store: dict[str, _FakeVolume] = {}
+    orig_from_name = _FakeVolume.from_name
+
+    def _vol_from_name(name: str, **kw: Any) -> _FakeVolume:
+        if name not in vol_store:
+            vol_store[name] = _FakeVolume(name, {f"runs/modal-e2e-off/events.sqlite": b"SQLITE-OK"})
+        return vol_store[name]
+
+    fake_modal.Volume = type("V", (), {"from_name": staticmethod(_vol_from_name)})  # type: ignore[assignment]
+
+    class _FakeHttpResp:
+        def __init__(self, data: dict[str, Any], status_code: int = 200) -> None:
+            self._data = data
+            self.status_code = status_code
+            self.text = json.dumps(data)
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    class _FakeHttpClient:
+        def __init__(self) -> None:
+            self.polls = 0
+            self.stopped = False
+
+        async def get(self, url: str, **kw: Any) -> _FakeHttpResp:
+            if url.endswith("/healthz"):
+                return _FakeHttpResp({"ok": True})
+            if "/api/status" in url:
+                self.polls += 1
+                return _FakeHttpResp({"ended": self.polls >= 2})
+            if "/api/events" in url:
+                return _FakeHttpResp({"events": []})
+            return _FakeHttpResp({}, status_code=404)
+
+        async def post(self, url: str, **kw: Any) -> _FakeHttpResp:
+            if url.endswith("/op"):
+                self.stopped = True
+            return _FakeHttpResp({"ok": True})
+
+    out_dir = tmp_path / "modal-e2e-out"
+    http_c = _FakeHttpClient()
+    result = await run_modal_swarm(
+        {
+            "run_id": "modal-e2e-off",
+            "kit": "chat",
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [{"name": "a1", "harness": "mock"}],
+            "extension": [{"use": "channels"}],
+        },
+        run_dir=out_dir,
+        env={"ANTHROPIC_API_KEY": "sk-test-only"},
+        seconds=10.0,
+        poll_interval=0.01,
+        app_name="swarmory-off-ephem",
+        volume_name="swarmory-off-vol",
+        modal_mod=fake_modal,
+        http_client=http_c,
+    )
+    assert "us-east.modal.run" in result["server_url"] and "127.0.0.1" not in result["server_url"]
+    assert "us-east.modal.run" in result["proxy_url"]
+    live = json.loads((out_dir / "live.json").read_text(encoding="utf-8"))
+    assert live["app_name"] == "swarmory-off-ephem" and live["url"] == result["server_url"]
+    assert (out_dir / "events.sqlite").read_bytes() == b"SQLITE-OK"
+    # Verify SWARMORY_MODAL_APP was injected into server secret and proxy got resolved regional SWARMORY_SERVER_URL
+    app_obj = fake_modal.created_apps["swarmory-off-ephem"]
+    srv_sec = app_obj.functions["server_asgi_app"]["kwargs"]["secrets"][0]
+    prx_sec = app_obj.functions["proxy_asgi_app"]["kwargs"]["secrets"][0]
+    assert srv_sec.values["SWARMORY_MODAL_APP"] == "swarmory-off-ephem"
+    assert prx_sec.values["SWARMORY_SERVER_URL"] == result["server_url"]
+    assert "127.0.0.1" not in prx_sec.values["SWARMORY_SERVER_URL"]
+    assert http_c.stopped is True
+    assert await sb.list_live({"run": "modal-e2e-off"}) == []

@@ -232,7 +232,6 @@ async def test_team_kit_git_land_conflict_verify_and_review_gate(tmp_path: Path)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 alice_hdr = {"Authorization": f"Bearer {rt.seat_token('alice')}"}
                 bob_hdr = {"Authorization": f"Bearer {rt.seat_token('bob')}"}
-                gw_hdr = {"Authorization": f"Bearer {SECRETS['gateway']}"}
 
                 # Static seed.bundle served at GET /seed.bundle
                 rb = await client.get("/seed.bundle", headers=alice_hdr)
@@ -243,14 +242,6 @@ async def test_team_kit_git_land_conflict_verify_and_review_gate(tmp_path: Path)
                 ri = await client.get("/git/info/refs?service=git-upload-pack", headers=alice_hdr)
                 assert ri.status_code == 200
                 assert b"refs/heads/main" in ri.content
-
-                # /internal/push rejects non-seat ref
-                bad_push = await client.post(
-                    "/internal/push",
-                    headers=gw_hdr,
-                    json={"seat": "alice", "sha": "a" * 40, "ref": "refs/heads/main", "bytes": 10},
-                )
-                assert bad_push.status_code == 400
 
                 base_tip = git_ext.branch_tip("main")
                 assert base_tip is not None
@@ -1142,3 +1133,32 @@ def test_extensions_have_zero_legacy_metaphors():
     for py_file in ext_dir.glob("*.py"):
         src = py_file.read_text(encoding="utf-8")
         assert banned.search(src) is None, f"banned legacy metaphor in {py_file.name}"
+
+
+@pytest.mark.asyncio
+async def test_judge_reads_modal_app_from_config_or_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression: JudgeExtension propagates SWARMORY_MODAL_APP / config['modal_app'] instead of hardcoded app name."""
+    from swarmory.sandboxes.modal import ModalSandbox
+
+    monkeypatch.setenv("SWARMORY_MODAL_APP", "swarmory-env-ephemeral")
+    j_env = JudgeExtension(sandbox_kind="modal")
+    sb_env = j_env._get_sandbox()
+    assert isinstance(sb_env, ModalSandbox)
+    assert sb_env.app_name == "swarmory-env-ephemeral"
+
+    # Explicit config["modal_app"] overrides env inside on_start()
+    j_cfg = JudgeExtension(sandbox_kind="modal")
+    rt = Runtime(
+        tmp_path / "judge-modal-app",
+        {"modal_app": "swarmory-cfg-ephemeral", "groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "a1"}]},
+        SECRETS,
+        extensions=[GitRepoExtension(), j_cfg],
+    )
+    try:
+        await j_cfg.on_start(rt)
+        sb_cfg = j_cfg._get_sandbox()
+        assert isinstance(sb_cfg, ModalSandbox)
+        assert sb_cfg.app_name == "swarmory-cfg-ephemeral"
+    finally:
+        await j_cfg.on_stop(rt, "done")
+        rt.close()

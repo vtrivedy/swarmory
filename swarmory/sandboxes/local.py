@@ -1,4 +1,4 @@
-"""Local subprocess sandbox, candidate tree extraction, grading, and verify_cmd helper."""
+"""Local subprocess sandbox, pipelined candidate grading, and verify_cmd helper."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,8 @@ import threading
 from typing import Any, Callable
 
 from .base import SandboxError, check_seat_env, validate_net
+
+PIPELINE_CHUNK_BYTES = 16384
 
 
 def extract_tree(store_path: Path, tree: str) -> Path:
@@ -46,7 +48,6 @@ def build_runner_spec(
     max_bytes: int,
     tests_host: Path | None = None,
 ) -> tuple[dict[str, Any], str, str]:
-    """Build candidate execution spec for local or modal sandboxes."""
     remote = sandbox_kind == "modal"
     ro_mounts = [(str(runner_path), "/judge/runner.py")]
     tests_dir = "/judge/tests" if remote else str(tests_host or "")
@@ -54,17 +55,10 @@ def build_runner_spec(
         ro_mounts.append((str(tests_host), "/judge/tests"))
     py = "python3" if remote else sys.executable
     runner = "/judge/runner.py" if remote else str(runner_path)
-    spec = {
-        "cwd": str(cwd),
-        "net": "none",
-        "ro_mounts": ro_mounts,
-        "cmd": [py, "-I", runner, mode, str(max_bytes)],
-    }
-    return spec, py, tests_dir
+    return {"cwd": str(cwd), "net": "none", "ro_mounts": ro_mounts, "cmd": [py, "-I", runner, mode, str(max_bytes)]}, py, tests_dir
 
 
 def json_eq(a: Any, b: Any) -> bool:
-    """JSON-compatible structural equality (int/float numeric match, strict bool distinction)."""
     if type(a) is not type(b):
         return (
             isinstance(a, (int, float))
@@ -91,7 +85,7 @@ def run_sandbox_cases(
     tests_host: Path,
     eq_fn: Callable[[Any, Any], bool],
 ) -> tuple[int | None, Any]:
-    """Execute benchmark cases against an extracted git tree inside `sandbox`."""
+    """Execute benchmark cases with pipelined chunked stdin writes (avoids N sequential gRPC round-trips)."""
     mode = target_cfg.get("runner", "python-call")
     metric = target_cfg.get("metric", "pass")
     folder = extract_tree(store_path, tree)
@@ -116,37 +110,67 @@ def run_sandbox_cases(
                 passed = sum(got.get(w) is True for w in want_ids)
                 return passed, (ans.get("code") == 0 and bool(want_ids) and passed == len(want_ids))
 
-            passed = 0
-            for c in cases:
-                req = (
+            # Pipeline all requests in chunked writes concurrently with reading responses.
+            # Turns 224 sequential Modal gRPC drain() round-trips (~33s) into 1-2 pipelined writes (<1s).
+            reqs = [
+                (
                     {"call": c["call"], "args": c.get("args", [])}
                     if mode == "python-call"
                     else {"argv": c["argv"], "stdin": c.get("stdin", "")}
                 )
-                stdin.write((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
-                stdin.flush()
-                raw = stdout.readline(max_b + 1)
-                if not raw or not raw.endswith(b"\n") or len(raw) > max_b:
-                    return None
-                ans = json.loads(raw.decode("utf-8"))
-                if not isinstance(ans, dict) or "error" in ans:
-                    return passed, False
-                ok = (
-                    ("answer" in ans and eq_fn(ans["answer"], c["want"]))
-                    if mode == "python-call"
-                    else (
-                        ans.get("code") == c.get("want_code", 0)
-                        and ans.get("stdout") == c.get("want_stdout", "")
-                    )
-                )
-                if ok:
-                    passed += 1
-                elif metric != "fraction":
-                    return passed, False
-            stdin.close()
-            return None if stdout.read(1) else (passed, passed == len(cases))
+                for c in cases
+            ]
+            payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in reqs).encode("utf-8")
+            stop_write = threading.Event()
 
-        return sandbox.run(spec, io_handler, timeout=float(target_cfg.get("seconds", 30)), max_bytes=max_b)
+            def _writer() -> None:
+                try:
+                    for off in range(0, len(payload), PIPELINE_CHUNK_BYTES):
+                        if stop_write.is_set():
+                            break
+                        stdin.write(payload[off : off + PIPELINE_CHUNK_BYTES])
+                    if not stop_write.is_set():
+                        stdin.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stdin.close()
+                    except Exception:
+                        pass
+
+            wt = threading.Thread(target=_writer, daemon=True)
+            wt.start()
+            passed = 0
+            try:
+                for c in cases:
+                    raw = stdout.readline(max_b + 1)
+                    if not raw or not raw.endswith(b"\n") or len(raw) > max_b:
+                        stop_write.set()
+                        return None
+                    ans = json.loads(raw.decode("utf-8"))
+                    if not isinstance(ans, dict) or "error" in ans:
+                        stop_write.set()
+                        return passed, False
+                    ok = (
+                        ("answer" in ans and eq_fn(ans["answer"], c["want"]))
+                        if mode == "python-call"
+                        else (ans.get("code") == c.get("want_code", 0) and ans.get("stdout") == c.get("want_stdout", ""))
+                    )
+                    if ok:
+                        passed += 1
+                    elif metric != "fraction":
+                        stop_write.set()
+                        return passed, False
+                wt.join(timeout=5.0)
+                return None if stdout.read(1) else (passed, passed == len(cases))
+            finally:
+                stop_write.set()
+                wt.join(timeout=2.0)
+
+        base_timeout = float(target_cfg.get("seconds", 30))
+        timeout = base_timeout + (30.0 if sandbox.kind == "modal" else 0.0)
+        return sandbox.run(spec, io_handler, timeout=timeout, max_bytes=max_b)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -207,12 +231,7 @@ def verify_tree_cmd(
     """Run an off-lock `git_repo` verification command against an extracted tree inside `sandbox`."""
     folder = extract_tree(store_path, tree_sha)
     try:
-        spec = {
-            "cwd": str(folder),
-            "net": "none",
-            "cmd": list(cmd),
-            "env": {"SWARMORY_BLOCK_NETWORK": "1"},
-        }
+        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "env": {"SWARMORY_BLOCK_NETWORK": "1"}}
 
         def _capture(stdin: Any, stdout: Any) -> str:
             try:
@@ -243,25 +262,18 @@ class LocalSandbox:
         env = dict(spec.get("env") or {})
         check_seat_env(env)
         sid = f"proc-{secrets.token_hex(6)}"
-        log_path = spec.get("log_path")
         log_handle = None
-        stdout_target: Any = subprocess.DEVNULL
-        stderr_target: Any = subprocess.DEVNULL
-        if log_path:
+        stdout_t: Any = subprocess.DEVNULL
+        stderr_t: Any = subprocess.DEVNULL
+        if log_path := spec.get("log_path"):
             lp = Path(log_path)
             lp.parent.mkdir(parents=True, exist_ok=True)
             log_handle = lp.open("ab")
-            stdout_target = log_handle
-            stderr_target = subprocess.STDOUT
+            stdout_t, stderr_t = log_handle, subprocess.STDOUT
         try:
             proc = subprocess.Popen(
-                spec["cmd"],
-                cwd=str(spec.get("cwd") or "."),
-                env=env,
-                stdout=stdout_target,
-                stderr=stderr_target,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
+                spec["cmd"], cwd=str(spec.get("cwd") or "."), env=env,
+                stdout=stdout_t, stderr=stderr_t, stdin=subprocess.DEVNULL, start_new_session=True,
             )
         except OSError as exc:
             if log_handle is not None:
@@ -273,29 +285,26 @@ class LocalSandbox:
         return sid
 
     def poll_exit(self, sandbox_id: str) -> int | None:
-        """Return process exit code if exited (or None if still running/unknown)."""
         with self._lock:
             item = self._procs.get(sandbox_id)
-        if item is None:
-            return None
-        return item[0].poll()
+        return item[0].poll() if item is not None else None
 
     async def list_live(self, tags: dict[str, str] | None = None) -> list[dict[str, Any]]:
         want = {str(k): str(v) for k, v in (tags or {}).items()}
-        out: list[dict[str, Any]] = []
         with self._lock:
             items = list(self._procs.items())
-        for sid, (proc, stags, _fh) in items:
-            if proc.poll() is None and all(stags.get(k) == v for k, v in want.items()):
-                out.append({"id": sid, "pid": proc.pid, "tags": dict(stags)})
-        return out
+        return [
+            {"id": sid, "pid": proc.pid, "tags": dict(stags)}
+            for sid, (proc, stags, _) in items
+            if proc.poll() is None and all(stags.get(k) == v for k, v in want.items())
+        ]
 
     async def stop(self, sandbox_id: str) -> None:
         with self._lock:
             item = self._procs.pop(sandbox_id, None)
         if item is None:
             return
-        proc, _tags, log_handle = item
+        proc, _, log_handle = item
         try:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -312,7 +321,6 @@ class LocalSandbox:
         timeout: float,
         max_bytes: int = 65536,
     ) -> tuple[int | None, Any]:
-        """Synchronously run a candidate command with net='none', isolated temp dir, and timeout killpg."""
         if validate_net(spec.get("net", "none")) != "none":
             raise ValueError("candidate run requires net='none'")
         extra_env = dict(spec.get("env") or {})
@@ -320,28 +328,20 @@ class LocalSandbox:
         tmp = Path(tempfile.mkdtemp(prefix="sw-cand-tmp-"))
         os.chmod(tmp, 0o777)
         env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(tmp),
-            "TMPDIR": str(tmp),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "NO_PROXY": "*",
-            "HTTP_PROXY": "http://127.0.0.1:0",
-            "HTTPS_PROXY": "http://127.0.0.1:0",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp), "TMPDIR": str(tmp),
+            "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "*",
+            "HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0",
             **extra_env,
         }
-        popen_kw: dict[str, Any] = {
-            "cwd": str(spec["cwd"]),
-            "env": env,
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL,
-            "start_new_session": True,
+        kw: dict[str, Any] = {
+            "cwd": str(spec["cwd"]), "env": env, "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "start_new_session": True,
         }
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            popen_kw["user"] = 65534
-            popen_kw["group"] = 65534
+            kw["user"] = 65534
+            kw["group"] = 65534
         try:
-            proc = subprocess.Popen(spec["cmd"], **popen_kw)
+            proc = subprocess.Popen(spec["cmd"], **kw)
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             raise SandboxError(str(exc)) from exc
