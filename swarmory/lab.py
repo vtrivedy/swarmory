@@ -324,11 +324,13 @@ def kernel_state(k) -> dict:
 def replay(folder: Path) -> dict:
     """Folds a copy of a run's export from nothing and returns the kernel's state."""
     from swarmory.kernel.kernel import Kernel
+    from swarmory.launcher import replay_live_ops
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "run"
         shutil.copytree(folder, copy, ignore=shutil.ignore_patterns("boxes", "views", "traces", "server.lock", "internal.sock"))
         k = Kernel(copy)
         try:
+            replay_live_ops(k)
             return kernel_state(k)
         finally:
             k.close()

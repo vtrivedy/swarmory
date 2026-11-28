@@ -17,6 +17,8 @@ def fold_channels(facts: list, seats: tuple = (), upto_seq: int = None) -> dict:
             name = b["name"]
             if name not in chans:
                 chans[name] = {"about": b.get("about") or "", "members": {by}}
+            else:
+                chans[name]["members"].add(by)
         elif k == "a.channels.join" and b["channel"] in chans:
             chans[b["channel"]]["members"].add(by)
         elif k == "a.channels.leave" and b["channel"] in chans:

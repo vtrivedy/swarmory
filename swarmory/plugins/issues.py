@@ -5,17 +5,18 @@ STATUSES = ("todo", "doing", "done", "canceled")
 
 
 def fold_issues(facts: list) -> dict:
-    """Pure deterministic fold of a.issues.* facts into {id: issue_dict}."""
-    out, n = {}, 0
+    """Pure deterministic fold of a.issues.* facts into {id: issue_dict} with visibility-stable author-scoped IDs."""
+    out, per_by = {}, {}
     for f in facts:
         k, b, by = f["kind"], f["body"], f["by"]
+        fseq = f.get("seq", f.get("ordinal", 0))
         if k == "a.issues.new":
-            n += 1
-            iid = f"i{n}"
+            per_by[by] = per_by.get(by, 0) + 1
+            iid = f"{by}-i{per_by[by]}"
             assignee = b.get("assignee")
             followers = [by] + ([assignee] if assignee and assignee != by else [])
             out[iid] = {
-                "id": iid, "seq": f["seq"], "tick": f["tick"], "title": b["title"],
+                "id": iid, "seq": fseq, "tick": f["tick"], "title": b["title"],
                 "body": b.get("body") or "", "status": "todo", "assignee": assignee,
                 "author": by, "followers": followers, "comments": [],
             }
@@ -28,10 +29,10 @@ def fold_issues(facts: list) -> dict:
             iss = out[b["id"]]
             iss["status"] = b["status"]
             if b.get("note"):
-                iss["comments"].append({"seq": f["seq"], "tick": f["tick"], "by": by, "text": f"[{b['status']}] {b['note']}"})
+                iss["comments"].append({"seq": fseq, "tick": f["tick"], "by": by, "text": f"[{b['status']}] {b['note']}"})
         elif k == "a.issues.comment" and b["id"] in out:
             iss = out[b["id"]]
-            iss["comments"].append({"seq": f["seq"], "tick": f["tick"], "by": by, "text": b["text"]})
+            iss["comments"].append({"seq": fseq, "tick": f["tick"], "by": by, "text": b["text"]})
             if by not in iss["followers"]:
                 iss["followers"].append(by)
         elif k == "a.issues.follow" and b["id"] in out:
@@ -64,10 +65,10 @@ def issues(max_bytes: int = 4096):
     return {
         "acts": {
             "new": {"title": ("str", 200), "body": ("opt", ("str", max_bytes)), "assignee": ("opt", ("seat",))},
-            "assign": {"id": ("str", 16), "assignee": ("seat",), "if_unassigned": ("opt", ("enum", ("true", "false")))},
-            "move": {"id": ("str", 16), "status": ("enum", STATUSES), "note": ("opt", ("str", 1024))},
-            "comment": {"id": ("str", 16), "text": ("str", max_bytes)},
-            "follow": {"id": ("str", 16)},
+            "assign": {"id": ("str", 48), "assignee": ("seat",), "if_unassigned": ("opt", ("enum", ("true", "false")))},
+            "move": {"id": ("str", 48), "status": ("enum", STATUSES), "note": ("opt", ("str", 1024))},
+            "comment": {"id": ("str", 48), "text": ("str", max_bytes)},
+            "follow": {"id": ("str", 48)},
         },
         "refuse": refuse,
     }

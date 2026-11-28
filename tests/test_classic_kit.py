@@ -12,7 +12,7 @@ from swarmory import cli, lab
 from swarmory.jobs_worker import JobExecutor
 from swarmory.kernel.door import Refusal
 from swarmory.kernel.kernel import Kernel
-from swarmory.launcher import Handler, Server, handle_op
+from swarmory.launcher import Handler, Server, handle_op, replay_live_ops
 from swarmory.plugins import KITS_DIR, REGISTRY, load_plugins
 from swarmory.plugins.channels import fold_channels
 from swarmory.plugins.issues import fold_issues
@@ -170,18 +170,32 @@ def test_classic_research_stack_zero_leak_and_permutation_invariance(tmp_path):
             _act(k, "r1", "channels.create", {"name": "secret-red"}, "cr1")
             _act(k, "r1", "channels.send", {"channel": "secret-red", "text": "classified"}, "sr1")
             _act(k, "r1", "channels.send", {"channel": "general", "text": "cross-group"}, "gr1")
-            _act(k, "r1", "issues.new", {"title": "Fix bug"}, "in1")
+            # Embargoed concurrent channel create (#ops) & concurrent issues.new/move (author-scoped IDs)
+            _act(k, "r1", "channels.create", {"name": "ops"}, "ops_r")
+            _act(k, "b1", "channels.create", {"name": "ops"}, "ops_b")
+            _act(k, "r1", "issues.new", {"title": "RED ISSUE"}, "in1")
+            _act(k, "b1", "issues.new", {"title": "BLUE ISSUE"}, "ib1")
+            _act(k, "b1", "issues.move", {"id": "b1-i1", "status": "doing"}, "mb1")
             # Tick 0: cross-group general message is embargoed from b1; secret-red is dropped forever
             b_t0 = k.sight.deliver("b1", "turn", 0)
             texts_t0 = [f["body"].get("text") for f in b_t0["facts"] if f["kind"] == "a.channels.send"]
             assert "classified" not in texts_t0
             assert "cross-group" not in texts_t0  # embargoed until tick 3
+            # fold_issues also works cleanly on seat-rendered facts (ordinal without seq)
+            seat_board = fold_issues([f for f in b_t0["facts"] if f["kind"].startswith("a.issues.")])
+            assert seat_board["b1-i1"]["status"] == "doing"
             k.turn_end(k.boxes["b1"], {"status": "ok"})
             for _ in range(3):
                 k.step_tick()
             b_t3 = k.sight.deliver("b1", "turn", 0)
             texts_t3 = [f["body"].get("text") for f in b_t3["facts"] if f["kind"] == "a.channels.send"]
             assert "classified" not in texts_t3  # zero leak across embargo release
+            # After embargo opens, global folds keep r1-i1 untouched and both r1/b1 in #ops
+            board = fold_issues([e for e in k.log.events if e["kind"].startswith("a.issues.")])
+            assert board["r1-i1"]["title"] == "RED ISSUE" and board["r1-i1"]["status"] == "todo"
+            assert board["b1-i1"]["title"] == "BLUE ISSUE" and board["b1-i1"]["status"] == "doing"
+            chans = fold_channels([e for e in k.log.events if e["kind"].startswith("a.channels.")], ("r1", "b1"))
+            assert {"r1", "b1"}.issubset(chans["ops"]["members"])
             # Return normalized trace of delivered kinds+texts across ticks
             return (
                 [(f["kind"], f["body"].get("text"), f["body"].get("title")) for f in b_t0["facts"]],
@@ -205,30 +219,30 @@ def test_issues_kanban_and_if_unassigned_guard(tmp_path):
     _, k = _mk_kernel(tmp_path, design, name="iss")
     try:
         _act(k, "a1", "issues.new", {"title": "Build parser", "body": "Handle UTF-8"}, "i1")
-        _act(k, "a1", "issues.assign", {"id": "i1", "assignee": "a1", "if_unassigned": "true"}, "i2")
+        _act(k, "a1", "issues.assign", {"id": "a1-i1", "assignee": "a1", "if_unassigned": "true"}, "i2")
         # Second seat racing with if_unassigned=true is refused
         with pytest.raises(Refusal) as exc:
-            _act(k, "a2", "issues.assign", {"id": "i1", "assignee": "a2", "if_unassigned": "true"}, "i3")
+            _act(k, "a2", "issues.assign", {"id": "a1-i1", "assignee": "a2", "if_unassigned": "true"}, "i3")
         assert exc.value.kind == "not_held"
         # Explicit reassignment without guard succeeds
-        _act(k, "a2", "issues.assign", {"id": "i1", "assignee": "a2", "if_unassigned": "false"}, "i4")
-        _act(k, "a2", "issues.move", {"id": "i1", "status": "doing", "note": "started"}, "i5")
-        _act(k, "a1", "issues.comment", {"id": "i1", "text": "LGTM"}, "i6")
-        _act(k, "a2", "issues.follow", {"id": "i1"}, "i7")
-        _act(k, "a2", "issues.move", {"id": "i1", "status": "canceled"}, "i8")
+        _act(k, "a2", "issues.assign", {"id": "a1-i1", "assignee": "a2", "if_unassigned": "false"}, "i4")
+        _act(k, "a2", "issues.move", {"id": "a1-i1", "status": "doing", "note": "started"}, "i5")
+        _act(k, "a1", "issues.comment", {"id": "a1-i1", "text": "LGTM"}, "i6")
+        _act(k, "a2", "issues.follow", {"id": "a1-i1"}, "i7")
+        _act(k, "a2", "issues.move", {"id": "a1-i1", "status": "canceled"}, "i8")
         # Canceled -> done directly is refused
         with pytest.raises(Refusal) as exc:
-            _act(k, "a2", "issues.move", {"id": "i1", "status": "done"}, "i9")
+            _act(k, "a2", "issues.move", {"id": "a1-i1", "status": "done"}, "i9")
         assert exc.value.kind == "bad_schema"
         with pytest.raises(Refusal) as exc:
-            _act(k, "a2", "issues.comment", {"id": "i99", "text": "missing"}, "i10")
+            _act(k, "a2", "issues.comment", {"id": "a1-i99", "text": "missing"}, "i10")
         assert exc.value.kind == "not_found"
 
         board = fold_issues([e for e in k.log.events if e["kind"].startswith("a.issues.")])
-        assert board["i1"]["assignee"] == "a2"
-        assert board["i1"]["status"] == "canceled"
-        assert len(board["i1"]["comments"]) == 2
-        assert set(board["i1"]["followers"]) == {"a1", "a2"}
+        assert board["a1-i1"]["assignee"] == "a2"
+        assert board["a1-i1"]["status"] == "canceled"
+        assert len(board["a1-i1"]["comments"]) == 2
+        assert set(board["a1-i1"]["followers"]) == {"a1", "a2"}
     finally:
         k.close()
 
@@ -251,27 +265,27 @@ def test_jobs_plugin_and_outside_core_executor(tmp_path):
         _act(k, "a1", "jobs.run", {"path": "task", "agent": "codex", "attempts": 2}, "jr1")
         _act(k, "a1", "jobs.run", {"path": "task", "agent": "codex", "attempts": 1}, "jr2")
 
-        # Non-owner cannot cancel j2
+        # Non-owner cannot cancel a1-j2
         with pytest.raises(Refusal) as exc:
-            _act(k, "a2", "jobs.cancel", {"job_id": "j2"}, "jc_bad")
+            _act(k, "a2", "jobs.cancel", {"job_id": "a1-j2"}, "jc_bad")
         assert exc.value.kind == "unauthorized_verb"
         assert exc.value.status == 403
-        # Owner cancels j2
-        _act(k, "a1", "jobs.cancel", {"job_id": "j2"}, "jc_ok")
+        # Owner cancels a1-j2
+        _act(k, "a1", "jobs.cancel", {"job_id": "a1-j2"}, "jc_ok")
 
         jm = fold_jobs([e for e in k.log.events if e["kind"].startswith("a.jobs.")])
-        assert jm["j1"]["status"] == "queued"
-        assert jm["j2"]["status"] == "canceled"
+        assert jm["a1-j1"]["status"] == "queued"
+        assert jm["a1-j2"]["status"] == "canceled"
 
-        # Outside-core JobExecutor executes j1 via check.sh and skips canceled j2
+        # Outside-core JobExecutor executes a1-j1 via check.sh and skips canceled a1-j2
         notified = []
         ex = JobExecutor(folder, gateway_url="http://127.0.0.1:1/model", notify_fn=notified.append)
         done = ex.process_events(k.log.events)
-        assert [r["id"] for r in done] == ["j1"]
+        assert [r["id"] for r in done] == ["a1-j1"]
         assert done[0]["status"] == "done"
         assert done[0]["result"]["passed"] == 2
-        assert (folder / "jobs" / "j1.json").is_file()
-        assert not (folder / "jobs" / "j2.json").exists()
+        assert (folder / "jobs" / "a1-j1.json").is_file()
+        assert not (folder / "jobs" / "a1-j2.json").exists()
         assert len(notified) == 1
         # Idempotent second pass does not re-run j1
         assert ex.process_events(k.log.events) == []
@@ -309,12 +323,13 @@ def test_trace_sinks_and_zero_impact_on_cid_and_replay(tmp_path):
             if hasattr(sink, "close"):
                 sink.close()
 
-        # Byte cap enforced (413)
-        tiny = cls(tmp_path / f"cap_{kind}", max_bytes_per_seat=16)
+        # Byte cap AND entry count cap enforced (413)
+        tiny = cls(tmp_path / f"cap_{kind}", max_bytes_per_seat=120, max_entries_per_seat=2)
         try:
-            tiny.append("a1", 1, "1234567890")
+            tiny.append("a1", 1, "x")
             with pytest.raises(Refusal) as exc:
-                tiny.append("a1", 2, "1234567890")
+                for i in range(2, 10):
+                    tiny.append("a1", i, "x")
             assert exc.value.status == 413
         finally:
             if hasattr(tiny, "close"):
@@ -386,12 +401,14 @@ def test_viewer_csp_readonly_and_new_panels(tmp_path):
                                 headers={"X-Swarmory-Viewer": "1"})
         assert code == 403
 
-        # Searchable traces endpoint works with seat, turn, q
+        # Searchable traces endpoint works with seat, turn, q (and ignores non-ASCII digits safely)
         code, _, seats = _http_json(f"{base}/api/traces")
         assert code == 200 and seats == {"seats": ["a1"]}
         code, _, qres = _http_json(f"{base}/api/traces?seat=a1&turn=2&q=secret_needle")
         assert code == 200
         assert len(qres["entries"]) == 1 and qres["entries"][0]["turn"] == 2
+        code, _, ures = _http_json(f"{base}/api/traces?seat=a1&turn=%C2%B2&after=%C2%B2")
+        assert code == 200 and len(ures["entries"]) == 2
     finally:
         srv.shutdown()
         srv.server_close()
@@ -447,6 +464,29 @@ def test_why_counterfactual_and_midpoint_fork(tmp_path):
     assert rep["boxes"] == ["b1", "judge", "r1"]
     assert set(rep["lines"]) == {"red", "blue"}
 
+    # Forking a `standard` run with `kit="classic"` updates sys.boot acts so Kernel accepts channels.send
+    std_design = {
+        "kit": "standard",
+        "tick": {"driver": "lockstep"},
+        "group": [{"name": "all", "line": "main"}],
+        "seat": [{"name": "a1", "group": "all"}],
+    }
+    std_dir, ks = _mk_kernel(tmp_path, std_design, name="std_src")
+    try:
+        ev_std = _act(ks, "a1", "board.post", {"text": "hello standard"}, "bp1")
+        ks.end("completed")
+    finally:
+        ks.close()
+    fk_classic = fork_run(std_dir, at_seq=ev_std["seq"], out_dir=tmp_path / "forks",
+                          kit="classic", state_dir=tmp_path / "state")
+    kc = Kernel(fk_classic)
+    try:
+        assert "channels.send" in kc.acts and "issues.new" in kc.acts
+        ev_ch = _act(kc, "a1", "channels.send", {"channel": "general", "text": "hello classic fork"}, "cs1")
+        assert ev_ch["kind"] == "a.channels.send"
+    finally:
+        kc.close()
+
 
 def test_live_op_hire_fire_budget_and_steered_flag(tmp_path):
     design = {
@@ -468,18 +508,38 @@ def test_live_op_hire_fire_budget_and_steered_flag(tmp_path):
                                 body={"verb": "budget", "node": "run", "budget": {"usd": 9.0}, "key": "b0"})
         assert code == 403
 
-        # op.hire adds live seat a2 and issues a working token
+        # op.hire rejects invalid seat / group identifiers
+        code, _, _ = _http_json(f"{base}/op", method="POST", token=k.op_token,
+                                body={"verb": "hire", "seat": {"name": "../evil", "group": "all"}, "key": "hbad1"})
+        assert code == 400
+        code, _, _ = _http_json(f"{base}/op", method="POST", token=k.op_token,
+                                body={"verb": "hire", "seat": {"name": "a3", "group": "bad group"}, "key": "hbad2"})
+        assert code == 400
+
+        # op.hire adds live seat a2, writes guide, and issues a working token
         code, _, ev = _http_json(f"{base}/op", method="POST", token=k.op_token,
                                  body={"verb": "hire", "seat": {"name": "a2", "group": "all"}, "key": "h1"})
         assert code == 200 and ev["kind"] == "op.hire"
+        assert (folder / "guides" / "a2.md").is_file()
         a2_tok = k.door_token("a2")
         code, _, who = _http_json(f"{base}/whoami", method="POST", token=a2_tok, body={})
         assert code == 200 and who["name"] == "a2"
+        code, _, act_res = _http_json(f"{base}/act", method="POST", token=a2_tok,
+                                      body={"verb": "channels.send", "body": {"channel": "general", "text": "hired!"}, "key": "ha1"})
+        assert code == 200 and act_res["ok"] is True
 
         # op.fire immediately invalidates a2's old door token (403 stale_token)
         code, _, ev = _http_json(f"{base}/op", method="POST", token=k.op_token,
                                  body={"verb": "fire", "seat": "a2", "why": "done", "key": "f1"})
         assert code == 200 and ev["kind"] == "op.fire"
+        sess_after_fire = k.sessions["a2"]
+        # Idempotent replay of op.fire does NOT re-bump session; mismatched payload returns 409
+        code, _, ev_dup = _http_json(f"{base}/op", method="POST", token=k.op_token,
+                                     body={"verb": "fire", "seat": "a2", "why": "done", "key": "f1"})
+        assert code == 200 and ev_dup["seq"] == ev["seq"] and k.sessions["a2"] == sess_after_fire
+        code, _, _ = _http_json(f"{base}/op", method="POST", token=k.op_token,
+                                body={"verb": "fire", "seat": "a2", "why": "other", "key": "f1"})
+        assert code == 409
         code, _, err = _http_json(f"{base}/whoami", method="POST", token=a2_tok, body={})
         assert code == 403 and err.get("kind") == "stale_token"
 
@@ -498,6 +558,16 @@ def test_live_op_hire_fire_budget_and_steered_flag(tmp_path):
 
     row = lab.row(folder)
     assert "steered" in row["flags"]["exclude"]
+    # Replay & crash-restart reconstruct hired seat a2, fired state, and op.budget cleanly (zero kernel edits)
+    rep = lab.replay(folder)
+    assert rep["boxes"] == ["a1", "a2", "judge"]
+    k2 = Kernel(folder)
+    try:
+        replay_live_ops(k2)
+        assert "a2" in k2.boxes and k2.sight.seat_state["a2"] == "fired"
+        assert k2.meter.limits["run"]["usd"] == 12.5 and k2.boot["budget"]["ticks"] == 42
+    finally:
+        k2.close()
 
 
 def test_kits_cli_discovery_and_brief_dry_run(tmp_path, capsys):

@@ -124,6 +124,13 @@ class ViewerState:
         return self._proxy("POST", "/op", self.op_token, {**req, "key": req.get("key") or f"viewer:{secrets.token_hex(8)}"})
 
 
+def _parse_opt_int(raw: str | None, allow_neg: bool = False) -> int | None:
+    if raw is None or not raw.isascii() or len(raw) > 12:
+        return None
+    s = raw[1:] if (allow_neg and raw.startswith("-")) else raw
+    return int(raw) if s.isdigit() else None
+
+
 class _ViewHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         return None
@@ -161,8 +168,8 @@ class _ViewHandler(BaseHTTPRequestHandler):
             q_turn = (qs.get("turn") or [None])[0]
             q_text = (qs.get("q") or [None])[0]
             q_after = (qs.get("after") or ["0"])[0]
-            turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
-            after_i = int(q_after) if q_after.isdigit() else 0
+            turn_i = _parse_opt_int(q_turn, allow_neg=True)
+            after_i = _parse_opt_int(q_after, allow_neg=False) or 0
             try:
                 return self._json(200, st.get_traces(seat=seat, turn=turn_i, q=q_text, after=after_i))
             except Exception as e:

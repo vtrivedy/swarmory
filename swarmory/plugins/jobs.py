@@ -3,15 +3,16 @@ from swarmory.kernel.door import Refusal, check_path
 
 
 def fold_jobs(facts: list) -> dict:
-    """Pure deterministic fold of a.jobs.* facts into {job_id: job_dict}."""
-    out, n = {}, 0
+    """Pure deterministic fold of a.jobs.* facts into {job_id: job_dict} with visibility-stable author-scoped IDs."""
+    out, per_by = {}, {}
     for f in facts:
         k, b, by = f["kind"], f["body"], f["by"]
+        fseq = f.get("seq", f.get("ordinal", 0))
         if k == "a.jobs.run":
-            n += 1
-            jid = f"j{n}"
+            per_by[by] = per_by.get(by, 0) + 1
+            jid = f"{by}-j{per_by[by]}"
             out[jid] = {
-                "id": jid, "seq": f["seq"], "tick": f["tick"], "by": by,
+                "id": jid, "seq": fseq, "tick": f["tick"], "by": by,
                 "path": b["path"], "agent": b["agent"], "model": b.get("model"),
                 "attempts": b.get("attempts") or 1, "status": "queued",
             }
@@ -54,7 +55,7 @@ def jobs(max_attempts: int = 10):
                 "model": ("opt", ("str", 128)),
                 "attempts": ("opt", ("int", 1, max_attempts)),
             },
-            "cancel": {"job_id": ("str", 32)},
+            "cancel": {"job_id": ("str", 64)},
         },
         "refuse": refuse,
     }

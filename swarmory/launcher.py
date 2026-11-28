@@ -21,6 +21,22 @@ from swarmory.traces import MAX_TRACE_BYTES_PER_SEAT, MAX_TRACE_FILES, TRACE_NAM
 
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
 _safe_trace_name = safe_trace_name
+IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\Z")
+
+
+def _parse_opt_int(raw: str | None, allow_neg: bool = False) -> int | None:
+    if raw is None or not raw.isascii() or len(raw) > 12:
+        return None
+    s = raw[1:] if (allow_neg and raw.startswith("-")) else raw
+    return int(raw) if s.isdigit() else None
+
+
+def _get_trace_sink(server, k):
+    sink = getattr(server, "trace_sink", None)
+    if sink is None:
+        sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))
+        server.trace_sink = sink
+    return sink
 FORBIDDEN_EXACT = frozenset({
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
@@ -211,24 +227,19 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         raise Refusal("bad_schema", "invalid after") from None
                     return self.send_json(200, k.log.events[after:])
-                sink = getattr(self.server, "trace_sink", None) or make_trace_sink(k.folder, k.boot.get("trace_sink"))
+                sink = _get_trace_sink(self.server, k)
                 qs = parse_qs(query)
+                q_turn = (qs.get("turn") or [None])[0]
+                q_text = (qs.get("q") or [None])[0]
+                q_after = (qs.get("after") or ["0"])[0]
+                turn_i = _parse_opt_int(q_turn, allow_neg=True)
+                after_i = _parse_opt_int(q_after, allow_neg=False) or 0
                 if path == "/traces":
                     q_seat = (qs.get("seat") or [None])[0]
                     if not q_seat:
                         return self.send_json(200, {"seats": sink.list_seats()})
-                    q_turn = (qs.get("turn") or [None])[0]
-                    q_text = (qs.get("q") or [None])[0]
-                    q_after = (qs.get("after") or ["0"])[0]
-                    turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
-                    after_i = int(q_after) if q_after.isdigit() else 0
                     return self.send_json(200, sink.query(q_seat, turn=turn_i, q=q_text, after=after_i))
                 seat = _safe_trace_name(path[len("/traces/"):])
-                q_turn = (qs.get("turn") or [None])[0]
-                q_text = (qs.get("q") or [None])[0]
-                q_after = (qs.get("after") or ["0"])[0]
-                turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
-                after_i = int(q_after) if q_after.isdigit() else 0
                 return self.send_json(200, sink.query(seat, turn=turn_i, q=q_text, after=after_i))
             if path.startswith("/git/"):
                 if not tok:
@@ -266,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
                 fname = _safe_trace_name(req.get("file", "session.jsonl"))
                 data = req.get("data", "")
                 turn = int(req.get("turn", 0)) if not isinstance(req.get("turn", 0), bool) else 0
-                sink = getattr(self.server, "trace_sink", None) or make_trace_sink(k.folder, k.boot.get("trace_sink"))
+                sink = _get_trace_sink(self.server, k)
                 nbytes = sink.append(box["name"], turn, data, file=fname)
                 return self.send_json(200, {"ok": True, "bytes": nbytes})
             raise LookupError(f"no such call {path}")
@@ -455,6 +466,56 @@ class Launcher:
         self.stop_all()
 
 
+def apply_live_op(k, ev: dict):
+    """Pure idempotent fold of outside-core op.hire / op.fire / op.budget events onto a Kernel."""
+    kind, b = ev.get("kind"), ev.get("body") or {}
+    if kind == "op.hire":
+        box = dict(b["seat"])
+        name, grp, line = box["name"], box["cell"], box["line"]
+        k.boxes[name] = box
+        k.sessions.setdefault(name, 0)
+        k.meter.limits[f"box/{name}"] = box.get("budget") or {}
+        if name not in k.sight.seats:
+            k.sight.seats.append(name)
+        k.sight.groups.add(grp)
+        k.sight.groups_by_seat[name] = grp
+        k.sight.line_by_group.setdefault(grp, line)
+        k.sight.seat_state.setdefault(name, "waiting")
+    elif kind == "op.fire":
+        name = b["seat"]
+        if name in k.boxes:
+            k.sight.seat_state[name] = "fired"
+            exits = k.exits.setdefault(name, [])
+            if not exits or exits[-1] != 0:
+                exits.append(0)
+    elif kind == "op.budget":
+        node, clean_b = b["node"], b["budget"]
+        if node == "run" and "ticks" in clean_b:
+            k.boot.setdefault("budget", {})["ticks"] = clean_b["ticks"]
+        k.meter.limits[node] = {**k.meter.limits.get(node, {}), **{a: v for a, v in clean_b.items() if a != "ticks"}}
+
+
+def replay_live_ops(k):
+    """Reconstructs outside-core op.hire / op.fire / op.budget state from k.log.events (zero core edits)."""
+    with k.lock:
+        for ev in k.log.events:
+            if ev.get("kind") in ("op.hire", "op.fire", "op.budget"):
+                apply_live_op(k, ev)
+
+
+def _write_hired_guide(k, box: dict):
+    from swarmory.guide import generate_guide
+    from swarmory.plugins import KITS_DIR, REGISTRY, load_plugins
+    try:
+        resolved, _ = load_plugins(k.design, registry=REGISTRY, kits_dir=KITS_DIR)
+        plugins = resolved.get("plugin") or []
+    except Exception:
+        plugins = k.design.get("plugin") or []
+    gdir = k.folder / "guides"
+    gdir.mkdir(parents=True, exist_ok=True)
+    (gdir / f"{box['name']}.md").write_text(generate_guide(box, k.mission, k.acts, plugins, REGISTRY))
+
+
 def handle_op(k, req: dict, launcher=None) -> dict:
     """Handles /op verbs: core steer|stop plus outside-core live hire|fire|budget (all logged & flag `steered`)."""
     from swarmory.kernel.door import ACT_KEY_RE, Refusal
@@ -465,38 +526,39 @@ def handle_op(k, req: dict, launcher=None) -> dict:
         raise Refusal("bad_schema", "op requires verb steer|stop|hire|fire|budget and valid key")
     if verb == "hire":
         seat = req.get("seat")
-        if type(seat) is not dict or not isinstance(seat.get("name"), str) or not seat["name"]:
-            raise Refusal("bad_schema", "op.hire requires seat dict with non-empty name")
+        if type(seat) is not dict or type(seat.get("name")) is not str or not IDENT_RE.match(seat["name"]):
+            raise Refusal("bad_schema", "op.hire requires seat dict with valid identifier name")
         name = seat["name"]
-        if name in k.boxes or name == "judge":
-            raise Refusal("bad_schema", f"seat {name!r} already exists")
         grp = seat.get("group") or seat.get("cell") or (next(iter(k.sight.groups), "all"))
+        if type(grp) is not str or not IDENT_RE.match(grp):
+            raise Refusal("bad_schema", f"invalid group identifier {grp!r}")
         line = k.sight.line_by_group.get(grp, k.lines[0] if k.lines else "main")
         box = {**seat, "name": name, "cell": grp, "line": line, "budget": seat.get("budget") or {}}
         with k.lock:
-            k.boxes[name] = box
-            k.sessions[name] = 0
-            k.meter.limits[f"box/{name}"] = box["budget"]
-            k.sight.seats.append(name)
-            k.sight.groups.add(grp)
-            k.sight.groups_by_seat[name] = grp
-            k.sight.line_by_group.setdefault(grp, line)
-            k.sight.seat_state[name] = "waiting"
+            is_replay = ("op", "op.hire", key) in k.log.keys
+            if not is_replay and (name in k.boxes or name == "judge"):
+                raise Refusal("bad_schema", f"seat {name!r} already exists")
             ev = k.append("op", "op.hire", {"seat": box}, key=key, group=grp)
+            if is_replay:
+                return ev
+            apply_live_op(k, ev)
+            _write_hired_guide(k, box)
             k.bump_session(name, state="hired")
         if launcher is not None and (box.get("cmd") or box.get("harness")) and not k.ended:
             launcher.start(box)
         return ev
     if verb == "fire":
         name = req.get("seat")
-        if type(name) is not str or name not in k.boxes or name == "judge":
+        if type(name) is not str or not IDENT_RE.match(name) or name not in k.boxes or name == "judge":
             raise Refusal("not_found", f"unknown seat {name!r}", 404)
+        why = str(req.get("why", "operator"))
         with k.lock:
-            ev = k.append("op", "op.fire", {"seat": name, "why": str(req.get("why", "operator"))}, key=key,
-                          group=k.boxes[name]["cell"])
+            is_replay = ("op", "op.fire", key) in k.log.keys
+            ev = k.append("op", "op.fire", {"seat": name, "why": why}, key=key, group=k.boxes[name]["cell"])
+            if is_replay:
+                return ev
             k.bump_session(name, state="fired")
-            k.exits.setdefault(name, []).append(0)
-            k.sight.seat_state[name] = "fired"
+            apply_live_op(k, ev)
         if launcher is not None and (p := launcher.procs.pop(name, None)):
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -514,15 +576,17 @@ def handle_op(k, req: dict, launcher=None) -> dict:
             raise Refusal("bad_schema", f"invalid budget axis {ax}={val!r}")
         clean_b[ax] = float(val) if ax == "usd" else int(val)
     with k.lock:
-        if node == "run" and "ticks" in clean_b:
-            k.boot.setdefault("budget", {})["ticks"] = clean_b["ticks"]
-        k.meter.limits[node] = {**k.meter.limits.get(node, {}), **{a: v for a, v in clean_b.items() if a != "ticks"}}
-        return k.append("op", "op.budget", {"node": node, "budget": clean_b}, key=key)
+        is_replay = ("op", "op.budget", key) in k.log.keys
+        ev = k.append("op", "op.budget", {"node": node, "budget": clean_b}, key=key)
+        if not is_replay:
+            apply_live_op(k, ev)
+        return ev
 
 
 def serve_run(folder: Path):
     from swarmory.kernel.kernel import Kernel
     k = Kernel(folder.resolve())
+    replay_live_ops(k)
     pub = Server(("127.0.0.1", 0), Handler)
     pub.kernel, pub.internal = k, False
     pub.trace_sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))

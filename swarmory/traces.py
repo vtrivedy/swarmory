@@ -18,6 +18,7 @@ from swarmory.kernel.door import Refusal
 TRACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
 MAX_TRACE_FILES = 64
 MAX_TRACE_BYTES_PER_SEAT = 4 * 1024 * 1024
+MAX_TRACE_ENTRIES_PER_SEAT = 8192
 
 
 def safe_trace_name(name: str) -> str:
@@ -37,10 +38,12 @@ class IndexedJsonlSink:
     """Default turn/offset-indexed JSONL trace sink under `<root>/<seat>/`."""
 
     def __init__(self, root: Path, max_files: int = MAX_TRACE_FILES,
-                 max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT):
+                 max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
+                 max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT):
         self.root = Path(root)
         self.max_files = max_files
         self.max_bytes_per_seat = max_bytes_per_seat
+        self.max_entries_per_seat = max_entries_per_seat
         self._lock = threading.Lock()
 
     def append(self, seat: str, turn: int, chunk: str, file: str = "session.jsonl") -> int:
@@ -52,19 +55,24 @@ class IndexedJsonlSink:
         with self._lock:
             sdir = self.root / seat
             sdir.mkdir(parents=True, exist_ok=True)
-            data_files = [f for f in sdir.iterdir() if f.is_file() and f.name != ".index.jsonl"]
+            all_files = [f for f in sdir.iterdir() if f.is_file()]
+            data_files = [f for f in all_files if f.name != ".index.jsonl"]
             target = sdir / fname
-            used = sum(f.stat().st_size for f in data_files)
-            if (not target.exists() and len(data_files) >= self.max_files) or (used + len(raw) > self.max_bytes_per_seat):
+            idx_path = sdir / ".index.jsonl"
+            n_entries = sum(1 for _ in idx_path.open("rb")) if idx_path.exists() else 0
+            rec_preview = {"seq": n_entries + 1, "turn": int(turn), "file": fname,
+                           "offset": target.stat().st_size if target.exists() else 0,
+                           "length": len(raw), "at": round(time.time(), 3)}
+            rec_line = (json.dumps(rec_preview, separators=(",", ":")) + "\n").encode("utf-8")
+            used = sum(f.stat().st_size for f in all_files)
+            if ((not target.exists() and len(data_files) >= self.max_files)
+                    or n_entries >= self.max_entries_per_seat
+                    or (used + len(raw) + len(rec_line) > self.max_bytes_per_seat)):
                 raise Refusal("too_large", "seat trace storage cap exceeded", 413)
-            offset = target.stat().st_size if target.exists() else 0
             with target.open("ab") as tf:
                 tf.write(raw)
-            idx_path = sdir / ".index.jsonl"
-            seq = sum(1 for _ in idx_path.open("rb")) + 1 if idx_path.exists() else 1
-            rec = {"seq": seq, "turn": int(turn), "file": fname, "offset": offset, "length": len(raw), "at": round(time.time(), 3)}
-            with idx_path.open("a", encoding="utf-8") as ix:
-                ix.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            with idx_path.open("ab") as ix:
+                ix.write(rec_line)
             return len(raw)
 
     def list_seats(self) -> list[str]:
@@ -111,10 +119,12 @@ class IndexedJsonlSink:
 class SqliteFtsSink:
     """Searchable SQLite FTS5 trace sink under `<root>/traces.db` with per-seat byte cap."""
 
-    def __init__(self, root: Path, max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT):
+    def __init__(self, root: Path, max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
+                 max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT):
         self.root = Path(root)
         self.db_path = self.root / "traces.db"
         self.max_bytes_per_seat = max_bytes_per_seat
+        self.max_entries_per_seat = max_entries_per_seat
         self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -134,8 +144,10 @@ class SqliteFtsSink:
             raise Refusal("bad_schema", "trace data must be string")
         nbytes = len(chunk.encode("utf-8"))
         with self._lock:
-            used = self._conn.execute("SELECT COALESCE(SUM(nbytes), 0) FROM traces_meta WHERE seat = ?", (seat,)).fetchone()[0]
-            if used + nbytes > self.max_bytes_per_seat:
+            cnt, used = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(nbytes), 0) FROM traces_meta WHERE seat = ?", (seat,)
+            ).fetchone()
+            if cnt >= self.max_entries_per_seat or used + nbytes > self.max_bytes_per_seat:
                 raise Refusal("too_large", "seat trace storage cap exceeded", 413)
             cur = self._conn.execute(
                 "INSERT INTO traces_meta(seat, turn, file, text, nbytes, at) VALUES (?, ?, ?, ?, ?, ?)",

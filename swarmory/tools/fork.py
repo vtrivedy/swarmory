@@ -8,8 +8,8 @@ from pathlib import Path
 
 from swarmory import lab
 from swarmory.guide import write_guides
-from swarmory.plugins import REGISTRY, load_plugins
-from swarmory.spec import expand_seats, load_mission
+from swarmory.plugins import KITS_DIR, REGISTRY, load_plugins
+from swarmory.spec import expand_seats, load_mission, norm_acts
 
 
 def fork_run(src_folder: Path, at_seq: int, out_dir: Path, kit: str = None,
@@ -35,7 +35,10 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, kit: str = None,
     if extra_plugins:
         new_design["plugin"] = [*(new_design.get("plugin") or ()), *extra_plugins]
 
-    new_boot = {**boot, "run_id": rid, "design": new_design, "forked_from": {"run": src.name, "at_seq": at_seq}}
+    resolved_d, _ = load_plugins(new_design, registry=REGISTRY, kits_dir=KITS_DIR)
+    acts = norm_acts(resolved_d.get("acts") or {})
+    new_boot = {**boot, "run_id": rid, "design": new_design, "acts": acts,
+                "forked_from": {"run": src.name, "at_seq": at_seq}}
     if state_dir is not None:
         new_boot["state_dir"] = str(state_dir)
     new_boot["cid"] = lab.condition(
@@ -45,9 +48,13 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, kit: str = None,
     )
     (dest / "boot.json").write_text(json.dumps(new_boot, indent=1))
 
-    resolved_d, _ = load_plugins(new_design)
     mission_d = load_mission(dest / "mission") if (dest / "mission" / "mission.toml").is_file() else {"target": []}
-    write_guides(dest, mission_d, resolved_d, resolved_d.get("acts") or {}, expand_seats(resolved_d), REGISTRY)
+    write_guides(dest, mission_d, resolved_d, acts, expand_seats(resolved_d), REGISTRY)
+
+    if kept and kept[0].get("kind") == "sys.boot":
+        boot_ev = dict(kept[0])
+        boot_ev["body"] = {**boot_ev["body"], "design": new_design, "cid": new_boot["cid"], "acts": acts}
+        kept = [boot_ev, *kept[1:]]
 
     with (dest / "log.jsonl").open("w") as f:
         for e in kept:

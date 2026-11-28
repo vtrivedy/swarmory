@@ -481,15 +481,16 @@
 
   // Panel 8: Kanban Issue Board (todo / doing / done / canceled folded from a.issues.*)
   {
-    let board = new Map(), nextId = 0;
+    let board = new Map(), perBy = {};
     const COLS = ["todo", "doing", "done", "canceled"];
     registerPanel("kanban", "Kanban Issue Board", {
       wide: true,
-      reset() { board = new Map(); nextId = 0; },
+      reset() { board = new Map(); perBy = {}; },
       onFact(f) {
         const b = f.body || {};
         if (f.kind === "a.issues.new") {
-          const id = `i${++nextId}`;
+          perBy[f.by] = (perBy[f.by] || 0) + 1;
+          const id = `${f.by}-i${perBy[f.by]}`;
           const followers = new Set([f.by]);
           if (b.assignee) followers.add(b.assignee);
           board.set(id, { id, title: b.title || "", status: "todo", assignee: b.assignee || null, followers, comments: [] });

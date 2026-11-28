@@ -15,7 +15,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def _default_trial_runner(job: dict, workdir: Path, gateway_url: str, gw_token: str) -> dict:
     """Default trial executor: runs Harbor CLI if present, or local `check.sh` inside `workdir/path`."""
     target = (workdir / job["path"]).resolve()
-    if not str(target).startswith(str(workdir.resolve())) or not target.exists():
+    if not target.is_relative_to(workdir.resolve()) or not target.exists():
         return {"ok": False, "passed": 0, "total": job["attempts"], "error": f"path {job['path']!r} not found"}
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
