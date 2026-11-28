@@ -1216,13 +1216,15 @@ async def test_live_integration_with_v4_core_runtime_and_server(tmp_path: Path):
         assert rt.view().spent("run", "usd") == pytest.approx(0.0205, abs=1e-8)
         assert rt.view().spent("seat/coder-1", "tokens") == 1500
 
-        # Call 2 refused on budget exhaustion (402 from core -> 429 to LLM client!)
+        # Call 2 refused on budget exhaustion (402 from core -> 402 budget_exceeded to LLM client, NEVER 429!)
         r2 = await client.post(
             "/anthropic/v1/messages",
             headers={"x-api-key": tok},
             json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "again"}], "stream": True},
         )
-        assert r2.status_code == 429
+        assert r2.status_code == 402
+        assert r2.headers.get("x-swarmory-reason") == "budget_exceeded"
+        assert r2.json()["error"]["type"] == "budget_exceeded"
 
     await proxy.aclose()
     rt.close()
@@ -1401,4 +1403,85 @@ async def test_load_proxy_policy_wired_into_proxy_server():
         assert rg.status_code == 200
         assert captured[-1]["body"]["tools"] == [{"functionDeclarations": [{"name": "edit_file"}]}]
 
+    await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_codex_early_close_after_response_completed_bills_exact_usd():
+    """Regression: Codex closes socket right after SSE response.completed -> exact USD, incomplete=False!"""
+    got_completed = asyncio.Event()
+
+    async def codex_sse(request: httpx.Request) -> httpx.Response:
+        async def gen():
+            yield b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+            yield (
+                b'data: {"type":"response.completed","response":{"model":"gpt-5.4","status":"completed",'
+                b'"usage":{"input_tokens":4000,"input_tokens_details":{"cached_tokens":2000},'
+                b'"output_tokens":500,"output_tokens_details":{"reasoning_tokens":100}}}}\n\n'
+            )
+            got_completed.set()
+            await asyncio.sleep(5.0)  # upstream lingers; Codex cancels/closes immediately after response.completed!
+
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_AsyncBytes(gen()))
+
+    internal = FakeInternalServer()
+    proxy, _app = _make_proxy(internal, codex_sse)
+    body_bytes = json.dumps({"model": "gpt-5.4", "input": "hi", "stream": True}).encode()
+    scope = {
+        "type": "http", "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/openai/v1/responses", "raw_path": b"/openai/v1/responses", "query_string": b"",
+        "headers": [(b"authorization", b"Bearer a2.s1.sig"), (b"content-type", b"application/json")],
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+    stream_resp = await proxy.handle(Request(scope, receive))
+    assert isinstance(stream_resp, StreamingResponse)
+
+    async def consume_until_completed():
+        async for _chunk in stream_resp.body_iterator:
+            if got_completed.is_set():
+                await asyncio.sleep(0)
+
+    task = asyncio.create_task(consume_until_completed())
+    await asyncio.wait_for(got_completed.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(internal.charges) == 1
+    assert len(internal.holds) == 0
+    ch = internal.charges[0]
+    assert ch["incomplete"] is False
+    expected = round(2000 * 2.5e-6 + 2000 * 0.25e-6 + 500 * 15e-6, 8)
+    assert ch["usd"] == pytest.approx(expected, abs=1e-8)
+    assert ch["tokens"] == 4500
+    assert ch["usage"]["reasoning"] == 100
+    await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_budget_exceeded_402_distinct_from_rate_limit_429():
+    """Over-budget hold returns 402 + budget_exceeded (never 429); upstream 429 stays 429 + pause."""
+    class OverBudgetInternal(FakeInternalServer):
+        def asgi_app(self) -> Starlette:
+            app = super().asgi_app()
+            async def deny_hold(request: Request) -> Response:
+                return JSONResponse({"error": "over_budget", "detail": "run usd limit reached"}, status_code=402)
+            app.router.routes[1] = Route("/internal/hold", deny_hold, methods=["POST"])
+            return app
+
+    internal = OverBudgetInternal()
+    proxy, app = _make_proxy(internal, lambda req: httpx.Response(200, json={}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        r_openai = await client.post(
+            "/openai/v1/responses",
+            headers={"authorization": "Bearer a2.s1.sig"},
+            json={"model": "gpt-5.4", "input": "hi"},
+        )
+        assert r_openai.status_code == 402
+        assert r_openai.headers.get("x-swarmory-reason") == "budget_exceeded"
+        assert r_openai.json()["error"]["type"] == "budget_exceeded"
+        assert len(internal.pauses) == 0
     await proxy.aclose()

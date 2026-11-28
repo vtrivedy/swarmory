@@ -482,3 +482,62 @@ def test_guide_renderer_extension_driven_and_private_prompt(tmp_path: Path):
     assert set(hashes.keys()) == {"researcher-1", "judge"}
     assert (tmp_path / "guides" / "researcher-1.md").is_file()
     assert (tmp_path / "guides" / "judge.md").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. Option A regressions: GET /brief.md (--goal), 402 budget_exceeded vs 429, 401 surfacing
+# ---------------------------------------------------------------------------
+
+
+def test_worker_fetches_brief_md_budget_402_not_outage_and_401_logged(tmp_path: Path):
+    from swarmory.worker import _is_budget_exceeded, _is_transient_outage
+
+    # A. 402 / budget_exceeded MUST NEVER match as transient outage!
+    assert _is_budget_exceeded("HTTP 402 budget_exceeded", "") is True
+    assert _is_transient_outage("HTTP 402 budget_exceeded", "") is False
+    assert _is_transient_outage("HTTP 429 rate_limit_exceeded", "") is True
+    assert _is_budget_exceeded("HTTP 429 rate_limit_exceeded", "") is False
+
+    # B. Worker fetches GET /brief.md into work/BRIEF.md and injects into initial prompt (chat kit),
+    #    AND surfaces exit-0 401 auth errors cleanly into session.err + worker.log + traces!
+    rt = Runtime(
+        tmp_path / "server",
+        {
+            "run_id": "brief-run",
+            "seats": [{"name": "alice", "group": "g1", "model": "mock/chat", "harness": "mock"}],
+            "budget": {"usd": 5.0},
+            "brief": "# Mission Goal\nBuild a clean parser.\n",
+        },
+        {"secret": "brief-sec", "op": "op-tok", "view": "view-tok", "gateway": "gw-tok"},
+    )
+    (tmp_path / "server" / "BRIEF.md").write_text("# Mission Goal\nBuild a clean parser.\n", encoding="utf-8")
+    with _LiveServer(rt) as srv:
+        seat_dir = tmp_path / "seat-alice"
+        env = {
+            **os.environ,
+            "SWARMORY_URL": srv.url,
+            "SWARMORY_SEAT_TOKEN": rt.seat_token("alice"),
+            "SWARMORY_SEAT": "alice",
+            "SWARMORY_GROUP": "g1",
+            "SWARMORY_HARNESS": "mock",
+            "SWARMORY_HAS_GIT": "0",
+            "SWARMORY_DIR": str(seat_dir),
+            "SWARMORY_MOCK_SCRIPT": json.dumps({"exit": 0, "error": "HTTP 401 invalid_api_key", "tokens": {}}),
+        }
+        worker = SeatWorker(env=env, trace_flush_interval=0.05)
+        assert worker.setup_workspace() == ""
+        brief_file = seat_dir / "work" / "BRIEF.md"
+        assert brief_file.is_file()
+        assert "Build a clean parser." in brief_file.read_text()
+        prompt = worker._build_first_prompt("", "")
+        assert "Build a clean parser." in prompt
+
+        # Exit-0 401 error is surfaced in session-001.err, worker.log, and traces (never silent!)
+        code, _evs, term_err, err_tail = worker.run_session(1, prompt)
+        assert code == 0
+        assert "401" in (term_err or "")
+        assert "401" in err_tail
+        assert "401" in (seat_dir / "sessions" / "session-001.err").read_text()
+        assert "auth_error" in (seat_dir / "worker.log").read_text()
+        trace_rows = [json.loads(l) for l in (tmp_path / "server" / "traces" / "alice.jsonl").read_text().splitlines() if l.strip()]
+        assert any(r["kind"] == "stderr" and "401" in r["text"] for r in trace_rows)

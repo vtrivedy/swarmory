@@ -17,13 +17,17 @@ from typing import Any
 from swarmory.client import Refused, SeatClient
 from swarmory.harnesses import Endpoint, get_harness
 
-RETRY_BASE_S = 60.0
-KILL_GRACE_S = 30.0
-STDERR_TAIL_BYTES = 8192
+RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
 SKILL_DIRS = (".agents/skills", ".claude/skills")
 REBASE_WARNING = (
     "Your clone is in the middle of a rebase or merge. Run `git status`, then finish it "
     "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`)."
+)
+BUDGET_EXCEEDED_RE = re.compile(
+    r"(?:\b402\b|budget[_ ]exceeded|budget[_ ]spent|insufficient[_ ]budget)", re.IGNORECASE
+)
+AUTH_ERROR_RE = re.compile(
+    r"(?:\b401\b|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid x-api-key|\bunauthorized\b)", re.IGNORECASE
 )
 TRANSIENT_OUTAGE_RE = re.compile(
     r"(?:\b429\b|\b500\b|\b502\b|\b503\b|\b504\b|rate[ _-]?limit|overloaded|"
@@ -39,9 +43,8 @@ def parse_cli_args(raw: str) -> list[str]:
         parsed = json.loads(raw)
         if isinstance(parsed, list):
             return [str(x) for x in parsed if str(x)]
-        if isinstance(parsed, dict):
-            val = parsed.get("cli_args")
-            return [str(x) for x in val if str(x)] if isinstance(val, list) else []
+        if isinstance(parsed, dict) and isinstance(parsed.get("cli_args"), list):
+            return [str(x) for x in parsed["cli_args"] if str(x)]
         return []
     except ValueError:
         return [a for a in raw.splitlines() if a]
@@ -52,7 +55,14 @@ def _clean_env(env: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k not in drop}
 
 
+def _is_budget_exceeded(term_err: str | None, stderr_tail: str) -> bool:
+    blob = f"{term_err or ''}\n{stderr_tail}"
+    return bool(blob.strip() and BUDGET_EXCEEDED_RE.search(blob))
+
+
 def _is_transient_outage(term_err: str | None, stderr_tail: str) -> bool:
+    if _is_budget_exceeded(term_err, stderr_tail):
+        return False
     blob = f"{term_err or ''}\n{stderr_tail}"
     return bool(blob.strip() and TRANSIENT_OUTAGE_RE.search(blob))
 
@@ -76,26 +86,21 @@ def link_skills(work: Path) -> None:
 
 
 def format_events(events: list[dict[str, Any]]) -> str:
-    lines: list[str] = []
-    for ev in events:
-        seq = ev.get("seq")
-        ref = f" (on #{ev['on']})" if ev.get("on") else ""
-        lines.append(
-            f"[#{seq} t={ev.get('tick', 0)} {ev.get('by')} {ev.get('kind')}{ref}] "
-            f"{json.dumps(ev.get('body') or {}, ensure_ascii=False)}"
-        )
-    return "\n".join(lines)
+    return "\n".join(
+        f"[#{ev.get('seq')} t={ev.get('tick', 0)} {ev.get('by')} {ev.get('kind')}"
+        f"{(' (on #' + str(ev['on']) + ')') if ev.get('on') else ''}] {json.dumps(ev.get('body') or {}, ensure_ascii=False)}"
+        for ev in events
+    )
 
 
 def format_brief(brief: dict[str, Any]) -> str:
     if not brief:
         return ""
-    sections = brief.get("sections") or {}
     lines = [
         "## Current Swarm Brief",
         f"- tick={brief.get('tick', 0)} last_seq={brief.get('last_seq', 0)} seats={len(brief.get('seats') or ())}",
     ]
-    for name, snap in sorted(sections.items()):
+    for name, snap in sorted((brief.get("sections") or {}).items()):
         lines.append(f"- **{name}**: {json.dumps(snap, ensure_ascii=False)}")
     return "\n".join(lines)
 
@@ -118,35 +123,21 @@ class SeatWorker:
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
         self.has_git = self.env.get("SWARMORY_HAS_GIT", "0") in ("1", "true", "True")
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
-        self.work = self.dir / "work"
-        self.sessions = self.dir / "sessions"
-        self.resumable = self.dir / "resumable"
-        self.conversations = (
-            Path.home() / self.harness.home / self.harness.conversations
-            if self.harness.conversations
-            else None
-        )
+        self.work, self.sessions, self.resumable = self.dir / "work", self.dir / "sessions", self.dir / "resumable"
+        self.conversations = (Path.home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.model_meta = json.loads(self.env["SWARMORY_MODEL_META"]) if self.env.get("SWARMORY_MODEL_META") else {}
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
         self.hooks_midturn = self.env.get("SWARMORY_HOOKS_MIDTURN", "0") in ("1", "true", "True")
         self.deadline = float(self.env.get("SWARMORY_DEADLINE") or (time.time() + 3600))
-        self.proxy_url = (
-            self.env.get("SWARMORY_PROXY_URL")
-            or self.env.get("SWARMORY_GATEWAY_URL")
-            or self.client.url.rstrip("/")
-        ).rstrip("/")
+        self.proxy_url = (self.env.get("SWARMORY_PROXY_URL") or self.env.get("SWARMORY_GATEWAY_URL") or self.client.url).rstrip("/")
         self.proxy_token = self.env.get("SWARMORY_PROXY_TOKEN") or self.env.get("SWARMORY_GW_TOKEN") or ""
         raw_guide = (self.env.get("SWARMORY_GUIDE") or "").strip()
         self.guide_url = raw_guide if raw_guide.startswith(("http://", "https://")) else None
-        self.guide_path = (
-            (self.dir / "guide.md") if (not raw_guide or self.guide_url) else Path(raw_guide)
-        )
+        self.guide_path = (self.dir / "guide.md") if (not raw_guide or self.guide_url) else Path(raw_guide)
         self.reset_to = self.env.get("SWARMORY_RESET_TO") or None
         self.fresh_on_start = self.env.get("SWARMORY_FRESH_SESSION", "0") in ("1", "true", "True")
-        self.heartbeat_interval = float(heartbeat_interval)
-        self.trace_flush_interval = float(trace_flush_interval)
-        self.retry_base_s = float(retry_base_s)
+        self.heartbeat_interval, self.trace_flush_interval, self.retry_base_s = float(heartbeat_interval), float(trace_flush_interval), float(retry_base_s)
         self.check_model = (self.harness.name != "mock") if check_model is None else bool(check_model)
         self.running: subprocess.Popen[Any] | None = None
         self._turn_counter = 0
@@ -156,6 +147,12 @@ class SeatWorker:
 
     def nap(self, seconds: float) -> None:
         time.sleep(max(0.0, min(seconds, max(0.0, self.left()))))
+
+    def _log_diag(self, msg: str) -> None:
+        with contextlib.suppress(OSError):
+            self.dir.mkdir(parents=True, exist_ok=True)
+            with (self.dir / "worker.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
 
     def started(self) -> bool:
         if self.conversations is not None:
@@ -176,41 +173,43 @@ class SeatWorker:
                 shutil.rmtree(self.conversations, ignore_errors=True)
             self.resumable.unlink(missing_ok=True)
 
-    def _git_env(self) -> dict[str, str]:
-        return {**self.env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd or self.work),
-            env=self._git_env(),
-            capture_output=True,
-            text=True,
-        )
+        env = {**self.env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        proc = subprocess.run(["git", *args], cwd=str(cwd or self.work), env=env, capture_output=True, text=True)
         if check and proc.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
         return proc.stdout.strip()
+
+    def _fetch_brief_md(self) -> None:
+        """Ensure `work/BRIEF.md` is populated from `GET /brief.md` when missing or in chat mode."""
+        brief_md = self.work / "BRIEF.md"
+        if brief_md.is_file() and brief_md.read_text(encoding="utf-8", errors="replace").strip():
+            return
+        with contextlib.suppress(Exception):
+            raw = self.client._request_raw("GET", "/brief.md", timeout=15.0)
+            if raw and raw.strip():
+                self.work.mkdir(parents=True, exist_ok=True)
+                brief_md.write_bytes(raw)
 
     def setup_workspace(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         if not self.has_git:
+            self._fetch_brief_md()
             link_skills(self.work)
             return ""
 
         if not (self.work / ".git").is_dir():
             bundle = self.dir / "seed.bundle"
+            branch = self.env.get("SWARMORY_BRANCH") or "main"
             cloned = False
             try:
                 self.client.download_seed_bundle(bundle)
-                if self.work.exists():
-                    shutil.rmtree(self.work)
-                branch = self.env.get("SWARMORY_BRANCH") or "main"
+                shutil.rmtree(self.work, ignore_errors=True)
                 try:
                     self._git("clone", "-q", "-b", branch, str(bundle), str(self.work), cwd=self.dir)
                 except RuntimeError:
-                    if self.work.exists():
-                        shutil.rmtree(self.work)
+                    shutil.rmtree(self.work, ignore_errors=True)
                     self._git("clone", "-q", str(bundle), str(self.work), cwd=self.dir)
                     self._git("checkout", "-q", "-B", branch, f"origin/{branch}", check=False)
                 self._git("remote", "set-url", "origin", self.client.git_remote())
@@ -218,63 +217,35 @@ class SeatWorker:
             except (Refused, ConnectionError, RuntimeError):
                 cloned = False
             if not cloned:
-                if self.work.exists():
-                    shutil.rmtree(self.work)
-                self._git(
-                    "clone",
-                    "-q",
-                    "-c",
-                    f"http.extraHeader=Authorization: Bearer {self.client.token}",
-                    self.client.git_remote(),
-                    str(self.work),
-                    cwd=self.dir,
-                )
+                shutil.rmtree(self.work, ignore_errors=True)
+                self._git("clone", "-q", "-c", f"http.extraHeader=Authorization: Bearer {self.client.token}", self.client.git_remote(), str(self.work), cwd=self.dir)
 
         (self.work / ".git" / "index.lock").unlink(missing_ok=True)
         for k, v in (
-            ("user.name", self.client.seat),
-            ("user.email", f"{self.client.seat}@swarmory.local"),
-            ("http.postBuffer", str(512 << 20)),
-            ("pull.rebase", "true"),
-            ("rebase.autoStash", "true"),
-            ("credential.helper", ""),
+            ("user.name", self.client.seat), ("user.email", f"{self.client.seat}@swarmory.local"),
+            ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"), ("credential.helper", ""),
         ):
             self._git("config", "--local", k, v)
         self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
-
         if self.reset_to:
             self._git("fetch", "-q", "origin")
             self._git("checkout", "-f", self.reset_to)
             self._git("clean", "-fd")
 
+        self._fetch_brief_md()
         link_skills(self.work)
         setup_sh = self.work / "setup.sh"
         if not setup_sh.is_file():
             return ""
-        code, out = self._run_simple(["bash", "setup.sh"], cwd=self.work, env=_clean_env(self.env))
-        if code == 0:
-            return ""
-        tail = "\n".join(out.rstrip("\n").splitlines()[-20:])
-        return f"setup.sh failed (exit {code}):\n{tail}"
-
-    def _run_simple(self, cmd: list[str], *, cwd: Path, env: dict[str, str]) -> tuple[int, str]:
-        proc = self.running = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        proc = self.running = subprocess.Popen(["bash", "setup.sh"], cwd=str(self.work), env=_clean_env(self.env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             out, _ = proc.communicate(timeout=max(1.0, self.left()))
         except subprocess.TimeoutExpired:
             self._terminate(proc)
             out, _ = proc.communicate()
         self.running = None
-        rc = proc.returncode if proc.returncode is not None else 1
-        return (rc if rc >= 0 else 128 - rc), out or ""
+        code = proc.returncode if (proc.returncode is not None and proc.returncode >= 0) else 128 - (proc.returncode or -1)
+        return "" if code == 0 else f"setup.sh failed (exit {code}):\n" + "\n".join((out or "").rstrip("\n").splitlines()[-20:])
 
     def _terminate(self, proc: subprocess.Popen[Any]) -> None:
         proc.terminate()
@@ -284,6 +255,7 @@ class SeatWorker:
             proc.kill()
 
     def _build_first_prompt(self, events_text: str, extra: str) -> str:
+        self._fetch_brief_md()
         parts: list[str] = []
         brief_md = self.work / "BRIEF.md"
         if brief_md.is_file():
@@ -297,94 +269,51 @@ class SeatWorker:
         if self.guide_path.is_file():
             parts.append(self.guide_path.read_text(encoding="utf-8").rstrip("\n"))
         with contextlib.suppress(Exception):
-            brief_data = self.client.view_brief()
-            brief_text = format_brief(brief_data)
-            if brief_text:
-                parts.append(brief_text)
+            if btxt := format_brief(self.client.view_brief()):
+                parts.append(btxt)
         if extra:
             parts.append(extra)
         if events_text:
             parts.append("## Delivered events\n" + events_text)
         return "\n\n".join(p for p in parts if p)
 
-    def _start_heartbeat_thread(self, stop_ev: threading.Event) -> threading.Thread:
-        def _loop() -> None:
-            while not stop_ev.wait(self.heartbeat_interval):
-                with contextlib.suppress(Exception):
-                    self.client.heartbeat({"turn": self._turn_counter})
-
-        t = threading.Thread(target=_loop, name=f"hb-{self.client.seat}", daemon=True)
-        t.start()
-        return t
-
     def run_session(self, turn: int, prompt: str) -> tuple[int, list[dict[str, Any]], str | None, str]:
         """Run one harness turn with live normalized trace streaming and stderr capture."""
         was_resumed = self.started()
-        if self.has_git:
-            git_dir = self.work / ".git"
-            if any((git_dir / p).exists() for p in ("rebase-merge", "rebase-apply", "MERGE_HEAD")):
-                prompt = f"{REBASE_WARNING}\n\n{prompt}"
+        if self.has_git and any((self.work / ".git" / p).exists() for p in ("rebase-merge", "rebase-apply", "MERGE_HEAD")):
+            prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
-        self.harness.setup(
-            self.work,
-            llm,
-            model=self.model,
-            meta=self.model_meta,
-            hooks_midturn=self.hooks_midturn,
-        )
+        self.harness.setup(self.work, llm, model=self.model, meta=self.model_meta, hooks_midturn=self.hooks_midturn)
         cmd = self.harness.cmd(prompt, resume=was_resumed, model=self.model, args=self.args)
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
-        out_f = self.sessions / f"session-{n:03d}.jsonl"
-        err_f = self.sessions / f"session-{n:03d}.err"
+        out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"
 
         env = {
-            **_clean_env(self.env),
-            **self.harness.sandboxed,
-            **self.harness.env(llm),
-            "SWARMORY_TURN": str(turn),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
+            **_clean_env(self.env), **self.harness.sandboxed, **self.harness.env(llm),
+            "SWARMORY_TURN": str(turn), "SWARMORY_URL": self.client.url,
+            "SWARMORY_SEAT": self.client.seat, "SWARMORY_GROUP": self.client.group, "SWARMORY_DIR": str(self.dir),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
         }
-        # Allow harness child CLI tools (e.g. `swarmory act`) to speak to server with seat token.
         if self.client.token:
-            env["SWARMORY_TOKEN"] = self.client.token
-            env["SWARMORY_SEAT_TOKEN"] = self.client.token
-        env["SWARMORY_URL"] = self.client.url
-        env["SWARMORY_SEAT"] = self.client.seat
-        env["SWARMORY_GROUP"] = self.client.group
-        env["SWARMORY_DIR"] = str(self.dir)
+            env["SWARMORY_TOKEN"] = env["SWARMORY_SEAT_TOKEN"] = self.client.token
 
-        parser = self.harness.make_parser()
-        all_events: list[dict[str, Any]] = []
-        pending_batch: list[dict[str, Any]] = []
-        last_flush = time.monotonic()
+        parser, all_events, pending, last_flush = self.harness.make_parser(), [], [], time.monotonic()
 
         def _flush(force: bool = False) -> None:
             nonlocal last_flush
-            if not pending_batch:
+            if not pending or (not force and (time.monotonic() - last_flush) < self.trace_flush_interval):
                 return
-            now = time.monotonic()
-            if not force and (now - last_flush) < self.trace_flush_interval:
-                return
-            batch = list(pending_batch)
-            pending_batch.clear()
-            last_flush = now
+            batch = list(pending)
+            pending.clear()
+            last_flush = time.monotonic()
             with contextlib.suppress(Exception):
                 self.client.append_traces(batch)
 
         with out_f.open("w", encoding="utf-8") as raw_out, err_f.open("wb") as raw_err:
             proc = self.running = subprocess.Popen(
-                cmd,
-                cwd=str(self.work),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=raw_err,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+                cmd, cwd=str(self.work), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=raw_err, text=True, encoding="utf-8", errors="replace", bufsize=1,
             )
 
             def _reader() -> None:
@@ -392,24 +321,23 @@ class SeatWorker:
                 for line in proc.stdout:
                     raw_out.write(line)
                     raw_out.flush()
-                    parsed = parser(line)
-                    if parsed:
+                    if parsed := parser(line):
                         ts = round(time.time(), 3)
                         for ev in parsed:
                             norm = {"ts": ts, "turn": turn, **ev}
                             all_events.append(norm)
-                            pending_batch.append(norm)
+                            pending.append(norm)
                     _flush(force=False)
 
-            reader_t = threading.Thread(target=_reader, name=f"trace-{self.client.seat}", daemon=True)
-            reader_t.start()
+            rt = threading.Thread(target=_reader, name=f"trace-{self.client.seat}", daemon=True)
+            rt.start()
             try:
                 proc.wait(timeout=max(1.0, self.left()))
             except subprocess.TimeoutExpired:
                 self._terminate(proc)
                 proc.wait()
             finally:
-                reader_t.join(timeout=5.0)
+                rt.join(timeout=5.0)
                 if proc.stdout is not None:
                     with contextlib.suppress(Exception):
                         proc.stdout.close()
@@ -417,34 +345,41 @@ class SeatWorker:
 
         rc = proc.returncode if proc.returncode is not None else 1
         code = rc if rc >= 0 else 128 - rc
-        term_err = self.harness.terminal_error(all_events)
-        tokens = self.harness.used_tokens(all_events)
+        term_err, tokens = self.harness.terminal_error(all_events), self.harness.used_tokens(all_events)
 
         err_tail = ""
         if code != 0 or term_err is not None:
             with contextlib.suppress(OSError):
                 raw_err_bytes = err_f.read_bytes()
-                if raw_err_bytes:
-                    err_tail = raw_err_bytes[-STDERR_TAIL_BYTES:].decode("utf-8", errors="replace").strip()
-                    if err_tail:
-                        pending_batch.append({
-                            "ts": round(time.time(), 3),
-                            "turn": turn,
-                            "kind": "stderr",
-                            "file": err_f.name,
-                            "text": err_tail,
-                        })
+                err_tail = raw_err_bytes[-STDERR_TAIL_BYTES:].decode("utf-8", errors="replace").strip() if raw_err_bytes else ""
+            if term_err and term_err not in err_tail:
+                err_tail = f"{err_tail}\n{term_err}".strip() if err_tail else term_err
+                with contextlib.suppress(OSError), err_f.open("a", encoding="utf-8") as ef:
+                    ef.write(term_err + "\n")
+            if err_tail:
+                tag = "auth_error" if AUTH_ERROR_RE.search(err_tail) else "session_error"
+                self._log_diag(f"turn={turn} {tag} exit={code}: {err_tail.splitlines()[-1][:240]}")
+                pending.append({"ts": round(time.time(), 3), "turn": turn, "kind": "stderr", "file": err_f.name, "text": err_tail})
 
         _flush(force=True)
-
-        # Smart resume: NEVER mark 0-token crashed sessions resumable!
         if code == 0 and term_err is None and tokens > 0:
             if self.conversations is None:
                 self.resumable.touch()
         elif not was_resumed and tokens == 0 and (code != 0 or term_err is not None):
             self._clear_empty_conversations()
-
         return code, all_events, term_err, err_tail
+
+    def _wait_budget_raise(self) -> tuple[int | None, str]:
+        while self.left() > 0:
+            nxt = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
+            st = nxt.get("status")
+            if st in ("ended", "removed"):
+                return None, ""
+            if st == "ok":
+                self._turn_counter += 1
+                return self._turn_counter, (format_events(nxt.get("events") or []) or "Budget raised. Continue your work.")
+            self.nap(min(5.0, self.left()))
+        return None, ""
 
     def live(self) -> None:
         failed_setup = self.setup_workspace()
@@ -455,85 +390,56 @@ class SeatWorker:
         pending_prompt = ""
 
         stop_hb = threading.Event()
-        hb_thread = self._start_heartbeat_thread(stop_hb)
+        hb_t = threading.Thread(target=lambda: [self.client.heartbeat({"turn": self._turn_counter}) for _ in iter(lambda: stop_hb.wait(self.heartbeat_interval), True)], daemon=True)
+        hb_t.start()
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
-
             while self.left() > 0:
                 if pending_turn is None:
                     res = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
                     st = res.get("status")
                     if st in ("ended", "removed"):
                         break
+                    if st == "budget_spent":
+                        self.nap(min(5.0, self.left()))
+                        continue
                     if st == "paused":
-                        wait_s = max(
-                            1.0,
-                            float(res.get("wait_s", 5.0)),
-                            min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0,
-                        )
-                        self.nap(wait_s)
+                        self.nap(max(1.0, float(res.get("wait_s", 5.0)), min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0))
                         pauses += 1
                         continue
                     if st != "ok":
                         continue
-
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
                     ev_text = format_events(res.get("events") or [])
-                    if not self.started():
-                        pending_prompt = self._build_first_prompt(ev_text, extra)
-                    else:
-                        pending_prompt = (
-                            f"{extra}\n\n{ev_text}".strip()
-                            if extra
-                            else (ev_text or "Continue your work.")
-                        )
+                    pending_prompt = self._build_first_prompt(ev_text, extra) if not self.started() else (f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work."))
                     extra = ""
 
                 code, _events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
                 if self.left() <= 0:
                     break
 
+                budget_hit = _is_budget_exceeded(term_err, err_tail)
                 transient = _is_transient_outage(term_err, err_tail)
                 turn_status = (
-                    "paused"
-                    if transient
-                    else ("ok" if (code == 0 and term_err is None) else f"error:{term_err or f'exit:{code}'}")
+                    "budget_spent" if budget_hit
+                    else ("paused" if transient else ("ok" if (code == 0 and term_err is None) else f"error:{term_err or f'exit:{code}'}"))
                 )
-                end = self.client.turn_end(
-                    pending_turn,
-                    status=turn_status,
-                    check_model=self.check_model,
-                )
+                end = self.client.turn_end(pending_turn, status=turn_status, check_model=self.check_model)
                 est = end.get("status", "ok")
 
-                # Never wipe conversation context on transient 429/5xx outages!
+                if est == "budget_spent" or budget_hit:
+                    self._log_diag(f"turn={pending_turn} budget_spent; waiting for budget raise")
+                    pending_turn, pending_prompt = self._wait_budget_raise()
+                    if pending_turn is None:
+                        return
+                    continue
                 if est == "paused" or transient:
-                    wait_s = max(
-                        1.0,
-                        float(end.get("wait_s", 5.0)),
-                        min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0,
-                    )
-                    self.nap(wait_s)
+                    self.nap(max(1.0, float(end.get("wait_s", 5.0)), min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0))
                     pauses += 1
                     pending_prompt = "Provider outage/rate-limit has passed. Continue your turn."
                     continue
-
-                if est == "budget_spent":
-                    pending_turn = None
-                    while self.left() > 0:
-                        nxt = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
-                        if nxt.get("status") in ("ended", "removed"):
-                            return
-                        self.nap(min(30.0, self.left()))
-                        if nxt.get("status") == "ok":
-                            self._turn_counter += 1
-                            pending_turn = self._turn_counter
-                            pending_prompt = format_events(nxt.get("events") or []) or "Continue your work."
-                            break
-                    continue
-
                 if est == "ok" and code == 0 and term_err is None:
                     fails = pauses = 0
                     pending_turn = None
@@ -543,28 +449,19 @@ class SeatWorker:
                 self.nap(min(self.retry_base_s, self.left()))
                 if fails >= 2:
                     extra = self.set_aside(f"{fails} consecutive failures ({est}, exit={code}, err={term_err})")
-                    fails = 0
-                    pending_prompt = self._build_first_prompt("", extra)
+                    fails, pending_prompt = 0, self._build_first_prompt("", extra)
                 else:
-                    pending_prompt = (
-                        f"Previous session failed ({est}, exit={code}"
-                        + (f", {term_err}" if term_err else "")
-                        + "). Retry."
-                    )
+                    pending_prompt = f"Previous session failed ({est}, exit={code}{f', {term_err}' if term_err else ''}). Retry."
         finally:
             stop_hb.set()
-            hb_thread.join(timeout=2.0)
+            hb_t.join(timeout=2.0)
 
 
 def main() -> None:
-    def stop(sig: int, _frame: Any) -> None:
-        raise SystemExit(128 + sig)
-
     with contextlib.suppress(OSError):
         os.setpgid(0, 0)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, stop)
-
+        signal.signal(sig, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
     worker = SeatWorker()
     try:
         worker.live()
