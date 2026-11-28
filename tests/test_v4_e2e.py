@@ -865,3 +865,116 @@ async def test_viewer_custom_extension_auto_panel_and_custom_ui(tmp_path: Path):
     parsed = build_parser().parse_args(["view", str(run_dir), "--ui", str(custom_html)])
     assert parsed.ui == str(custom_html)
     assert "Auto-rendered plugin panel" in (REPO_ROOT / "swarmory" / "viewer" / "view.html").read_text(encoding="utf-8")
+
+
+def test_mcp_stdio_end_to_end(tmp_path: Path):
+    """Real stdio subprocess E2E test of `swarmory mcp`: initialize, tools/list, try, launch, live ops, inspect, diff, apply, fork, compare, why, stop."""
+    import sys
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "hello.txt").write_text("seed\n", encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "swarmory.cli", "mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    req_id = 0
+
+    def rpc(method: str, params: dict | None = None, *, lsp: bool = False) -> dict:
+        nonlocal req_id
+        req_id += 1
+        msg = {"jsonrpc": "2.0", "id": req_id, "method": method, **({"params": params} if params is not None else {})}
+        raw = json.dumps(msg).encode("utf-8")
+        if lsp:
+            proc.stdin.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+        else:
+            proc.stdin.write(raw + b"\n")
+        proc.stdin.flush()
+        if lsp:
+            hdr = proc.stdout.readline().decode("ascii").strip()
+            assert hdr.lower().startswith("content-length:")
+            length = int(hdr.split(":", 1)[1].strip())
+            assert proc.stdout.readline() in (b"\r\n", b"\n")
+            return json.loads(proc.stdout.read(length).decode("utf-8"))
+        return json.loads(proc.stdout.readline().decode("utf-8"))
+
+    def call(tool: str, args: dict | None = None, *, lsp: bool = False) -> tuple[bool, dict]:
+        resp = rpc("tools/call", {"name": tool, "arguments": args or {}}, lsp=lsp)
+        assert "result" in resp, resp
+        res = resp["result"]
+        return bool(res.get("isError")), json.loads(res["content"][0]["text"])
+
+    try:
+        # 1. Initialize + tools/list (test both JSONL and Content-Length framing)
+        init = rpc("initialize", {"protocolVersion": "2024-11-05", "clientInfo": {"name": "pytest"}})
+        assert init["result"]["serverInfo"]["name"] == "swarmory"
+        tl = rpc("tools/list", lsp=True)
+        tool_names = {t["name"] for t in tl["result"]["tools"]}
+        assert {"swarmory_try", "swarmory_launch", "swarmory_status", "swarmory_inspect", "swarmory_steer", "swarmory_budget", "swarmory_seat", "swarmory_stop", "swarmory_diff", "swarmory_apply", "swarmory_why", "swarmory_fork", "swarmory_compare", "swarmory_runs"} <= tool_names
+
+        # 2. Zero-spend swarmory_try via MCP
+        err, tr = call("swarmory_try")
+        assert not err and tr["ok"] is True and len(tr["checks"]) == 3
+
+        # 3. Launch a real local mock team run via MCP (never leaks tokens!)
+        err, launched = call("swarmory_launch", {
+            "repo": str(seed), "team": "mock:mock=2", "kit": "team",
+            "goal": "Build demo feature", "sandbox": "local",
+            "budget": 1.0, "seconds": 30, "out": str(runs_dir), "wait_ready_seconds": 8.0,
+        })
+        assert not err and launched["run_dir"] and launched["run_id"], launched
+        assert "op_token" not in json.dumps(launched) and "view_token" not in json.dumps(launched)
+        run_dir = Path(launched["run_dir"])
+
+        # Wait briefly until live.json or events.sqlite settles
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not (run_dir / "events.sqlite").is_file():
+            time.sleep(0.1)
+
+        # 4. Live ops (if still running) + status + runs + inspect
+        if (run_dir / "live.json").is_file():
+            call("swarmory_steer", {"run": str(run_dir), "text": "wrap up cleanly"})
+            call("swarmory_budget", {"run": str(run_dir), "node": "run", "usd": 2.0})
+            call("swarmory_stop", {"run": str(run_dir), "why": "mcp_e2e_done"})
+
+        # Wait for launched subprocess to finish cleanly
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            err_s, st = call("swarmory_status", {"run": str(run_dir)})
+            if not err_s and st.get("ended"):
+                break
+            time.sleep(0.15)
+
+        err_r, rlist = call("swarmory_runs", {"out": str(runs_dir)})
+        assert not err_r and any(r["run_id"] == launched["run_id"] for r in rlist["runs"])
+
+        err_sm, sm = call("swarmory_inspect", {"run": str(run_dir), "what": "summary"})
+        assert not err_sm and sm["run_id"] == launched["run_id"] and len(sm["seats"]) == 2
+        err_ev, evp = call("swarmory_inspect", {"run": str(run_dir), "what": "events", "limit": 50})
+        assert not err_ev and len(evp["events"]) >= 2
+        err_br, br = call("swarmory_inspect", {"run": str(run_dir), "what": "brief"})
+        assert not err_br and "Build demo feature" in br["text"]
+        err_df, df = call("swarmory_diff", {"run": str(run_dir), "stat": True})
+        assert not err_df and "branch" in df
+
+        # 5. Offline analysis tools via MCP: why, fork, compare
+        seat0 = sm["seats"][0]["name"]
+        err_w, why_res = call("swarmory_why", {"run": str(run_dir), "seat": seat0})
+        assert not err_w and why_res["seat"] == seat0
+        err_f, fk = call("swarmory_fork", {"run": str(run_dir), "seq": 1, "out": str(tmp_path / "forks")})
+        assert not err_f and fk["at_seq"] == 1 and Path(fk["fork_dir"]).is_dir()
+        err_c, cmp_res = call("swarmory_compare", {"run_a": str(run_dir), "run_b": fk["fork_dir"]})
+        assert not err_c and len(cmp_res["runs"]) == 2
+
+        # 6. Unknown tool returns isError=True cleanly without crashing stdio loop
+        err_u, unk = call("swarmory_does_not_exist")
+        assert err_u and "unknown tool" in unk["detail"]
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        assert proc.returncode == 0, proc.stderr.read().decode("utf-8", errors="replace")

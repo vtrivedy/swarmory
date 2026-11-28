@@ -16,7 +16,7 @@ BUILTIN_VERB_SCHEMAS: dict[str, dict[str, tuple]] = {
     "channels.join": {"channel": ("str", 40)},
     "channels.leave": {"channel": ("str", 40)},
     "channels.send": {"channel": ("str", 40), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
-    "git.land": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))},
+    "git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))},
     "issues.open": {"title": ("str", 200), "body": ("opt", ("str", 4096)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
     "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
     "issues.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
@@ -247,6 +247,11 @@ def _cmd_view(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(_args: argparse.Namespace) -> int:
+    from swarmory.mcp import serve_stdio
+    return serve_stdio()
+
+
 def _cmd_op_simple(args: argparse.Namespace) -> int:
     url, token = _resolve_op_target(args)
     if args.cmd == "steer": payload = {"verb": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to}
@@ -431,6 +436,9 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--token", default="")
     pv.add_argument("--ui", default=None, help="Path to custom HTML viewer file to serve instead of built-in UI")
     pv.set_defaults(fn=_cmd_view)
+
+    pmcp = sub.add_parser("mcp", help="Run stdlib stdio MCP server for launching, steering, and inspecting runs")
+    pmcp.set_defaults(fn=_cmd_mcp)
 
     pst = sub.add_parser("steer", help="Send operator steer")
     pst.add_argument("text")
