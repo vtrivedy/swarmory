@@ -204,6 +204,24 @@ def _apply_proxy_policy(
         else:
             headers.pop("anthropic-beta", None)
 
+    strip_betas = policy.get("strip_betas")
+    if isinstance(strip_betas, (list, tuple)):
+        deny_betas = {str(b).strip().lower() for b in strip_betas if isinstance(b, str) and b.strip()}
+        if deny_betas:
+            for hdr_name in ("anthropic-beta", "openai-beta"):
+                if hdr_name in headers:
+                    kept_b = [b.strip() for b in headers[hdr_name].split(",") if b.strip().lower() not in deny_betas]
+                    if kept_b:
+                        headers[hdr_name] = ",".join(kept_b)
+                    else:
+                        headers.pop(hdr_name, None)
+
+    strip_headers = policy.get("strip_headers")
+    if isinstance(strip_headers, (list, tuple)):
+        for h in strip_headers:
+            if isinstance(h, str) and h.strip():
+                headers.pop(h.strip().lower(), None)
+
     return mutated
 
 
@@ -434,6 +452,48 @@ class ProxyServer:
                     return str(cfg)
         return asked
 
+    def _is_self_hosted(self, route: Any, *, use_sub: bool) -> bool:
+        if use_sub and route.login_var:
+            return False
+        if route.self_hosted:
+            return True
+        if isinstance(route, OpenAICompatRoute) or route.name == "openai":
+            key = (self.env.get(route.env_key) or "").strip()
+            return bool(self.upstream_proxy) and not key
+        return False
+
+    async def _release_hold_aborted(
+        self,
+        server_url: str,
+        auth: str,
+        *,
+        call_id: str,
+        seat: str,
+        model: str,
+        status: int,
+        run_id: str,
+    ) -> None:
+        await asyncio.shield(
+            self._post_charge(
+                server_url,
+                auth,
+                {
+                    "call_id": call_id,
+                    "seat": seat,
+                    "model": model,
+                    "asked_model": model,
+                    "usd": 0.0,
+                    "tokens": 0,
+                    "usage": {},
+                    "aborted": True,
+                    "incomplete": False,
+                    "status": status,
+                    "ms": 0,
+                },
+                run_id=run_id,
+            )
+        )
+
     async def _sign_route(
         self,
         route: Any,
@@ -569,24 +629,8 @@ class ProxyServer:
         seat_hint = token.rsplit(".", 2)[0] if "." in token else ""
         seats = boot.get("seats") or ()
         seat_count = len(seats) if isinstance(seats, list) else 1
-        seat_info = next((s for s in seats if isinstance(s, dict) and s.get("name") == seat_hint), {})
-        use_sub = self.subscription and seat_info.get("harness") in ("claude-code", "codex", None)
-
-        try:
-            signed = await self._sign_route(route, use_sub=use_sub, seat_count=seat_count)
-        except OAuthRefreshError as exc:
-            if seat_hint:
-                await self._post_pause(server_url, auth, seat_hint, "auth_error", 300.0, f"auth-{secrets.token_hex(4)}")
-            return JSONResponse(route.error_body(503, str(exc)), status_code=503)
-        except OAuthError as exc:
-            return JSONResponse(route.error_body(403, str(exc)), status_code=403)
-
-        if signed is None:
-            what = route.login_var if use_sub else route.env_key
-            return JSONResponse(
-                route.error_body(503, f"proxy holds no {route.name} credential ({what})"),
-                status_code=503,
-            )
+        hint_info = next((s for s in seats if isinstance(s, dict) and s.get("name") == seat_hint), {})
+        hint_use_sub = self.subscription and hint_info.get("harness") in ("claude-code", "codex", None)
 
         prices = self._prices_for(run_id, boot)
         hold_model = self._canonical_hold_model(boot, seat_hint, route.name, asked)
@@ -597,9 +641,10 @@ class ProxyServer:
             hold_model,
             len(body),
             (tot_u / tot_n) if tot_n else 0.0,
-            self_hosted=signed.self_hosted,
+            self_hosted=self._is_self_hosted(route, use_sub=hint_use_sub),
         )
 
+        # Authenticate client token & reserve hold BEFORE touching OAuth or pausing seats!
         try:
             code, hold = await self._internal_json(
                 server_url,
@@ -622,11 +667,34 @@ class ProxyServer:
             )
 
         seat = str(hold.get("seat") or seat_hint)
+        seat_info = next((s for s in seats if isinstance(s, dict) and s.get("name") == seat), {})
+        use_sub = self.subscription and seat_info.get("harness") in ("claude-code", "codex", None)
         group = hold.get("group") or seat_info.get("group")
         turn = hold.get("turn")
         policy = hold.get("proxy_policy")
         if not isinstance(policy, dict):
             policy = boot.get("proxy_policy") if isinstance(boot.get("proxy_policy"), dict) else {}
+
+        try:
+            signed = await self._sign_route(route, use_sub=use_sub, seat_count=seat_count)
+        except OAuthRefreshError as exc:
+            await asyncio.shield(self._post_pause(server_url, auth, seat, "auth_error", 300.0, call_id))
+            return JSONResponse(route.error_body(503, str(exc)), status_code=503)
+        except OAuthError as exc:
+            await self._release_hold_aborted(
+                server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=403, run_id=run_id
+            )
+            return JSONResponse(route.error_body(403, str(exc)), status_code=403)
+
+        if signed is None:
+            await self._release_hold_aborted(
+                server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=503, run_id=run_id
+            )
+            what = route.login_var if use_sub else route.env_key
+            return JSONResponse(
+                route.error_body(503, f"proxy holds no {route.name} credential ({what})"),
+                status_code=503,
+            )
 
         # Minimal mutations ONLY:
         mutated = False

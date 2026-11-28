@@ -1226,3 +1226,179 @@ async def test_live_integration_with_v4_core_runtime_and_server(tmp_path: Path):
 
     await proxy.aclose()
     rt.close()
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_token_never_triggers_oauth_refresh_or_pause(tmp_path: Path):
+    """Security regression: forged tokens targeting a real seat MUST NOT trigger OAuth refresh or /internal/pause."""
+    from swarmory.core import Runtime
+    from swarmory.server import create_app as create_server_app
+
+    rt = Runtime(
+        tmp_path / "run",
+        {
+            "run_id": "sec-oauth",
+            "seats": [{"name": "a1", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}],
+            "budget": {"usd": 5.0},
+        },
+        {"secret": "real-secret", "op": "op-tok", "view": "view-tok", "gateway": "gw-tok"},
+    )
+    core_app = create_server_app(rt)
+
+    refresh_attempts = 0
+
+    async def fail_if_called(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_attempts
+        refresh_attempts += 1
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    expired_blob = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-expired",
+            "refreshToken": "rt-expired",
+            "expiresAt": int((time.time() - 120) * 1000),
+        }
+    })
+    up_client = httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called))
+    mgr = OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": expired_blob}, http_client=up_client, modal=False)
+    proxy = ProxyServer(
+        env={"CLAUDE_CODE_OAUTH_TOKEN": expired_blob},
+        runs={"sec-oauth": ("http://core.local", "gw-tok")},
+        default_run="sec-oauth",
+        subscription=True,
+        upstream_transport=httpx.MockTransport(fail_if_called),
+        internal_transport=httpx.ASGITransport(app=core_app),
+        oauth_manager=mgr,
+    )
+    proxy_app = create_app(proxy)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy.test") as client:
+        # Forged token naming real seat `a1`: MUST fail at /internal/hold (403) BEFORE OAuth refresh/pause!
+        r_bad = await client.post(
+            "/anthropic/v1/messages",
+            headers={"x-api-key": "a1.1.forgedsig"},
+            json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_bad.status_code == 403
+        assert refresh_attempts == 0
+        assert rt.budgets.paused_wait("a1") == 0.0
+        assert len(rt.budgets.holds) == 0
+
+        # Real seat token triggers OAuth refresh -> failure -> pauses seat and releases hold cleanly!
+        r_real = await client.post(
+            "/anthropic/v1/messages",
+            headers={"x-api-key": rt.proxy_token("a1")},
+            json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r_real.status_code == 503
+        assert refresh_attempts == 1
+        assert rt.budgets.paused_wait("a1") > 0.0
+        assert len(rt.budgets.holds) == 0
+
+    await up_client.aclose()
+    await proxy.aclose()
+    rt.close()
+
+    # Also verify missing API key post-hold cleanly releases the hold (zero leaked holds)
+    internal_missing = FakeInternalServer()
+    p_missing = ProxyServer(
+        env={},
+        runs={internal_missing.run_id: ("http://internal.test", internal_missing.gw_auth)},
+        default_run=internal_missing.run_id,
+        upstream_transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+        internal_transport=httpx.ASGITransport(app=internal_missing.asgi_app()),
+    )
+    app_missing = create_app(p_missing)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_missing), base_url="http://proxy.test") as client:
+        rm = await client.post(
+            "/anthropic/v1/messages",
+            headers={"x-api-key": "a1.s1.sig"},
+            json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert rm.status_code == 503
+    assert len(internal_missing.holds) == 0
+    assert internal_missing.charges[-1]["aborted"] is True
+    assert internal_missing.charges[-1]["usd"] == 0.0
+    await p_missing.aclose()
+
+
+@pytest.mark.asyncio
+async def test_load_proxy_policy_wired_into_proxy_server():
+    """Contract regression: swarmory.config.load_proxy_policy() output works directly with ProxyServer."""
+    from swarmory.config import load_proxy_policy
+
+    # 1. Empty policy -> zero mutations
+    assert load_proxy_policy({}) == {}
+
+    # 2. Blind preset + explicit strip_betas/strip_headers expands canonical keys and enforces every rule
+    blind_policy = load_proxy_policy({
+        "blind": True,
+        "strip_betas": ["interleaved-thinking-2025-05-14"],
+        "strip_headers": ["x-debug-leak"],
+    })
+    captured: list[dict[str, Any]] = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        captured.append({
+            "url": str(request.url),
+            "headers": dict(request.headers),
+            "body": json.loads(request.content),
+        })
+        if "anthropic" in str(request.url):
+            return httpx.Response(200, json={"model": "claude-sonnet-4-6", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        if "openai" in str(request.url):
+            return httpx.Response(200, json={"model": "gpt-5.4", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return httpx.Response(
+            200,
+            json={"modelVersion": "gemini-2.5-pro", "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}},
+        )
+
+    internal = FakeInternalServer(proxy_policy=blind_policy)
+    proxy, app = _make_proxy(internal, upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        # Anthropic: strips web_search/mcp tools, mcp_servers field, unsafe/denied betas, stripped headers
+        ra = await client.post(
+            "/anthropic/v1/messages",
+            headers={
+                "x-api-key": "a1.s1.sig",
+                "anthropic-beta": "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14,web-search-2025-03-05",
+                "x-debug-leak": "secret",
+            },
+            json={
+                "model": "claude-sonnet-4-6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "mcp_servers": [{"name": "docs"}],
+                "tools": [
+                    {"type": "web_search_20250305", "name": "web_search"},
+                    {"name": "edit_file", "input_schema": {"type": "object"}},
+                ],
+            },
+        )
+        assert ra.status_code == 200
+        assert "mcp_servers" not in captured[-1]["body"]
+        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["edit_file"]
+        assert captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
+        assert "x-debug-leak" not in captured[-1]["headers"]
+
+        # OpenAI Responses: forces store=False
+        ro = await client.post(
+            "/openai/v1/responses",
+            headers={"authorization": "Bearer a2.s1.sig"},
+            json={"model": "gpt-5.4", "input": "hi", "store": True},
+        )
+        assert ro.status_code == 200
+        assert captured[-1]["body"]["store"] is False
+
+        # Gemini: strips googleSearch & urlContext, keeps functionDeclarations
+        rg = await client.post(
+            "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+            headers={"x-goog-api-key": "a4.s1.sig"},
+            json={
+                "contents": [{"parts": [{"text": "hi"}]}],
+                "tools": [{"googleSearch": {}, "urlContext": {}}, {"functionDeclarations": [{"name": "edit_file"}]}],
+            },
+        )
+        assert rg.status_code == 200
+        assert captured[-1]["body"]["tools"] == [{"functionDeclarations": [{"name": "edit_file"}]}]
+
+    await proxy.aclose()
