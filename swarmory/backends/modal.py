@@ -634,12 +634,20 @@ class ModalLauncher:
         self.box_ids[name] = sb_id
         self.k.append("kernel", "sys.proc", {"box": name, "event": "start", "box_id": sb_id}, group=seat_box["cell"])
 
-    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
+    def stop_seat(self, name: str):
         if sb_id := self.box_ids.pop(name, None):
             try:
                 self.box.stop(sb_id)
             except Exception:
                 pass
+        for rem in self.box.live({"run": self.run_id, "role": "seat", "id": name}):
+            try:
+                self.box.stop(rem["id"], sync_mount=False)
+            except Exception:
+                pass
+
+    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
+        self.stop_seat(name)
         self.k.bump_session(name, state="restarted", reset_to=reset_to, fresh_session=fresh_session)
         seat_box = self.k.boxes[name]
         if seat_box.get("harness") and not self.k.ended:

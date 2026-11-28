@@ -479,6 +479,12 @@ def test_modal_launcher_and_dynamic_gateway_runs_dir(tmp_path):
             assert sb.kwargs["volumes"][SEAT_MOUNT]["sub_path"].startswith(f"seats/{k.boot['run_id']}/")
             assert sb.kwargs["env"]["SWARMORY_URL"] == f"https://srv.modal.host/r/{k.boot['run_id']}"
             assert sb.kwargs["env"]["SWARMORY_GATEWAY_URL"] == f"https://srv.modal.host/r/{k.boot['run_id']}/model"
+        # Live op.fire terminates the fired seat's Modal sandbox cleanly via ModalLauncher.stop_seat()
+        from swarmory.launcher import handle_op
+        ev = handle_op(k, {"verb": "fire", "seat": "c1", "key": "fire-c1", "why": "audit"}, launcher=ml)
+        assert ev["kind"] == "op.fire" and k.sight.seat_state["c1"] == "fired"
+        assert state["created"][0].terminated is True and state["created"][1].terminated is False
+        assert "c1" not in ml.box_ids and "x1" in ml.box_ids
         ml.stop_all()
         assert all(sb.terminated for sb in state["created"])
     finally:
@@ -521,3 +527,4 @@ def test_modal_launcher_and_dynamic_gateway_runs_dir(tmp_path):
     assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked", "Content-Length": "5"}, b""), 1024)[0] == 400
     assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"0\r\nX-Smug: 1\r\n\r\n"), 1024)[0] == 400
     assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"a\r\n0123456789\r\n0\r\n\r\n"), 5)[0] == 413
+    assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"1" * 2048), 4096)[0] == 400

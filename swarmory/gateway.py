@@ -103,7 +103,7 @@ def _read_gateway_body(h, max_body: int) -> tuple[int, str, bytes]:
             return 400, "unsupported Transfer-Encoding", b""
         out = bytearray()
         while True:
-            sz_line = h.rfile.readline()
+            sz_line = h.rfile.readline(1024)
             if not sz_line or not sz_line.endswith(b"\r\n"):
                 return 400, "truncated chunk", b""
             tok = sz_line[:-2].split(b";", 1)[0].strip()
@@ -111,7 +111,7 @@ def _read_gateway_body(h, max_body: int) -> tuple[int, str, bytes]:
                 return 400, "invalid chunk size", b""
             n = int(tok, 16)
             if n == 0:
-                if h.rfile.readline() != b"\r\n":
+                if h.rfile.readline(1024) != b"\r\n":
                     return 400, "chunked trailers not allowed", b""
                 return 200, "", bytes(out)
             if len(out) + n > max_body:

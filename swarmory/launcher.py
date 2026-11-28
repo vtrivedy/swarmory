@@ -423,13 +423,16 @@ class Launcher:
         self.procs[name] = p
         self.k.append("kernel", "sys.proc", {"box": name, "event": "start", "pid": p.pid}, group=box["cell"])
 
-    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
+    def stop_seat(self, name: str):
         if p := self.procs.pop(name, None):
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             p.wait()
+
+    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
+        self.stop_seat(name)
         self.k.bump_session(name, state="restarted", reset_to=reset_to, fresh_session=fresh_session)
         box = self.k.boxes[name]
         if (box.get("cmd") or box.get("harness")) and not self.k.ended:
@@ -563,12 +566,8 @@ def handle_op(k, req: dict, launcher=None) -> dict:
                 return ev
             k.bump_session(name, state="fired")
             apply_live_op(k, ev)
-        if launcher is not None and (p := launcher.procs.pop(name, None)):
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait()
+        if launcher is not None:
+            launcher.stop_seat(name)
         return ev
     # verb == "budget"
     node, budget = req.get("node", "run"), req.get("budget")
