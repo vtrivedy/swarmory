@@ -12,6 +12,15 @@ from swarmory.core.auth import Refusal, valid_seat_name
 MAX_TRACE_BYTES_PER_SEAT = 8 * 1024 * 1024
 MAX_TRACE_ENTRIES_PER_SEAT = 20000
 FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+ERR_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\.err\Z")
+
+
+def _validate_err_file(file: str | None) -> str | None:
+    if file is None or file == "":
+        return None
+    if type(file) is not str or not ERR_FILE_RE.match(file) or ".." in file or "/" in file or "\\" in file:
+        raise Refusal("bad_schema", f"invalid trace file {file!r}")
+    return file
 
 
 def _safe_fts_query(q: str) -> str:
@@ -81,6 +90,7 @@ class TraceStore:
     def append_jsonl(self, seat: str, raw: bytes | str, *, turn: int | None = None, file: str | None = None) -> dict[str, Any]:
         if not valid_seat_name(seat):
             raise Refusal("bad_schema", f"invalid seat name {seat!r}")
+        safe_file = _validate_err_file(file)
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
         lines = [ln for ln in text.splitlines() if ln.strip()]
         if not lines:
@@ -94,10 +104,10 @@ class TraceStore:
                 if not isinstance(obj, dict):
                     obj = {"kind": "raw", "text": str(obj)}
             except ValueError:
-                obj = {"kind": "stderr" if (file and file.endswith(".err")) else "raw", "text": ln}
+                obj = {"kind": "stderr" if safe_file else "raw", "text": ln}
             t_val = int(obj.get("turn", turn or 0))
             ts_val = float(obj.get("ts", now))
-            kind_val = str(obj.get("kind") or ("stderr" if (file and file.endswith(".err")) else "msg"))
+            kind_val = str(obj.get("kind") or ("stderr" if safe_file else "msg"))
             idx_text = _extract_text(obj)
             canon = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
             total_bytes += len(canon.encode("utf-8")) + 1
@@ -109,7 +119,9 @@ class TraceStore:
             q = self._quotas.setdefault(seat, [0, 0])
             if q[0] + len(parsed_rows) > self.max_entries_per_seat or q[1] + total_bytes > self.max_bytes_per_seat:
                 raise Refusal("too_large", f"seat {seat} trace quota exceeded", 413)
-            dest = self.root / (f"{seat}.{file}" if file and file.endswith(".err") else f"{seat}.jsonl")
+            dest = (self.root / (f"{seat}.{safe_file}" if safe_file else f"{seat}.jsonl")).resolve()
+            if not dest.is_relative_to(self.root.resolve()):
+                raise Refusal("bad_schema", "trace path escapes root")
             with dest.open("ab") as f:
                 f.write(("".join(r[5] + "\n" for r in parsed_rows)).encode("utf-8"))
             with self.conn:

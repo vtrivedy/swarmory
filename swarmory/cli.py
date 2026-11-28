@@ -13,16 +13,13 @@ import sys
 import tempfile
 import time
 from typing import Any
-
-import httpx
+from urllib.parse import urlsplit
 
 from swarmory.config import KITS_DIR, load_design, parse_team_spec
 from swarmory.core import Runtime
 from swarmory.registry import compute_cid, load_extension, load_extensions
-from swarmory.server import create_app
 from swarmory.tools import compare_runs, fork_run, run_metrics, why_event
 from swarmory.traces import export_trajectories
-from swarmory.viewer import ViewerState, create_viewer_app
 
 
 def _read_live_info(run_dir: Path) -> tuple[str, str]:
@@ -46,6 +43,7 @@ def _resolve_op_target(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def _post_op(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    import httpx
     with httpx.Client(timeout=30.0) as client:
         r = client.post(f"{url}/op", headers={"Authorization": f"Bearer {token}"}, json=payload)
         if r.status_code >= 400:
@@ -226,6 +224,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 async def _run_try_checks() -> dict[str, Any]:
     """Zero-credential end-to-end smoke checks across chat, team (git.land), eval (embargo), and external ext."""
+    from swarmory.server import create_app
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="swarmory-try-") as td:
         root = Path(td)
@@ -358,6 +357,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
     from swarmory.launcher import AsyncLauncher, PreflightError, preflight
     from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
     from swarmory.sandboxes import make_sandbox
+    from swarmory.server import create_app
 
     if args.design:
         design = load_design(Path(args.design), kits_dir=KITS_DIR)
@@ -469,6 +469,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_view(args: argparse.Namespace) -> int:
     import uvicorn
+    from swarmory.viewer import ViewerState, create_viewer_app
     state = ViewerState(run_dir=Path(args.run), view_token=args.token or "")
     app = create_viewer_app(state)
     print(f"viewer listening on http://{args.host}:{args.port}/")
@@ -582,6 +583,165 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} "
             f"silent={r['silent_seat_frac']:.0%} lands={r['lands']} scores={r['best_score']}"
         )
+    return 0
+
+
+def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
+    if spec is not None:
+        tag = spec[0]
+        if tag == "opt":
+            return _coerce_cli_val(raw, spec[1])
+        if tag == "str" or tag == "enum" or tag == "seat":
+            return raw
+        if tag == "int":
+            return int(raw)
+        if tag == "float":
+            return float(raw)
+        if tag == "bool":
+            low = raw.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+            raise ValueError(f"expected bool, got {raw!r}")
+        if tag == "list":
+            if raw.startswith("["):
+                items = json.loads(raw)
+            else:
+                items = [x.strip() for x in raw.split(",") if x.strip()]
+            return [_coerce_cli_val(str(x), spec[1]) for x in items]
+    low = raw.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    if len(raw) <= 15 and (raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit())):
+        return int(raw)
+    try:
+        if "." in raw and len(raw) <= 24:
+            return float(raw)
+    except ValueError:
+        pass
+    return raw
+
+
+def _lookup_verb_schema(verb: str) -> dict[str, tuple]:
+    try:
+        from swarmory.extensions import EXTENSIONS as BUILTIN_EXTS
+        for ext_cls in BUILTIN_EXTS.values():
+            verbs = getattr(ext_cls, "verbs", None) or {}
+            if verb in verbs:
+                return dict(verbs[verb])
+    except Exception:
+        pass
+    return {}
+
+
+def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
+    from swarmory.client import Refused, SeatClient
+    verb = args.verb
+    schema = _lookup_verb_schema(verb)
+    body: dict[str, Any] = json.loads(args.body) if args.body else {}
+    raw_pairs: dict[str, list[str]] = {}
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if not tok.startswith("--"):
+            raise SystemExit(f"unexpected argument {tok!r} for swarmory act")
+        key_part = tok[2:]
+        if "=" in key_part:
+            fname, fval = key_part.split("=", 1)
+            i += 1
+        elif i + 1 < len(extra) and not extra[i + 1].startswith("--"):
+            fname, fval = key_part, extra[i + 1]
+            i += 2
+        else:
+            fname, fval = key_part, "true"
+            i += 1
+        fname = fname.replace("-", "_")
+        raw_pairs.setdefault(fname, []).append(fval)
+
+    for fname, vals in raw_pairs.items():
+        sp = schema.get(fname)
+        is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
+        if is_list or len(vals) > 1:
+            elem_sp = (sp[1] if sp[0] == "list" else sp[1][1]) if is_list else None
+            items: list[Any] = []
+            for v in vals:
+                if v.startswith("["):
+                    items.extend(_coerce_cli_val(str(x), elem_sp) for x in json.loads(v))
+                elif len(vals) == 1 and "," in v and is_list:
+                    items.extend(_coerce_cli_val(x.strip(), elem_sp) for x in v.split(",") if x.strip())
+                else:
+                    items.append(_coerce_cli_val(v, elem_sp))
+            body[fname] = items
+        else:
+            body[fname] = _coerce_cli_val(vals[0], sp)
+
+    client = SeatClient.from_env()
+    try:
+        res = client.act(verb, body, key=args.key, to=args.to, on=args.on)
+    except Refused as exc:
+        print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
+        return 1
+    print(json.dumps(res))
+    return 0
+
+
+def _cmd_git_credential(args: argparse.Namespace) -> int:
+    from swarmory.client import read_seat_token
+    op = (args.op or "get").strip().lower()
+    if op != "get":
+        return 0
+    attrs: dict[str, str] = {}
+    for line in sys.stdin.read().splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            attrs[k.strip()] = v.strip()
+    server_url = os.environ.get("SWARMORY_URL", "")
+    if server_url and attrs.get("host"):
+        expected = urlsplit(server_url)
+        exp_host = expected.netloc or expected.hostname or ""
+        req_host = attrs["host"]
+        if req_host != exp_host and req_host != (expected.hostname or ""):
+            return 0
+    seat = os.environ.get("SWARMORY_SEAT", "")
+    token = read_seat_token()
+    if not seat or not token:
+        return 1
+    sys.stdout.write(f"username={seat}\npassword={token}\n")
+    return 0
+
+
+def _cmd_inbox(args: argparse.Namespace) -> int:
+    from swarmory.client import SeatClient
+    client = SeatClient.from_env()
+    wait = 0.0 if args.hook else float(args.wait)
+    res = client.deliver(after=args.after, limit=args.limit, wait=wait)
+    events = res.get("events") or []
+    if args.hook:
+        if not events:
+            return 0
+        lines = [f"[{e.get('seq')}] {e.get('by')} {e.get('kind')}: {json.dumps(e.get('body') or {}, separators=(',', ':'))}" for e in events]
+        text = "New swarm updates:\n" + "\n".join(lines)
+        hname = os.environ.get("SWARMORY_HARNESS", "claude-code")
+        try:
+            from swarmory.harnesses import get_harness
+            out = get_harness(hname).inbox(text)
+        except Exception:
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+        print(json.dumps(out))
+        return 0
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    for e in events:
+        print(f"#{e.get('seq')} {e.get('by')} {e.get('kind')} {json.dumps(e.get('body') or {})}")
     return 0
 
 
@@ -711,11 +871,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--json", action="store_true")
     p_tr.set_defaults(fn=_cmd_try)
 
+    p_act = sub.add_parser("act", help="Agent CLI: submit a coordination act (stdlib-only)")
+    p_act.add_argument("verb", help="Extension verb, e.g. channels.send or git.land")
+    p_act.add_argument("--to", default=None, help="Target seat, group, or 'all'")
+    p_act.add_argument("--on", type=int, default=None, help="Referenced event sequence")
+    p_act.add_argument("--key", default=None, help="Explicit idempotency key")
+    p_act.add_argument("--body", default=None, help="Optional JSON body dict")
+    p_act.add_argument("--json", action="store_true")
+    p_act.set_defaults(fn=_cmd_act, accept_extra=True)
+
+    p_gc = sub.add_parser("git-credential", help="Agent CLI: git credential helper (stdlib-only)")
+    p_gc.add_argument("op", nargs="?", default="get")
+    p_gc.set_defaults(fn=_cmd_git_credential)
+
+    p_in = sub.add_parser("inbox", help="Agent CLI: fetch unread events (stdlib-only)")
+    p_in.add_argument("--hook", action="store_true", help="Emit harness hook JSON if unread events exist")
+    p_in.add_argument("--after", type=int, default=None)
+    p_in.add_argument("--limit", type=int, default=50)
+    p_in.add_argument("--wait", type=float, default=0.0)
+    p_in.add_argument("--json", action="store_true")
+    p_in.set_defaults(fn=_cmd_inbox)
+
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if getattr(args, "accept_extra", False):
+        return int(args.fn(args, extra) or 0)
+    if extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     return int(args.fn(args) or 0)
 
 

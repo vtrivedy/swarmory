@@ -121,16 +121,116 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
         finally:
             vs.close()
 
-        # Quota enforcement on TraceStore
+        # Quota enforcement + path traversal guard on TraceStore
         ts = TraceStore(tmp_path / "quota_traces", max_bytes_per_seat=120, max_entries_per_seat=5)
         try:
             ts.append_jsonl("alice", '{"kind":"msg","text":"ok"}\n')
             with pytest.raises(Exception) as exc:
                 ts.append_jsonl("alice", '{"kind":"msg","text":"' + ("x" * 200) + '"}\n')
             assert getattr(exc.value, "status", None) == 413
+            for bad_file in ("../../evil.err", "../escape.err", "sub/a.err", ".hidden.err", "bad.txt"):
+                with pytest.raises(Exception) as exc_p:
+                    ts.append_jsonl("alice", "boom\n", file=bad_file)
+                assert getattr(exc_p.value, "status", None) == 400
+            # Valid .err filename succeeds cleanly inside root
+            ts.append_jsonl("alice", "err\n", file="session-001.err")
+            assert (tmp_path / "quota_traces" / "alice.session-001.err").is_file()
         finally:
             ts.close()
     finally:
+        rt.close()
+
+
+# 2b. Agent CLI subprocess tests (act, git-credential, inbox --hook) running with stdlib ONLY
+@pytest.mark.asyncio
+async def test_agent_cli_stdlib_only_act_credential_and_inbox(tmp_path: Path):
+    import sys
+    import uvicorn
+
+    sec = _make_secrets()
+    design = load_design({
+        "kit": "chat",
+        "group": [{"name": "all", "branch": "main"}],
+        "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
+    }, kits_dir=KITS_DIR)
+    exts, hashes = load_extensions(design["extension"])
+    rt = Runtime(tmp_path / "run", {**design, "run_id": "agent-cli-test", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    app = create_app(rt)
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    srv = uvicorn.Server(cfg)
+    srv_task = asyncio.create_task(srv.serve())
+    try:
+        while not srv.started:
+            await asyncio.sleep(0.02)
+        port = srv.servers[0].sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+
+        # Block httpx, starlette, uvicorn inside subprocess to prove 100% stdlib-only agent CLI
+        stdlib_blocker = (
+            "import sys\n"
+            "class _Block:\n"
+            "    def find_spec(self, name, *a):\n"
+            "        if name.split('.')[0] in ('httpx', 'starlette', 'uvicorn'):\n"
+            "            raise ModuleNotFoundError(f'blocked {name}')\n"
+            "sys.meta_path.insert(0, _Block())\n"
+            "from swarmory.cli import main\n"
+            "raise SystemExit(main(sys.argv[1:]))\n"
+        )
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(REPO_ROOT),
+            "SWARMORY_URL": base_url,
+            "SWARMORY_SEAT": "alice",
+            "SWARMORY_SEAT_TOKEN": rt.seat_token("alice"),
+            "SWARMORY_DIR": str(tmp_path / "alice_dir"),
+            "SWARMORY_HARNESS": "claude-code",
+        }
+        (tmp_path / "alice_dir").mkdir()
+
+        # 1. `swarmory act channels.send --channel general --text "hi @bob"`
+        p_act = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "act", "channels.send", "--channel", "general", "--text", "hi @bob"],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        act_out = json.loads(p_act.stdout)
+        assert act_out["kind"] == "a.channels.send" and act_out["body"]["text"] == "hi @bob"
+
+        # 2. `swarmory git-credential get` (matching host returns token; foreign host returns empty)
+        p_gc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "git-credential", "get"],
+            input=f"protocol=http\nhost=127.0.0.1:{port}\n\n",
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        assert f"username=alice\npassword={rt.seat_token('alice')}\n" == p_gc.stdout
+        p_gc_bad = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "git-credential", "get"],
+            input="protocol=https\nhost=evil.example.com\n\n",
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        assert p_gc_bad.stdout == ""
+
+        # 3. `swarmory inbox --hook` for bob receives alice's message as hook JSON, second call is silent
+        bob_env = {**base_env, "SWARMORY_SEAT": "bob", "SWARMORY_SEAT_TOKEN": rt.seat_token("bob"), "SWARMORY_DIR": str(tmp_path / "bob_dir")}
+        (tmp_path / "bob_dir").mkdir()
+        p_in = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "inbox", "--hook"],
+            env=bob_env, capture_output=True, text=True, check=True,
+        )
+        hook_json = json.loads(p_in.stdout)
+        assert "hi @bob" in hook_json["hookSpecificOutput"]["additionalContext"]
+        p_in2 = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "inbox", "--hook"],
+            env=bob_env, capture_output=True, text=True, check=True,
+        )
+        assert p_in2.stdout.strip() == ""
+    finally:
+        srv.should_exit = True
+        await srv_task
         rt.close()
 
 
