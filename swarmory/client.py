@@ -1,133 +1,344 @@
-"""Client for a box talking to its kernel over HTTP (/next, /inbox, /turn-end, /act, /submit, /git/)."""
+"""HTTP client for Swarmory v4 seats, hooks, and operators (stdlib only)."""
+
+from __future__ import annotations
+
+import fcntl
 import json
 import os
+import secrets
 import subprocess
 import sys
+import tempfile
 import time
-from pathlib import Path
 import urllib.error
+import urllib.parse
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Refused(Exception):
-    def __init__(self, code: int, error: str, kind: str = None):
-        super().__init__(f"{code}: {error}")
-        self.code, self.error, self.kind = code, error, kind
+    """Raised when the Swarmory server refuses an HTTP request."""
+
+    def __init__(self, status: int, error: str, detail: str = ""):
+        msg = f"{status}: {error}" + (f" ({detail})" if detail else "")
+        super().__init__(msg)
+        self.status = status
+        self.error = error
+        self.detail = detail
 
 
-def read_door_token(env: dict = None) -> str:
+def read_seat_token(env: dict[str, str] | None = None) -> str:
     e = os.environ if env is None else env
     if tf := e.get("SWARMORY_TOKEN_FILE"):
-        return open(tf).read().strip()
-    if os.path.isfile("/run/swarmory/token"):
-        return open("/run/swarmory/token").read().strip()
-    return e["SWARMORY_TOKEN"]
+        return Path(tf).read_text(encoding="utf-8").strip()
+    default_file = Path("/run/swarmory/token")
+    if default_file.is_file():
+        return default_file.read_text(encoding="utf-8").strip()
+    if tok := (e.get("SWARMORY_SEAT_TOKEN") or e.get("SWARMORY_TOKEN") or "").strip():
+        return tok
+    raise KeyError("missing SWARMORY_SEAT_TOKEN / SWARMORY_TOKEN / SWARMORY_TOKEN_FILE")
 
 
-class Box:
-    def __init__(self):
-        e = os.environ
-        self.url, self.token, self.name = e["SWARMORY_URL"], read_door_token(e), e["SWARMORY_NAME"]
-        self.cell, self.line, self.seed = e.get("SWARMORY_CELL", "all"), e.get("SWARMORY_LINE", "main"), \
-            int(e.get("SWARMORY_SEED", "0"))
-        self.args = json.loads(e.get("SWARMORY_ARGS") or "{}")
-        self.parent = os.getppid()
-        self._ord_path = Path(e["SWARMORY_DIR"]) / ".last_ordinal" if e.get("SWARMORY_DIR") else None
-        self.last_ordinal = self._read_ordinal()
+class CursorStore:
+    """Process-safe monotonic cursor file guarded by `fcntl.flock` + atomic `os.replace`."""
 
-    def _read_ordinal(self) -> int:
-        if self._ord_path and self._ord_path.is_file():
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
+
+    def _read_unlocked(self) -> int:
+        if not self.path.is_file():
+            return 0
+        try:
+            raw = self.path.read_text(encoding="utf-8").strip()
+            return int(raw) if raw.isdigit() else 0
+        except OSError:
+            return 0
+
+    def read(self) -> int:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_SH)
             try:
-                raw = self._ord_path.read_text().strip()
-                if raw.isdigit():
-                    return int(raw)
-            except OSError:
-                pass
-        return 0
+                return self._read_unlocked()
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
-    def _record_ordinals(self, res: dict):
-        mx = max(self.last_ordinal, self._read_ordinal())
-        for f in res.get("facts") or ():
-            o = f.get("ordinal")
-            if type(o) is int and o > mx:
-                mx = o
-        self.last_ordinal = mx
-        if self._ord_path and mx > 0:
+    def advance(self, seq: int) -> int:
+        target = max(0, int(seq))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
-                self._ord_path.parent.mkdir(parents=True, exist_ok=True)
-                self._ord_path.write_text(str(mx))
-            except OSError:
-                pass
+                cur = self._read_unlocked()
+                nxt = max(cur, target)
+                if nxt > cur or not self.path.is_file():
+                    fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=str(self.path.parent))
+                    try:
+                        os.write(fd, f"{nxt}\n".encode("ascii"))
+                        os.fsync(fd)
+                        os.close(fd)
+                        fd = -1
+                        os.replace(tmp, self.path)
+                    except Exception:
+                        if fd >= 0:
+                            os.close(fd)
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
+                return nxt
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
-    def alive(self):
-        if os.getppid() != self.parent:
+
+class SeatClient:
+    """Clean v4 HTTP client for seats, hooks, and operators."""
+
+    def __init__(
+        self,
+        url: str,
+        token: str,
+        seat: str,
+        *,
+        group: str = "all",
+        cursor_path: Path | str | None = None,
+        timeout: float = 60.0,
+        max_retries: int = 8,
+        check_parent: bool = False,
+    ):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.seat = seat
+        self.group = group
+        self.timeout = float(timeout)
+        self.max_retries = max(1, int(max_retries))
+        self._check_parent = check_parent
+        self._parent_pid = os.getppid()
+        self._cursor_store = CursorStore(Path(cursor_path)) if cursor_path else None
+        self._seen_cursor = self._cursor_store.read() if self._cursor_store else 0
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None, *, check_parent: bool = False) -> SeatClient:
+        e = os.environ if env is None else env
+        url = e["SWARMORY_URL"]
+        token = read_seat_token(e)
+        seat = e.get("SWARMORY_SEAT") or e.get("SWARMORY_NAME") or ""
+        group = e.get("SWARMORY_GROUP") or "all"
+        run_dir = e.get("SWARMORY_DIR")
+        cursor_path = Path(run_dir) / ".seen_cursor" if run_dir else None
+        return cls(url, token, seat, group=group, cursor_path=cursor_path, check_parent=check_parent)
+
+    def _alive(self) -> None:
+        if self._check_parent and os.getppid() != self._parent_pid:
             sys.exit(0)
 
-    def post(self, path: str, body: dict = None, timeout: float = 60, headers: dict = None):
-        self.alive()
-        data = json.dumps(body or {}).encode()
-        hdrs = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json", **(headers or {})}
-        for attempt in range(200):
-            req = urllib.request.Request(self.url + path, data=data, method="POST", headers=hdrs)
+    def seen_cursor(self) -> int:
+        if self._cursor_store is not None:
+            self._seen_cursor = max(self._seen_cursor, self._cursor_store.read())
+        return self._seen_cursor
+
+    def record_cursor(self, seq: int) -> int:
+        if self._cursor_store is not None:
+            self._seen_cursor = self._cursor_store.advance(max(self._seen_cursor, int(seq)))
+        else:
+            self._seen_cursor = max(self._seen_cursor, int(seq))
+        return self._seen_cursor
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        content_type: str | None = None,
+        timeout: float | None = None,
+        token: str | None = None,
+    ) -> bytes:
+        self._alive()
+        hdrs = {"Authorization": f"Bearer {token or self.token}"}
+        if content_type:
+            hdrs["Content-Type"] = content_type
+        eff_timeout = self.timeout if timeout is None else float(timeout)
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(self.url + path, data=data, method=method, headers=hdrs)
             try:
-                with OPENER.open(req, timeout=timeout) as r:
-                    return json.loads(r.read())
+                with OPENER.open(req, timeout=eff_timeout) as resp:
+                    return resp.read()
             except urllib.error.HTTPError as err:
-                d = json.loads(err.read() or b"{}")
-                raise Refused(err.code, d.get("error", ""), d.get("kind")) from None
-            except (urllib.error.URLError, ConnectionError, TimeoutError):
-                self.alive()
-                time.sleep(min(0.05 * 2 ** attempt, 1))
-        raise ConnectionError("the kernel does not answer")
+                raw = err.read() or b"{}"
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = {"error": raw.decode("utf-8", errors="replace")}
+                raise Refused(
+                    err.code,
+                    str(parsed.get("error") or err.reason or "refused"),
+                    str(parsed.get("detail") or ""),
+                ) from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+                last_err = exc
+                self._alive()
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
+        raise ConnectionError(f"swarmory server unreachable ({method} {path}): {last_err}")
 
-    def act(self, verb: str, body: dict, key: str, to: str = None, on: int = None) -> dict:
-        req = {"verb": verb, "key": key, "body": body}
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        raw = self._request_raw(
+            method,
+            path,
+            data=data,
+            content_type="application/json" if data is not None else None,
+            timeout=timeout,
+            token=token,
+        )
+        return json.loads(raw) if raw else {}
+
+    def act(
+        self,
+        verb: str,
+        body: dict[str, Any] | None = None,
+        *,
+        key: str | None = None,
+        to: str | None = None,
+        on: int | None = None,
+        turn: int | None = None,
+        call_id: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        eff_turn = turn if turn is not None else int(os.environ.get("SWARMORY_TURN", "0") or "0")
+        eff_meta: dict[str, Any] = {**(meta or {}), "seen_cursor": self.seen_cursor(), "turn": eff_turn}
+        if call_id:
+            eff_meta["call_id"] = call_id
+        payload: dict[str, Any] = {
+            "verb": verb,
+            "key": key or f"act-{secrets.token_hex(6)}",
+            "body": body or {},
+            "meta": eff_meta,
+        }
         if to is not None:
-            req["to"] = to
+            payload["to"] = to
         if on is not None:
-            req["on"] = on
-        return self.post("/act", req)
+            payload["on"] = on
+        return self._request_json("POST", "/act", body=payload)
 
-    def _poll(self, path: str, wait: float = 0) -> dict:
-        cur = max(self.last_ordinal, self._read_ordinal())
-        res = self.post(path, {"wait": wait}, timeout=wait + 30, headers={"X-Swarmory-Last-Ordinal": str(cur)})
-        self._record_ordinals(res)
+    def deliver(
+        self,
+        *,
+        after: int | None = None,
+        limit: int = 50,
+        wait: float = 25.0,
+    ) -> dict[str, Any]:
+        cur = self.seen_cursor() if after is None else max(0, int(after))
+        qs = urllib.parse.urlencode({"after": cur, "limit": int(limit), "wait": float(wait)})
+        res = self._request_json("GET", f"/deliver?{qs}", timeout=float(wait) + 30.0)
+        new_cur = res.get("cursor")
+        if isinstance(new_cur, int) and new_cur > cur:
+            self.record_cursor(new_cur)
         return res
 
-    def next(self, wait: float = 0) -> dict:
-        return self._poll("/next", wait)
+    def heartbeat(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request_json("POST", "/heartbeat", body=body or {}, timeout=10.0)
 
-    def inbox(self, wait: float = 0) -> dict:
-        return self._poll("/inbox", wait)
+    def turn_end(
+        self,
+        turn: int,
+        *,
+        status: str = "ok",
+        check_model: bool = False,
+        call_id: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "turn": int(turn),
+            "status": status,
+            "check_model": bool(check_model),
+            "seen_cursor": self.seen_cursor(),
+        }
+        if call_id:
+            payload["call_id"] = call_id
+        if meta:
+            payload["meta"] = dict(meta)
+        return self._request_json("POST", "/turn-end", body=payload)
 
-    def turn_end(self, turn: int = 0, status: str = "ok", check_model: bool = False) -> dict:
-        return self.post("/turn-end", {"turn": turn, "status": status, "check_model": check_model})
+    def append_traces(self, items: str | bytes | list[dict[str, Any]]) -> dict[str, Any]:
+        if isinstance(items, list):
+            if not items:
+                return {"ok": True, "bytes": 0}
+            raw = ("\n".join(json.dumps(ev, ensure_ascii=False) for ev in items) + "\n").encode("utf-8")
+        elif isinstance(items, str):
+            raw = items.encode("utf-8")
+        else:
+            raw = items
+        if not raw:
+            return {"ok": True, "bytes": 0}
+        res_raw = self._request_raw(
+            "POST",
+            "/traces/append",
+            data=raw,
+            content_type="application/x-ndjson",
+            timeout=15.0,
+        )
+        return json.loads(res_raw) if res_raw else {"ok": True}
 
-    def upload_trace(self, filename: str, data: str, turn: int = 0) -> dict:
-        return self.post("/trace", {"file": filename, "data": data, "turn": int(turn)}, timeout=10)
+    def view(self, ext: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return self._request_json("GET", f"/view/{ext}{qs}")
 
-    def submit(self, commit: str, target: str = None, expect=None, note=None, key=None, wait=True) -> dict:
-        a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})
-        if "verdict" in a or not wait:
-            return a
-        aid = a.get("attempt")
-        while True:
-            res = self.inbox(wait=5)
-            for f in res.get("facts", ()):
-                if f["kind"] == "judge.verdict" and f["body"].get("attempt") == aid:
-                    return {**a, "verdict": f["body"]}
-            if res.get("status") == "ended":
-                return a
+    def view_brief(self) -> dict[str, Any]:
+        return self._request_json("GET", "/view/brief")
 
-    def git(self, repo, *args, check=True) -> str:
-        self.alive()
-        p = subprocess.run(["git", "-c", f"http.extraHeader=Authorization: Bearer {self.token}", *args], cwd=repo,
-                           capture_output=True, text=True)
-        if check and p.returncode:
-            raise RuntimeError(f"git {args[0]}: {p.stderr.strip()}")
-        return p.stdout.strip() if p.returncode == 0 else None
+    def download_seed_bundle(self, dest: Path | str) -> Path:
+        out = Path(dest)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        raw = self._request_raw("GET", "/seed.bundle", timeout=120.0)
+        fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+        try:
+            os.write(fd, raw)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp, out)
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return out
 
-    def remote(self) -> str:
-        return self.url + "/git"
+    def status(self) -> dict[str, Any]:
+        return self._request_json("GET", "/status")
+
+    def op(self, payload: dict[str, Any], *, op_token: str | None = None) -> dict[str, Any]:
+        return self._request_json("POST", "/op", body=payload, token=op_token or self.token)
+
+    def git_remote(self) -> str:
+        return f"{self.url}/git"
+
+    def git(self, repo: Path | str, *args: str, check: bool = True) -> str | None:
+        self._alive()
+        proc = subprocess.run(
+            ["git", "-c", f"http.extraHeader=Authorization: Bearer {self.token}", *args],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+        )
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"git {args[0]}: {proc.stderr.strip()}")
+        return proc.stdout.strip() if proc.returncode == 0 else None
