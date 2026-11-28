@@ -1076,6 +1076,23 @@ class GitRepoExtension(BaseExtension):
             fd, push_out_path = tempfile.mkstemp(prefix=f"sw-push-{seat}-", suffix=".json")
             os.close(fd)
 
+        cl = request.headers.get("content-length")
+        buffered_body: bytes | None = None
+        if not cl and request.method.upper() == "POST":
+            # Modal/HTTP2 reverse proxies often strip Content-Length and use chunked TE;
+            # git http-backend CGI requires CONTENT_LENGTH to read stdin reliably.
+            chunks = bytearray()
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if len(chunks) + len(chunk) > self.max_push_bytes:
+                    if push_out_path:
+                        Path(push_out_path).unlink(missing_ok=True)
+                    return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
+                chunks.extend(chunk)
+            buffered_body = bytes(chunks)
+            cl = str(len(buffered_body))
+
         cfg_params = " ".join(
             f"'{k}={v}'" for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes)))
         )
@@ -1099,8 +1116,12 @@ class GitRepoExtension(BaseExtension):
             "SWARMORY_INTERNAL_URL": self.internal_url,
             "SWARMORY_GW_AUTH": getattr(server_rt, "gw_auth", ""),
         }
-        if cl := request.headers.get("content-length"):
+        if cl:
             env["CONTENT_LENGTH"] = cl
+        if ce := request.headers.get("content-encoding"):
+            env["HTTP_CONTENT_ENCODING"] = ce
+        if gp := request.headers.get("git-protocol"):
+            env["HTTP_GIT_PROTOCOL"] = gp
 
         proc = await asyncio.create_subprocess_exec(
             "git", "http-backend",
@@ -1114,16 +1135,22 @@ class GitRepoExtension(BaseExtension):
         too_large = False
         streamed = 0
         try:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                streamed += len(chunk)
-                if is_push and streamed > self.max_push_bytes:
-                    too_large = True
-                    proc.kill()
-                    break
-                proc.stdin.write(chunk)
-                await proc.stdin.drain()
+            if buffered_body is not None:
+                streamed = len(buffered_body)
+                if buffered_body:
+                    proc.stdin.write(buffered_body)
+                    await proc.stdin.drain()
+            else:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    streamed += len(chunk)
+                    if is_push and streamed > self.max_push_bytes:
+                        too_large = True
+                        proc.kill()
+                        break
+                    proc.stdin.write(chunk)
+                    await proc.stdin.drain()
         except Exception:
             pass
         finally:
@@ -1169,7 +1196,7 @@ class GitRepoExtension(BaseExtension):
         compact = bool(params.get("compact"))
 
         if target_group is None:
-            groups = sorted(set(self._groups) | set(view.groups))
+            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
             if len(groups) == 1:
                 target_group = groups[0]
 

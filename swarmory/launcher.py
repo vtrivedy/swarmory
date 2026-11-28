@@ -307,10 +307,11 @@ class AsyncLauncher:
 
         if self.sandbox.kind == "modal":
             cmd = list(seat.get("cmd") or ("python3", "-m", "swarmory.worker"))
-            check_seat_env(common_env)
+            modal_env = {**common_env, "SWARMORY_GUIDE": f"{self.server_url}/guide"}
+            check_seat_env(modal_env)
             return {
                 "cmd": cmd,
-                "env": common_env,
+                "env": modal_env,
                 "net": self._allowlist_hosts(),
                 "tags": tags,
                 "timeout": int((self.run_timeout_seconds or 3600.0) + 300),

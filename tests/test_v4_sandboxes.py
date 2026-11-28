@@ -383,12 +383,13 @@ def test_modal_1_app_2_function_disjoint_topology_and_images():
     assert getattr(built["proxy"]["fn"], "_is_asgi", False) is True
     assert getattr(built["proxy"]["fn"], "_max_inputs", None) == 128
 
-    # Server function: max_containers=1, mounts Volume for backups, ONLY server_secret
+    # Server function: max_containers=1, @concurrent(1000) for long-polls, mounts Volume for backups, ONLY server_secret
     server_kw = built["server"]["kwargs"]
     assert server_kw["max_containers"] == 1
     assert list(server_kw["volumes"].keys()) == ["/data"]
     assert [s.name for s in server_kw["secrets"]] == ["sec-server"]
     assert getattr(built["server"]["fn"], "_is_asgi", False) is True
+    assert getattr(built["server"]["fn"], "_max_inputs", None) == 1000
 
     # OAuth mode pins proxy max_containers=1
     built_oauth = create_modal_app(app_name="swarmory-test-oauth", oauth_mode=True, modal_mod=fake_modal)
@@ -481,9 +482,13 @@ async def test_modal_default_proxy_and_server_asgi_entrypoints(tmp_path: Path, m
         assert srt.backup_dir == data_dir / "runs" / run_id
         async with server_app.router.lifespan_context(server_app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server_app), base_url="http://server") as sc:
+                hz = await sc.get("/healthz")
+                assert hz.status_code == 200 and hz.json()["ok"] is True
                 sr = await sc.get("/status", headers={"Authorization": f"Bearer {SECRETS['view']}"})
                 assert sr.status_code == 200
                 assert "alice" in sr.json()["seats"]
+                gd = await sc.get("/guide", headers={"Authorization": f"Bearer {srt.rt.seat_token('alice')}"})
+                assert gd.status_code == 200 and "alice" in gd.text
     finally:
         srt.rt.close()
 

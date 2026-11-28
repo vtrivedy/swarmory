@@ -195,113 +195,151 @@ def build_modal_app_spec(
     }
 
 
+def proxy_asgi_app() -> Any:
+    """Module-level Modal `@app.asgi_app` entrypoint for the Volume-free LLM proxy."""
+    from swarmory.proxy.server import ProxyServer, create_app as create_proxy_asgi
+
+    run_id = os.environ.get("SWARMORY_RUN_ID", "default")
+    server_url = os.environ["SWARMORY_SERVER_URL"]
+    gw_auth = os.environ["SWARMORY_GW_AUTH"]
+    oauth_mode = os.environ.get("SWARMORY_OAUTH_MODE", "0") in ("1", "true", "True")
+    proxy = ProxyServer(
+        runs={run_id: (server_url, gw_auth)},
+        default_run=run_id,
+        subscription=oauth_mode,
+        upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None,
+    )
+    return create_proxy_asgi(proxy)
+
+
+def server_asgi_app() -> Any:
+    """Module-level Modal `@app.asgi_app` entrypoint for the max_containers=1 NVMe WAL server."""
+    import json
+    import shutil
+    from swarmory.config import load_design
+    from swarmory.core import Runtime
+    from swarmory.registry import load_extensions
+    from swarmory.server import create_app
+
+    run_id = os.environ.get("SWARMORY_RUN_ID", "default")
+    nvme_base = Path(os.environ.get("SWARMORY_NVME_DIR", NVME_DIR))
+    data_base = Path(os.environ.get("SWARMORY_DATA_DIR", DATA_DIR))
+    nvme_run = nvme_base / "runs" / run_id
+    backup_run = data_base / "runs" / run_id
+    nvme_run.mkdir(parents=True, exist_ok=True)
+
+    vol_obj = None
+    vol_name = os.environ.get("SWARMORY_VOL_NAME", "").strip()
+    if vol_name:
+        try:
+            import modal as _m
+
+            vol_obj = _m.Volume.from_name(vol_name, create_if_missing=False)
+            vol_obj.reload()
+        except Exception:
+            vol_obj = None
+
+    if not (nvme_run / "events.sqlite").exists() and (backup_run / "events.sqlite").is_file():
+        shutil.copy2(backup_run / "events.sqlite", nvme_run / "events.sqlite")
+
+    kits_dir = Path(CODE_DIR) / "kits" if (Path(CODE_DIR) / "kits").is_dir() else None
+    config: dict[str, Any] = {"run_id": run_id}
+    base_dir: Path | None = None
+    for cand_dir in (nvme_run, backup_run):
+        if (cand_dir / "config.json").is_file():
+            config = json.loads((cand_dir / "config.json").read_text(encoding="utf-8"))
+            config.setdefault("run_id", run_id)
+            base_dir = cand_dir
+            break
+        if (cand_dir / "design.toml").is_file():
+            config = load_design(cand_dir / "design.toml", kits_dir=kits_dir)
+            config["run_id"] = run_id
+            base_dir = cand_dir
+            break
+
+    if not config.get("seed_path") and (backup_run / "seed").is_dir():
+        config["seed_path"] = str(backup_run / "seed")
+
+    exts, _hashes = load_extensions(config.get("extension") or [], base_dir=base_dir)
+    rt = Runtime(
+        nvme_run,
+        config,
+        {
+            "secret": os.environ["SWARMORY_SECRET"],
+            "op": os.environ["SWARMORY_OP_TOKEN"],
+            "view": os.environ["SWARMORY_VIEW_TOKEN"],
+            "gateway": os.environ["SWARMORY_GW_AUTH"],
+        },
+        extensions=exts,
+    )
+    app_inst = create_app(rt, backup_dir=backup_run, backup_interval=30.0)
+    if vol_obj is not None:
+        orig_backup = app_inst.state.server_runtime.backup_now
+
+        def _backup_and_commit() -> Path | None:
+            res = orig_backup()
+            try:
+                vol_obj.commit()
+            except Exception:
+                pass
+            return res
+
+        app_inst.state.server_runtime.backup_now = _backup_and_commit
+    return app_inst
+
+
 def create_modal_app(
     *,
     app_name: str = DEFAULT_APP_NAME,
     volume_name: str = DEFAULT_VOLUME_NAME,
-    proxy_secret: str = PROXY_SECRET_NAME,
-    server_secret: str = SERVER_SECRET_NAME,
+    proxy_secret: Any = PROXY_SECRET_NAME,
+    server_secret: Any = SERVER_SECRET_NAME,
     oauth_mode: bool = False,
     proxy_max_inputs: int = 100,
     proxy_asgi_factory: Callable[[], Any] | None = None,
     server_asgi_factory: Callable[[], Any] | None = None,
+    package_dir: Path | None = None,
     modal_mod: Any = None,
 ) -> dict[str, Any]:
     """Build 1 Modal App registering the 2 disjoint @app.asgi_app functions (`proxy` and `server`)."""
     m = _modal(modal_mod)
     app = m.App(app_name)
     vol = m.Volume.from_name(volume_name, create_if_missing=True, version=2)
-    p_secret = m.Secret.from_name(proxy_secret)
-    s_secret = m.Secret.from_name(server_secret)
+    p_secret = m.Secret.from_name(proxy_secret) if isinstance(proxy_secret, str) else proxy_secret
+    s_secret = m.Secret.from_name(server_secret) if isinstance(server_secret, str) else server_secret
+
+    proxy_target = proxy_asgi_factory or proxy_asgi_app
+    server_target = server_asgi_factory or server_asgi_app
 
     proxy_fn_kw: dict[str, Any] = {
-        "image": proxy_image(modal_mod=m),
+        "image": proxy_image(package_dir=package_dir, modal_mod=m),
         "secrets": [p_secret],
         "volumes": {},  # Strictly Volume-FREE!
+        "name": "proxy",
+        **({"serialized": True} if proxy_asgi_factory is not None else {}),
         **PROXY_SIZE,
     }
     if oauth_mode:
         proxy_fn_kw["max_containers"] = 1
 
-    def _default_proxy_app() -> Any:
-        from swarmory.proxy.server import ProxyServer, create_app as create_proxy_asgi
-
-        run_id = os.environ.get("SWARMORY_RUN_ID", "default")
-        server_url = os.environ["SWARMORY_SERVER_URL"]
-        gw_auth = os.environ["SWARMORY_GW_AUTH"]
-        proxy = ProxyServer(
-            runs={run_id: (server_url, gw_auth)},
-            default_run=run_id,
-            subscription=oauth_mode,
-            upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None,
-        )
-        return create_proxy_asgi(proxy)
-
-    def _default_server_app() -> Any:
-        import json
-        import shutil
-        from swarmory.config import load_design
-        from swarmory.core import Runtime
-        from swarmory.registry import load_extensions
-        from swarmory.server import create_app
-
-        run_id = os.environ.get("SWARMORY_RUN_ID", "default")
-        nvme_base = Path(os.environ.get("SWARMORY_NVME_DIR", NVME_DIR))
-        data_base = Path(os.environ.get("SWARMORY_DATA_DIR", DATA_DIR))
-        nvme_run = nvme_base / "runs" / run_id
-        backup_run = data_base / "runs" / run_id
-        nvme_run.mkdir(parents=True, exist_ok=True)
-
-        if not (nvme_run / "events.sqlite").exists() and (backup_run / "events.sqlite").is_file():
-            shutil.copy2(backup_run / "events.sqlite", nvme_run / "events.sqlite")
-
-        config: dict[str, Any] = {"run_id": run_id}
-        base_dir: Path | None = None
-        for cand_dir in (nvme_run, backup_run):
-            if (cand_dir / "config.json").is_file():
-                config = json.loads((cand_dir / "config.json").read_text(encoding="utf-8"))
-                config.setdefault("run_id", run_id)
-                base_dir = cand_dir
-                break
-            if (cand_dir / "design.toml").is_file():
-                config = load_design(cand_dir / "design.toml")
-                config["run_id"] = run_id
-                base_dir = cand_dir
-                break
-
-        exts, _hashes = load_extensions(config.get("extension") or [], base_dir=base_dir)
-        rt = Runtime(
-            nvme_run,
-            config,
-            {
-                "secret": os.environ["SWARMORY_SECRET"],
-                "op": os.environ["SWARMORY_OP_TOKEN"],
-                "view": os.environ["SWARMORY_VIEW_TOKEN"],
-                "gateway": os.environ["SWARMORY_GW_AUTH"],
-            },
-            extensions=exts,
-        )
-        return create_app(rt, backup_dir=backup_run, backup_interval=45.0)
-
-    def _proxy_entry() -> Any:
-        return (proxy_asgi_factory or _default_proxy_app)()
-
-    def _server_entry() -> Any:
-        return (server_asgi_factory or _default_server_app)()
-
-    proxy_asgi = m.asgi_app()(_proxy_entry)
+    proxy_asgi = m.asgi_app()(proxy_target)
     if hasattr(m, "concurrent"):
         proxy_asgi = m.concurrent(max_inputs=proxy_max_inputs)(proxy_asgi)
     proxy_fn = app.function(**proxy_fn_kw)(proxy_asgi)
 
     server_fn_kw: dict[str, Any] = {
-        "image": server_image(modal_mod=m),
+        "image": server_image(package_dir=package_dir, modal_mod=m),
         "secrets": [s_secret],
         "volumes": {DATA_DIR: vol},
         "max_containers": 1,
+        "name": "server",
+        **({"serialized": True} if server_asgi_factory is not None else {}),
         **SERVER_SIZE,
     }
-    server_fn = app.function(**server_fn_kw)(m.asgi_app()(_server_entry))
+    server_asgi = m.asgi_app()(server_target)
+    if hasattr(m, "concurrent"):
+        server_asgi = m.concurrent(max_inputs=1000)(server_asgi)
+    server_fn = app.function(**server_fn_kw)(server_asgi)
 
     return {
         "app": app,
@@ -311,8 +349,8 @@ def create_modal_app(
         "spec": build_modal_app_spec(
             app_name=app_name,
             volume_name=volume_name,
-            proxy_secret=proxy_secret,
-            server_secret=server_secret,
+            proxy_secret=proxy_secret if isinstance(proxy_secret, str) else PROXY_SECRET_NAME,
+            server_secret=server_secret if isinstance(server_secret, str) else SERVER_SECRET_NAME,
             oauth_mode=oauth_mode,
             proxy_max_inputs=proxy_max_inputs,
         ),

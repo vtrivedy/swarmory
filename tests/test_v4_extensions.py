@@ -966,6 +966,9 @@ async def test_git_repo_real_http_push_hook_and_tree_guards(tmp_path: Path):
         rt.act("alice", _act_bytes("git.land", "land-ok", {"commit": new_sha}))
         await git_ext.drain()
         assert git_ext.branch_tip("main") == new_sha
+        # Snapshot unwraps single group "all" cleanly even when _global state exists
+        gsnap = git_ext.snapshot({}, rt.view())
+        assert gsnap["branch"] == "main" and gsnap["tip"] == new_sha and gsnap["total_lands"] >= 1
     finally:
         server.should_exit = True
         await srv_task

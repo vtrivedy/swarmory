@@ -126,7 +126,41 @@ class ServerRuntime:
     def backup_now(self) -> Path | None:
         if not self.backup_dir:
             return None
-        return self.rt.backup_to(self.backup_dir / "events.sqlite")
+        import shutil
+        import sqlite3
+
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.rt.backup_to(self.backup_dir / "events.sqlite")
+        # Persist config.json, traces (SQLite + JSONL), and store.git if present
+        cfg_src = self.folder / "config.json"
+        if cfg_src.is_file():
+            shutil.copy2(cfg_src, self.backup_dir / "config.json")
+        else:
+            (self.backup_dir / "config.json").write_text(json.dumps(self.config, indent=2), encoding="utf-8")
+        tr_db = self.folder / "traces.sqlite"
+        if tr_db.is_file():
+            tr_dst = self.backup_dir / "traces.sqlite"
+            tr_tmp = self.backup_dir / "traces.sqlite.tmp"
+            with sqlite3.connect(str(tr_db)) as src_c, sqlite3.connect(str(tr_tmp)) as dst_c:
+                src_c.backup(dst_c)
+            tr_tmp.replace(tr_dst)
+        if self.traces_dir.is_dir():
+            dst_tr = self.backup_dir / "traces"
+            dst_tr.mkdir(parents=True, exist_ok=True)
+            for f in self.traces_dir.iterdir():
+                if f.is_file():
+                    shutil.copy2(f, dst_tr / f.name)
+        store_git = self.folder / "store.git"
+        if store_git.is_dir():
+            dst_git = self.backup_dir / "store.git"
+            tmp_git = self.backup_dir / "store.git.tmp"
+            if tmp_git.exists():
+                shutil.rmtree(tmp_git, ignore_errors=True)
+            shutil.copytree(store_git, tmp_git)
+            if dst_git.exists():
+                shutil.rmtree(dst_git, ignore_errors=True)
+            tmp_git.replace(dst_git)
+        return dest
 
 
 def build_brief(rt: Runtime, view: Any) -> dict[str, Any]:
@@ -256,10 +290,33 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         snap = ext.snapshot(dict(request.query_params), view) if hasattr(ext, "snapshot") else {}
         return JSONResponse(snap)
 
+    async def handle_guide(request: Request) -> Response:
+        seat_info = srt.auth_seat(request)
+        seat_name = seat_info["name"]
+        guide_file = srt.folder / "guides" / f"{seat_name}.md"
+        if guide_file.is_file():
+            text = guide_file.read_text(encoding="utf-8")
+        else:
+            from swarmory.guide import generate_guide
+
+            text = generate_guide(
+                seat_info,
+                extensions=runtime.exts.list,
+                verbs=runtime.exts.verbs,
+                mission=runtime.config.get("mission"),
+                design=runtime.config,
+            )
+        return Response(content=text, media_type="text/markdown; charset=utf-8")
+
+    async def handle_healthz(_request: Request) -> Response:
+        return JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended})
+
     async def handle_op(request: Request) -> Response:
         srt.auth_op(request)
         body = await request.json()
         ev = runtime.op(body)
+        if body.get("verb") == "stop" and srt.backup_dir and not runtime.log._closed:
+            await asyncio.to_thread(srt.backup_now)
         return JSONResponse(ev.to_dict(include_meta=False))
 
     async def handle_status(request: Request) -> Response:
@@ -352,6 +409,8 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
 
     routes: list[Route] = [
         Route("/", handle_index, methods=["GET"]),
+        Route("/healthz", handle_healthz, methods=["GET"]),
+        Route("/guide", handle_guide, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),
         Route("/heartbeat", handle_heartbeat, methods=["POST"]),
