@@ -1,0 +1,690 @@
+"""Offline test suite for v4 sandboxes (LocalSandbox + 1-App/2-Function ModalSandbox) & AsyncLauncher."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from swarmory.core import Runtime
+from swarmory.extensions.git_repo import GitRepoExtension, build_tree, commit_tree, ls_tree_entries, run_git
+from swarmory.extensions.judge import JudgeExtension
+from swarmory.launcher import AsyncLauncher, PreflightError, preflight
+from swarmory.sandboxes import (
+    LocalSandbox,
+    ModalSandbox,
+    Sandbox,
+    SandboxError,
+    agent_image,
+    build_modal_app_spec,
+    check_seat_env,
+    create_modal_app,
+    export_run,
+    grade_tree,
+    make_sandbox,
+    proxy_image,
+    server_image,
+    split_disjoint_env,
+    validate_net,
+    verify_tree_cmd,
+)
+
+SECRETS = {
+    "secret": "sandbox-test-hmac-secret",
+    "op": "sandbox-op-token",
+    "view": "sandbox-view-token",
+    "gateway": "sandbox-gw-auth",
+}
+
+
+# ---------------------------------------------------------------------------
+# Mock Modal SDK (strictly offline; zero network or production Modal calls)
+# ---------------------------------------------------------------------------
+
+
+class _FakeImage:
+    def __init__(self, steps: list[str] | None = None) -> None:
+        self.steps = list(steps or [])
+
+    @classmethod
+    def debian_slim(cls, python_version: str = "3.12") -> "_FakeImage":
+        return cls([f"debian_slim:{python_version}"])
+
+    @classmethod
+    def from_id(cls, image_id: str) -> "_FakeImage":
+        return cls([f"from_id:{image_id}"])
+
+    def apt_install(self, *pkgs: str) -> "_FakeImage":
+        return _FakeImage([*self.steps, f"apt:{','.join(pkgs)}"])
+
+    def pip_install(self, *pkgs: str) -> "_FakeImage":
+        return _FakeImage([*self.steps, f"pip:{','.join(pkgs)}"])
+
+    def run_commands(self, *cmds: str) -> "_FakeImage":
+        return _FakeImage([*self.steps, *[f"run:{c}" for c in cmds]])
+
+    def add_local_dir(self, local: str, remote: str, **kw: Any) -> "_FakeImage":
+        return _FakeImage([*self.steps, f"dir:{remote}"])
+
+    def env(self, mapping: dict[str, str]) -> "_FakeImage":
+        return _FakeImage([*self.steps, f"env:{sorted(mapping.items())}"])
+
+
+class _FakeSecret:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    @classmethod
+    def from_name(cls, name: str) -> "_FakeSecret":
+        return cls(name)
+
+
+class _FakeVolume:
+    def __init__(self, name: str, files: dict[str, bytes] | None = None) -> None:
+        self.name = name
+        self.files = dict(files or {})
+
+    @classmethod
+    def from_name(cls, name: str, **kw: Any) -> "_FakeVolume":
+        return cls(name)
+
+    def listdir(self, prefix: str, recursive: bool = True) -> list[str]:
+        return [k for k in sorted(self.files) if k.startswith(prefix + "/")]
+
+    def read_file(self, path: str) -> list[bytes]:
+        return [self.files[path]]
+
+
+class _FakeProcStdin:
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.eof = False
+
+    def write(self, data: bytes) -> None:
+        self.buf.extend(data)
+
+    def write_eof(self) -> None:
+        self.eof = True
+
+    def drain(self) -> None:
+        return None
+
+
+class _FakeExecHandle:
+    def __init__(self, stdout_chunks: list[bytes], rc: int = 0) -> None:
+        self.stdin = _FakeProcStdin()
+        self.stdout = iter(stdout_chunks)
+        self._rc = rc
+
+    def wait(self) -> int:
+        return self._rc
+
+
+class _FakeSandboxHandle:
+    def __init__(self, oid: str, cmd: tuple[str, ...], kwargs: dict[str, Any], on_exec: Any = None) -> None:
+        self.object_id = oid
+        self.cmd = cmd
+        self.kwargs = dict(kwargs)
+        self.terminated = False
+        self.exec_calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+        self._on_exec = on_exec
+
+    def poll(self) -> int | None:
+        return 0 if self.terminated else None
+
+    def get_tags(self) -> dict[str, str]:
+        return dict(self.kwargs.get("tags") or {})
+
+    def terminate(self, wait: bool = True) -> None:
+        self.terminated = True
+
+    def exec(self, *cmd: str, **kwargs: Any) -> _FakeExecHandle:
+        self.exec_calls.append((cmd, dict(kwargs)))
+        if self._on_exec is not None:
+            return self._on_exec(cmd, kwargs)
+        return _FakeExecHandle([], rc=0)
+
+
+class _FakeApp:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.app_id = f"ap-fake-{name}"
+        self.functions: dict[str, dict[str, Any]] = {}
+
+    def function(self, **kwargs: Any):
+        def _dec(fn: Any) -> Any:
+            fn_name = getattr(fn, "__name__", f"fn_{len(self.functions)}")
+            self.functions[fn_name] = {"fn": fn, "kwargs": dict(kwargs)}
+            return {"fn": fn, "kwargs": dict(kwargs)}
+
+        return _dec
+
+
+class _FakeModalModule:
+    def __init__(self, *, on_exec: Any = None, start_delay: float = 0.0) -> None:
+        self.Image = _FakeImage
+        self.Secret = _FakeSecret
+        self.Volume = _FakeVolume
+        self.created_apps: dict[str, _FakeApp] = {}
+        self.sandboxes: dict[str, _FakeSandboxHandle] = {}
+        self._counter = 0
+        self._lock = threading.Lock()
+        self._on_exec = on_exec
+        self._start_delay = start_delay
+        self.in_flight = 0
+        self.peak_in_flight = 0
+
+        mod = self
+
+        class _AppAPI:
+            def __new__(cls, name: str) -> _FakeApp:
+                a = _FakeApp(name)
+                mod.created_apps[name] = a
+                return a
+
+            @staticmethod
+            def lookup(name: str, create_if_missing: bool = True) -> _FakeApp:
+                if name not in mod.created_apps:
+                    mod.created_apps[name] = _FakeApp(name)
+                return mod.created_apps[name]
+
+        class _SandboxAPI:
+            @staticmethod
+            def create(*cmd: str, **kwargs: Any) -> _FakeSandboxHandle:
+                with mod._lock:
+                    mod.in_flight += 1
+                    mod.peak_in_flight = max(mod.peak_in_flight, mod.in_flight)
+                try:
+                    if mod._start_delay > 0:
+                        time.sleep(mod._start_delay)
+                    with mod._lock:
+                        mod._counter += 1
+                        oid = f"sb-fake-{mod._counter}"
+                        sb = _FakeSandboxHandle(oid, cmd, kwargs, on_exec=mod._on_exec)
+                        mod.sandboxes[oid] = sb
+                        return sb
+                finally:
+                    with mod._lock:
+                        mod.in_flight -= 1
+
+            @staticmethod
+            def list(app_id: str | None = None, tags: dict[str, str] | None = None) -> list[_FakeSandboxHandle]:
+                want = tags or {}
+                with mod._lock:
+                    all_sbs = list(mod.sandboxes.values())
+                return [
+                    sb
+                    for sb in all_sbs
+                    if all(sb.get_tags().get(k) == v for k, v in want.items())
+                ]
+
+            @staticmethod
+            def from_id(oid: str) -> _FakeSandboxHandle:
+                return mod.sandboxes[oid]
+
+        self.App = _AppAPI
+        self.Sandbox = _SandboxAPI
+
+    def asgi_app(self):
+        def _dec(fn: Any) -> Any:
+            fn._is_asgi = True
+            return fn
+
+        return _dec
+
+    def concurrent(self, max_inputs: int = 100):
+        def _dec(fn: Any) -> Any:
+            fn._max_inputs = max_inputs
+            return fn
+
+        return _dec
+
+
+# ---------------------------------------------------------------------------
+# 1. LocalSandbox + Candidate Grading + verify_tree_cmd + Judge Integration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_local_sandbox_lifecycle_and_security_guards(tmp_path: Path):
+    sb = make_sandbox("local")
+    assert isinstance(sb, LocalSandbox)
+    assert isinstance(sb, Sandbox)
+
+    # Forbidden credential in seat env rejected fail-closed
+    with pytest.raises(ValueError, match="forbidden"):
+        await sb.start({"cmd": [sys.executable, "-c", "pass"], "cwd": str(tmp_path), "env": {"ANTHROPIC_API_KEY": "sk-bad"}})
+
+    with pytest.raises(ValueError, match="net policy"):
+        validate_net(["*.evil.com"])
+
+    # Start a real long-running subprocess, verify list_live, then stop cleanly
+    sid = await sb.start(
+        {
+            "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+            "cwd": str(tmp_path),
+            "env": {"SWARMORY_TOKEN": "seat.1.abc"},
+            "net": ["127.0.0.1"],
+            "tags": {"run": "r1", "role": "seat", "seat": "alice"},
+            "log_path": str(tmp_path / "alice.log"),
+        }
+    )
+    live = await sb.list_live({"run": "r1", "seat": "alice"})
+    assert len(live) == 1 and live[0]["id"] == sid
+    await sb.stop(sid)
+    assert await sb.list_live({"run": "r1"}) == []
+
+
+def test_local_sandbox_grade_tree_and_verify_tree_cmd(tmp_path: Path):
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "sol.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    seed_sha = git_ext.init_store(tmp_path / "run", groups=[{"name": "all", "branch": "main"}])
+    seed_tree = f"{seed_sha}^{{tree}}"
+    runner_py = Path(__file__).resolve().parents[1] / "swarmory" / "runner.py"
+    sb = LocalSandbox()
+
+    # Grade passing python-call target
+    target = {"id": "t1", "runner": "python-call", "metric": "fraction", "seconds": 10}
+    cases = [{"call": "sol:add", "args": [2, 3], "want": 5}, {"call": "sol:add", "args": [10, -4], "want": 6}]
+    res = grade_tree(sb, git_ext.store_path, seed_tree, runner_py, target, cases, 32, 65536, tmp_path, seed_tree)
+    assert res["ok"] is True
+    assert res["score"] == 1.0
+
+    # Grade failing candidate
+    entries = {p: (m, s, sz) for m, s, sz, p in ls_tree_entries(git_ext.store_path, seed_tree)}
+    bad_blob = run_git(git_ext.store_path, "hash-object", "-w", "--stdin", input=b"def add(a, b):\n    return 0\n", text=False).decode().strip()
+    entries["sol.py"] = ("100644", bad_blob, 26)
+    bad_tree = build_tree(git_ext.store_path, entries)
+    res_bad = grade_tree(sb, git_ext.store_path, bad_tree, runner_py, target, cases, 26, 65536, tmp_path, seed_tree)
+    assert res_bad["score"] == 0.0
+
+    # verify_tree_cmd wired cleanly to LocalSandbox
+    ok_pass, _ = verify_tree_cmd(sb, git_ext.store_path, seed_tree, [sys.executable, "-c", "import sol; assert sol.add(1,2)==3"])
+    assert ok_pass is True
+    ok_fail, _ = verify_tree_cmd(sb, git_ext.store_path, bad_tree, [sys.executable, "-c", "import sol; assert sol.add(1,2)==3"])
+    assert ok_fail is False
+
+
+@pytest.mark.asyncio
+async def test_judge_extension_uses_v4_sandboxes_directly(tmp_path: Path):
+    """Verify JudgeExtension grades cleanly through swarmory.sandboxes (zero legacy swarmory.backends)."""
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "sol.py").write_text("def f(x):\n    return x * 2\n", encoding="utf-8")
+
+    priv = tmp_path / "mission" / "private"
+    priv.mkdir(parents=True)
+    (priv / "t1.gate.jsonl").write_text(json.dumps({"call": "sol:f", "args": [7], "want": 14}) + "\n", encoding="utf-8")
+
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    judge_ext = JudgeExtension(
+        mission={"target": [{"id": "t1", "runner": "python-call", "metric": "pass", "paths": ["sol.py"]}]},
+        mission_dir=tmp_path / "mission",
+        holdout_k=0,
+        sandbox_kind="local",
+    )
+    rt = Runtime(
+        tmp_path / "judge-sb-run",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}]},
+        SECRETS,
+        extensions=[git_ext, judge_ext],
+    )
+    try:
+        await git_ext.on_start(rt)
+        await judge_ext.on_start(rt)
+        tip = git_ext.branch_tip("main")
+        assert tip
+        run_git(git_ext.store_path, "update-ref", "refs/seats/alice/head", tip)
+        git_ext.record_push(rt, "alice", tip, "refs/seats/alice/head", 32)
+        rt.act("alice", json.dumps({"verb": "judge.submit", "key": "s1", "body": {"target": "t1", "commit": tip}}).encode())
+        await judge_ext.drain()
+        scores = [e for e in rt.log.iter_events() if e.kind == "judge.score"]
+        assert len(scores) == 1
+        assert scores[0].body["ok"] is True and scores[0].body["score"] == 1.0
+    finally:
+        await judge_ext.on_stop(rt, "done")
+        await git_ext.on_stop(rt, "done")
+        rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Mocked Modal 1-App / 2-Function Disjoint Secrets + Volume-free Proxy + Ephemeral NVMe Seats
+# ---------------------------------------------------------------------------
+
+
+def test_modal_1_app_2_function_disjoint_topology_and_images():
+    fake_modal = _FakeModalModule()
+    built = create_modal_app(
+        app_name="swarmory-test-ephemeral",
+        volume_name="swarmory-test-vol",
+        proxy_secret="sec-proxy",
+        server_secret="sec-server",
+        oauth_mode=False,
+        proxy_max_inputs=128,
+        modal_mod=fake_modal,
+    )
+    app = built["app"]
+    assert app.name == "swarmory-test-ephemeral"
+    assert len(app.functions) == 2
+
+    # Proxy function: Volume-FREE, autoscaling (@concurrent), ONLY proxy_secret
+    proxy_kw = built["proxy"]["kwargs"]
+    assert proxy_kw["volumes"] == {}
+    assert [s.name for s in proxy_kw["secrets"]] == ["sec-proxy"]
+    assert "max_containers" not in proxy_kw  # autoscaling when not OAuth!
+    assert getattr(built["proxy"]["fn"], "_is_asgi", False) is True
+    assert getattr(built["proxy"]["fn"], "_max_inputs", None) == 128
+
+    # Server function: max_containers=1, mounts Volume for backups, ONLY server_secret
+    server_kw = built["server"]["kwargs"]
+    assert server_kw["max_containers"] == 1
+    assert list(server_kw["volumes"].keys()) == ["/data"]
+    assert [s.name for s in server_kw["secrets"]] == ["sec-server"]
+    assert getattr(built["server"]["fn"], "_is_asgi", False) is True
+
+    # OAuth mode pins proxy max_containers=1
+    built_oauth = create_modal_app(app_name="swarmory-test-oauth", oauth_mode=True, modal_mod=fake_modal)
+    assert built_oauth["proxy"]["kwargs"]["max_containers"] == 1
+
+    # Disjoint secret partitioning
+    split = split_disjoint_env(
+        {
+            "ANTHROPIC_API_KEY": "sk-ant-123",
+            "OPENAI_API_KEY": "sk-oai-456",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-tok",
+            "SWARMORY_SECRET": "master-hmac",
+            "SWARMORY_OP_TOKEN": "op-tok",
+            "MODAL_TOKEN_ID": "ak-123",
+            "MODAL_TOKEN_SECRET": "as-456",
+            "SWARMORY_GW_AUTH": "shared-gw-auth",
+        }
+    )
+    assert "ANTHROPIC_API_KEY" in split["proxy"]
+    assert "SWARMORY_SECRET" not in split["proxy"]
+    assert "MODAL_TOKEN_ID" not in split["proxy"]
+    assert "SWARMORY_SECRET" in split["server"]
+    assert "MODAL_TOKEN_ID" in split["server"]
+    assert "ANTHROPIC_API_KEY" not in split["server"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in split["server"]
+    assert split["proxy"]["SWARMORY_GW_AUTH"] == "shared-gw-auth"
+    assert split["server"]["SWARMORY_GW_AUTH"] == "shared-gw-auth"
+
+    # Agent image: claude-code, codex, agy + baked swarmory CLI (NO pi or deepagents bloat!)
+    a_img = agent_image(modal_mod=fake_modal)
+    joined = "\n".join(a_img.steps)
+    assert "@anthropic-ai/claude-code" in joined
+    assert "@openai/codex" in joined
+    assert "antigravity.google/cli" in joined
+    assert "/usr/local/bin/swarmory" in joined
+    assert "pi-coding-agent" not in joined
+    assert "deepagents" not in joined
+
+    # Spec asserts ephemeral NVMe seats (zero Volume, zero Secrets)
+    spec = build_modal_app_spec(app_name="swarmory-test-ephemeral")
+    assert spec["functions"]["proxy"]["volumes"] == {}
+    assert spec["functions"]["server"]["max_containers"] == 1
+    assert spec["seat_sandboxes"]["ephemeral_nvme"] is True
+    assert spec["seat_sandboxes"]["volumes"] == {}
+    assert spec["seat_sandboxes"]["secrets"] == []
+
+
+@pytest.mark.asyncio
+async def test_modal_sandbox_ephemeral_seats_setpriv_candidates_and_bounded_batch(tmp_path: Path):
+    def fake_exec(cmd: tuple[str, ...], kwargs: dict[str, Any]) -> _FakeExecHandle:
+        if cmd[0] == "sh":
+            return _FakeExecHandle([], rc=0)
+        # Candidate command runs under setpriv --reuid=65534
+        assert cmd[:5] == ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs")
+        return _FakeExecHandle([b'{"answer":42}\n'], rc=0)
+
+    fake_modal = _FakeModalModule(on_exec=fake_exec, start_delay=0.02)
+    sb = ModalSandbox(app_name="swarmory-test-ephemeral", max_concurrency=3, modal_mod=fake_modal)
+
+    # Seat sandbox rejects Modal Secrets and Volume mounts
+    with pytest.raises(ValueError, match="Secrets"):
+        await sb.start({"net": ["srv.modal.run"], "secrets": ["bad"]})
+    with pytest.raises(ValueError, match="Volume"):
+        await sb.start({"net": ["srv.modal.run"], "volumes": {"/data": "vol"}})
+
+    # Bounded-concurrency batch launch of 9 ephemeral NVMe seat sandboxes (peak concurrency <= 3!)
+    specs = [
+        {
+            "net": ["server.modal.run", "proxy.modal.run"],
+            "env": {"SWARMORY_SEAT": f"s{i}", "SWARMORY_TOKEN": f"s{i}.1.sig"},
+            "tags": {"run": "run-batch", "role": "seat", "seat": f"s{i}", "gen": "1"},
+        }
+        for i in range(9)
+    ]
+    ids = await sb.start_many(specs, concurrency=3)
+    assert len(ids) == 9
+    assert fake_modal.peak_in_flight <= 3
+
+    # Verify EVERY created seat sandbox has zero secrets, zero volumes, strict outbound_domain_allowlist
+    for oid in ids:
+        handle = fake_modal.sandboxes[oid]
+        assert handle.kwargs["secrets"] == []
+        assert "volumes" not in handle.kwargs
+        assert handle.kwargs["outbound_domain_allowlist"] == ["server.modal.run", "proxy.modal.run"]
+
+    # Re-adoption returns existing ID for matching (run, role, seat, gen)
+    re_id = await sb.start(specs[0])
+    assert re_id == ids[0]
+
+    # Sealed candidate run: block_network=True, setpriv 65534, auto-terminated after run
+    work = tmp_path / "cand"
+    work.mkdir()
+    (work / "sol.py").write_text("x = 42\n", encoding="utf-8")
+    code, res = await sb.run_candidate(
+        {"cwd": str(work), "net": "none", "cmd": ["python3", "-I", "/judge/runner.py"]},
+        lambda stdin, stdout: json.loads(stdout.readline().decode()),
+        timeout=10.0,
+    )
+    assert code == 0 and res == {"answer": 42}
+    cand_sb = [h for h in fake_modal.sandboxes.values() if h.cmd[0] == "sleep"][0]
+    assert cand_sb.kwargs["block_network"] is True
+    assert cand_sb.kwargs["secrets"] == []
+    assert cand_sb.terminated is True
+
+    # 0-leak teardown of all run sandboxes
+    stopped = await sb.stop_all_for_run("run-batch", concurrency=3)
+    assert stopped == 9
+    assert await sb.list_live({"run": "run-batch"}) == []
+
+    # export_run pulls backup files safely and rejects path traversal
+    vol = _FakeVolume("swarmory-test-vol", {"runs/run-1/events.sqlite": b"SQLITE", "runs/run-1/sub/a.txt": b"hi"})
+    fake_modal.Volume = type("V", (), {"from_name": staticmethod(lambda *a, **k: vol)})
+    out_info = export_run("run-1", tmp_path / "exported", volume_name="swarmory-test-vol", modal_mod=fake_modal)
+    assert out_info["files"] == 2
+    assert (tmp_path / "exported" / "events.sqlite").read_bytes() == b"SQLITE"
+    with pytest.raises(ValueError):
+        export_run("../escape", tmp_path / "exported", modal_mod=fake_modal)
+
+
+# ---------------------------------------------------------------------------
+# 3. 2-Second Preflight Failure Modes (incl. OAuth > 10 seats & max_containers != 1)
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_validation_and_oauth_guardrails():
+    # Valid API key config
+    ok = preflight(
+        {"seats": [{"name": "a1", "harness": "claude-code", "model": "claude-haiku-4-5"}]},
+        env={"ANTHROPIC_API_KEY": "sk-ant-ok"},
+        sandbox_kind="local",
+    )
+    assert ok["ok"] is True and ok["seat_count"] == 1
+
+    # Self-hosted vllm & --upstream-proxy need zero cloud keys
+    assert preflight(
+        {"seats": [{"name": "v1", "harness": "codex", "model": "vllm/Qwen/Qwen3-Coder-30B", "provider": "vllm"}]},
+        env={},
+    )["ok"] is True
+    assert preflight(
+        {"seats": [{"name": "u1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]},
+        env={},
+        upstream_proxy="http://127.0.0.1:9999",
+    )["ok"] is True
+
+    # Missing API key fails fast
+    with pytest.raises(PreflightError, match="ANTHROPIC_API_KEY"):
+        preflight({"seats": [{"name": "a1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, env={})
+
+    # Harness/provider mismatch fails fast
+    with pytest.raises(PreflightError, match="does not support provider"):
+        preflight(
+            {"seats": [{"name": "a1", "harness": "claude-code", "model": "gpt-5.4"}]},
+            env={"OPENAI_API_KEY": "sk-oai"},
+        )
+
+    # OAuth <= 10 seats with max_containers_proxy=1 passes
+    ten_seats = [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(10)]
+    assert preflight(
+        {"seats": ten_seats},
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-valid"},
+        subscription=True,
+        max_containers_proxy=1,
+    )["oauth_seats"] == 10
+
+    # OAuth > 10 seats fails fast!
+    eleven_seats = [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(11)]
+    with pytest.raises(PreflightError, match="at most 10 seats"):
+        preflight(
+            {"seats": eleven_seats},
+            env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-valid"},
+            subscription=True,
+            max_containers_proxy=1,
+        )
+
+    # OAuth with max_containers_proxy > 1 fails fast!
+    with pytest.raises(PreflightError, match="max_containers=1"):
+        preflight(
+            {"seats": ten_seats[:2]},
+            env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-valid"},
+            subscription=True,
+            max_containers_proxy=4,
+        )
+
+    # Forbidden seat env & unsafe seat name fail fast
+    with pytest.raises(PreflightError, match="forbidden"):
+        preflight({"seats": [{"name": "m1", "harness": "mock"}]}, seat_env={"OPENAI_API_KEY": "sk-leak"})
+    with pytest.raises(PreflightError, match="invalid seat name"):
+        preflight({"seats": [{"name": "../evil", "harness": "mock"}]})
+
+
+# ---------------------------------------------------------------------------
+# 4. AsyncLauncher: Wave Concurrency, Heartbeat Liveness, and Live op.{add,remove,restart,budget,steer,stop}
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_launcher_waves_liveness_and_live_ops_modal_and_local(tmp_path: Path):
+    # (A) Mocked ModalSandbox: wave concurrency cap + all live ops (add/remove/restart/budget/steer/stop)
+    fake_modal = _FakeModalModule(start_delay=0.01)
+    modal_sb = ModalSandbox(app_name="swarmory-test-launcher", max_concurrency=3, modal_mod=fake_modal)
+    rt_m = Runtime(
+        tmp_path / "modal-launcher-run",
+        {
+            "run_id": "run-modal-ops",
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [{"name": f"s{i}", "group": "all", "harness": "mock"} for i in range(6)],
+            "budget": {"usd": 5.0},
+        },
+        SECRETS,
+    )
+    launcher_m = AsyncLauncher(
+        rt_m,
+        modal_sb,
+        server_url="https://server.modal.run",
+        proxy_url="https://proxy.modal.run",
+        wave_size=3,
+        wave_concurrency=2,
+        heartbeat_timeout=10.0,
+    )
+    try:
+        started = await launcher_m.start_waves()
+        assert len(started) == 6
+        assert fake_modal.peak_in_flight <= 2  # wave_concurrency enforced!
+
+        # Heartbeat liveness detection
+        rt_m.heartbeats["s0"] = time.time() - 30.0
+        rt_m.heartbeats["s1"] = time.time()
+        live_res = await launcher_m.check_liveness()
+        assert "s0" in live_res["stale"]
+        assert "s1" not in launcher_m.stale_seats
+
+        # Live op.add launches new seat sandbox
+        await launcher_m.apply_op({"verb": "add", "key": "op-add-1", "seat": {"name": "s6", "group": "all", "harness": "mock"}})
+        assert "s6" in launcher_m.sandbox_ids
+        assert len(await modal_sb.list_live({"run": "run-modal-ops"})) == 7
+
+        # Live op.restart replaces sandbox with new gen=2 + fresh_session=1
+        old_s0 = launcher_m.sandbox_ids["s0"]
+        await launcher_m.apply_op({"verb": "restart", "key": "op-rst-1", "seat": "s0", "fresh_session": True})
+        new_s0 = launcher_m.sandbox_ids["s0"]
+        assert new_s0 != old_s0
+        assert fake_modal.sandboxes[old_s0].terminated is True
+        assert fake_modal.sandboxes[new_s0].kwargs["env"]["SWARMORY_FRESH_SESSION"] == "1"
+        assert fake_modal.sandboxes[new_s0].get_tags()["gen"] == "2"
+
+        # Live op.remove terminates sandbox cleanly
+        old_s6 = launcher_m.sandbox_ids["s6"]
+        await launcher_m.apply_op({"verb": "remove", "key": "op-rm-1", "seat": "s6"})
+        assert "s6" not in launcher_m.sandbox_ids
+        assert fake_modal.sandboxes[old_s6].terminated is True
+
+        # Live op.budget & op.steer
+        await launcher_m.apply_op({"verb": "budget", "key": "op-bud-1", "node": "run", "limits": {"usd": 25.0}})
+        assert rt_m.budgets.limits["run"]["usd"] == 25.0
+        await launcher_m.apply_op({"verb": "steer", "key": "op-str-1", "text": "focus on tests"})
+
+        # Live op.stop ends runtime and terminates all sandboxes with 0 leaks
+        await launcher_m.apply_op({"verb": "stop", "key": "op-stop-1", "why": "operator_done"})
+        assert rt_m.ended is True
+        assert await modal_sb.list_live({"run": "run-modal-ops"}) == []
+    finally:
+        await launcher_m.stop_all()
+        rt_m.close()
+
+    # (B) LocalSandbox: real subprocess run + op.add/op.remove + clean exit completion
+    local_sb = LocalSandbox()
+    rt_l = Runtime(
+        tmp_path / "local-launcher-run",
+        {
+            "run_id": "run-local-ops",
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [
+                {"name": "fast", "group": "all", "cmd": [sys.executable, "-c", "import time; time.sleep(0.05)"]},
+                {"name": "sleeper", "group": "all", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"]},
+            ],
+        },
+        SECRETS,
+    )
+    launcher_l = AsyncLauncher(
+        rt_l,
+        local_sb,
+        server_url="http://127.0.0.1:8080",
+        proxy_url="http://127.0.0.1:8081",
+        reconcile_interval=0.03,
+    )
+    try:
+        await launcher_l.start_waves()
+        assert set(launcher_l.sandbox_ids) == {"fast", "sleeper"}
+        # Remove sleeper live -> terminates subprocess immediately
+        await launcher_l.apply_op({"verb": "remove", "key": "rm-sleep", "seat": "sleeper"})
+        assert "sleeper" not in launcher_l.sandbox_ids
+        # Wait for fast seat to exit 0 and launcher.run() to finish cleanly
+        summary = await launcher_l.run(timeout_seconds=3.0)
+        assert summary["ended"] is True
+        assert "fast" in summary["exited_clean"]
+        assert await local_sb.list_live({"run": "run-local-ops"}) == []
+    finally:
+        await launcher_l.stop_all()
+        rt_l.close()

@@ -1,649 +1,541 @@
-"""Trusted launcher: starts, restarts (with session bump), supervises seats, and manages run server lifecycle."""
-import base64
-import hmac
+"""Async reconcile launcher: 2s preflight, wave startup, heartbeat liveness, and live op.* reconciliation."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
 import json
 import os
-import re
+from pathlib import Path
 import secrets
 import shutil
-import signal
-import socketserver
-import subprocess
 import sys
-import tempfile
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from urllib.parse import parse_qs
+from typing import Any, Callable
+from urllib.parse import urlsplit
 
-from swarmory.traces import MAX_TRACE_BYTES_PER_SEAT, MAX_TRACE_FILES, TRACE_NAME_RE, make_trace_sink, safe_trace_name
+from swarmory.core.auth import SEAT_NAME_RE
+from swarmory.proxy.credentials import MAX_OAUTH_SEATS, ROUTES
+from swarmory.proxy.usage import SELF_HOSTED_PROVIDERS, model_provider
+from swarmory.sandboxes.base import check_seat_env
 
-SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
-_safe_trace_name = safe_trace_name
-IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\Z")
+SAFE_LOCAL_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
 
+# Built-in harness specs (used as fast fallback if swarmory.harnesses is not yet imported)
+_HARNESS_DEFAULTS: dict[str, dict[str, Any]] = {
+    "claude-code": {"providers": frozenset({"anthropic"}), "cli": "claude", "oauth_var": "CLAUDE_CODE_OAUTH_TOKEN"},
+    "codex": {"providers": frozenset({"openai"}), "cli": "codex", "oauth_var": "CODEX_AUTH_JSON"},
+    "agy": {"providers": frozenset({"google", "anthropic", "openai"}), "cli": "agy", "oauth_var": None},
+    "antigravity": {"providers": frozenset({"google", "anthropic", "openai"}), "cli": "agy", "oauth_var": None},
+    "mock": {"providers": frozenset(), "cli": None, "oauth_var": None},
+}
 
-def _parse_opt_int(raw: str | None, allow_neg: bool = False) -> int | None:
-    if raw is None or not raw.isascii() or len(raw) > 12:
-        return None
-    s = raw[1:] if (allow_neg and raw.startswith("-")) else raw
-    return int(raw) if s.isdigit() else None
-
-
-def _get_trace_sink(server, k):
-    sink = getattr(server, "trace_sink", None)
-    if sink is None:
-        sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))
-        server.trace_sink = sink
-    return sink
-FORBIDDEN_EXACT = frozenset({
-    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
-    "SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_GW_AUTH", "SWARMORY_OPERATOR_TOKEN",
-    "UV_CACHE_DIR",
-})
+_PROVIDER_KEY_VARS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "hf": ("HF_TOKEN",),
+}
 
 
 class PreflightError(ValueError):
-    pass
+    """Raised when 2-second preflight validation detects invalid config, routes, or credentials."""
 
 
-def check_seat_env(env: dict):
-    """Fail-closed check: refuses provider keys, Modal Secrets, kernel credentials, or shared UV_CACHE_DIR in seat env."""
-    for k in env:
-        ku = k.upper()
-        if (ku in FORBIDDEN_EXACT or ku.endswith(("_API_KEY", "_OAUTH_TOKEN", "_SECRET_KEY"))
-                or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))):
-            raise PreflightError(f"forbidden variable {k!r} in seat box environment")
+def _lookup_harness_meta(name: str) -> dict[str, Any] | None:
+    try:
+        from swarmory.harnesses import BUILTIN_HARNESSES
+
+        h_cls = BUILTIN_HARNESSES.get(name)
+        if h_cls is not None:
+            h = h_cls() if isinstance(h_cls, type) else h_cls
+            provs = getattr(h, "providers", None) or ()
+            default_meta = _HARNESS_DEFAULTS.get(name) or {}
+            return {
+                "providers": frozenset(provs),
+                "cli": getattr(h, "cli", None),
+                "oauth_var": getattr(h, "login", None) or getattr(h, "oauth_var", None) or default_meta.get("oauth_var"),
+            }
+    except ImportError:
+        pass
+    return _HARNESS_DEFAULTS.get(name)
 
 
-def preflight(design: dict, env: dict = None, box_kind: str = "process", seat_env: dict = None,
-              subscription: bool = False, check_cli: bool = False):
-    """Unified preflight shared by --dry-run, ask, and launch."""
-    from swarmory.harness import get_harness
-    from swarmory.pricing import model_provider
-    from swarmory.spec import expand_seats
-    if seat_env:
-        check_seat_env(seat_env)
-    if box_kind not in ("process", "container", "modal"):
-        raise PreflightError(f"unknown box_kind {box_kind!r}")
-    tick_driver = (design.get("tick") or {}).get("driver", "wall")
-    hooks_midturn = bool(design.get("hooks_midturn", False))
-    if tick_driver == "lockstep" and hooks_midturn:
-        raise PreflightError("lockstep tick driver forbids hooks_midturn=True")
-    host_env = os.environ if env is None else env
-    for seat in expand_seats(design):
-        hname = seat.get("harness")
-        if not hname:
-            continue
-        try:
-            h = get_harness(hname, seat)
-        except ValueError as e:
-            raise PreflightError(str(e)) from None
-        if hooks_midturn and not h.hooks:
-            raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support hooks_midturn=True")
-        if design.get("resume") and not h.can_resume:
-            raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support session resume")
-        if model := seat.get("model"):
-            prov = model_provider(model)
-            if h.providers and prov and prov not in h.providers:
-                raise PreflightError(
-                    f"seat {seat['name']}: harness {h.name!r} does not support provider {prov!r} for model {model!r} "
-                    f"(use a multi-provider harness such as 'pi' or 'deepagents')"
-                )
-        if check_cli and box_kind == "process" and h.cli and not shutil.which(h.cli):
-            raise PreflightError(f"seat {seat['name']}: CLI {h.cli!r} not found on PATH")
-        if subscription and h.login and not host_env.get(h.login):
-            raise PreflightError(f"seat {seat['name']}: subscription mode requires {h.login} in gateway environment")
-
-
-def state_dir(run_id: str, base: Path = None) -> Path:
-    return (base or Path(os.environ.get("SWARMORY_STATE_DIR") or Path.home() / ".swarmory" / "state")) / run_id
-
-
-def seats_dir(run_id: str, state_base: Path = None) -> Path:
-    if env_dir := os.environ.get("SWARMORY_SEATS_DIR"):
-        return Path(env_dir) / run_id
-    if state_base is not None:
-        return state_base.parent / "seats" / run_id
-    return Path.home() / ".swarmory" / "seats" / run_id
-
-
-def load_secrets(run_id: str, base: Path = None) -> dict:
-    d, out = state_dir(run_id, base), {}
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o750)
-    for name, mode in (("secret", 0o600), ("op", 0o600), ("view", 0o600), ("gateway", 0o640)):
-        if name == "gateway" and (gw_file := os.environ.get("SWARMORY_GW_AUTH_FILE")) and Path(gw_file).is_file():
-            out["gateway"] = Path(gw_file).read_text().strip()
-            continue
-        p = d / name
-        if not p.exists():
-            with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
-                f.write(secrets.token_hex(32))
-        os.chmod(p, mode)
-        out[name] = p.read_text().strip()
+def _known_route_providers() -> set[str]:
+    out = set(SELF_HOSTED_PROVIDERS) | {"anthropic", "openai", "google", "gemini"}
+    for r in ROUTES:
+        out.add(r.name)
     return out
 
 
-class Server(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-    request_queue_size = 1024
-
-
-class UnixServer(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-    request_queue_size = 128
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    timeout = 120
-
-    def log_message(self, *args):
-        return None
-
-    def address_string(self):
-        return self.client_address[0] if isinstance(self.client_address, tuple) else "unix"
-
-    def gone(self):
-        self.close_connection = True
-
-    def handle_one_request(self):
+def preflight(
+    design: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    sandbox_kind: str = "local",
+    seat_env: dict[str, str] | None = None,
+    subscription: bool = False,
+    upstream_proxy: str | None = None,
+    check_cli: bool = False,
+    max_containers_proxy: int | None = None,
+) -> dict[str, Any]:
+    """Fast 2-second preflight check: validates sandbox, seats, harnesses, model routes, credentials, and OAuth caps."""
+    if seat_env:
         try:
-            super().handle_one_request()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            self.gone()
+            check_seat_env(seat_env)
+        except ValueError as exc:
+            raise PreflightError(str(exc)) from None
 
-    def send_json(self, code: int, obj):
-        payload = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+    norm_kind = "local" if sandbox_kind == "process" else sandbox_kind
+    if norm_kind not in ("local", "modal"):
+        raise PreflightError(f"unknown sandbox kind {sandbox_kind!r} (expected 'local' or 'modal')")
 
-    def do_GET(self):
-        self._dispatch()
+    seats = design.get("seats")
+    if seats is None:
+        from swarmory.config import expand_seats
+        seats = expand_seats(design)
 
-    def do_POST(self):
-        self._dispatch()
+    if not seats:
+        raise PreflightError("design must define at least one seat")
 
-    def _dispatch(self):
-        from swarmory.kernel.door import Refusal
-        from swarmory.kernel.log import KeyMismatch
-        from swarmory.kernel.meter import Over, nodes
-        k = self.server.kernel
-        path, _, query = self.path.partition("?")
-        auth_hdr = self.headers.get("Authorization") or ""
-        if path.startswith("/git/") and auth_hdr.startswith("Basic "):
-            try:
-                tok = base64.b64decode(auth_hdr[6:]).decode().partition(":")[2].strip()
-            except Exception:
-                tok = ""
-        else:
-            tok = auth_hdr.removeprefix("Bearer ").strip()
-        cap = k.limits.max_act_bytes
-        try:
-            if self.server.internal:
-                if not hmac.compare_digest(tok, k.gw_auth):
-                    raise Refusal("stale_token", "gateway auth required", 403)
-                if path == "/internal/boot":
-                    req = json.loads(read_http_body(self, cap) or b"{}") if self.command == "POST" else {}
-                    return self.send_json(200, k.internal_boot(req))
-                if self.command != "POST":
-                    raise LookupError(f"no such internal call {path}")
-                req = json.loads(read_http_body(self, cap) or b"{}")
-                if path == "/internal/hold":
-                    return self.send_json(200, k.internal_hold(req))
-                if path == "/internal/push":
-                    return self.send_json(200, k.internal_push(req))
-                if path == "/internal/charge":
-                    return self.send_json(200, k.internal_charge(req))
-                if path == "/internal/pause":
-                    grp = k.boxes[req["seat"]]["cell"] if req.get("seat") in k.boxes else None
-                    return self.send_json(200, k.append("gateway", "meter.pause", req,
-                                                        key=f"#pause:{req.get('key', time.time())}", group=grp))
-                raise LookupError(f"no such internal call {path}")
-            if path.startswith("/internal/"):
-                raise LookupError("not found")
-            if path == "/op":
-                if self.command != "POST":
-                    raise Refusal("method_not_allowed", "POST required", 405)
-                raw_op = read_http_body(self, cap)
-                if not hmac.compare_digest(tok, k.op_token):
-                    raise Refusal("stale_token", "operator token required", 403)
-                req = json.loads(raw_op or b"{}")
-                return self.send_json(200, handle_op(k, req, getattr(self.server, "launcher", None)))
-            if path in ("/log", "/status") or path == "/traces" or path.startswith("/traces/"):
-                if self.command != "GET":
-                    raise Refusal("method_not_allowed", "GET required", 405)
-                if not (hmac.compare_digest(tok, k.view_token) or hmac.compare_digest(tok, k.op_token)):
-                    raise Refusal("stale_token", "view or operator token required", 403)
-                if path == "/status":
-                    return self.send_json(200, {"ended": k.ended, "tick": k.tick, "events": len(k.log.events)})
-                if path == "/log":
-                    raw_after = (parse_qs(query).get("after") or ["0"])[0]
-                    try:
-                        after = max(0, int(raw_after))
-                    except ValueError:
-                        raise Refusal("bad_schema", "invalid after") from None
-                    return self.send_json(200, k.log.events[after:])
-                sink = _get_trace_sink(self.server, k)
-                qs = parse_qs(query)
-                q_turn = (qs.get("turn") or [None])[0]
-                q_text = (qs.get("q") or [None])[0]
-                q_after = (qs.get("after") or ["0"])[0]
-                turn_i = _parse_opt_int(q_turn, allow_neg=True)
-                after_i = _parse_opt_int(q_after, allow_neg=False) or 0
-                if path == "/traces":
-                    q_seat = (qs.get("seat") or [None])[0]
-                    if not q_seat:
-                        return self.send_json(200, {"seats": sink.list_seats()})
-                    return self.send_json(200, sink.query(q_seat, turn=turn_i, q=q_text, after=after_i))
-                seat = _safe_trace_name(path[len("/traces/"):])
-                return self.send_json(200, sink.query(seat, turn=turn_i, q=q_text, after=after_i))
-            if path.startswith("/git/"):
-                if not tok:
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", 'Basic realm="swarmory"')
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                box = k.who_seat(tok)
-                vrefs, href = k.visible_refs(box)
-                return stream_chunked(self, *k.store.serve(
-                    box["name"], vrefs, href, self.command, path[4:], query,
-                    self.headers.get("Content-Type", ""), read_http_body(self, k.limits.max_push_bytes)))
-            if self.command != "POST":
-                raise Refusal("method_not_allowed", "POST required", 405)
-            box = k.who_seat(tok)
-            raw = read_http_body(self, cap)
-            if path == "/act":
-                ev = k.act(box, raw)
-                return self.send_json(200, {"ok": True, "kind": ev["kind"], "key": ev["key"], "tick": ev["tick"]})
-            req = json.loads(raw or b"{}")
-            if path in ("/next", "/inbox"):
-                raw_ord = (self.headers.get("X-Swarmory-Last-Ordinal") or "").strip()
-                if raw_ord.isascii() and raw_ord.isdigit() and len(raw_ord) <= 12:
-                    k.check_gap(box, int(raw_ord))
-                trig = "turn" if path == "/next" else "hook"
-                return self.send_json(200, k.sight.deliver(box["name"], trig, float(req.get("wait", 0))))
-            if path == "/turn-end":
-                return self.send_json(200, k.turn_end(box, req))
-            if path == "/submit":
-                return self.send_json(200, k.judge.submit(box, req))
-            if path == "/whoami":
-                return self.send_json(200, {**box, "acts": k.acts})
-            if path == "/trace":
-                fname = _safe_trace_name(req.get("file", "session.jsonl"))
-                data = req.get("data", "")
-                turn = int(req.get("turn", 0)) if not isinstance(req.get("turn", 0), bool) else 0
-                sink = _get_trace_sink(self.server, k)
-                nbytes = sink.append(box["name"], turn, data, file=fname)
-                return self.send_json(200, {"ok": True, "bytes": nbytes})
-            raise LookupError(f"no such call {path}")
-        except (BrokenPipeError, ConnectionResetError):
-            self.gone()
-        except Exception as e:
-            errs = {ValueError: 400, Over: 402, KeyMismatch: 409}
-            if isinstance(e, Refusal):
-                code, payload = e.status, {"kind": e.kind, "error": e.text}
-            else:
-                code = next((c for t, c in errs.items() if isinstance(e, t)), 404 if isinstance(e, LookupError) else 500)
-                payload = {"error": str(e)}
-            try:
-                self.send_json(code, payload)
-            except (BrokenPipeError, ConnectionResetError):
-                self.gone()
+    host_env = dict(os.environ) if env is None else dict(env)
+    known_providers = _known_route_providers()
+    oauth_seats = 0
+    seen_names: set[str] = set()
+
+    for seat in seats:
+        sname = seat.get("name", "")
+        if not isinstance(sname, str) or not SEAT_NAME_RE.match(sname) or ".." in sname:
+            raise PreflightError(f"invalid seat name {sname!r}")
+        if sname in seen_names:
+            raise PreflightError(f"duplicate seat name {sname!r}")
+        seen_names.add(sname)
+
+        hname = seat.get("harness")
+        if not hname:
+            continue
+        meta = _lookup_harness_meta(hname)
+        if meta is None:
+            raise PreflightError(f"seat {sname!r}: unknown harness {hname!r}")
+
+        if check_cli and norm_kind == "local" and meta.get("cli") and not shutil.which(meta["cli"]):
+            raise PreflightError(f"seat {sname!r}: CLI {meta['cli']!r} not found on PATH")
+
+        if hname == "mock":
+            continue
+
+        model = seat.get("model") or ""
+        prov = seat.get("provider") or (model_provider(model) if model else None)
+        if prov:
+            if prov == "gemini":
+                prov = "google"
+            if prov not in known_providers:
+                raise PreflightError(f"seat {sname!r}: unsupported model provider {prov!r} for model {model!r}")
+            if meta["providers"] and prov not in meta["providers"]:
+                if not (prov in SELF_HOSTED_PROVIDERS and "openai" in meta["providers"]):
+                    raise PreflightError(
+                        f"seat {sname!r}: harness {hname!r} does not support provider {prov!r} (model {model!r})"
+                    )
+
+        # Credential checks (skipped when self-hosted or routed via --upstream-proxy)
+        if upstream_proxy or (prov in SELF_HOSTED_PROVIDERS):
+            continue
+
+        if subscription and meta.get("oauth_var"):
+            oauth_seats += 1
+            login_var = meta["oauth_var"]
+            if not (host_env.get(login_var) or "").strip():
+                raise PreflightError(
+                    f"seat {sname!r}: OAuth subscription mode requires {login_var} in proxy environment"
+                )
+        elif prov in _PROVIDER_KEY_VARS:
+            key_vars = _PROVIDER_KEY_VARS[prov]
+            if not any((host_env.get(k) or "").strip() for k in key_vars):
+                raise PreflightError(
+                    f"seat {sname!r}: missing API key for provider {prov!r} (set {' or '.join(key_vars)})"
+                )
+
+    if subscription and oauth_seats > MAX_OAUTH_SEATS:
+        raise PreflightError(
+            f"OAuth subscription mode supports at most {MAX_OAUTH_SEATS} seats (got {oauth_seats}); "
+            "use API keys or open-weight models for larger swarms"
+        )
+    if subscription and oauth_seats > 0 and max_containers_proxy is not None and max_containers_proxy != 1:
+        raise PreflightError(
+            f"OAuth subscription mode requires proxy max_containers=1 (got {max_containers_proxy})"
+        )
+
+    return {
+        "ok": True,
+        "sandbox_kind": norm_kind,
+        "seat_count": len(seats),
+        "oauth_seats": oauth_seats,
+    }
 
 
-def read_http_body(handler, limit: int) -> bytes:
-    from swarmory.kernel.door import Refusal
-    if handler.headers.get("Transfer-Encoding", "").lower() == "chunked":
-        out = bytearray()
-        while (n := int(handler.rfile.readline().split(b";", 1)[0], 16)):
-            if n < 0 or len(out) + n > limit:
-                handler.gone()
-                raise Refusal("too_large", "request body exceeds limit")
-            out += handler.rfile.read(n)
-            handler.rfile.read(2)
-        handler.rfile.readline()
-        return bytes(out)
-    raw_cl = handler.headers.get("Content-Length") or "0"
-    if not raw_cl.isdigit():
-        raise Refusal("bad_schema", "invalid Content-Length")
-    if (cl := int(raw_cl)) > limit:
-        handler.gone()
-        raise Refusal("too_large", "request body exceeds limit")
-    return handler.rfile.read(cl)
+def load_or_create_secrets(state_dir: Path) -> dict[str, str]:
+    """Load or atomically create per-run secrets (secret, op, view, gateway) with 0600/0640 permissions."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o750)
+    out: dict[str, str] = {}
+    for name, mode in (("secret", 0o600), ("op", 0o600), ("view", 0o600), ("gateway", 0o640)):
+        p = state_dir / name
+        if not p.exists():
+            with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8") as fh:
+                fh.write(secrets.token_hex(32))
+        os.chmod(p, mode)
+        out[name] = p.read_text(encoding="utf-8").strip()
+    return out
 
 
-def stream_chunked(handler, status: int, headers: dict, proc, release):
-    try:
-        handler.send_response(status)
-        for k, v in headers.items():
-            if k.lower() not in ("content-length", "transfer-encoding"):
-                handler.send_header(k, v)
-        handler.send_header("Transfer-Encoding", "chunked")
-        handler.end_headers()
-        while chunk := proc.stdout.read1(65536):
-            handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-            handler.wfile.flush()
-        handler.wfile.write(b"0\r\n\r\n")
-        handler.wfile.flush()
-    finally:
-        proc.stdout.close()
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
-        release()
+class AsyncLauncher:
+    """Async reconcile launcher: bounded-concurrency wave startup, heartbeat liveness, and live op.* reconciliation."""
 
+    def __init__(
+        self,
+        runtime: Any,
+        sandbox: Any,
+        *,
+        server_url: str,
+        proxy_url: str | None = None,
+        seats_root: Path | None = None,
+        wave_size: int = 16,
+        wave_concurrency: int = 8,
+        wave_delay_seconds: float = 0.0,
+        max_restarts: int = 5,
+        heartbeat_timeout: float = 120.0,
+        reconcile_interval: float = 0.25,
+        run_timeout_seconds: float | None = None,
+        guide_fn: Callable[[dict[str, Any], Any], str] | None = None,
+    ) -> None:
+        self.rt = runtime
+        self.sandbox = sandbox
+        self.server_url = server_url.rstrip("/")
+        self.proxy_url = (proxy_url or f"{self.server_url}/model").rstrip("/")
+        self.seats_root = Path(seats_root) if seats_root else (self.rt.folder / "seats")
+        self.wave_size = max(1, int(wave_size))
+        self.wave_concurrency = max(1, int(wave_concurrency))
+        self.wave_delay_seconds = max(0.0, float(wave_delay_seconds))
+        self.max_restarts = max(0, int(max_restarts))
+        self.heartbeat_timeout = float(heartbeat_timeout)
+        self.reconcile_interval = max(0.02, float(reconcile_interval))
+        self.run_timeout_seconds = run_timeout_seconds
+        self.guide_fn = guide_fn
 
-class Launcher:
-    def __init__(self, kernel, max_restarts: int = 5):
-        self.k = kernel
-        self.max_restarts = max_restarts
-        self.procs: dict[str, subprocess.Popen] = {}
+        self.run_id: str = str(self.rt.config.get("run_id") or self.rt.folder.name)
+        self.sandbox_ids: dict[str, str] = {}
+        self.restart_counts: dict[str, int] = {}
+        self.exited_clean: set[str] = set()
+        self.stale_seats: set[str] = set()
+        self._stop_event = asyncio.Event()
+        self._op_lock = asyncio.Lock()
 
-    def finished(self, name: str) -> bool:
-        codes = self.k.exits.get(name, [])
-        return bool(codes) and (codes[-1] == 0 or len(codes) > self.max_restarts)
+    def _allowlist_hosts(self) -> list[str]:
+        hosts: list[str] = []
+        for url in (self.server_url, self.proxy_url):
+            h = urlsplit(url).hostname
+            if h and h not in hosts:
+                hosts.append(h)
+        return hosts or ["127.0.0.1"]
 
-    def seat_dir(self, name: str) -> Path:
-        run_id = self.k.boot.get("run_id") or self.k.folder.name
-        sbase = Path(self.k.boot["state_dir"]) if self.k.boot.get("state_dir") else None
-        return seats_dir(run_id, sbase) / name
+    def _has_git(self) -> bool:
+        return "git_repo" in self.rt.exts.by_name
 
-    def build_seat_env(self, box: dict, reset_to: str = None, fresh_session: bool = False) -> tuple[Path, dict, list[str]]:
-        name = box["name"]
-        sdir = self.seat_dir(name)
+    def _write_local_seat_files(self, seat: dict[str, Any]) -> tuple[Path, Path, Path]:
+        name = seat["name"]
+        sdir = self.seats_root / name
         shome = sdir / "home"
         sdir.mkdir(parents=True, exist_ok=True)
         shome.mkdir(parents=True, exist_ok=True)
         os.chmod(shome, 0o700)
-        env = {k: v for k, v in os.environ.items() if k in SAFE_ENV and k != "HOME"}
-        env["HOME"] = str(shome)
-        env.update(
-            SWARMORY_URL=self.k.url,
-            SWARMORY_NAME=name,
-            SWARMORY_CELL=box["cell"],
-            SWARMORY_LINE=box["line"],
-            SWARMORY_SEED=str(self.k.boot["seed"]),
-            SWARMORY_TICK_DRIVER=self.k.tick_driver,
-            PYTHONPATH=str(Path(__file__).resolve().parents[1]),
-        )
-        if box.get("harness"):
-            tok_file = sdir / ".door_token"
-            with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400), "w") as f:
-                f.write(self.k.door_token(name))
-            os.chmod(tok_file, 0o400)
-            src_guide = self.k.folder / "guides" / f"{name}.md"
-            dst_guide = sdir / "guide.md"
-            if src_guide.is_file():
-                shutil.copyfile(src_guide, dst_guide)
-            raw_args = box.get("args")
-            cli_args = raw_args if isinstance(raw_args, list) else []
-            model_name = box.get("model") or ""
-            mmeta = (self.k.boot.get("model_meta") or {}).get(model_name)
-            hspec = {k: box[k] for k in ("run", "resume", "setup") if k in box}
-            env.update(
-                SWARMORY_TOKEN_FILE=str(tok_file),
-                SWARMORY_GW_TOKEN=self.k.gw_token(name),
-                SWARMORY_GATEWAY_URL=getattr(self.k, "gateway_url", self.k.url.rstrip("/") + "/model"),
-                SWARMORY_HARNESS=box["harness"],
-                **({"SWARMORY_HARNESS_SPEC": json.dumps(hspec)} if hspec else {}),
-                SWARMORY_MODEL=model_name,
-                **({"SWARMORY_MODEL_META": json.dumps(mmeta)} if mmeta else {}),
-                SWARMORY_DIR=str(sdir),
-                SWARMORY_GUIDE=str(dst_guide),
-                SWARMORY_ARGS=json.dumps(cli_args),
-                SWARMORY_HOOKS_MIDTURN="1" if self.k.design.get("hooks_midturn") else "0",
-            )
-            if reset_to:
-                env["SWARMORY_RESET_TO"] = reset_to
-            if fresh_session:
-                env["SWARMORY_FRESH_SESSION"] = "1"
-            cmd = [sys.executable, "-m", "swarmory.worker"]
+        tok_file = sdir / ".seat_token"
+        with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(self.rt.seat_token(name))
+        os.chmod(tok_file, 0o600)
+        guide_file = sdir / "guide.md"
+        if self.guide_fn is not None:
+            guide_file.write_text(self.guide_fn(seat, self.rt), encoding="utf-8")
         else:
-            env["SWARMORY_TOKEN"] = self.k.door_token(name)
-            env["SWARMORY_ARGS"] = json.dumps(box.get("args", {}))
-            cmd = [c.format(python=sys.executable, design=self.k.folder / "design") for c in box["cmd"]]
-        check_seat_env({k: v for k, v in env.items() if k not in ("SWARMORY_GW_TOKEN", "SWARMORY_TOKEN")})
-        return sdir, env, cmd
+            src_guide = self.rt.folder / "guides" / f"{name}.md"
+            if src_guide.is_file():
+                shutil.copyfile(src_guide, guide_file)
+        return sdir, tok_file, guide_file
 
-    def start(self, box: dict, reset_to: str = None, fresh_session: bool = False):
-        name = box["name"]
-        sdir, env, cmd = self.build_seat_env(box, reset_to=reset_to, fresh_session=fresh_session)
-        with (sdir / "out.log").open("a") as out:
-            p = subprocess.Popen(cmd, cwd=sdir, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
-        self.procs[name] = p
-        self.k.append("kernel", "sys.proc", {"box": name, "event": "start", "pid": p.pid}, group=box["cell"])
-
-    def stop_seat(self, name: str):
-        if p := self.procs.pop(name, None):
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait()
-
-    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
-        self.stop_seat(name)
-        self.k.bump_session(name, state="restarted", reset_to=reset_to, fresh_session=fresh_session)
-        box = self.k.boxes[name]
-        if (box.get("cmd") or box.get("harness")) and not self.k.ended:
-            self.start(box, reset_to=reset_to, fresh_session=fresh_session)
-
-    def stop_all(self):
-        for p in list(self.procs.values()):
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for p in list(self.procs.values()):
-            p.wait()
-        self.procs.clear()
-
-    def supervise(self):
-        deadline = time.time() + self.k.boot.get("seconds", 600)
-        for name, box in list(self.k.boxes.items()):
-            if (box.get("cmd") or box.get("harness")) and not self.finished(name):
-                self.start(box)
-        while not self.k.ended:
-            time.sleep(0.05)
-            for req in self.k.sight.pop_restarts():
-                self.restart_seat(req["seat"], req.get("reset_to"), bool(req.get("fresh_session")))
-            for name, p in list(self.procs.items()):
-                if p.poll() is not None:
-                    del self.procs[name]
-                    self.k.append("kernel", "sys.proc", {"box": name, "event": "exit", "code": p.returncode},
-                                  group=self.k.boxes[name]["cell"])
-                    if not self.finished(name) and not self.k.ended:
-                        time.sleep(0.2 * len(self.k.exits.get(name, [1])))
-                        self.start(self.k.boxes[name])
-            seats = [n for n, b in self.k.boxes.items() if b.get("cmd") or b.get("harness")]
-            if (seats and all(self.finished(n) for n in seats) and not self.k.judge.pending()) or time.time() > deadline:
-                self.stop_all()
-                self.k.end("completed" if time.time() <= deadline else "ticks")
-                return
-        self.stop_all()
-
-
-def apply_live_op(k, ev: dict):
-    """Pure idempotent fold of outside-core op.hire / op.fire / op.budget events onto a Kernel."""
-    kind, b = ev.get("kind"), ev.get("body") or {}
-    if kind == "op.hire":
-        box = dict(b["seat"])
-        name, grp, line = box["name"], box["cell"], box["line"]
-        k.boxes[name] = box
-        k.sessions.setdefault(name, 0)
-        k.meter.limits[f"box/{name}"] = box.get("budget") or {}
-        if name not in k.sight.seats:
-            k.sight.seats.append(name)
-        k.sight.groups.add(grp)
-        k.sight.groups_by_seat[name] = grp
-        k.sight.line_by_group.setdefault(grp, line)
-        k.sight.seat_state.setdefault(name, "waiting")
-    elif kind == "op.fire":
-        name = b["seat"]
-        if name in k.boxes:
-            k.sight.seat_state[name] = "fired"
-            exits = k.exits.setdefault(name, [])
-            if not exits or exits[-1] != 0:
-                exits.append(0)
-    elif kind == "op.budget":
-        node, clean_b = b["node"], b["budget"]
-        if node == "run" and "ticks" in clean_b:
-            k.boot.setdefault("budget", {})["ticks"] = clean_b["ticks"]
-        k.meter.limits[node] = {**k.meter.limits.get(node, {}), **{a: v for a, v in clean_b.items() if a != "ticks"}}
-
-
-def replay_live_ops(k):
-    """Reconstructs outside-core op.hire / op.fire / op.budget state from k.log.events (zero core edits)."""
-    with k.lock:
-        for ev in k.log.events:
-            if ev.get("kind") in ("op.hire", "op.fire", "op.budget"):
-                apply_live_op(k, ev)
-
-
-def _write_hired_guide(k, box: dict):
-    from swarmory.guide import generate_guide
-    from swarmory.plugins import KITS_DIR, REGISTRY, load_plugins
-    try:
-        resolved, _ = load_plugins(k.design, registry=REGISTRY, kits_dir=KITS_DIR)
-        plugins = resolved.get("plugin") or []
-    except Exception:
-        plugins = k.design.get("plugin") or []
-    gdir = k.folder / "guides"
-    gdir.mkdir(parents=True, exist_ok=True)
-    (gdir / f"{box['name']}.md").write_text(generate_guide(box, k.mission, k.acts, plugins, REGISTRY))
-
-
-def handle_op(k, req: dict, launcher=None) -> dict:
-    """Handles /op verbs: core steer|stop plus outside-core live hire|fire|budget (all logged & flag `steered`)."""
-    from swarmory.kernel.door import ACT_KEY_RE, Refusal
-    verb, key = req.get("verb"), req.get("key")
-    if verb in ("steer", "stop"):
-        return k.op(req)
-    if verb not in ("hire", "fire", "budget") or type(key) is not str or not ACT_KEY_RE.match(key):
-        raise Refusal("bad_schema", "op requires verb steer|stop|hire|fire|budget and valid key")
-    if verb == "hire":
-        seat = req.get("seat")
-        if type(seat) is not dict or type(seat.get("name")) is not str or not IDENT_RE.match(seat["name"]):
-            raise Refusal("bad_schema", "op.hire requires seat dict with valid identifier name")
+    def build_seat_spec(
+        self,
+        seat: dict[str, Any],
+        *,
+        reset_to: str | None = None,
+        fresh_session: bool = False,
+    ) -> dict[str, Any]:
+        """Build a clean, fail-closed sandbox spec for `seat` (works for both LocalSandbox and ModalSandbox)."""
         name = seat["name"]
-        grp = seat.get("group") or seat.get("cell") or (next(iter(k.sight.groups), "all"))
-        if type(grp) is not str or not IDENT_RE.match(grp):
-            raise Refusal("bad_schema", f"invalid group identifier {grp!r}")
-        line = k.sight.line_by_group.get(grp, k.lines[0] if k.lines else "main")
-        box = {**seat, "name": name, "cell": grp, "line": line, "budget": seat.get("budget") or {}}
-        with k.lock:
-            is_replay = ("op", "op.hire", key) in k.log.keys
-            if not is_replay and (name in k.boxes or name == "judge"):
-                raise Refusal("bad_schema", f"seat {name!r} already exists")
-            ev = k.append("op", "op.hire", {"seat": box}, key=key, group=grp)
-            if is_replay:
-                return ev
-            apply_live_op(k, ev)
-            _write_hired_guide(k, box)
-            k.bump_session(name, state="hired")
-        if launcher is not None and (box.get("cmd") or box.get("harness")) and not k.ended:
-            launcher.start(box)
-        return ev
-    if verb == "fire":
-        name = req.get("seat")
-        if type(name) is not str or not IDENT_RE.match(name) or name not in k.boxes or name == "judge":
-            raise Refusal("not_found", f"unknown seat {name!r}", 404)
-        why = str(req.get("why", "operator"))
-        with k.lock:
-            is_replay = ("op", "op.fire", key) in k.log.keys
-            ev = k.append("op", "op.fire", {"seat": name, "why": why}, key=key, group=k.boxes[name]["cell"])
-            if is_replay:
-                return ev
-            k.bump_session(name, state="fired")
-            apply_live_op(k, ev)
-        if launcher is not None:
-            launcher.stop_seat(name)
-        return ev
-    # verb == "budget"
-    node, budget = req.get("node", "run"), req.get("budget")
-    if type(node) is not str or type(budget) is not dict:
-        raise Refusal("bad_schema", "op.budget requires node and budget dict")
-    clean_b = {}
-    for ax, val in budget.items():
-        if ax not in ("usd", "tokens", "checks", "ticks") or isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
-            raise Refusal("bad_schema", f"invalid budget axis {ax}={val!r}")
-        clean_b[ax] = float(val) if ax == "usd" else int(val)
-    with k.lock:
-        is_replay = ("op", "op.budget", key) in k.log.keys
-        ev = k.append("op", "op.budget", {"node": node, "budget": clean_b}, key=key)
-        if not is_replay:
-            apply_live_op(k, ev)
-        return ev
+        grp = seat.get("group", "all")
+        branch = seat.get("branch", "main")
+        gen = str(self.rt.sessions.get(name, 1))
+        has_git = "1" if self._has_git() else "0"
+        deadline = str(round(time.time() + float(self.run_timeout_seconds or 3600.0), 1))
 
+        seat_tok = self.rt.seat_token(name)
+        common_env: dict[str, str] = {
+            "SWARMORY_URL": self.server_url,
+            "SWARMORY_PROXY_URL": self.proxy_url,
+            "SWARMORY_TOKEN": seat_tok,
+            "SWARMORY_SEAT_TOKEN": seat_tok,
+            "SWARMORY_PROXY_TOKEN": self.rt.proxy_token(name),
+            "SWARMORY_SEAT": name,
+            "SWARMORY_GROUP": grp,
+            "SWARMORY_BRANCH": branch,
+            "SWARMORY_HARNESS": str(seat.get("harness") or ""),
+            "SWARMORY_MODEL": str(seat.get("model") or ""),
+            "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
+            "SWARMORY_HAS_GIT": has_git,
+            "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
+            "SWARMORY_SEED": str(self.rt.config.get("seed", "0")),
+            "SWARMORY_TICK_DRIVER": self.rt.tick_driver,
+            "SWARMORY_DEADLINE": deadline,
+            "SWARMORY_HOOKS_MIDTURN": "1" if self.rt.config.get("hooks_midturn") else "0",
+        }
+        if reset_to:
+            common_env["SWARMORY_RESET_TO"] = reset_to
+        if fresh_session:
+            common_env["SWARMORY_FRESH_SESSION"] = "1"
 
-def serve_run(folder: Path):
-    from swarmory.kernel.kernel import Kernel
-    k = Kernel(folder.resolve())
-    replay_live_ops(k)
-    pub = Server(("127.0.0.1", 0), Handler)
-    pub.kernel, pub.internal = k, False
-    pub.trace_sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))
-    launcher = Launcher(k)
-    pub.launcher = launcher
-    link, sock_dir = k.folder / "internal.sock", None
-    if len(str(link).encode()) > 100:
-        sock_dir = Path(tempfile.mkdtemp(prefix="sw-sock-"))
-        os.chmod(sock_dir, 0o750)
-        target = sock_dir / "internal.sock"
-    else:
-        target = link
-    if link.exists() or link.is_symlink():
-        link.unlink()
-    old_umask = os.umask(0o117)
-    try:
-        internal = UnixServer(str(target), Handler)
-        internal.kernel, internal.internal = k, True
-        os.chmod(target, 0o660)
-    finally:
-        os.umask(old_umask)
-    if target != link:
-        link.symlink_to(target)
-    k.store.internal_sock = str(target)
-    k.url = f"http://127.0.0.1:{pub.server_address[1]}"
-    (k.folder / "url").write_text(k.url)
-    for srv in (pub, internal):
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-    for _ in range(k.boot.get("checkers", 4)):
-        threading.Thread(target=k.judge.work, daemon=True).start()
-    if k.tick_driver == "wall":
-        def wall_loop():
-            period, last = float(k.tick_cfg.get("period", 30)), time.time()
-            while not k.ended:
-                time.sleep(min(period, 0.25))
-                if not k.ended and k.meter.paused_wait() <= 0 and time.time() - last >= period:
-                    last = time.time()
-                    k.step_tick()
-        threading.Thread(target=wall_loop, daemon=True).start()
-    try:
-        if not k.ended:
-            launcher.supervise()
-    finally:
-        pub.shutdown()
-        internal.shutdown()
-        if hasattr(pub.trace_sink, "close"):
-            pub.trace_sink.close()
-        for p in (link, target):
-            if p.exists() or p.is_symlink():
-                p.unlink()
-        if sock_dir is not None:
-            shutil.rmtree(sock_dir, ignore_errors=True)
-        k.close()
+        tags = {"run": self.run_id, "role": "seat", "seat": name, "group": grp, "gen": gen}
 
+        if self.sandbox.kind == "modal":
+            cmd = list(seat.get("cmd") or ("python3", "-m", "swarmory.worker"))
+            check_seat_env(common_env)
+            return {
+                "cmd": cmd,
+                "env": common_env,
+                "net": self._allowlist_hosts(),
+                "tags": tags,
+                "timeout": int((self.run_timeout_seconds or 3600.0) + 300),
+            }
 
-if __name__ == "__main__":
-    serve_run(Path(sys.argv[1]))
+        # Local subprocess sandbox
+        sdir, tok_file, guide_file = self._write_local_seat_files(seat)
+        local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
+        local_env.update(common_env)
+        local_env["HOME"] = str(sdir / "home")
+        local_env["SWARMORY_DIR"] = str(sdir)
+        local_env["SWARMORY_TOKEN_FILE"] = str(tok_file)
+        local_env["SWARMORY_GUIDE"] = str(guide_file)
+        local_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        check_seat_env(local_env)
+
+        if seat.get("cmd"):
+            cmd = [str(c).format(python=sys.executable) for c in seat["cmd"]]
+        else:
+            cmd = [sys.executable, "-m", "swarmory.worker"]
+        return {
+            "cmd": cmd,
+            "cwd": str(sdir),
+            "env": local_env,
+            "net": self._allowlist_hosts(),
+            "tags": tags,
+            "log_path": str(sdir / "worker.log"),
+        }
+
+    def _is_runnable(self, seat: dict[str, Any]) -> bool:
+        return bool(seat.get("harness") or seat.get("cmd"))
+
+    async def start_seat(
+        self,
+        name: str,
+        *,
+        reset_to: str | None = None,
+        fresh_session: bool = False,
+    ) -> str | None:
+        seat = self.rt.seats.get(name)
+        if seat is None or not self._is_runnable(seat):
+            return None
+        if self.rt.seat_states.get(name) == "removed" or self.rt.ended:
+            return None
+        spec = self.build_seat_spec(seat, reset_to=reset_to, fresh_session=fresh_session)
+        sid = await self.sandbox.start(spec)
+        self.sandbox_ids[name] = sid
+        self.stale_seats.discard(name)
+        return sid
+
+    async def stop_seat(self, name: str) -> None:
+        sid = self.sandbox_ids.pop(name, None)
+        if sid:
+            with contextlib.suppress(Exception):
+                await self.sandbox.stop(sid)
+        # Reap any straggler sandboxes for this seat (0-leak guarantee)
+        live = await self.sandbox.list_live({"run": self.run_id, "role": "seat", "seat": name})
+        for item in live:
+            with contextlib.suppress(Exception):
+                await self.sandbox.stop(item["id"])
+
+    async def restart_seat(
+        self,
+        name: str,
+        *,
+        reset_to: str | None = None,
+        fresh_session: bool = False,
+    ) -> str | None:
+        await self.stop_seat(name)
+        self.exited_clean.discard(name)
+        self.stale_seats.discard(name)
+        if self.rt.seat_states.get(name) != "removed" and not self.rt.ended:
+            return await self.start_seat(name, reset_to=reset_to, fresh_session=fresh_session)
+        return None
+
+    async def start_waves(self) -> list[str]:
+        """Launch all active runnable seats in waves with bounded concurrency."""
+        runnable = [
+            name
+            for name, seat in sorted(self.rt.seats.items())
+            if self._is_runnable(seat)
+            and self.rt.seat_states.get(name) != "removed"
+            and name not in self.sandbox_ids
+        ]
+        started: list[str] = []
+        sem = asyncio.Semaphore(self.wave_concurrency)
+
+        async def _launch_one(seat_name: str) -> str | None:
+            async with sem:
+                return await self.start_seat(seat_name)
+
+        for offset in range(0, len(runnable), self.wave_size):
+            if self.rt.ended or self._stop_event.is_set():
+                break
+            batch = runnable[offset : offset + self.wave_size]
+            res = await asyncio.gather(*(_launch_one(n) for n in batch))
+            started.extend(sid for sid in res if sid)
+            if self.wave_delay_seconds > 0 and offset + self.wave_size < len(runnable):
+                await asyncio.sleep(self.wave_delay_seconds)
+        return started
+
+    async def apply_op(self, req: dict[str, Any]) -> Any:
+        """Apply a live operator command (`add`, `remove`, `restart`, `budget`, `steer`, `stop`) and reconcile sandboxes."""
+        async with self._op_lock:
+            ev = self.rt.op(req)
+            verb = req.get("verb")
+            if verb == "add":
+                seat_name = ev.body["seat"]["name"]
+                await self.start_seat(seat_name)
+            elif verb == "remove":
+                seat_name = ev.body["seat"]
+                await self.stop_seat(seat_name)
+            elif verb == "restart":
+                seat_name = ev.body["seat"]
+                await self.restart_seat(
+                    seat_name,
+                    reset_to=ev.body.get("reset_to"),
+                    fresh_session=bool(ev.body.get("fresh_session")),
+                )
+            elif verb == "stop":
+                self._stop_event.set()
+                await self.stop_all()
+            return ev
+
+    async def check_liveness(self, now: float | None = None) -> dict[str, Any]:
+        """Reconcile sandbox exits and agent heartbeat staleness once."""
+        cur = time.time() if now is None else float(now)
+        live_items = await self.sandbox.list_live({"run": self.run_id, "role": "seat"})
+        live_ids = {item["id"] for item in live_items}
+
+        restarted: list[str] = []
+        exited: list[str] = []
+        newly_stale: list[str] = []
+
+        for name, sid in list(self.sandbox_ids.items()):
+            if self.rt.seat_states.get(name) == "removed":
+                await self.stop_seat(name)
+                continue
+            if sid not in live_ids:
+                del self.sandbox_ids[name]
+                rc = self.sandbox.poll_exit(sid) if hasattr(self.sandbox, "poll_exit") else 0
+                if rc == 0:
+                    self.exited_clean.add(name)
+                    exited.append(name)
+                else:
+                    count = self.restart_counts.get(name, 0) + 1
+                    self.restart_counts[name] = count
+                    if count <= self.max_restarts and not self.rt.ended:
+                        await self.start_seat(name)
+                        restarted.append(name)
+                    else:
+                        exited.append(name)
+                continue
+
+            if self.heartbeat_timeout > 0:
+                hb = self.rt.heartbeats.get(name, self.rt.started_at)
+                if (cur - hb) >= self.heartbeat_timeout:
+                    if name not in self.stale_seats:
+                        self.stale_seats.add(name)
+                        newly_stale.append(name)
+                else:
+                    self.stale_seats.discard(name)
+
+        return {"live": len(self.sandbox_ids), "restarted": restarted, "exited": exited, "stale": newly_stale}
+
+    async def stop_all(self) -> None:
+        """Gracefully terminate all supervised and tagged sandboxes with bounded concurrency (0-leak teardown)."""
+        ids = list(dict.fromkeys(self.sandbox_ids.values()))
+        self.sandbox_ids.clear()
+        live = await self.sandbox.list_live({"run": self.run_id, "role": "seat"})
+        for item in live:
+            if item["id"] not in ids:
+                ids.append(item["id"])
+
+        sem = asyncio.Semaphore(self.wave_concurrency)
+
+        async def _stop_one(sid: str) -> None:
+            async with sem:
+                with contextlib.suppress(Exception):
+                    await self.sandbox.stop(sid)
+
+        if ids:
+            await asyncio.gather(*(_stop_one(sid) for sid in ids))
+
+    async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Supervise the full run lifecycle: wave launch, wall ticks, liveness reconciliation, and 0-leak teardown."""
+        eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
+        deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
+        tick_period = float(self.rt.tick_cfg.get("period", 30))
+        last_tick_mono = time.monotonic()
+
+        try:
+            await self.start_waves()
+            while not self.rt.ended and not self._stop_event.is_set():
+                await asyncio.sleep(self.reconcile_interval)
+                if self.rt.tick_driver == "wall" and not self.rt.ended:
+                    now_m = time.monotonic()
+                    if (now_m - last_tick_mono) >= tick_period:
+                        last_tick_mono = now_m
+                        self.rt.step_tick()
+
+                await self.check_liveness()
+
+                active_seats = [
+                    n
+                    for n, s in self.rt.seats.items()
+                    if self._is_runnable(s) and self.rt.seat_states.get(n) != "removed"
+                ]
+                all_done = bool(active_seats) and all(
+                    n not in self.sandbox_ids and (n in self.exited_clean or self.restart_counts.get(n, 0) > self.max_restarts)
+                    for n in active_seats
+                )
+                if all_done:
+                    self.rt.end("completed")
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.rt.end("timeout")
+                    break
+        finally:
+            await self.stop_all()
+
+        return {
+            "run_id": self.run_id,
+            "ended": self.rt.ended,
+            "tick": self.rt.tick,
+            "exited_clean": sorted(self.exited_clean),
+            "restarts": dict(self.restart_counts),
+        }
