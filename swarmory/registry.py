@@ -14,6 +14,51 @@ HARNESSES: dict[str, Any] = {}
 SANDBOXES: dict[str, Any] = {}
 
 
+def _populate_builtins() -> None:
+    if not EXTENSIONS:
+        try:
+            from swarmory.extensions import EXTENSIONS as BUILTIN_EXTS
+            EXTENSIONS.update(BUILTIN_EXTS)
+        except ImportError:
+            pass
+    if not HARNESSES:
+        try:
+            from swarmory.harnesses import BUILTIN_HARNESSES
+            HARNESSES.update(BUILTIN_HARNESSES)
+        except ImportError:
+            pass
+    if not SANDBOXES:
+        try:
+            from swarmory.sandboxes import SANDBOXES as BUILTIN_SANDBOXES
+            SANDBOXES.update(BUILTIN_SANDBOXES)
+        except ImportError:
+            pass
+
+
+def get_extensions_registry() -> dict[str, Any]:
+    _populate_builtins()
+    reg = dict(EXTENSIONS)
+    for ep in importlib.metadata.entry_points(group="swarmory.extensions"):
+        reg.setdefault(ep.name, ep)
+    return reg
+
+
+def get_harnesses_registry() -> dict[str, Any]:
+    _populate_builtins()
+    reg = dict(HARNESSES)
+    for ep in importlib.metadata.entry_points(group="swarmory.harnesses"):
+        reg.setdefault(ep.name, ep)
+    return reg
+
+
+def get_sandboxes_registry() -> dict[str, Any]:
+    _populate_builtins()
+    reg = dict(SANDBOXES)
+    for ep in importlib.metadata.entry_points(group="swarmory.sandboxes"):
+        reg.setdefault(ep.name, ep)
+    return reg
+
+
 def _ast_hash_source(src: str) -> str:
     return hashlib.sha256(ast.dump(ast.parse(src), include_attributes=False).encode()).hexdigest()[:16]
 
@@ -51,24 +96,11 @@ def load_object(spec: str, base_dir: Path | None = None) -> tuple[Any, str]:
     return obj, _ast_hash_obj(obj)
 
 
-def _builtin_extensions() -> dict[str, Any]:
-    reg = dict(EXTENSIONS)
-    try:
-        from swarmory.extensions import EXTENSIONS as BUILTINS
-        for k, v in BUILTINS.items():
-            reg.setdefault(k, v)
-    except ImportError:
-        pass
-    for ep in importlib.metadata.entry_points(group="swarmory.extensions"):
-        reg.setdefault(ep.name, ep)
-    return reg
-
-
 def load_extension(entry: dict[str, Any], base_dir: Path | None = None,
                    registry: dict[str, Any] | None = None) -> tuple[Any, str]:
     use = entry["use"]
     params = {k: v for k, v in entry.items() if k != "use"}
-    reg = _builtin_extensions() if registry is None else registry
+    reg = get_extensions_registry() if registry is None else registry
     if use in reg:
         target = reg[use]
         if isinstance(target, importlib.metadata.EntryPoint):

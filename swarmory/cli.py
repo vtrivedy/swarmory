@@ -1,376 +1,723 @@
-"""Schema-driven CLI: operator commands (try, run, view, plugins, kits, row, replay, ask) and seat commands."""
+"""Plain, quiet Swarmory v4 CLI."""
 import argparse
+import asyncio
+import hashlib
 import json
 import os
+from pathlib import Path
 import secrets
+import shutil
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
-import tomllib
-from pathlib import Path
-from urllib.parse import urlsplit
+from typing import Any
 
-from swarmory import lab, try_run
-from swarmory.client import Box, Refused, read_door_token
-from swarmory.plugins import KITS_DIR, REGISTRY
+import httpx
 
-
-def _budget(text: str) -> dict:
-    if not text:
-        return {}
-    if "=" not in text:
-        return {"usd": float(text)}
-    return {k: float(v) for k, v in (kv.split("=") for kv in text.split(","))}
+from swarmory.config import KITS_DIR, load_design, parse_team_spec
+from swarmory.core import Runtime
+from swarmory.registry import compute_cid, load_extension, load_extensions
+from swarmory.server import create_app
+from swarmory.tools import compare_runs, fork_run, run_metrics, why_event
+from swarmory.traces import export_trajectories
+from swarmory.viewer import ViewerState, create_viewer_app
 
 
-def _coerce(val: str, spec: tuple):
-    tag = spec[0]
-    if tag == "opt":
-        return _coerce(val, spec[1])
-    if tag == "int":
-        return int(val)
-    if tag == "list":
-        return [_coerce(x, spec[1]) for x in (val.split(",") if val else [])]
-    return val
+def _read_live_info(run_dir: Path) -> tuple[str, str]:
+    live_file = run_dir / "live.json"
+    if live_file.is_file():
+        d = json.loads(live_file.read_text(encoding="utf-8"))
+        return str(d.get("url") or d.get("server_url") or ""), str(d.get("op_token") or "")
+    return "", ""
 
 
-def _all_acts(box: Box = None) -> dict:
-    if box is not None:
-        return box.post("/whoami").get("acts", {})
-    out = {}
-    for pname, factory in REGISTRY.items():
-        for vname, schema in (factory().get("acts") or {}).items():
-            out[f"{pname}.{vname}"] = schema
-    return out
+def _resolve_op_target(args: argparse.Namespace) -> tuple[str, str]:
+    url = getattr(args, "url", None) or os.environ.get("SWARMORY_URL", "")
+    token = getattr(args, "token", None) or os.environ.get("SWARMORY_OP_TOKEN", "")
+    if getattr(args, "run", None):
+        lu, lt = _read_live_info(Path(args.run))
+        url = url or lu
+        token = token or lt
+    if not url or not token:
+        raise SystemExit("error: specify --run <dir> with live.json or --url and --token")
+    return url.rstrip("/"), token
 
 
-def render_plugins_table() -> str:
-    rows = ["| Plugin | Acts | Hooks | Description |", "|---|---|---|---|"]
-    for name, factory in sorted(REGISTRY.items()):
-        decl = factory()
-        acts = ", ".join(sorted(decl.get("acts") or ())) or "-"
-        hooks = ", ".join(h for h in ("sees", "wakes", "refuse", "emit") if h in decl) or "-"
-        doc = (factory.__doc__ or "").strip().splitlines()[0] if factory.__doc__ else "-"
-        rows.append(f"| {name} | {acts} | {hooks} | {doc} |")
-    return "\n".join(rows)
+def _post_op(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+    with httpx.Client(timeout=30.0) as client:
+        r = client.post(f"{url}/op", headers={"Authorization": f"Bearer {token}"}, json=payload)
+        if r.status_code >= 400:
+            raise SystemExit(f"op refused ({r.status_code}): {r.text}")
+        return r.json()
 
 
-def render_kits_table(kits_dir: Path = None) -> str:
-    kdir = KITS_DIR if kits_dir is None else kits_dir
-    rows = ["| Kit | Plugins |", "|---|---|"]
-    for p in sorted(kdir.glob("*.toml")):
-        data = tomllib.loads(p.read_text())
-        pls = ", ".join(pl["use"] for pl in data.get("plugin", ()))
-        rows.append(f"| {p.stem} | {pls} |")
-    return "\n".join(rows)
+def build_status_report(run_dir: Path) -> dict[str, Any]:
+    """Build a self-explaining status summary from a run folder's events.sqlite & traces."""
+    run = Path(run_dir).resolve()
+    db = run / "events.sqlite"
+    if not db.is_file():
+        raise FileNotFoundError(f"missing {db}")
+    seats: dict[str, dict[str, Any]] = {}
+    spent = {"usd": 0.0, "tokens": 0}
+    limits: dict[str, dict[str, float]] = {}
+    tick, ended, end_why, last_seq, run_id = 0, False, None, 0, run.name
+    tips: dict[str, str] = {}
+    lands, pushes, conflicts = 0, 0, 0
+    now = time.time()
 
-
-def _render_help(acts: dict) -> str:
-    lines = [
-        "swarmory: run and inspect coding-agent swarms.",
-        "",
-        "Operator:",
-        "  swarmory try",
-        "  swarmory run MISSION [DESIGN] [--team harness:model=N] [--kit standard|classic] [--budget 5] [--dry-run]",
-        "  swarmory view RUN_OR_URL [--steer] [--port 8765]",
-        "  swarmory why RUN SEAT [--seq N] [--with PLUGIN ...]",
-        "  swarmory fork RUN --at SEQ [--out DIR] [--kit KIT]",
-        "  swarmory op RUN_OR_URL steer|stop|hire|fire|budget ...",
-        "  swarmory export RUN_ID [--out DIR] [--volume NAME]",
-        "  swarmory plugins | kits",
-        "  swarmory row RUN | replay RUN | status RUN | ask EXPERIMENT.toml [--go]",
-        "  swarmory calibrate RUN [RUN ...] | versus --team RUN... --solo RUN... [--claim effect|soundness]",
-        "",
-        "Agent (core):",
-        "  swarmory whoami | next [--wait S] | inbox [--wait S] | turn-end [--status ok|paused]",
-        "  swarmory submit [TARGET] [--expect X] [--note TEXT]",
-        "",
-        "Agent (plugin verbs):",
-    ]
-    for verb, schema in sorted(acts.items()):
-        p, v = verb.split(".", 1)
-        flags = " ".join(f"[--{k} {sp[0]}]" if sp[0] == "opt" else f"--{k} {sp[0]}" for k, sp in schema.items())
-        lines.append(f"  swarmory {p} {v} {flags} [--to AUDIENCE] [--on ORDINAL]")
-    return "\n".join(lines)
-
-
-def _run_plugin_verb(box: Box, plugin: str, vname: str, rest: list[str], acts: dict) -> dict:
-    full = f"{plugin}.{vname}"
-    if full not in acts:
-        raise SystemExit(f"swarmory: unknown verb {full}")
-    schema = acts[full]
-    ap = argparse.ArgumentParser(prog=f"swarmory {plugin} {vname}")
-    ap.add_argument("--to", default=None)
-    ap.add_argument("--on", type=int, default=None)
-    ap.add_argument("--key", default=None)
-    for fname, fspec in schema.items():
-        ap.add_argument(f"--{fname}", required=(fspec[0] != "opt"), default=None)
-    ns = ap.parse_args(rest)
-    body = {}
-    for fname, fspec in schema.items():
-        raw = getattr(ns, fname)
-        if raw is not None:
-            body[fname] = _coerce(raw, fspec)
-    turn_n = os.environ.get("SWARMORY_TURN", "0")
-    key = ns.key or f"{box.name}:{turn_n}:{secrets.token_hex(8)}"
-    return box.act(full, body, key=key, to=ns.to, on=ns.on)
-
-
-def _git_credential(op: str):
-    if op != "get":
-        return
-    asked = dict(line.partition("=")[::2] for line in sys.stdin.read().splitlines())
-    url = os.environ.get("SWARMORY_URL", "")
-    u = urlsplit(url)
-    if url and (asked.get("protocol"), asked.get("host")) == (u.scheme, u.netloc):
-        print(f"username=swarmory\npassword={read_door_token()}")
-
-
-def _inbox_hook():
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        from swarmory.harness import get_harness
-        from swarmory.worker import format_facts
-        box = Box()
-        res = box.inbox(wait=0)
-        facts = res.get("facts") or []
-        if not facts:
-            return
-        text = format_facts(facts)
-        h = get_harness(os.environ.get("SWARMORY_HARNESS", "claude-code"))
-        print(json.dumps(h.inbox(text)))
-    except Exception:
-        return
+        for seq, ts, tk, by, kind, bjson in conn.execute(
+            "SELECT seq, ts, tick, by, kind, body_json FROM events ORDER BY seq ASC"
+        ):
+            last_seq, tick = seq, max(tick, tk)
+            b = json.loads(bjson)
+            if kind == "sys.boot":
+                run_id = b.get("run_id") or run_id
+                for s in b.get("seats") or ():
+                    seats[s["name"]] = {
+                        "group": s.get("group", "all"), "model": s.get("model", ""), "state": "waiting",
+                        "turn": 0, "usd": 0.0, "tokens": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts,
+                    }
+            elif kind == "op.add":
+                s = b["seat"]
+                seats[s["name"]] = {
+                    "group": s.get("group", "all"), "model": s.get("model", ""), "state": "waiting",
+                    "turn": 0, "usd": 0.0, "tokens": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts,
+                }
+            elif kind == "op.remove" and b.get("seat") in seats:
+                seats[b["seat"]]["state"] = "removed"
+            elif kind == "op.budget":
+                limits.setdefault(b["node"], {}).update(b.get("limits") or {})
+            elif kind == "sys.turn.end" and b.get("seat") in seats:
+                seats[b["seat"]]["turn"] = max(seats[b["seat"]]["turn"], int(b.get("turn", 0)))
+                seats[b["seat"]]["last_act_ts"] = ts
+            elif kind == "sys.refusal" and b.get("seat") in seats:
+                seats[b["seat"]]["last_error"] = f"{b.get('kind')}: {b.get('text')}"
+            elif kind == "sys.end":
+                ended, end_why = True, b.get("why", "completed")
+            elif kind == "meter.charge" and not b.get("aborted"):
+                usd, toks = float(b.get("usd") or 0.0), int(b.get("tokens") or 0)
+                spent["usd"] = round(spent["usd"] + usd, 6)
+                spent["tokens"] += toks
+                if (sn := b.get("seat")) in seats:
+                    seats[sn]["usd"] = round(seats[sn]["usd"] + usd, 6)
+                    seats[sn]["tokens"] += toks
+                    seats[sn]["last_act_ts"] = ts
+            elif kind == "meter.pause":
+                until = float(b.get("until_wall") or 0.0)
+                target = b.get("seat")
+                for sn, info in seats.items():
+                    if target is None or sn == target:
+                        info["paused_until"] = max(info["paused_until"], until)
+                        if until > now:
+                            info["last_error"] = f"paused ({b.get('reason', 'upstream')})"
+            elif kind == "git.push":
+                pushes += 1
+            elif kind == "git.landed":
+                lands += 1
+                if b.get("branch") and b.get("tip"):
+                    tips[b["branch"]] = b["tip"]
+            elif kind == "git.conflict":
+                conflicts += 1
+            elif kind.startswith("a.") and by in seats:
+                seats[by]["last_act_ts"] = ts
+    finally:
+        conn.close()
 
-
-def _cmd_run(rest: list[str]) -> dict:
-    from swarmory.launcher import preflight
-    from swarmory.plugins import load_plugins
-    from swarmory.spec import expand_seats, load_mission, parse_team_spec, synthesize_brief_mission
-    ap = argparse.ArgumentParser(prog="swarmory run")
-    ap.add_argument("mission")
-    ap.add_argument("design", nargs="?", default=None)
-    ap.add_argument("--team", default=None)
-    ap.add_argument("--kit", default="standard")
-    ap.add_argument("--seconds", type=float, default=600)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--budget", default="")
-    ap.add_argument("--box", default="process", choices=("process", "container", "modal"))
-    ap.add_argument("--dry-run", action="store_true")
-    ns = ap.parse_args(rest)
-    m = Path(ns.mission).resolve()
-    brief_only = not (m / "mission.toml").is_file()
-    if ns.design:
-        design_src, dname = Path(ns.design).resolve(), Path(ns.design).name
-        design_dict = tomllib.loads((design_src / "design.toml").read_text()) if (design_src / "design.toml").is_file() else None
-        if design_dict is not None and ns.kit != "standard":
-            design_dict["kit"] = ns.kit
-            design_dict.pop("kits", None)
-    elif ns.team:
-        design_src, design_dict, dname = None, parse_team_spec(ns.team, kit=ns.kit), f"team-{ns.kit}"
+    reasons: list[str] = []
+    paused_seats = [s for s, i in seats.items() if i["paused_until"] > now and i["state"] != "removed"]
+    err_seats = [s for s, i in seats.items() if i["last_error"] and i["state"] != "removed"]
+    if ended:
+        health = "ended"
+        reasons.append(f"run ended ({end_why})")
+    elif paused_seats:
+        health = "paused"
+        reasons.append(f"{len(paused_seats)} seat(s) paused on upstream backoff")
+    elif err_seats:
+        health = "degraded"
+        reasons.append(f"{len(err_seats)} seat(s) reported refusals/errors")
     else:
-        raise SystemExit("swarmory run: pass DESIGN folder or --team harness:model[=count]")
-    resolved, _ = load_plugins(design_dict if design_dict is not None else design_src)
-    preflight(resolved, os.environ, ns.box)
-    if ns.dry_run:
-        with tempfile.TemporaryDirectory(prefix="sw-brief-") as td:
-            mpath = synthesize_brief_mission(m, Path(td)) if brief_only else m
-            mdata = load_mission(mpath)
-        gate_custom = any(t.get("runner") == "command" for t in mdata["target"])
-        return {
-            "dry_run": True, "ok": True, "mode": "brief" if brief_only else "mission",
-            "mission": m.name, "design": dname, "box_kind": ns.box, "gate_custom": gate_custom,
-            "budget": _budget(ns.budget), "seats": [s["name"] for s in expand_seats(resolved)],
-            "plugins": [p["use"] for p in resolved["plugin"]],
+        health = "healthy"
+        reasons.append(f"{sum(1 for i in seats.values() if i['state'] != 'removed')} active seat(s)")
+    if lands:
+        reasons.append(f"{lands} landed commit(s) on main")
+    if conflicts:
+        reasons.append(f"{conflicts} merge conflict(s)")
+
+    return {
+        "run_id": run_id,
+        "health": health,
+        "reasons": reasons,
+        "tick": tick,
+        "ended": ended,
+        "end_why": end_why,
+        "last_seq": last_seq,
+        "spent": spent,
+        "main_pulse": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},
+        "seats": {
+            s: {
+                "group": i["group"], "model": i["model"],
+                "state": "paused" if (i["paused_until"] > now and i["state"] != "removed") else i["state"],
+                "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1),
+                "last_error": i["last_error"],
+            }
+            for s, i in sorted(seats.items())
+        },
+    }
+
+
+def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> str:
+    store = Path(run_dir).resolve() / "store.git"
+    if not store.is_dir():
+        raise FileNotFoundError(f"no git store in {run_dir}")
+    cmd = ["git", "--git-dir", str(store), "diff"]
+    if stat:
+        cmd.append("--stat")
+    cmd.append(f"refs/seed..refs/heads/{branch}")
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return res.stdout
+
+
+def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> str:
+    patch = git_diff_run(run_dir, branch=branch)
+    if not patch.strip():
+        return ""
+    cmd = ["git", "-C", str(Path(target_repo).resolve()), "apply"]
+    if check_only:
+        cmd.append("--check")
+    subprocess.run(cmd, input=patch, text=True, check=True)
+    return patch
+
+
+def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict[str, Any]:
+    run = Path(run_dir).resolve()
+    out = Path(dest).resolve()
+    if fmt == "trajectories":
+        count = export_trajectories(run, out)
+        return {"format": "trajectories", "dest": str(out), "trajectories": count}
+    if fmt != "bundle":
+        raise ValueError(f"unsupported export format: {fmt!r}")
+    out.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    db = run / "events.sqlite"
+    if db.is_file():
+        src_conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        dst_conn = sqlite3.connect(str(out / "events.sqlite"))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        copied.append("events.sqlite")
+    for sub in ("traces", "llm_calls", "store.git", "mission"):
+        if (run / sub).is_dir():
+            shutil.copytree(run / sub, out / sub, dirs_exist_ok=True)
+            copied.append(sub)
+    for fname in ("config.json", "design.toml", "BRIEF.md"):
+        if (run / fname).is_file():
+            shutil.copy2(run / fname, out / fname)
+            copied.append(fname)
+    return {"format": "bundle", "dest": str(out), "files": copied}
+
+
+async def _run_try_checks() -> dict[str, Any]:
+    """Zero-credential end-to-end smoke checks across chat, team (git.land), eval (embargo), and external ext."""
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="swarmory-try-") as td:
+        root = Path(td)
+        sec = {
+            "secret": secrets.token_hex(32), "op": secrets.token_hex(16),
+            "view": secrets.token_hex(16), "gateway": secrets.token_hex(16),
         }
-    folder = Path("runs") / f"{m.name}-{dname}-{int(time.time())}"
-    with tempfile.TemporaryDirectory(prefix="sw-synth-") as td:
-        tp = Path(td)
-        mpath = synthesize_brief_mission(m, tp / "mission") if brief_only else m
-        dpath = design_src if design_src is not None else (tp / "design")
-        if design_src is None:
-            dpath.mkdir(parents=True, exist_ok=True)
-        lab.run(lab.prepare(folder, mpath, dpath, design_dict, _budget(ns.budget), ns.seed, ns.seconds, box_kind=ns.box),
-                ns.seconds + 300)
-    return lab.row(folder)
+
+        # 1. Chat kit: NO store.git, NO mission.toml
+        chat_design = load_design({
+            "kit": "chat",
+            "group": [{"name": "all", "branch": "main"}],
+            "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
+        }, kits_dir=KITS_DIR)
+        chat_exts, chat_hashes = load_extensions(chat_design["extension"])
+        chat_dir = root / "chat_run"
+        rt_chat = Runtime(chat_dir, {**chat_design, "run_id": "try-chat", "cid": compute_cid(chat_design, chat_hashes)}, sec, extensions=chat_exts)
+        try:
+            assert not (chat_dir / "store.git").exists()
+            rt_chat.act("alice", json.dumps({"verb": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
+            rt_chat.act("alice", json.dumps({"verb": "issues.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
+            rt_chat.act("bob", json.dumps({"verb": "issues.claim_next", "key": "i2", "body": {}}).encode())
+            issues_snap = rt_chat.exts.by_name["issues"].snapshot({}, rt_chat.view())
+            assert issues_snap["counts"]["claimed"] == 1
+            results.append({"name": "chat_no_git", "ok": True, "events": rt_chat.log.last_seq()})
+        finally:
+            rt_chat.close()
+
+        # 2. Team kit: git.land advances main with NO judge
+        seed_dir = root / "seed_repo"
+        seed_dir.mkdir()
+        (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        team_design = load_design({
+            "kit": "team",
+            "group": [{"name": "all", "branch": "main"}],
+            "seat": [{"name": "dev1", "group": "all"}, {"name": "dev2", "group": "all"}],
+        }, kits_dir=KITS_DIR)
+        team_exts, team_hashes = load_extensions([
+            ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git_repo" else e)
+            for e in team_design["extension"]
+        ])
+        team_dir = root / "team_run"
+        rt_team = Runtime(
+            team_dir,
+            {**team_design, "run_id": "try-team", "cid": compute_cid(team_design, team_hashes)},
+            sec,
+            extensions=team_exts,
+        )
+        app_team = create_app(rt_team)
+        try:
+            async with app_team.router.lifespan_context(app_team):
+                git_ext = rt_team.exts.by_name["git_repo"]
+                seed_tip = git_ext.branch_tip("main")
+                work = root / "work_dev1"
+                subprocess.run(["git", "clone", str(team_dir / "store.git"), str(work)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "config", "user.email", "dev1@test"], check=True)
+                subprocess.run(["git", "-C", str(work), "config", "user.name", "dev1"], check=True)
+                (work / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(work), "add", "app.py"], check=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", "update value"], check=True, capture_output=True)
+                sha = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+                subprocess.run(
+                    ["git", "-C", str(work), "push", "origin", "HEAD:refs/seats/dev1/head"],
+                    check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"},
+                )
+                git_ext.record_push(rt_team, "dev1", sha, "refs/seats/dev1/head", 128)
+                rt_team.act("dev1", json.dumps({"verb": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
+                for _ in range(100):
+                    if git_ext.branch_tip("main") != seed_tip:
+                        break
+                    await asyncio.sleep(0.02)
+                new_tip = git_ext.branch_tip("main")
+                assert new_tip and new_tip != seed_tip
+                diff_txt = git_diff_run(team_dir, branch="main")
+                assert "VALUE = 2" in diff_txt
+                results.append({"name": "team_git_land_no_judge", "ok": True, "landed": new_tip[:8]})
+        finally:
+            rt_team.close()
+
+        # 3. Eval embargo SUTVA + external .py non-coding extension
+        ext_file = root / "s3_ext.py"
+        ext_file.write_text(
+            "from swarmory.core import BaseExtension, EmittedEvent\n"
+            "class S3Ext(BaseExtension):\n"
+            "    name = 's3'\n"
+            "    group_scoped = True\n"
+            "    verbs = {'s3.submit': {'val': ('float', 0.0, 1.0)}}\n"
+            "    def __init__(self, target=0.5):\n"
+            "        self.target = float(target)\n"
+            "        self.by_group = {}\n"
+            "    def on_event(self, ev):\n"
+            "        if ev.kind == 's3.score':\n"
+            "            self.by_group.setdefault(ev.group or 'all', []).append(ev.body['score'])\n"
+            "    def emit(self, ev, view):\n"
+            "        if ev.kind == 'a.s3.submit':\n"
+            "            sc = round(1.0 - abs(ev.body['val'] - self.target), 4)\n"
+            "            return [EmittedEvent(kind='s3.score', body={'seat': ev.by, 'score': sc}, group=ev.group)]\n"
+            "        return []\n",
+            encoding="utf-8",
+        )
+        s3_ext, _ = load_extension({"use": "./s3_ext.py:S3Ext", "target": 0.8}, base_dir=root)
+        emb_ext, _ = load_extension({"use": "embargo"})
+        eval_dir = root / "eval_run"
+        rt_eval = Runtime(
+            eval_dir,
+            {
+                "run_id": "try-eval", "embargo": True,
+                "groups": [{"name": "red"}, {"name": "blue"}],
+                "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}],
+            },
+            sec,
+            extensions=[emb_ext, s3_ext],
+        )
+        try:
+            rt_eval.act("r1", json.dumps({"verb": "s3.submit", "key": "s1", "body": {"val": 0.8}}).encode())
+            rt_eval.act("b1", json.dumps({"verb": "s3.submit", "key": "s2", "body": {"val": 0.3}}).encode())
+            assert rt_eval.view(viewer_seat="r1").ext_state("s3") == [1.0]
+            assert rt_eval.view(viewer_seat="b1").ext_state("s3") == [0.5]
+            results.append({"name": "eval_embargo_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})
+        finally:
+            rt_eval.close()
+
+    digest = hashlib.sha256(json.dumps([r["name"] for r in results]).encode()).hexdigest()[:16]
+    return {"ok": all(r["ok"] for r in results), "checks": results, "digest": digest}
 
 
-def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    if not args or args[0] in ("-h", "--help"):
-        print(_render_help(_all_acts()))
-        return
-    verb, rest = args[0], args[1:]
+async def _run_swarm_async(args: argparse.Namespace) -> int:
+    import uvicorn
+    from swarmory.guide import write_guides
+    from swarmory.launcher import AsyncLauncher, PreflightError, preflight
+    from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
+    from swarmory.sandboxes import make_sandbox
+
+    if args.design:
+        design = load_design(Path(args.design), kits_dir=KITS_DIR)
+    elif args.team:
+        design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
+    else:
+        raise SystemExit("error: specify --design <path> or --team harness:model[=count]")
+
+    if args.blind:
+        from swarmory.config import load_proxy_policy
+        design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "blind": True})
+    if args.budget is not None:
+        design.setdefault("budget", {})["usd"] = float(args.budget)
+
     try:
-        if verb == "git-credential":
-            _git_credential(rest[0] if rest else "")
-            return
-        if verb == "try":
-            ok, summary = try_run.run_try()
-            print(summary)
-            sys.exit(0 if ok else 1)
-        if verb == "plugins":
-            print(render_plugins_table())
-            return
-        if verb == "kits":
-            print(render_kits_table())
-            return
-        if verb == "view":
-            from swarmory.view import serve_viewer
-            ap = argparse.ArgumentParser(prog="swarmory view")
-            ap.add_argument("target")
-            ap.add_argument("--steer", action="store_true")
-            ap.add_argument("--port", type=int, default=8765)
-            ns = ap.parse_args(rest)
-            serve_viewer(ns.target, steer=ns.steer, port=ns.port)
-            return
-        if verb == "run":
-            out = _cmd_run(rest)
-        elif verb == "why":
-            from swarmory.tools.why import counterfactual, why_fact
-            ap = argparse.ArgumentParser(prog="swarmory why")
-            ap.add_argument("run_dir")
-            ap.add_argument("seat")
-            ap.add_argument("--seq", type=int, default=None)
-            ap.add_argument("--with", dest="alt", nargs="*", default=None)
-            ns = ap.parse_args(rest)
-            if ns.alt is not None:
-                out = counterfactual(Path(ns.run_dir), ns.seat, [{"use": p} for p in ns.alt])
-            else:
-                out = why_fact(Path(ns.run_dir), ns.seat, seq=ns.seq)
-        elif verb == "fork":
-            from swarmory.tools.fork import fork_run
-            ap = argparse.ArgumentParser(prog="swarmory fork")
-            ap.add_argument("run_dir")
-            ap.add_argument("--at", type=int, required=True)
-            ap.add_argument("--out", default="runs")
-            ap.add_argument("--kit", default=None)
-            ns = ap.parse_args(rest)
-            out = {"forked": str(fork_run(Path(ns.run_dir), ns.at, Path(ns.out), kit=ns.kit))}
-        elif verb == "op":
-            import urllib.request
-            from swarmory.launcher import load_secrets
-            ap = argparse.ArgumentParser(prog="swarmory op")
-            ap.add_argument("target")
-            ap.add_argument("op_verb", choices=("steer", "stop", "hire", "fire", "budget"))
-            ap.add_argument("--to", default=None)
-            ap.add_argument("--text", default="")
-            ap.add_argument("--why", default="operator")
-            ap.add_argument("--seat", default=None)
-            ap.add_argument("--group", default=None)
-            ap.add_argument("--harness", default=None)
-            ap.add_argument("--model", default=None)
-            ap.add_argument("--node", default="run")
-            ap.add_argument("--budget", default="")
-            ap.add_argument("--key", default=None)
-            ns = ap.parse_args(rest)
-            if ns.target.startswith(("http://", "https://")):
-                url, op_tok = ns.target.rstrip("/"), os.environ.get("SWARMORY_OP_TOKEN", "")
-            else:
-                rdir = Path(ns.target).resolve()
-                url = (rdir / "url").read_text().strip().rstrip("/")
-                boot = json.loads((rdir / "boot.json").read_text())
-                sdir = Path(boot["state_dir"]) if boot.get("state_dir") else None
-                op_tok = load_secrets(boot.get("run_id") or rdir.name, sdir)["op"]
-            payload = {"verb": ns.op_verb, "key": ns.key or f"op:{secrets.token_hex(8)}"}
-            if ns.op_verb == "steer":
-                payload.update(to=ns.to, text=ns.text)
-            elif ns.op_verb == "stop":
-                payload["why"] = ns.why
-            elif ns.op_verb == "hire":
-                payload["seat"] = {k: v for k, v in (("name", ns.seat), ("group", ns.group), ("harness", ns.harness), ("model", ns.model)) if v}
-            elif ns.op_verb == "fire":
-                payload.update(seat=ns.seat, why=ns.why)
-            elif ns.op_verb == "budget":
-                payload.update(node=ns.node, budget=_budget(ns.budget))
-            req = urllib.request.Request(url + "/op", data=json.dumps(payload).encode(), method="POST",
-                                         headers={"Authorization": f"Bearer {op_tok}", "Content-Type": "application/json"})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(req, timeout=15) as r:
-                out = json.loads(r.read())
-        elif verb == "export":
-            from swarmory.backends.modal import VOLUME_NAME, export_run
-            ap = argparse.ArgumentParser(prog="swarmory export")
-            ap.add_argument("run_id")
-            ap.add_argument("--out", default=None)
-            ap.add_argument("--volume", default=VOLUME_NAME)
-            ns = ap.parse_args(rest)
-            out = export_run(ns.run_id, Path(ns.out) if ns.out else Path("runs") / ns.run_id, volume_name=ns.volume)
-        elif verb in ("row", "replay"):
-            out = (lab.row if verb == "row" else lab.replay)(Path(rest[0]))
-        elif verb == "status":
-            out = lab.status(Path(rest[0]))
-            print(json.dumps(out, indent=1))
-            sys.exit(1 if out["verdict"] == "failing" else 0)
-        elif verb == "calibrate":
-            ap = argparse.ArgumentParser(prog="swarmory calibrate")
-            ap.add_argument("runs", nargs="+")
-            out = lab.calibrate([lab.row(Path(p)) for p in ap.parse_args(rest).runs])
-        elif verb == "versus":
-            ap = argparse.ArgumentParser(prog="swarmory versus")
-            ap.add_argument("--team", nargs="+", required=True)
-            ap.add_argument("--solo", nargs="+", required=True)
-            ap.add_argument("--solo-depth", nargs="+", default=None)
-            ap.add_argument("--claim", default="effect", choices=("effect", "soundness"))
-            ap.add_argument("--better", default="lower", choices=("lower", "higher"))
-            ap.add_argument("--spend", default="usd", choices=("usd", "tokens"))
-            ns = ap.parse_args(rest)
-            out = lab.versus(
-                [lab.row(Path(p)) for p in ns.team],
-                [lab.row(Path(p)) for p in ns.solo],
-                better=ns.better, claim=ns.claim, spend=ns.spend,
-                solo_depth=[lab.row(Path(p)) for p in ns.solo_depth] if ns.solo_depth else None,
-            )
-        elif verb == "ask":
-            ap = argparse.ArgumentParser(prog="swarmory ask")
-            ap.add_argument("file")
-            ap.add_argument("--go", action="store_true")
-            ns = ap.parse_args(rest)
-            res = lab.ask(Path(ns.file), go=ns.go)
-            out = {"missing": res["missing"], "resumed": res["resumed"], "diffs": res["diffs"],
-                   "arms": {a: [r["outcome"] for r in rs] for a, rs in res["rows"].items()}}
+        preflight(design, sandbox_kind=args.sandbox, upstream_proxy=args.upstream_proxy)
+    except PreflightError as exc:
+        raise SystemExit(f"preflight failed: {exc}") from None
+
+    run_id = f"run-{secrets.token_hex(4)}"
+    run_dir = Path(args.out).resolve() / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    seed_path: Path | None = None
+    if args.mission:
+        mp = Path(args.mission).resolve()
+        if (mp / "seed").is_dir():
+            seed_path = mp / "seed"
+    elif args.goal:
+        gp = Path(args.goal)
+        if gp.is_file():
+            shutil.copy2(gp, run_dir / "BRIEF.md")
         else:
-            box = Box()
-            if verb == "whoami":
-                out = box.post("/whoami")
-            elif verb == "next":
-                ap = argparse.ArgumentParser()
-                ap.add_argument("--wait", type=float, default=0)
-                out = box.next(ap.parse_args(rest).wait)
-            elif verb == "inbox":
-                ap = argparse.ArgumentParser()
-                ap.add_argument("--wait", type=float, default=0)
-                ap.add_argument("--hook", action="store_true")
-                ns = ap.parse_args(rest)
-                if ns.hook:
-                    _inbox_hook()
-                    return
-                out = box.inbox(ns.wait)
-            elif verb == "turn-end":
-                ap = argparse.ArgumentParser()
-                ap.add_argument("--status", default="ok")
-                ap.add_argument("--turn", type=int, default=0)
-                ns = ap.parse_args(rest)
-                out = box.turn_end(ns.turn, ns.status)
-            elif verb == "submit":
-                ap = argparse.ArgumentParser()
-                ap.add_argument("target", nargs="?")
-                ap.add_argument("--expect", type=float)
-                ap.add_argument("--note")
-                ns = ap.parse_args(rest)
-                sha = box.git(".", "rev-parse", "HEAD")
-                box.git(".", "push", "-q", "-f", "origin", f"HEAD:refs/heads/seat/{box.name}")
-                turn_n = os.environ.get("SWARMORY_TURN", "0")
-                wait_v = os.environ.get("SWARMORY_TICK_DRIVER") != "lockstep"
-                out = box.submit(sha, ns.target, ns.expect, ns.note,
-                                 key=f"{box.name}:{turn_n}:{secrets.token_hex(8)}", wait=wait_v)
-            elif rest:
-                out = _run_plugin_verb(box, verb, rest[0], rest[1:], _all_acts(box))
-            else:
-                raise SystemExit(f"swarmory: no verb {verb}")
-    except Refused as e:
-        sys.exit(f"swarmory: {e.error}")
-    print(json.dumps(out, indent=1))
+            (run_dir / "BRIEF.md").write_text(str(args.goal) + "\n", encoding="utf-8")
+
+    ext_entries = [
+        ({**e, "seed_path": str(seed_path)} if e.get("use") == "git_repo" and seed_path and "seed_path" not in e else e)
+        for e in design["extension"]
+    ]
+    exts, ext_hashes = load_extensions(ext_entries)
+    sec = {
+        "secret": secrets.token_hex(32), "op": secrets.token_hex(16),
+        "view": secrets.token_hex(16), "gateway": secrets.token_hex(16),
+    }
+    cfg = {**design, "run_id": run_id, "cid": compute_cid(design, ext_hashes)}
+    rt = Runtime(run_dir, cfg, sec, extensions=exts)
+    write_guides(run_dir, list(rt.seats.values()), extensions=exts, verbs=rt.exts.verbs, design=design)
+    server_app = create_app(rt)
+    srv_cfg = uvicorn.Config(server_app, host="127.0.0.1", port=0, log_level="warning")
+    srv = uvicorn.Server(srv_cfg)
+    srv_task = asyncio.create_task(srv.serve())
+    while not srv.started:
+        await asyncio.sleep(0.02)
+    srv_port = srv.servers[0].sockets[0].getsockname()[1]
+    server_url = f"http://127.0.0.1:{srv_port}"
+
+    proxy = ProxyServer(
+        runs={run_id: (server_url, rt.gw_auth)},
+        default_run=run_id,
+        upstream_proxy=args.upstream_proxy,
+        record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None,
+    )
+    proxy_app = create_proxy_app(proxy)
+    px_cfg = uvicorn.Config(proxy_app, host="127.0.0.1", port=0, log_level="warning")
+    px_srv = uvicorn.Server(px_cfg)
+    px_task = asyncio.create_task(px_srv.serve())
+    while not px_srv.started:
+        await asyncio.sleep(0.02)
+    px_port = px_srv.servers[0].sockets[0].getsockname()[1]
+    proxy_url = f"http://127.0.0.1:{px_port}"
+
+    (run_dir / "live.json").write_text(
+        json.dumps({"run_id": run_id, "url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2),
+        encoding="utf-8",
+    )
+    sandbox = make_sandbox(args.sandbox)
+    launcher = AsyncLauncher(rt, sandbox, server_url=server_url, proxy_url=proxy_url, run_timeout_seconds=args.seconds)
+    try:
+        res = await launcher.run(timeout_seconds=args.seconds)
+        print(f"{run_id} ended={res['ended']} tick={res['tick']} usd=${rt.budgets.spent_of('run', 'usd'):.4f}")
+        return 0
+    finally:
+        px_srv.should_exit = True
+        srv.should_exit = True
+        await asyncio.gather(px_task, srv_task, return_exceptions=True)
+        await proxy.aclose()
+        rt.close()
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    return asyncio.run(_run_swarm_async(args))
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    report = build_status_report(Path(args.run))
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    mp = report["main_pulse"]
+    print(f"{report['run_id']}  health={report['health']}  tick={report['tick']}  usd=${report['spent']['usd']:.4f}  tokens={report['spent']['tokens']}")
+    print(f"  why: {'; '.join(report['reasons'])}")
+    tips_s = " ".join(f"{b}:{s[:8]}" for b, s in mp["tips"].items()) or "none"
+    print(f"  main: {mp['lands']} lands, {mp['pushes']} pushes, {mp['conflicts']} conflicts ({tips_s})")
+    for seat, info in report["seats"].items():
+        err = f"  err={info['last_error']}" if info["last_error"] else ""
+        print(f"  {seat:16s} {info['group']:8s} {info['state']:8s} turn={info['turn']:<3d} ${info['usd']:.4f}{err}")
+    return 0
+
+
+def _cmd_view(args: argparse.Namespace) -> int:
+    import uvicorn
+    state = ViewerState(run_dir=Path(args.run), view_token=args.token or "")
+    app = create_viewer_app(state)
+    print(f"viewer listening on http://{args.host}:{args.port}/")
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    finally:
+        state.close()
+    return 0
+
+
+def _cmd_steer(args: argparse.Namespace) -> int:
+    url, token = _resolve_op_target(args)
+    ev = _post_op(url, token, {"verb": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to})
+    print(json.dumps(ev) if args.json else f"steered seq={ev['seq']}")
+    return 0
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    url, token = _resolve_op_target(args)
+    ev = _post_op(url, token, {"verb": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": args.why})
+    print(json.dumps(ev) if args.json else f"stopped seq={ev['seq']}")
+    return 0
+
+
+def _cmd_seat(args: argparse.Namespace) -> int:
+    url, token = _resolve_op_target(args)
+    action = args.seat_cmd
+    if action == "add":
+        seat = {"name": args.name, "group": args.group}
+        if args.harness:
+            seat["harness"] = args.harness
+        if args.model:
+            seat["model"] = args.model
+        payload = {"verb": "add", "key": f"add-{args.name}-{secrets.token_hex(3)}", "seat": seat}
+    elif action == "remove":
+        payload = {"verb": "remove", "key": f"rm-{args.name}-{secrets.token_hex(3)}", "seat": args.name}
+    else:
+        payload = {
+            "verb": "restart", "key": f"rs-{args.name}-{secrets.token_hex(3)}",
+            "seat": args.name, "reset_to": args.reset_to, "fresh_session": bool(args.fresh_session),
+        }
+    ev = _post_op(url, token, payload)
+    print(json.dumps(ev) if args.json else f"seat {action} {args.name} seq={ev['seq']}")
+    return 0
+
+
+def _cmd_budget(args: argparse.Namespace) -> int:
+    url, token = _resolve_op_target(args)
+    lims = {}
+    if args.usd is not None:
+        lims["usd"] = float(args.usd)
+    if args.tokens is not None:
+        lims["tokens"] = float(args.tokens)
+    if not lims:
+        raise SystemExit("error: specify --usd and/or --tokens")
+    ev = _post_op(url, token, {"verb": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": args.node, "limits": lims})
+    print(json.dumps(ev) if args.json else f"budget updated {args.node} seq={ev['seq']}")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    out = git_diff_run(Path(args.run), branch=args.branch, stat=args.stat)
+    if out:
+        sys.stdout.write(out)
+    return 0
+
+
+def _cmd_apply(args: argparse.Namespace) -> int:
+    patch = git_apply_run(Path(args.run), Path(args.to), branch=args.branch, check_only=args.check)
+    if not patch:
+        print("nothing to apply")
+    elif args.check:
+        print("patch applies cleanly")
+    else:
+        print(f"applied {len(patch.splitlines())} diff lines to {args.to}")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    res = export_run_bundle(Path(args.run), Path(args.out), fmt=args.format)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _cmd_why(args: argparse.Namespace) -> int:
+    res = why_event(Path(args.run), args.seat, seq=args.seq)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"why run={res['run']} seat={res['seat']} group={res['group']} max_seen_cursor={res['max_seen_cursor']}")
+    for e in res["events"]:
+        print(f"  #{e['seq']} {e['kind']} -> {e['verdict']} ({e['reason']})")
+    return 0
+
+
+def _cmd_fork(args: argparse.Namespace) -> int:
+    dest = fork_run(Path(args.run), args.at_seq, Path(args.out))
+    print(str(dest))
+    return 0
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    res = compare_runs([Path(r) for r in args.runs], equal_budget=not args.no_equal_budget, budget_usd=args.budget_usd)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    cap_s = f"${res['budget_usd']:.4f}" if res["budget_usd"] is not None else "uncapped"
+    print(f"compare (budget={cap_s})")
+    for r in res["runs"]:
+        print(
+            f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} "
+            f"silent={r['silent_seat_frac']:.0%} lands={r['lands']} scores={r['best_score']}"
+        )
+    return 0
+
+
+def _cmd_try(args: argparse.Namespace) -> int:
+    res = asyncio.run(_run_try_checks())
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    for c in res["checks"]:
+        print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['name']}")
+    print(f"{sum(1 for c in res['checks'] if c['ok'])}/{len(res['checks'])} PASS  Digest: {res['digest']}")
+    return 0 if res["ok"] else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="swarmory", description="Swarmory v4 CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Launch a swarm run")
+    p_run.add_argument("--goal", help="Goal string or path to BRIEF.md")
+    p_run.add_argument("--mission", help="Mission directory or mission.toml")
+    p_run.add_argument("--design", help="Design directory or design.toml")
+    p_run.add_argument("--team", help="Inline team spec: harness:model[=count],...")
+    p_run.add_argument("--kit", default="team", help="Kit preset (team|chat|eval)")
+    p_run.add_argument("--budget", type=float, default=5.0, help="Run USD budget")
+    p_run.add_argument("--seconds", type=int, default=300, help="Wall clock limit in seconds")
+    p_run.add_argument("--sandbox", choices=("local", "modal"), default="local")
+    p_run.add_argument("--upstream-proxy", help="OpenAI-compatible upstream proxy URL")
+    p_run.add_argument("--blind", action="store_true", help="Enable blind proxy_policy")
+    p_run.add_argument("--record-llm", action="store_true", help="Record raw LLM calls to llm_calls/<seat>.jsonl")
+    p_run.add_argument("--out", default="runs", help="Output runs directory")
+    p_run.set_defaults(fn=_cmd_run)
+
+    p_st = sub.add_parser("status", help="Show self-explaining run status")
+    p_st.add_argument("run", help="Run directory")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(fn=_cmd_status)
+
+    p_vw = sub.add_parser("view", help="Serve read-only web viewer")
+    p_vw.add_argument("run", help="Run directory")
+    p_vw.add_argument("--host", default="127.0.0.1")
+    p_vw.add_argument("--port", type=int, default=8787)
+    p_vw.add_argument("--token", default="")
+    p_vw.set_defaults(fn=_cmd_view)
+
+    for name, fn, help_s in (("steer", _cmd_steer, "Send operator steer"), ("stop", _cmd_stop, "Stop live run")):
+        p = sub.add_parser(name, help=help_s)
+        p.add_argument("--run", help="Run directory containing live.json")
+        p.add_argument("--url", help="Live server URL")
+        p.add_argument("--token", help="Operator token")
+        p.add_argument("--json", action="store_true")
+        if name == "steer":
+            p.add_argument("text", help="Guidance text")
+            p.add_argument("--to", default=None, help="Target seat or group")
+        else:
+            p.add_argument("--why", default="operator")
+        p.set_defaults(fn=fn)
+
+    p_seat = sub.add_parser("seat", help="Manage live seats (add/remove/restart)")
+    ssub = p_seat.add_subparsers(dest="seat_cmd", required=True)
+    for sc in ("add", "remove", "restart"):
+        ps = ssub.add_parser(sc)
+        ps.add_argument("name")
+        ps.add_argument("--run")
+        ps.add_argument("--url")
+        ps.add_argument("--token")
+        ps.add_argument("--json", action="store_true")
+        if sc == "add":
+            ps.add_argument("--group", default="all")
+            ps.add_argument("--harness")
+            ps.add_argument("--model")
+        elif sc == "restart":
+            ps.add_argument("--reset-to", default=None)
+            ps.add_argument("--fresh-session", action="store_true")
+        ps.set_defaults(fn=_cmd_seat)
+
+    p_bg = sub.add_parser("budget", help="Update live budget limits")
+    p_bg.add_argument("node", help="Budget node: run | group/<g> | seat/<s>")
+    p_bg.add_argument("--usd", type=float)
+    p_bg.add_argument("--tokens", type=int)
+    p_bg.add_argument("--run")
+    p_bg.add_argument("--url")
+    p_bg.add_argument("--token")
+    p_bg.add_argument("--json", action="store_true")
+    p_bg.set_defaults(fn=_cmd_budget)
+
+    p_df = sub.add_parser("diff", help="Show git diff from seed to landed branch")
+    p_df.add_argument("run")
+    p_df.add_argument("--branch", default="main")
+    p_df.add_argument("--stat", action="store_true")
+    p_df.set_defaults(fn=_cmd_diff)
+
+    p_ap = sub.add_parser("apply", help="Apply landed diff onto a target repository")
+    p_ap.add_argument("run")
+    p_ap.add_argument("--to", default=".")
+    p_ap.add_argument("--branch", default="main")
+    p_ap.add_argument("--check", action="store_true")
+    p_ap.set_defaults(fn=_cmd_apply)
+
+    p_ex = sub.add_parser("export", help="Export run bundle or RL trajectories")
+    p_ex.add_argument("run")
+    p_ex.add_argument("--out", required=True)
+    p_ex.add_argument("--format", choices=("bundle", "trajectories"), default="bundle")
+    p_ex.set_defaults(fn=_cmd_export)
+
+    p_wh = sub.add_parser("why", help="Explain event visibility and refusals for a seat")
+    p_wh.add_argument("run")
+    p_wh.add_argument("seat")
+    p_wh.add_argument("--seq", type=int, default=None)
+    p_wh.add_argument("--json", action="store_true")
+    p_wh.set_defaults(fn=_cmd_why)
+
+    p_fk = sub.add_parser("fork", help="Fork a run at sequence number")
+    p_fk.add_argument("run")
+    p_fk.add_argument("at_seq", type=int)
+    p_fk.add_argument("--out", required=True)
+    p_fk.set_defaults(fn=_cmd_fork)
+
+    p_cp = sub.add_parser("compare", help="Equal-budget comparison across runs")
+    p_cp.add_argument("runs", nargs="+")
+    p_cp.add_argument("--budget-usd", type=float, default=None)
+    p_cp.add_argument("--no-equal-budget", action="store_true")
+    p_cp.add_argument("--json", action="store_true")
+    p_cp.set_defaults(fn=_cmd_compare)
+
+    p_tr = sub.add_parser("try", help="Run zero-credential offline smoke verification")
+    p_tr.add_argument("--json", action="store_true")
+    p_tr.set_defaults(fn=_cmd_try)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.fn(args) or 0)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

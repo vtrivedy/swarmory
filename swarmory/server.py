@@ -9,10 +9,12 @@ from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from swarmory.core import KeyMismatch, OverBudget, Refusal, Runtime
+from swarmory.traces import TraceStore
+from swarmory.viewer.server import VIEW_HTML_PATH, ViewerState
 
 MAX_WAIT_S = 30.0
 MAX_TRACE_BYTES = 2 * 1024 * 1024
@@ -82,6 +84,8 @@ class ServerRuntime:
         self.backup_dir = Path(backup_dir) if backup_dir else None
         self.backup_interval = float(backup_interval)
         self.traces_dir = self.folder / "traces"
+        self.traces = TraceStore(self.traces_dir)
+        self.viewer = ViewerState(runtime=runtime, traces=self.traces)
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -174,6 +178,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                     await fn(srt, "shutdown")
             if srt.backup_dir and not runtime.log._closed:
                 await asyncio.to_thread(srt.backup_now)
+            srt.traces.close()
 
     async def handle_act(request: Request) -> Response:
         seat = srt.auth_seat(request)["name"]
@@ -223,12 +228,18 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         raw = await request.body()
         if len(raw) > MAX_TRACE_BYTES:
             return _err(413, "too_large", "trace chunk exceeds limit")
-        srt.traces_dir.mkdir(parents=True, exist_ok=True)
-        dest = srt.traces_dir / f"{seat}.jsonl"
-        data = raw if (not raw or raw.endswith(b"\n")) else raw + b"\n"
-        with dest.open("ab") as f:
-            f.write(data)
-        return JSONResponse({"ok": True, "bytes": len(data)})
+        ct = (request.headers.get("content-type") or "").lower()
+        turn = request.query_params.get("turn")
+        fname = request.query_params.get("file")
+        if "application/json" in ct and raw.startswith(b"{"):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and ("chunk" in obj or "lines" in obj):
+                    chunk = obj["chunk"] if "chunk" in obj else "\n".join(json.dumps(x) if isinstance(x, dict) else str(x) for x in obj["lines"])
+                    return JSONResponse(srt.traces.append_jsonl(seat, chunk, turn=obj.get("turn"), file=obj.get("file")))
+            except ValueError:
+                pass
+        return JSONResponse(srt.traces.append_jsonl(seat, raw, turn=int(turn) if turn else None, file=fname))
 
     async def handle_view_brief(request: Request) -> Response:
         seat_info = srt.auth_view(request)
@@ -273,6 +284,26 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                 },
             })
         return JSONResponse(runtime.status())
+
+    async def handle_index(_request: Request) -> Response:
+        return HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8"))
+
+    async def handle_api_summary(request: Request) -> Response:
+        srt.auth_ro_api(request)
+        return JSONResponse(srt.viewer.summary())
+
+    async def handle_api_traces(request: Request) -> Response:
+        srt.auth_ro_api(request)
+        qp = request.query_params
+        return JSONResponse(
+            srt.traces.search(
+                q=qp.get("q") or None,
+                seat=qp.get("seat") or None,
+                kind=qp.get("kind") or None,
+                after=max(0, int(qp.get("after", "0"))),
+                limit=min(500, max(1, int(qp.get("limit", "50")))),
+            )
+        )
 
     async def handle_api_status(request: Request) -> Response:
         srt.auth_ro_api(request)
@@ -320,6 +351,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         return JSONResponse(runtime.internal_pause(await request.json()))
 
     routes: list[Route] = [
+        Route("/", handle_index, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),
         Route("/heartbeat", handle_heartbeat, methods=["POST"]),
@@ -329,6 +361,8 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         Route("/view/{ext}", handle_view_ext, methods=["GET"]),
         Route("/op", handle_op, methods=["POST"]),
         Route("/status", handle_status, methods=["GET"]),
+        Route("/api/summary", handle_api_summary, methods=["GET"]),
+        Route("/api/traces", handle_api_traces, methods=["GET"]),
         Route("/api/status", handle_api_status, methods=["GET"]),
         Route("/api/events", handle_api_events, methods=["GET"]),
         Route("/api/view/brief", handle_api_view_brief, methods=["GET"]),

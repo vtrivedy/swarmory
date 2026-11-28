@@ -1,214 +1,261 @@
-"""Pluggable observational TraceSink seam (outside log.jsonl, ignored by replay and cid).
-
-Built-in providers:
-- `IndexedJsonlSink` (default): turn/offset-indexed JSONL under `traces/<seat>/` with strict per-seat file/byte caps.
-- `SqliteFtsSink`: SQLite FTS5 searchable store under `traces/traces.db` with strict per-seat byte cap.
-"""
+"""Live normalized JSONL traces + lightweight stdlib SQLite FTS5 index + RL trajectory export."""
 import json
-import os
+from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
-from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any
 
-from swarmory.kernel.door import Refusal
+from swarmory.core.auth import Refusal, valid_seat_name
 
-TRACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
-MAX_TRACE_FILES = 64
-MAX_TRACE_BYTES_PER_SEAT = 4 * 1024 * 1024
-MAX_TRACE_ENTRIES_PER_SEAT = 8192
+MAX_TRACE_BYTES_PER_SEAT = 8 * 1024 * 1024
+MAX_TRACE_ENTRIES_PER_SEAT = 20000
+FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
-def safe_trace_name(name: str) -> str:
-    if type(name) is not str or not TRACE_NAME_RE.match(name) or ".." in name or name.startswith("."):
-        raise Refusal("bad_schema", f"invalid trace name {name!r}")
-    return name
+def _safe_fts_query(q: str) -> str:
+    tokens = FTS_TOKEN_RE.findall(q or "")
+    return " ".join(f'"{t}"' for t in tokens[:16])
 
 
-@runtime_checkable
-class TraceSink(Protocol):
-    def append(self, seat: str, turn: int, chunk: str, file: str = "session.jsonl") -> int: ...
-    def list_seats(self) -> list[str]: ...
-    def query(self, seat: str, turn: int | None = None, q: str | None = None, after: int = 0) -> dict: ...
+def _extract_text(rec: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k in ("text", "content", "message", "summary", "error", "tool", "name", "cmd", "path", "output"):
+        v = rec.get(k)
+        if isinstance(v, str) and v:
+            parts.append(v)
+        elif isinstance(v, (dict, list)) and v:
+            parts.append(json.dumps(v, separators=(",", ":"))[:2048])
+    return "\n".join(parts) if parts else json.dumps(rec, separators=(",", ":"))[:2048]
 
 
-class IndexedJsonlSink:
-    """Default turn/offset-indexed JSONL trace sink under `<root>/<seat>/`."""
+class TraceStore:
+    """Local NVMe JSONL + SQLite FTS5 trace store with O(1) in-memory per-seat (count, bytes) quota cache."""
 
-    def __init__(self, root: Path, max_files: int = MAX_TRACE_FILES,
-                 max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
-                 max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
+        max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT,
+    ):
         self.root = Path(root)
-        self.max_files = max_files
-        self.max_bytes_per_seat = max_bytes_per_seat
-        self.max_entries_per_seat = max_entries_per_seat
-        self._lock = threading.Lock()
-
-    def append(self, seat: str, turn: int, chunk: str, file: str = "session.jsonl") -> int:
-        seat = safe_trace_name(seat)
-        fname = safe_trace_name(file)
-        if type(chunk) is not str:
-            raise Refusal("bad_schema", "trace data must be string")
-        raw = chunk.encode("utf-8")
-        with self._lock:
-            sdir = self.root / seat
-            sdir.mkdir(parents=True, exist_ok=True)
-            all_files = [f for f in sdir.iterdir() if f.is_file()]
-            data_files = [f for f in all_files if f.name != ".index.jsonl"]
-            target = sdir / fname
-            idx_path = sdir / ".index.jsonl"
-            n_entries = sum(1 for _ in idx_path.open("rb")) if idx_path.exists() else 0
-            rec_preview = {"seq": n_entries + 1, "turn": int(turn), "file": fname,
-                           "offset": target.stat().st_size if target.exists() else 0,
-                           "length": len(raw), "at": round(time.time(), 3)}
-            rec_line = (json.dumps(rec_preview, separators=(",", ":")) + "\n").encode("utf-8")
-            used = sum(f.stat().st_size for f in all_files)
-            if ((not target.exists() and len(data_files) >= self.max_files)
-                    or n_entries >= self.max_entries_per_seat
-                    or (used + len(raw) + len(rec_line) > self.max_bytes_per_seat)):
-                raise Refusal("too_large", "seat trace storage cap exceeded", 413)
-            with target.open("ab") as tf:
-                tf.write(raw)
-            with idx_path.open("ab") as ix:
-                ix.write(rec_line)
-            return len(raw)
-
-    def list_seats(self) -> list[str]:
-        if not self.root.is_dir():
-            return []
-        return sorted(p.name for p in self.root.iterdir() if p.is_dir())
-
-    def query(self, seat: str, turn: int | None = None, q: str | None = None, after: int = 0) -> dict:
-        seat = safe_trace_name(seat)
-        sdir = self.root / seat
-        if not sdir.is_dir():
-            return {"seat": seat, "files": {}, "entries": []}
-        files = {f.name: f.read_text(errors="replace")[-65536:]
-                 for f in sorted(sdir.iterdir()) if f.is_file() and f.name != ".index.jsonl"}
-        idx_path = sdir / ".index.jsonl"
-        entries = []
-        needle = q.lower() if q else None
-        if idx_path.is_file():
-            for ln in idx_path.read_text(errors="replace").splitlines():
-                if not ln.strip():
-                    continue
-                rec = json.loads(ln)
-                if rec["seq"] <= after:
-                    continue
-                if turn is not None and rec["turn"] != turn:
-                    continue
-                fp = sdir / rec["file"]
-                if not fp.is_file():
-                    continue
-                with fp.open("rb") as f:
-                    f.seek(rec["offset"])
-                    txt = f.read(rec["length"]).decode("utf-8", errors="replace")
-                if needle and needle not in txt.lower():
-                    continue
-                entries.append({"seq": rec["seq"], "turn": rec["turn"], "file": rec["file"], "text": txt})
-        elif files:
-            for i, (fn, txt) in enumerate(files.items(), 1):
-                if i <= after or (needle and needle not in txt.lower()):
-                    continue
-                entries.append({"seq": i, "turn": 0, "file": fn, "text": txt})
-        return {"seat": seat, "files": files, "entries": entries}
-
-
-class SqliteFtsSink:
-    """Searchable SQLite FTS5 trace sink under `<root>/traces.db` with per-seat byte cap."""
-
-    def __init__(self, root: Path, max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
-                 max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT):
-        self.root = Path(root)
-        self.db_path = self.root / "traces.db"
-        self.max_bytes_per_seat = max_bytes_per_seat
-        self.max_entries_per_seat = max_entries_per_seat
-        self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS traces_meta ("
+        self.max_bytes_per_seat = int(max_bytes_per_seat)
+        self.max_entries_per_seat = int(max_entries_per_seat)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._quotas: dict[str, list[int]] = {}  # seat -> [entry_count, total_bytes]
+        self.db_path = self.root / "traces.sqlite"
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"):
+            self.conn.execute(f"PRAGMA {p}")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS trace_entries ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, seat TEXT NOT NULL, turn INTEGER NOT NULL, "
-            "file TEXT NOT NULL, text TEXT NOT NULL, nbytes INTEGER NOT NULL, at REAL NOT NULL)"
+            "ts REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, raw_json TEXT NOT NULL)"
         )
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_traces_seat ON traces_meta(seat, turn, id)")
-        self._conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS traces_fts USING fts5(text, content='traces_meta', content_rowid='id')")
-        self._conn.commit()
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_seat_id ON trace_entries(seat, id)"
+        )
+        self.conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS trace_fts USING fts5("
+            "text, seat UNINDEXED, kind UNINDEXED, content='trace_entries', content_rowid='id')"
+        )
+        self.conn.commit()
+        self._load_quotas()
 
-    def append(self, seat: str, turn: int, chunk: str, file: str = "session.jsonl") -> int:
-        seat = safe_trace_name(seat)
-        fname = safe_trace_name(file)
-        if type(chunk) is not str:
-            raise Refusal("bad_schema", "trace data must be string")
-        nbytes = len(chunk.encode("utf-8"))
+    def _load_quotas(self) -> None:
+        rows = self.conn.execute(
+            "SELECT seat, COUNT(*), COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0) FROM trace_entries GROUP BY seat"
+        ).fetchall()
+        for seat, cnt, nbytes in rows:
+            self._quotas[str(seat)] = [int(cnt), int(nbytes)]
+
+    def seat_usage(self, seat: str) -> tuple[int, int]:
         with self._lock:
-            cnt, used = self._conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(nbytes), 0) FROM traces_meta WHERE seat = ?", (seat,)
-            ).fetchone()
-            if cnt >= self.max_entries_per_seat or used + nbytes > self.max_bytes_per_seat:
-                raise Refusal("too_large", "seat trace storage cap exceeded", 413)
-            cur = self._conn.execute(
-                "INSERT INTO traces_meta(seat, turn, file, text, nbytes, at) VALUES (?, ?, ?, ?, ?, ?)",
-                (seat, int(turn), fname, chunk, nbytes, round(time.time(), 3)),
-            )
-            self._conn.execute("INSERT INTO traces_fts(rowid, text) VALUES (?, ?)", (cur.lastrowid, chunk))
-            self._conn.commit()
-            return nbytes
+            q = self._quotas.get(seat)
+            return (q[0], q[1]) if q else (0, 0)
+
+    def append_jsonl(self, seat: str, raw: bytes | str, *, turn: int | None = None, file: str | None = None) -> dict[str, Any]:
+        if not valid_seat_name(seat):
+            raise Refusal("bad_schema", f"invalid seat name {seat!r}")
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return {"ok": True, "entries": 0, "bytes": 0}
+        now = round(time.time(), 3)
+        parsed_rows: list[tuple[str, int, float, str, str, str]] = []
+        total_bytes = 0
+        for ln in lines:
+            try:
+                obj = json.loads(ln)
+                if not isinstance(obj, dict):
+                    obj = {"kind": "raw", "text": str(obj)}
+            except ValueError:
+                obj = {"kind": "stderr" if (file and file.endswith(".err")) else "raw", "text": ln}
+            t_val = int(obj.get("turn", turn or 0))
+            ts_val = float(obj.get("ts", now))
+            kind_val = str(obj.get("kind") or ("stderr" if (file and file.endswith(".err")) else "msg"))
+            idx_text = _extract_text(obj)
+            canon = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+            total_bytes += len(canon.encode("utf-8")) + 1
+            parsed_rows.append((seat, t_val, ts_val, kind_val, idx_text, canon))
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("trace store is closed")
+            q = self._quotas.setdefault(seat, [0, 0])
+            if q[0] + len(parsed_rows) > self.max_entries_per_seat or q[1] + total_bytes > self.max_bytes_per_seat:
+                raise Refusal("too_large", f"seat {seat} trace quota exceeded", 413)
+            dest = self.root / (f"{seat}.{file}" if file and file.endswith(".err") else f"{seat}.jsonl")
+            with dest.open("ab") as f:
+                f.write(("".join(r[5] + "\n" for r in parsed_rows)).encode("utf-8"))
+            with self.conn:
+                cur = self.conn.cursor()
+                for row in parsed_rows:
+                    cur.execute(
+                        "INSERT INTO trace_entries(seat, turn, ts, kind, text, raw_json) VALUES (?, ?, ?, ?, ?, ?)",
+                        row,
+                    )
+                    rid = cur.lastrowid
+                    cur.execute(
+                        "INSERT INTO trace_fts(rowid, text, seat, kind) VALUES (?, ?, ?, ?)",
+                        (rid, row[4], row[0], row[3]),
+                    )
+            q[0] += len(parsed_rows)
+            q[1] += total_bytes
+        return {"ok": True, "entries": len(parsed_rows), "bytes": total_bytes}
 
     def list_seats(self) -> list[str]:
         with self._lock:
-            rows = self._conn.execute("SELECT DISTINCT seat FROM traces_meta ORDER BY seat").fetchall()
-            return [r[0] for r in rows]
+            return sorted(self._quotas)
 
-    def query(self, seat: str, turn: int | None = None, q: str | None = None, after: int = 0) -> dict:
-        seat = safe_trace_name(seat)
+    def search(
+        self,
+        *,
+        q: str | None = None,
+        seat: str | None = None,
+        kind: str | None = None,
+        after: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        lim = min(500, max(1, int(limit)))
+        where: list[str] = ["e.id > ?"]
+        params: list[Any] = [int(after)]
+        if seat:
+            where.append("e.seat = ?")
+            params.append(seat)
+        if kind:
+            where.append("e.kind = ?")
+            params.append(kind)
+        fts_q = _safe_fts_query(q or "")
+        if fts_q:
+            where.append("trace_fts MATCH ?")
+            params.append(fts_q)
+            sql = (
+                "SELECT e.id, e.seat, e.turn, e.ts, e.kind, e.text, e.raw_json "
+                "FROM trace_fts JOIN trace_entries e ON e.id = trace_fts.rowid "
+                f"WHERE {' AND '.join(where)} ORDER BY e.id DESC LIMIT ?"
+            )
+        else:
+            sql = (
+                "SELECT e.id, e.seat, e.turn, e.ts, e.kind, e.text, e.raw_json "
+                f"FROM trace_entries e WHERE {' AND '.join(where)} ORDER BY e.id DESC LIMIT ?"
+            )
+        params.append(lim + 1)
         with self._lock:
-            params: list = [seat, int(after)]
-            if q:
-                sql = (
-                    "SELECT m.id, m.turn, m.file, m.text FROM traces_meta m "
-                    "JOIN traces_fts f ON m.id = f.rowid WHERE m.seat = ? AND m.id > ? "
-                )
-                if turn is not None:
-                    sql += "AND m.turn = ? "
-                    params.append(int(turn))
-                sql += "AND traces_fts MATCH ? ORDER BY m.id"
-                try:
-                    rows = self._conn.execute(sql, [*params, q]).fetchall()
-                except sqlite3.OperationalError:
-                    # Fallback to literal substring if query contains FTS punctuation
-                    sql2 = "SELECT id, turn, file, text FROM traces_meta WHERE seat = ? AND id > ? "
-                    p2: list = [seat, int(after)]
-                    if turn is not None:
-                        sql2 += "AND turn = ? "
-                        p2.append(int(turn))
-                    sql2 += "AND lower(text) LIKE ? ORDER BY id"
-                    rows = self._conn.execute(sql2, [*p2, f"%{q.lower()}%"]).fetchall()
-            else:
-                sql = "SELECT id, turn, file, text FROM traces_meta WHERE seat = ? AND id > ? "
-                if turn is not None:
-                    sql += "AND turn = ? "
-                    params.append(int(turn))
-                sql += "ORDER BY id"
-                rows = self._conn.execute(sql, params).fetchall()
-        entries = [{"seq": r[0], "turn": r[1], "file": r[2], "text": r[3]} for r in rows]
-        files: dict[str, str] = {}
-        for e in entries:
-            files[e["file"]] = (files.get(e["file"], "") + e["text"])[-65536:]
-        return {"seat": seat, "files": files, "entries": entries}
+            rows = self.conn.execute(sql, params).fetchall()
+        has_more = len(rows) > lim
+        items = [
+            {
+                "id": r[0],
+                "seat": r[1],
+                "turn": r[2],
+                "ts": r[3],
+                "kind": r[4],
+                "text": r[5],
+                "data": json.loads(r[6]),
+            }
+            for r in rows[:lim]
+        ]
+        return {"items": items, "has_more": has_more, "seats": self.list_seats()}
 
-    def close(self):
+    def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._closed:
+                return
+            self._closed = True
+            self.conn.close()
 
 
-def make_trace_sink(run_folder: Path, kind: str = None) -> TraceSink:
-    root = Path(run_folder) / "traces"
-    chosen = (kind or os.environ.get("SWARMORY_TRACE_SINK") or "").strip().lower()
-    if not chosen and (root / "traces.db").is_file():
-        chosen = "sqlite"
-    if chosen in ("sqlite", "sqlite_fts", "fts"):
-        return SqliteFtsSink(root)
-    return IndexedJsonlSink(root)
+def export_trajectories(run_dir: Path, dest_path: Path) -> int:
+    """Export per-seat RL trajectories combining events.sqlite, traces/, and optional llm_calls/."""
+    run = Path(run_dir)
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    events_by_seat: dict[str, list[dict[str, Any]]] = {}
+    scores_by_seat: dict[str, list[dict[str, Any]]] = {}
+    db = run / "events.sqlite"
+    if db.is_file():
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            for seq, ts, tick, by, kind, on_seq, to_seat, grp, bjson, mjson in conn.execute(
+                "SELECT seq,ts,tick,by,kind,on_seq,to_seat,group_name,body_json,meta_json FROM events ORDER BY seq ASC"
+            ):
+                body = json.loads(bjson)
+                meta = json.loads(mjson)
+                rec = {"seq": seq, "ts": ts, "tick": tick, "by": by, "kind": kind, "on": on_seq, "to": to_seat, "group": grp, "body": body}
+                if meta:
+                    rec["meta"] = meta
+                if kind.startswith("a."):
+                    events_by_seat.setdefault(by, []).append(rec)
+                elif kind == "sys.turn.end" and body.get("seat"):
+                    events_by_seat.setdefault(body["seat"], []).append(rec)
+                elif kind.endswith(".score") or kind == "sys.score":
+                    owner = body.get("seat") or body.get("by") or by
+                    scores_by_seat.setdefault(owner, []).append(rec)
+        finally:
+            conn.close()
+
+    traces_dir = run / "traces"
+    llm_dir = run / "llm_calls"
+    seats = set(events_by_seat) | set(scores_by_seat)
+    if traces_dir.is_dir():
+        seats |= {p.stem for p in traces_dir.glob("*.jsonl")}
+    if llm_dir.is_dir():
+        seats |= {p.stem for p in llm_dir.glob("*.jsonl")}
+
+    count = 0
+    with dest.open("w", encoding="utf-8") as out:
+        for seat in sorted(seats):
+            trace_items: list[dict[str, Any]] = []
+            tf = traces_dir / f"{seat}.jsonl"
+            if tf.is_file():
+                for ln in tf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip():
+                        try:
+                            trace_items.append(json.loads(ln))
+                        except ValueError:
+                            trace_items.append({"kind": "raw", "text": ln})
+            llm_items: list[dict[str, Any]] = []
+            lf = llm_dir / f"{seat}.jsonl"
+            if lf.is_file():
+                for ln in lf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if ln.strip():
+                        try:
+                            llm_items.append(json.loads(ln))
+                        except ValueError:
+                            pass
+            traj = {
+                "run_id": run.name,
+                "seat": seat,
+                "events": events_by_seat.get(seat, []),
+                "scores": scores_by_seat.get(seat, []),
+                "traces": trace_items,
+                "llm_calls": llm_items,
+            }
+            out.write(json.dumps(traj, separators=(",", ":"), ensure_ascii=False) + "\n")
+            count += 1
+    return count

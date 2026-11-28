@@ -1,9 +1,0 @@
-[[plugin]]
-use = "board"
-
-[[plugin]]
-use = "lease"
-
-[[plugin]]
-use = "wake"
-settle = 0

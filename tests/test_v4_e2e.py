@@ -1,0 +1,410 @@
+"""Aggressive end-to-end & 250-agent full-stack scale tests for Swarmory v4."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import time
+import tracemalloc
+
+import httpx
+import pytest
+
+from swarmory.cli import (
+    _run_try_checks,
+    build_status_report,
+    export_run_bundle,
+    git_apply_run,
+    git_diff_run,
+    main as cli_main,
+)
+from swarmory.config import KITS_DIR, load_design
+from swarmory.core import Runtime
+from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
+from swarmory.registry import compute_cid, get_extensions_registry, get_harnesses_registry, get_sandboxes_registry, load_extensions
+from swarmory.server import create_app
+from swarmory.tools import compare_runs, fork_run, why_event
+from swarmory.traces import TraceStore, export_trajectories
+from swarmory.viewer import ViewerState, create_viewer_app
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_secrets() -> dict[str, str]:
+    return {
+        "secret": secrets.token_hex(32),
+        "op": secrets.token_hex(16),
+        "view": secrets.token_hex(16),
+        "gateway": secrets.token_hex(16),
+    }
+
+
+def _git(repo: Path, *args: str, env: dict | None = None) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, check=True,
+        env=({**os.environ, **env} if env else None),
+    )
+    return res.stdout.strip()
+
+
+# 1. `swarmory try` across chat, team (git.land w/o judge), eval (embargo + external .py ext)
+def test_swarmory_try_cli_and_subprocess():
+    res = asyncio.run(_run_try_checks())
+    assert res["ok"] is True
+    assert [c["name"] for c in res["checks"]] == [
+        "chat_no_git",
+        "team_git_land_no_judge",
+        "eval_embargo_external_ext",
+    ]
+    assert cli_main(["try", "--json"]) == 0
+    assert {"channels", "issues", "git_repo", "jobs", "review", "stall", "wake", "stagger", "winddown", "judge", "embargo"} <= set(get_extensions_registry())
+    assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
+    assert {"local", "modal"} <= set(get_sandboxes_registry())
+
+
+# 2. TraceStore FTS5 cross-seat search, quota cache, Viewer RO 403, <=400 LOC view.html
+@pytest.mark.asyncio
+async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
+    html_lines = (REPO_ROOT / "swarmory" / "viewer" / "view.html").read_text(encoding="utf-8").splitlines()
+    assert len(html_lines) <= 400, f"view.html is {len(html_lines)} LOC, must be <= 400"
+
+    sec = _make_secrets()
+    design = load_design({
+        "kit": "chat",
+        "group": [{"name": "all", "branch": "main"}],
+        "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
+    }, kits_dir=KITS_DIR)
+    exts, hashes = load_extensions(design["extension"])
+    rt = Runtime(tmp_path / "run", {**design, "run_id": "viewer-test", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                h_alice = {"Authorization": f"Bearer {rt.seat_token('alice')}"}
+                h_bob = {"Authorization": f"Bearer {rt.seat_token('bob')}"}
+                h_view = {"Authorization": f"Bearer {rt.view_token}"}
+
+                await client.post("/act", headers=h_alice, json={"verb": "channels.send", "key": "m1", "body": {"channel": "general", "text": "hello team"}})
+                await client.post("/traces/append", headers=h_alice, content=b'{"turn":1,"kind":"tool","text":"running pytest on parser module"}\n{"turn":1,"kind":"msg","text":"fixed edge case"}\n')
+                await client.post("/traces/append", headers=h_bob, content=b'{"turn":1,"kind":"stderr","text":"timeout connecting to parser cache"}\n')
+
+                # Cross-seat FTS5 search
+                r_all = await client.get("/api/traces?q=parser&limit=50", headers=h_view)
+                assert r_all.status_code == 200
+                items = r_all.json()["items"]
+                assert len(items) == 2
+                assert {it["seat"] for it in items} == {"alice", "bob"}
+
+                # Seat + kind filtered FTS5 search
+                r_bob = await client.get("/api/traces?q=parser&seat=bob&kind=stderr", headers=h_view)
+                assert r_bob.status_code == 200 and len(r_bob.json()["items"]) == 1
+
+                # Viewer HTML + cached summary + paginated events + RO 403 enforcement
+                assert (await client.get("/")).status_code == 200
+                sm = (await client.get("/api/summary", headers=h_view)).json()
+                assert sm["run_id"] == "viewer-test" and len(sm["seats"]) == 2
+                evp = (await client.get("/api/events?after=0&limit=10", headers=h_view)).json()
+                assert len(evp["events"]) >= 4
+                assert (await client.post("/api/op", headers=h_view, json={"verb": "stop", "key": "x"})).status_code == 403
+                assert (await client.delete("/api/events", headers=h_view)).status_code == 403
+
+        # Standalone offline viewer over exported folder
+        vs = ViewerState(run_dir=tmp_path / "run", view_token="vtok")
+        try:
+            vapp = create_viewer_app(vs)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=vapp), base_url="http://v") as vc:
+                assert (await vc.get("/api/summary", headers={"Authorization": "Bearer vtok"})).json()["mode"] == "offline"
+                assert (await vc.post("/api/steer", headers={"Authorization": "Bearer vtok"})).status_code == 403
+                assert (await vc.get("/api/summary")).status_code == 403
+        finally:
+            vs.close()
+
+        # Quota enforcement on TraceStore
+        ts = TraceStore(tmp_path / "quota_traces", max_bytes_per_seat=120, max_entries_per_seat=5)
+        try:
+            ts.append_jsonl("alice", '{"kind":"msg","text":"ok"}\n')
+            with pytest.raises(Exception) as exc:
+                ts.append_jsonl("alice", '{"kind":"msg","text":"' + ("x" * 200) + '"}\n')
+            assert getattr(exc.value, "status", None) == 413
+        finally:
+            ts.close()
+    finally:
+        rt.close()
+
+
+# 3. diff / apply, why (seen_cursor watermarks), fork (SQLite + git ref rewind), compare, export, self-explaining status
+@pytest.mark.asyncio
+async def test_diff_apply_why_fork_compare_export_and_status(tmp_path: Path):
+    sec = _make_secrets()
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    # Also init a target repo matching seed so `swarmory apply` can apply the patch cleanly
+    target_repo = tmp_path / "target_repo"
+    target_repo.mkdir()
+    (target_repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(target_repo, "init")
+    _git(target_repo, "config", "user.email", "t@test")
+    _git(target_repo, "config", "user.name", "t")
+    _git(target_repo, "add", ".")
+    _git(target_repo, "commit", "-m", "seed")
+
+    design = load_design({
+        "kit": "team",
+        "group": [{"name": "all", "branch": "main"}],
+        "seat": [{"name": "dev1", "group": "all"}, {"name": "dev2", "group": "all"}],
+    }, kits_dir=KITS_DIR)
+    exts, hashes = load_extensions([
+        ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git_repo" else e)
+        for e in design["extension"]
+    ])
+    run_a = tmp_path / "run_a"
+    rt = Runtime(run_a, {**design, "run_id": "run-a", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            git_ext = rt.exts.by_name["git_repo"]
+            seed_tip = git_ext.branch_tip("main")
+
+            # dev1 chats, charges USD, pushes commit 1 & lands on main
+            msg_ev = rt.act("dev1", json.dumps({"verb": "channels.send", "key": "ch-1", "body": {"channel": "general", "text": "starting calc"}}).encode())
+            rt.internal_charge({"call": "c1", "seat": "dev1", "usd": 0.15, "tokens": 500})
+            work = tmp_path / "work"
+            subprocess.run(["git", "clone", str(run_a / "store.git"), str(work)], check=True, capture_output=True)
+            _git(work, "config", "user.email", "dev1@test")
+            _git(work, "config", "user.name", "dev1")
+            (work / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
+            _git(work, "add", "calc.py")
+            _git(work, "commit", "-m", "add mul")
+            sha1 = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/seats/dev1/head", env={"REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"})
+            git_ext.record_push(rt, "dev1", sha1, "refs/seats/dev1/head", 128)
+            rt.act("dev1", json.dumps({"verb": "git.land", "key": "land-1", "body": {"commit": sha1, "branch": "main"}}).encode())
+            for _ in range(100):
+                if git_ext.branch_tip("main") != seed_tip:
+                    break
+                await asyncio.sleep(0.02)
+            tip1 = git_ext.branch_tip("main")
+            assert tip1 and tip1 != seed_tip
+            fork_seq = rt.log.last_seq()
+
+            # dev2 delivers and records seen_cursor watermark via turn_end + posts score + pushes commit 2 & lands
+            deliv = rt.deliver("dev2", after=0)
+            rt.turn_end("dev2", {"seen_cursor": deliv["cursor"], "call_id": "c2"})
+            rt.append("ext:bench", "bench.score", {"target": "calc", "score": 0.92, "by": "dev1"}, key="#score:1", group="all")
+            rt.internal_pause({"seat": "dev2", "seconds": 30.0, "reason": "upstream_429"})
+
+            (work / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n\ndef sub(a, b):\n    return a - b\n", encoding="utf-8")
+            _git(work, "add", "calc.py")
+            _git(work, "commit", "-m", "add sub")
+            sha2 = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "HEAD:refs/seats/dev1/head", env={"REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"})
+            git_ext.record_push(rt, "dev1", sha2, "refs/seats/dev1/head", 128)
+            rt.act("dev1", json.dumps({"verb": "git.land", "key": "land-2", "body": {"commit": sha2, "branch": "main"}}).encode())
+            for _ in range(100):
+                if git_ext.branch_tip("main") != tip1:
+                    break
+                await asyncio.sleep(0.02)
+            tip2 = git_ext.branch_tip("main")
+            assert tip2 and tip2 != tip1
+    finally:
+        rt.close()
+
+    # diff & apply
+    diff_txt = git_diff_run(run_a, branch="main")
+    assert "def mul" in diff_txt and "def sub" in diff_txt
+    git_apply_run(run_a, target_repo, branch="main", check_only=True)
+    git_apply_run(run_a, target_repo, branch="main")
+    assert "def sub" in (target_repo / "calc.py").read_text(encoding="utf-8")
+
+    # self-explaining status
+    st = build_status_report(run_a)
+    assert st["health"] == "paused"
+    assert any("paused" in r for r in st["reasons"])
+    assert st["main_pulse"]["lands"] == 2
+    assert st["seats"]["dev2"]["state"] == "paused"
+
+    # why (O(1) seen_cursor watermark proof)
+    w = why_event(run_a, "dev2", seq=msg_ev.seq)
+    assert w["max_seen_cursor"] >= msg_ev.seq
+    assert w["events"][0]["verdict"] == "seen"
+
+    # fork at fork_seq -> SQLite truncated AND git refs rewound to tip1 & sha1!
+    forked = fork_run(run_a, fork_seq, tmp_path / "forks")
+    rewound_main = subprocess.run(["git", "--git-dir", str(forked / "store.git"), "rev-parse", "refs/heads/main"], capture_output=True, text=True, check=True).stdout.strip()
+    rewound_seat = subprocess.run(["git", "--git-dir", str(forked / "store.git"), "rev-parse", "refs/seats/dev1/head"], capture_output=True, text=True, check=True).stdout.strip()
+    assert rewound_main == tip1
+    assert rewound_seat == sha1
+
+    # export bundle & trajectories
+    bundle_res = export_run_bundle(run_a, tmp_path / "exported_bundle", fmt="bundle")
+    assert "events.sqlite" in bundle_res["files"]
+    traj_file = tmp_path / "trajectories.jsonl"
+    traj_res = export_run_bundle(run_a, traj_file, fmt="trajectories")
+    assert traj_res["trajectories"] >= 2 and traj_file.is_file()
+
+    # compare (equal-budget)
+    run_b = tmp_path / "run_b"
+    rt_b = Runtime(run_b, {"run_id": "run-b", "seats": [{"name": "dev1", "group": "all"}, {"name": "dev2", "group": "all"}]}, sec)
+    try:
+        rt_b.internal_charge({"call": "b1", "seat": "dev1", "usd": 0.10, "tokens": 300})
+        rt_b.append("ext:bench", "bench.score", {"target": "calc", "score": 0.70, "by": "dev1"}, key="#score:b1", group="all")
+    finally:
+        rt_b.close()
+    cmp = compare_runs([run_a, run_b], equal_budget=True)
+    assert cmp["budget_usd"] == pytest.approx(0.10)
+    assert len(cmp["runs"]) == 2
+    assert cmp["runs"][0]["messages"] == 1
+    assert cmp["runs"][0]["broadcasts"] == 1
+    assert cmp["runs"][1]["best_score"]["calc"] == pytest.approx(0.70)
+
+
+# 4. 250-agent full-stack concurrent scale test (channels + issues.claim_next + git.land + streaming proxy + traces)
+@pytest.mark.asyncio
+async def test_250_agent_full_stack_scale(tmp_path: Path):
+    n_seats = 250
+    n_issues = 100
+    n_lands = 12
+    sec = _make_secrets()
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "README.md").write_text("# scale seed\n", encoding="utf-8")
+
+    seats = [{"name": f"seat-{i:03d}", "group": "all", "model": "deepseek/deepseek-chat"} for i in range(n_seats)]
+    design = load_design({
+        "kit": "team",
+        "group": [{"name": "all", "branch": "main"}],
+        "seat": [{"name": "seat", "group": "all", "model": "deepseek/deepseek-chat"}],
+    }, kits_dir=KITS_DIR)
+    design["seats"] = seats
+    exts, hashes = load_extensions([
+        ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git_repo" else e)
+        for e in design["extension"]
+    ])
+    run_dir = tmp_path / "scale_run"
+    rt = Runtime(
+        run_dir,
+        {
+            **design, "run_id": "scale-250",
+            "budget": {"usd": 500.0}, "cid": compute_cid(design, hashes),
+        },
+        sec,
+        extensions=exts,
+    )
+    server_app = create_app(rt)
+
+    # Mock upstream OpenAI-compat SSE responder for ProxyServer
+    sse_payload = (
+        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+        b'"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def _mock_upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_payload)
+
+    tracemalloc.start()
+    try:
+        async with server_app.router.lifespan_context(server_app):
+            server_transport = httpx.ASGITransport(app=server_app)
+            proxy = ProxyServer(
+                env={"DEEPSEEK_API_KEY": "test-key"},
+                runs={"scale-250": ("http://server", rt.gw_auth)},
+                default_run="scale-250",
+                upstream_transport=httpx.MockTransport(_mock_upstream),
+                internal_transport=server_transport,
+            )
+            proxy_app = create_proxy_app(proxy)
+
+            async with proxy_app.router.lifespan_context(proxy_app):
+                proxy_transport = httpx.ASGITransport(app=proxy_app)
+                async with (
+                    httpx.AsyncClient(transport=server_transport, base_url="http://server") as sc,
+                    httpx.AsyncClient(transport=proxy_transport, base_url="http://proxy") as pc,
+                ):
+                    git_ext = rt.exts.by_name["git_repo"]
+                    seed_tip = git_ext.branch_tip("main")
+
+                    # Seed 100 independent issues for the 250 seats to race on
+                    h0 = {"Authorization": f"Bearer {rt.seat_token('seat-000')}"}
+                    for idx in range(n_issues):
+                        r = await sc.post("/act", headers=h0, json={"verb": "issues.open", "key": f"open-{idx}", "body": {"title": f"task-{idx}"}})
+                        assert r.status_code == 200
+
+                    # Pre-prepare n_lands non-conflicting commits in bare store for concurrent git.land
+                    land_commits: list[tuple[str, str]] = []
+                    work = tmp_path / "scale_work"
+                    subprocess.run(["git", "clone", str(run_dir / "store.git"), str(work)], check=True, capture_output=True)
+                    _git(work, "config", "user.email", "scale@test")
+                    _git(work, "config", "user.name", "scale")
+                    for idx in range(n_lands):
+                        sname = f"seat-{idx:03d}"
+                        _git(work, "checkout", "-B", f"b-{idx}", seed_tip)
+                        (work / f"f_{idx:03d}.txt").write_text(f"by {sname}\n", encoding="utf-8")
+                        _git(work, "add", f"f_{idx:03d}.txt")
+                        _git(work, "commit", "-m", f"add f_{idx:03d}")
+                        sha = _git(work, "rev-parse", "HEAD")
+                        _git(work, "push", "origin", f"HEAD:refs/seats/{sname}/head", env={"REMOTE_USER": sname, "SWARMORY_SEAT": sname})
+                        git_ext.record_push(rt, sname, sha, f"refs/seats/{sname}/head", 64)
+                        land_commits.append((sname, sha))
+
+                    t0 = time.monotonic()
+
+                    async def _run_seat(idx: int) -> tuple[bool, int]:
+                        name = f"seat-{idx:03d}"
+                        sh = {"Authorization": f"Bearer {rt.seat_token(name)}"}
+                        # 1. Heartbeat + channel message
+                        assert (await sc.post("/heartbeat", headers=sh, json={})).status_code == 200
+                        r_ch = await sc.post("/act", headers=sh, json={"verb": "channels.send", "key": f"ch-{idx}", "body": {"channel": "general", "text": f"hello from {name}"}})
+                        assert r_ch.status_code == 200
+
+                        # 2. Race on issues.claim_next
+                        r_cl = await sc.post("/act", headers=sh, json={"verb": "issues.claim_next", "key": f"cl-{idx}", "body": {}})
+                        claimed = r_cl.status_code == 200
+
+                        # 3. Streaming LLM call through ProxyServer
+                        pr = await pc.post(
+                            "/model/deepseek/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {rt.proxy_token(name)}", "X-Swarmory-Run": "scale-250"},
+                            json={"model": "deepseek-chat", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                        )
+                        assert pr.status_code == 200 and b"[DONE]" in pr.content
+
+                        # 4. Concurrent git.land for first n_lands seats
+                        if idx < n_lands:
+                            _, sha = land_commits[idx]
+                            rl = await sc.post("/act", headers=sh, json={"verb": "git.land", "key": f"land-{idx}", "body": {"commit": sha, "branch": "main"}})
+                            assert rl.status_code == 200
+
+                        # 5. Live trace append + deliver
+                        rt_tr = await sc.post("/traces/append", headers=sh, content=f'{{"turn":1,"kind":"msg","text":"done {name}"}}\n'.encode())
+                        assert rt_tr.status_code == 200
+                        dl = await sc.get("/deliver?after=0&limit=50&wait=0", headers=sh)
+                        assert dl.status_code == 200 and dl.json()["status"] in ("ok", "wait")
+                        return claimed, len(dl.json()["events"])
+
+                    res_list = await asyncio.gather(*(_run_seat(i) for i in range(n_seats)))
+                    # Wait for all n_lands merge-tree landings to settle
+                    for _ in range(250):
+                        if git_ext.snapshot({"group": "all"}, rt.view())["total_lands"] >= n_lands:
+                            break
+                        await asyncio.sleep(0.02)
+                    elapsed = time.monotonic() - t0
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+
+                    claimed_total = sum(1 for c, _ in res_list if c)
+                    assert claimed_total == n_issues, f"expected exact {n_issues} unique claims, got {claimed_total}"
+                    assert git_ext.snapshot({"group": "all"}, rt.view())["total_lands"] == n_lands
+                    assert rt.budgets.spent_of("run", "tokens") == n_seats * 1100
+                    assert rt.budgets.spent_of("run", "usd") > 0.0
+                    assert elapsed < 25.0, f"250-agent scale test took {elapsed:.2f}s"
+                    assert peak_bytes < 160 * 1024 * 1024, f"peak RAM too high: {peak_bytes / (1 << 20):.1f} MiB"
+
+            await proxy.aclose()
+    finally:
+        tracemalloc.stop()
+        rt.close()
