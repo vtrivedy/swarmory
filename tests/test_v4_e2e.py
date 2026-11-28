@@ -658,3 +658,37 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
     finally:
         stop_gate.set()
         rt_e.close()
+
+
+def test_cli_long_goal_over_255_chars_and_plain_why(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """Regression: --goal strings > 255 bytes must not raise ENAMETOOLONG, and plain `swarmory why` works without --json."""
+    from swarmory.cli import build_parser, main as cli_main, prepare_run_config
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "a.py").write_text("x = 1\n", encoding="utf-8")
+    long_goal = "Implement feature " + ("x" * 350) + " and verify tests pass."
+    args = build_parser().parse_args([
+        "run", str(seed), "--kit", "team", "--team", "mock:mock=1",
+        "--goal", long_goal, "--out", str(tmp_path / "runs"),
+    ])
+    cfg, run_dir, _seed, _mdir, brief, staged = prepare_run_config(args)
+    try:
+        assert brief == long_goal + "\n"
+        assert (run_dir / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n"
+    finally:
+        if staged is not None:
+            import shutil
+            shutil.rmtree(staged, ignore_errors=True)
+
+    # Plain-text `swarmory why <run> <seat>` (without --json) must not raise UnboundLocalError
+    why_dir = tmp_path / "why_plain"
+    rt = Runtime(why_dir, {"run_id": "why-plain", "groups": [{"name": "all"}], "seats": [{"name": "s1"}]},
+                 {"secret": "s" * 32, "op": "op", "view": "vw", "gateway": "gw"})
+    try:
+        rt.op({"verb": "steer", "key": "st1", "text": "hello"})
+    finally:
+        rt.close()
+    assert cli_main(["why", str(why_dir), "s1"]) == 0
+    out = capsys.readouterr().out
+    assert "why run=why_plain seat=s1" in out and "op.steer" in out

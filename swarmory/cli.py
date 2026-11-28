@@ -134,8 +134,12 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
 
     brief_text: str | None = None
     if args.goal:
-        gp = Path(args.goal)
-        brief_text = gp.read_text(encoding="utf-8") if gp.is_file() else (str(args.goal).rstrip() + "\n")
+        gstr = str(args.goal)
+        try:
+            is_goal_file = "\n" not in gstr and len(gstr) <= 240 and Path(gstr).is_file()
+        except OSError:
+            is_goal_file = False
+        brief_text = Path(gstr).read_text(encoding="utf-8") if is_goal_file else (gstr.rstrip() + "\n")
     elif seed_src and (seed_src / "BRIEF.md").is_file():
         brief_text = (seed_src / "BRIEF.md").read_text(encoding="utf-8")
     elif mission_dir and (mission_dir / "BRIEF.md").is_file():
@@ -267,6 +271,17 @@ def _cmd_diff_or_apply(args: argparse.Namespace) -> int:
             patch = git_apply_run(Path(args.run), Path(args.to), branch=args.branch, check_only=args.check)
             print("nothing to apply" if not patch else ("patch applies cleanly" if args.check else f"applied {len(patch.splitlines())} diff lines to {args.to}"))
     except FileNotFoundError as exc: raise SystemExit(f"error: {exc}") from None
+    return 0
+
+
+def _cmd_why(args: argparse.Namespace) -> int:
+    res = why_event(Path(args.run), args.seat, seq=args.seq)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"why run={res['run']} seat={res['seat']} group={res['group']} max_seen_cursor={res['max_seen_cursor']}")
+        for e in res["events"]:
+            print(f"  #{e['seq']} {e['kind']} -> {e['verdict']} ({e['reason']})")
     return 0
 
 
@@ -468,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("seat")
     pw.add_argument("--seq", type=int, default=None)
     pw.add_argument("--json", action="store_true")
-    pw.set_defaults(fn=lambda a: (print(json.dumps(res := why_event(Path(a.run), a.seat, seq=a.seq), indent=2)) if a.json else [print(f"why run={res['run']} seat={res['seat']} group={res['group']} max_seen_cursor={res['max_seen_cursor']}"), *(print(f"  #{e['seq']} {e['kind']} -> {e['verdict']} ({e['reason']})") for e in res["events"])], 0)[1])
+    pw.set_defaults(fn=_cmd_why)
 
     pf = sub.add_parser("fork", help="Fork a run at sequence number")
     pf.add_argument("run")
