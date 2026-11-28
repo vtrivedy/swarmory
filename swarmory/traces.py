@@ -194,6 +194,21 @@ class TraceStore:
         ]
         return {"items": items, "has_more": has_more, "seats": self.list_seats()}
 
+    def seat_trace(self, seat: str, *, after: int = 0, limit: int = 1000) -> dict[str, Any]:
+        lim = min(2000, max(1, int(limit)))
+        with self._lock:
+            total = int(self.conn.execute("SELECT COUNT(*) FROM trace_entries WHERE seat = ?", (seat,)).fetchone()[0])
+            rows = self.conn.execute(
+                "SELECT id, seat, turn, ts, kind, text, raw_json FROM trace_entries WHERE seat = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (seat, int(after), lim + 1),
+            ).fetchall()
+        has_more = len(rows) > lim
+        items = [
+            {"id": r[0], "seat": r[1], "turn": r[2], "ts": r[3], "kind": r[4], "text": r[5], "data": json.loads(r[6])}
+            for r in rows[:lim]
+        ]
+        return {"seat": seat, "items": items, "has_more": has_more, "total": total}
+
     def close(self) -> None:
         with self._lock:
             if self._closed:

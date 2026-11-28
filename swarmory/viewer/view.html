@@ -2,260 +2,2213 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Swarmory Viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Swarmory</title>
 <style>
-  :root {
-    --bg: #0f1117; --card: #171a23; --line: #272c3a; --fg: #e6e9ef; --muted: #8b93a7;
-    --accent: #6ea8fe; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
+:root {
+  --bg: #ffffff; --side: #f5f5f3; --panel: #fafaf9; --raise: #ffffff;
+  --line: #e7e6e2; --line-2: #efeeea;
+  --text: #17181c; --ink-2: #3c3f48; --nav: #2b2d34; --text-2: #5c5f6a; --text-3: #6b6e78;
+  --hover: rgba(23, 24, 28, .05);
+  --sel: #e3e5fa; --sel-text: #232e9e;
+  --accent: #3d4bdb; --accent-soft: #eef0fd; --accent-ink: #2a36b8; --on-accent: #ffffff;
+  --priv: #7a4fc9; --priv-soft: #f3eefe; --priv-ink: #5a2fb0; --priv-line: #d8c6f7;
+  --pub: #0f7b6c; --pub-soft: #e8f6f3; --pub-ink: #0a5c50; --pub-line: #b9e4db;
+  --code-bg: #f5f5f3; --cell: #f3f2ef; --bar: #f0efec;
+  --todo: #6b6e78; --todo-fill: #c9cbd1; --doing: #8a5c00; --doing-fill: #e0a126; --doing-soft: #fdf5e4;
+  --done: #1e9461; --done-ink: #146b45; --done-soft: #e8f5ee; --done-line: #bfe3d2;
+  --canceled: #b3362e; --bad-soft: #fbeeec; --bad-line: #efc4bf; --quiet: #c9c8c2;
+  --shadow: 0 1px 2px rgba(20, 18, 14, .06), 0 8px 28px rgba(20, 18, 14, .10);
+  --p0: #4353d6; --p1: #0f8577; --p2: #c2416b; --p3: #a8650b; --p4: #7a4fc9; --p5: #1977ad; --p6: #44801d; --p7: #bd4b24;
+  --p8: #890028; --p9: #62187a; --p10: #0e318f; --p11: #00580d; --p12: #774e6d; --p13: #6f4a05; --p14: #005d6f; --p15: #ab52a9;
+  --p16: #4c4691; --p17: #8a1f68; --p18: #6c6c42; --p19: #786b9e;
+  --human: #3a3c44; --on-av: #ffffff;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  --bg: #17181b; --side: #1d1e22; --panel: #1a1b1f; --raise: #222327;
+  --line: #2c2e34; --line-2: #25272c;
+  --text: #ececee; --ink-2: #c9cbd1; --nav: #d5d6db; --text-2: #a6a9b2; --text-3: #8c8f99;
+  --hover: rgba(255, 255, 255, .06);
+  --sel: rgba(139, 150, 245, .2); --sel-text: #c5cbff;
+  --accent: #8b96f5; --accent-soft: rgba(139, 150, 245, .16); --accent-ink: #aeb6ff; --on-accent: #14162e;
+  --priv: #b08df2; --priv-soft: rgba(176, 141, 242, .15); --priv-ink: #d1bcfa; --priv-line: rgba(176, 141, 242, .35);
+  --pub: #39bfa9; --pub-soft: rgba(57, 191, 169, .14); --pub-ink: #72decb; --pub-line: rgba(57, 191, 169, .35);
+  --code-bg: #222328; --cell: #24262b; --bar: #2a2c32;
+  --todo: #8c8f99; --todo-fill: #555861; --doing: #e0a93a; --doing-fill: #d39a2a; --doing-soft: rgba(224, 169, 58, .15);
+  --done: #3dba85; --done-ink: #6ad3a4; --done-soft: rgba(61, 186, 133, .14); --done-line: rgba(61, 186, 133, .35);
+  --canceled: #ea7b71; --bad-soft: rgba(234, 123, 113, .12); --bad-line: rgba(234, 123, 113, .35); --quiet: #4a4c54;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 32px rgba(0, 0, 0, .45);
+  --p0: #7c89f0; --p1: #2bb3a3; --p2: #e06a93; --p3: #d39a3a; --p4: #a583ea; --p5: #4aaee6; --p6: #7dbb55; --p7: #e98058;
+  --p8: #f2c8ef; --p9: #00f9db; --p10: #e9dc4b; --p11: #adcfac; --p12: #f28ee4; --p13: #ffb88e; --p14: #b7a9d2; --p15: #80d8fe;
+  --p16: #8fe47d; --p17: #939855; --p18: #fe93a1; --p19: #0cd6ac;
+  --human: #8a8d97; --on-av: #15161a;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #17181b; --side: #1d1e22; --panel: #1a1b1f; --raise: #222327;
+    --line: #2c2e34; --line-2: #25272c;
+    --text: #ececee; --ink-2: #c9cbd1; --nav: #d5d6db; --text-2: #a6a9b2; --text-3: #8c8f99;
+    --hover: rgba(255, 255, 255, .06);
+    --sel: rgba(139, 150, 245, .2); --sel-text: #c5cbff;
+    --accent: #8b96f5; --accent-soft: rgba(139, 150, 245, .16); --accent-ink: #aeb6ff; --on-accent: #14162e;
+    --priv: #b08df2; --priv-soft: rgba(176, 141, 242, .15); --priv-ink: #d1bcfa; --priv-line: rgba(176, 141, 242, .35);
+    --pub: #39bfa9; --pub-soft: rgba(57, 191, 169, .14); --pub-ink: #72decb; --pub-line: rgba(57, 191, 169, .35);
+    --code-bg: #222328; --cell: #24262b; --bar: #2a2c32;
+    --todo: #8c8f99; --todo-fill: #555861; --doing: #e0a93a; --doing-fill: #d39a2a; --doing-soft: rgba(224, 169, 58, .15);
+    --done: #3dba85; --done-ink: #6ad3a4; --done-soft: rgba(61, 186, 133, .14); --done-line: rgba(61, 186, 133, .35);
+    --canceled: #ea7b71; --bad-soft: rgba(234, 123, 113, .12); --bad-line: rgba(234, 123, 113, .35); --quiet: #4a4c54;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 10px 32px rgba(0, 0, 0, .45);
+    --p0: #7c89f0; --p1: #2bb3a3; --p2: #e06a93; --p3: #d39a3a; --p4: #a583ea; --p5: #4aaee6; --p6: #7dbb55; --p7: #e98058;
+    --p8: #f2c8ef; --p9: #00f9db; --p10: #e9dc4b; --p11: #adcfac; --p12: #f28ee4; --p13: #ffb88e; --p14: #b7a9d2; --p15: #80d8fe;
+    --p16: #8fe47d; --p17: #939855; --p18: #fe93a1; --p19: #0cd6ac;
+    --human: #8a8d97; --on-av: #15161a;
+    color-scheme: dark;
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--fg); }
-  header { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 12px 18px; background: var(--card); border-bottom: 1px solid var(--line); }
-  .pill { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; }
-  .ok { color: var(--ok); border-color: #215736; }
-  .warn { color: var(--warn); border-color: #614912; }
-  .bad { color: var(--bad); border-color: #6b2424; }
-  .muted { color: var(--muted); }
-  nav { display: flex; gap: 6px; padding: 10px 18px; border-bottom: 1px solid var(--line); background: #13161f; }
-  button, input, select { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font: inherit; }
-  button { cursor: pointer; }
-  button.active { border-color: var(--accent); color: var(--accent); }
-  main { padding: 16px 18px; max-width: 1400px; margin: 0 auto; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
-  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; background: #141720; }
-  .panel { display: none; }
-  .panel.active { display: block; }
-  .item { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
-  pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
-  .right { margin-left: auto; }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow: hidden; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 6px; }
+h1, h2, h3, p { margin: 0; }
+section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+h2 { font-size: 11.5px; font-weight: 650; color: var(--text-3); letter-spacing: .05em; text-transform: uppercase; }
+.tnum, time { font-variant-numeric: tabular-nums; }
+.mono, .iid, .csha { font-family: var(--mono); }
+.iid { font-size: 12px; color: var(--text-3); flex: none; }
+.lk { color: var(--accent-ink); font-size: 13px; font-weight: 500; text-decoration: none; }
+.lk:hover { text-decoration: underline; }
+.cap { font-size: 12.5px; color: var(--text-2); }
+.ghost { padding: 40px 28px; color: var(--text-3); font-size: 13.5px; }
+.none { font-size: 13px; color: var(--text-3); }
+
+/* ---------- frame ---------- */
+#app { display: grid; height: 100vh; height: 100dvh; grid-template: "side main" minmax(0, 1fr) "side tl" auto / 264px minmax(0, 1fr); }
+#side { grid-area: side; background: var(--side); padding: 16px 12px 20px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+#main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; border-left: 1px solid var(--line); }
+#rail { grid-area: rail; display: none; background: var(--panel); border-left: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+#tl { grid-area: tl; border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: var(--panel); }
+@media (min-width: 1200px) {
+  body[data-mode=conv] #app { grid-template: "side main rail" minmax(0, 1fr) "side tl rail" auto / 264px minmax(0, 1fr) 316px; }
+  body[data-mode=conv] #rail { display: flex; flex-direction: column; gap: 22px; }
+}
+
+/* ---------- avatars & badges ---------- */
+.av { flex: none; width: 34px; height: 34px; border-radius: 9px; display: inline-grid; place-items: center; color: var(--on-av); font-weight: 700; font-size: 13px; user-select: none; background: var(--p0); letter-spacing: -.02em; }
+.av.s32 { width: 32px; height: 32px; border-radius: 8px; font-size: 12.5px; }
+.av.s26 { width: 26px; height: 26px; border-radius: 7px; font-size: 11px; }
+.av.s20 { width: 20px; height: 20px; border-radius: 6px; font-size: 10px; }
+.av.s16 { width: 16px; height: 16px; border-radius: 5px; font-size: 8.5px; }
+.dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--quiet); }
+.dot.on { background: var(--done); }
+.dot.paused { background: var(--doing-fill); }
+.dot.err { background: var(--canceled); }
+
+.badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.badge.pub { background: var(--pub-soft); color: var(--pub-ink); border: 1px solid var(--pub-line); }
+.badge.priv { background: var(--priv-soft); color: var(--priv-ink); border: 1px solid var(--priv-line); }
+.badge.ok { background: var(--done-soft); color: var(--done-ink); border: 1px solid var(--done-line); }
+.badge.bad { background: var(--bad-soft); color: var(--canceled); border: 1px solid var(--bad-line); }
+.badge.warn { background: var(--doing-soft); color: var(--doing); }
+.badge.neu { background: var(--cell); color: var(--ink-2); border: 1px solid var(--line); }
+
+/* ---------- sidebar ---------- */
+.ws { padding: 0 8px; display: flex; flex-direction: column; gap: 5px; }
+.ws-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ws-name { font-size: 16px; font-weight: 700; letter-spacing: -.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-tools { display: flex; align-items: center; gap: 4px; flex: none; }
+.iconbtn { width: 28px; height: 28px; border-radius: 7px; display: inline-grid; place-items: center; color: var(--text-2); }
+.iconbtn:hover { background: var(--hover); color: var(--text); }
+.ws-st { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
+.ws-st .dot { width: 8px; height: 8px; }
+.grp-row { display: flex; gap: 6px; padding: 0 4px; }
+.grp-sel { flex: 1; height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--raise); color: var(--text); font: 12.5px var(--sans); }
+#filter { flex: none; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--raise); color: var(--text); font: 13px var(--sans); outline: none; width: 100%; }
+#filter:focus { border-color: var(--accent); }
+.sec { display: flex; flex-direction: column; gap: 2px; }
+.sec-h { padding: 0 10px 3px; font-size: 11px; font-weight: 650; color: var(--text-3); letter-spacing: .04em; text-transform: uppercase; display: flex; justify-content: space-between; align-items: center; }
+.row { display: flex; align-items: center; gap: 8px; width: 100%; height: 31px; flex: none; padding: 0 9px; border-radius: 8px; color: var(--nav); font-weight: 450; font-size: 13.5px; }
+.row.view { height: 33px; gap: 9px; }
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--sel); color: var(--sel-text); font-weight: 600; }
+.row .ic { width: 16px; flex: none; text-align: center; color: var(--text-3); font-size: 13px; }
+.row .lb { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .cnt { flex: none; font-size: 11.5px; font-weight: 550; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.row.sel :is(.ic, .cnt, .iid) { color: inherit; }
+.row .ring { flex: none; width: 8px; height: 8px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--todo); }
+.row .ring.on { background: var(--done); box-shadow: none; }
+.row .ring.paused { background: var(--doing-fill); box-shadow: none; }
+.pairs { display: flex; flex: none; }
+.pairs .av + .av { margin-left: -6px; box-shadow: 0 0 0 2px var(--side); }
+.row.sel .pairs .av + .av { box-shadow: 0 0 0 2px var(--sel); }
+.tog { padding: 4px 10px 0 32px; font-size: 12px; color: var(--text-2); }
+.tog:hover { color: var(--text); }
+.sec .none { padding: 2px 10px; font-size: 12.5px; }
+
+/* ---------- header ---------- */
+#head { flex: none; display: flex; align-items: center; gap: 12px; height: 58px; padding: 0 24px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.hbtn { display: none; width: 32px; height: 32px; border-radius: 8px; place-items: center; color: var(--text-2); flex: none; margin-left: -6px; }
+.hbtn:hover { background: var(--hover); }
+#headMain { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; white-space: nowrap; overflow: hidden; }
+#headMain h1 { flex: none; font-size: 17px; font-weight: 700; letter-spacing: -.015em; }
+.hsub { color: var(--text-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 0; }
+#headRight { flex: none; display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hchip { height: 28px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--raise); color: var(--ink-2); font-size: 12.5px; font-weight: 550; display: inline-flex; align-items: center; gap: 6px; }
+.hchip:hover { border-color: var(--accent); color: var(--accent-ink); }
+.hchip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); }
+
+/* ---------- panes & tabs ---------- */
+.pane { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.page { padding: 22px 26px 32px; display: flex; flex-direction: column; gap: 24px; max-width: 1360px; }
+.split { display: flex; flex-wrap: wrap; gap: 24px 32px; }
+.split > * { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.g3 { flex: 3 1 440px; } .g2 { flex: 2 1 300px; } .g1 { flex: 1 1 250px; } .gfull { flex: 1 1 100%; }
+.sh { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.sh-l { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.ox { overflow-x: auto; flex: none; }
+
+.seg { display: inline-flex; background: var(--cell); padding: 3px; border-radius: 9px; border: 1px solid var(--line-2); gap: 2px; flex-wrap: wrap; }
+.seg button { height: 26px; padding: 0 11px; border-radius: 6px; font-size: 12.5px; font-weight: 550; color: var(--text-2); white-space: nowrap; }
+.seg button:hover { color: var(--text); }
+.seg button.on { background: var(--raise); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--raise); }
+.tile { padding: 14px 16px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); margin: 0 -1px -1px 0; min-width: 0; }
+.tile .k { font-size: 12px; color: var(--text-2); font-weight: 500; }
+.tile .v { font-size: 25px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.25; white-space: nowrap; margin-top: 2px; }
+.tile .s { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+.card { border: 1px solid var(--line); border-radius: 12px; background: var(--raise); padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.key { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--ink-2); }
+.key span { display: flex; align-items: center; gap: 6px; }
+.sw { flex: none; width: 10px; height: 10px; border-radius: 3px; }
+.meter { height: 8px; border-radius: 5px; background: var(--bar); overflow: hidden; }
+.meter > i { display: block; height: 100%; border-radius: 5px; background: var(--accent); }
+.stackbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; gap: 2px; background: var(--bar); }
+.bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px 10px; align-items: center; font-size: 13px; }
+.bars .nm { display: flex; align-items: center; gap: 7px; font-weight: 550; min-width: 0; }
+.bars .n { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); font-size: 12.5px; }
+
+svg.chart { width: 100%; height: auto; display: block; }
+svg.chart text { font-size: 11px; fill: var(--text-3); font-family: var(--sans); font-variant-numeric: tabular-nums; }
+svg.chart text.now { fill: var(--text); font-weight: 600; }
+svg.chart .gl { stroke: var(--line-2); } svg.chart .ax { stroke: var(--line); }
+svg.chart .nowl { stroke: var(--text); stroke-dasharray: 3 3; }
+
+/* ---------- conversation & feed ---------- */
+.msgs { padding: 14px 0 24px; max-width: 960px; }
+.msg { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 12px; padding: 9px 26px; position: relative; border-left: 3px solid transparent; }
+.msg:hover { background: var(--hover); }
+.msg.priv-msg { background: color-mix(in srgb, var(--priv-soft) 45%, transparent); border-left-color: var(--priv); }
+.msg.priv-msg:hover { background: color-mix(in srgb, var(--priv-soft) 70%, transparent); }
+.msg.cont { padding-top: 2px; margin-top: -4px; }
+.mh { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.mh .nm { font-weight: 650; font-size: 14px; }
+.mh .nm:hover { text-decoration: underline; }
+.mh time { font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+.mh .ctx { font-size: 11.5px; font-weight: 600; color: var(--text-2); border-radius: 5px; padding: 1px 6px; background: var(--cell); }
+.mh .ctx:hover { color: var(--accent-ink); background: var(--accent-soft); }
+.tx { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 2px; line-height: 1.55; }
+.tx code { font: 12.5px/1.2 var(--mono); background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; }
+.tx pre { margin: 6px 0; padding: 9px 11px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; white-space: pre; }
+.tx pre code { background: none; border: 0; padding: 0; font-size: 12px; line-height: 1.45; }
+.mn { color: var(--accent-ink); background: var(--accent-soft); border-radius: 4px; padding: 0 3px; font-weight: 600; }
+.mn.all { color: var(--doing); background: var(--doing-soft); }
+.iref, button.sha { color: var(--accent-ink); font-weight: 600; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent); text-underline-offset: 2px; }
+.pill, .thr { display: inline-flex; align-items: center; gap: 5px; margin: 6px 6px 0 0; padding: 2px 9px; border-radius: 99px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 550; }
+.pill.reach { background: var(--cell); color: var(--text-2); font-weight: 500; }
+.pill.reach.priv { background: var(--priv-soft); color: var(--priv-ink); }
+.thr:hover { box-shadow: inset 0 0 0 1px var(--accent); }
+.qcard { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; width: 100%; max-width: 640px; margin-top: 5px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 9px; font-size: 13px; background: var(--raise); }
+button.qcard:hover { border-color: var(--accent); }
+.qcard .csha { font-size: 12px; color: var(--text-2); }
+.qcard .what { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+.qcard.done { border-color: var(--done-line); background: var(--done-soft); }
+.qcard.failed { border-color: var(--bad-line); background: var(--bad-soft); }
+.add { color: var(--done-ink); font: 12px var(--mono); }
+.del { color: var(--canceled); font: 12px var(--mono); }
+.act-row { display: flex; align-items: flex-start; gap: 12px; padding: 5px 26px; font-size: 13px; color: var(--text-2); }
+.act-row .aic { width: 36px; flex: none; display: flex; justify-content: center; padding-top: 2px; color: var(--text-3); }
+.act-row .abody { min-width: 0; flex: 1; }
+.act-row .who { font-weight: 600; color: var(--text); }
+.act-row time { margin-left: 7px; font-size: 11.5px; color: var(--text-3); }
+.divider { display: flex; align-items: center; gap: 12px; padding: 12px 26px 6px; font-size: 11.5px; font-weight: 600; color: var(--text-3); }
+.divider::before, .divider::after { content: ""; height: 1px; background: var(--line); flex: 1; }
+.intro { padding: 12px 26px 8px; color: var(--text-2); font-size: 13px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--line-2); background: var(--panel); }
+
+/* ---------- right rail ---------- */
+.big { display: flex; align-items: baseline; gap: 7px; }
+.big b { font-size: 28px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.big span { color: var(--text-2); font-size: 13px; }
+.now { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 9px; align-items: center; width: 100%; padding: 4px 6px; border-radius: 7px; }
+.now:hover { background: var(--hover); }
+.now .nm { display: block; font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.now .stt { display: flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); }
+.now .usd { font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+
+/* ---------- board ---------- */
+.board { display: flex; flex-wrap: wrap; min-height: 100%; }
+.blist { flex: 3 1 480px; min-width: 0; padding: 20px 26px; display: flex; flex-direction: column; gap: 18px; }
+.bside { flex: 2 1 360px; min-width: 0; border-left: 1px solid var(--line); background: var(--panel); padding: 20px 22px; display: flex; flex-direction: column; gap: 22px; }
+.gh { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border-radius: 8px; background: var(--side); font-weight: 600; font-size: 13px; }
+.gh .n { color: var(--text-3); font-weight: 500; font-variant-numeric: tabular-nums; }
+.irow { display: grid; grid-template-columns: 14px 34px minmax(0, 1fr) auto 64px; gap: 10px; align-items: center; width: 100%; min-height: 46px; padding: 7px 12px; border-bottom: 1px solid var(--line-2); }
+.irow:hover { background: var(--hover); }
+.irow .ttl { min-width: 0; font-weight: 500; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.irow .ttl-tx { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.irow .tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.irow .tag { font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--cell); color: var(--text-2); }
+.irow .who { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
+.irow .when { font-size: 12px; color: var(--text-3); text-align: right; font-variant-numeric: tabular-nums; }
+.life { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; align-items: center; width: 100%; height: 22px; }
+.life > span:last-child { position: relative; height: 12px; }
+.life i { position: absolute; top: 4px; height: 4px; min-width: 4px; border-radius: 6px; background: var(--todo-fill); }
+.life i.doing { top: 0; height: 12px; }
+.life i.done { background: var(--done); }
+
+/* ---------- tables ---------- */
+.tbl { width: 100%; min-width: 720px; border-collapse: collapse; text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
+.tbl :is(th, td) { height: 42px; padding: 0 9px; border-bottom: 1px solid var(--line-2); white-space: nowrap; }
+.tbl :is(th, td):nth-child(-n+2) { text-align: left; }
+.tbl thead th { height: auto; padding: 8px 9px; font-size: 11.5px; font-weight: 650; color: var(--text-3); border-bottom-color: var(--line); }
+.tbl tfoot :is(th, td) { font-weight: 700; border-bottom: 0; }
+.tbl tr[data-agent] { cursor: pointer; }
+.tbl tr[data-agent]:hover { background: var(--hover); }
+.tbl .nm { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+
+/* ---------- patterns heatmaps & matrices ---------- */
+.heat { display: grid; grid-template-columns: var(--lab, 120px) repeat(var(--n), minmax(18px, 1fr)); gap: 4px; align-items: center; }
+.heat .nm { font-weight: 550; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+.heat .c { display: flex; align-items: center; justify-content: center; gap: 2px; height: var(--ch, 28px); border-radius: 6px; background: var(--cell); position: relative; }
+.heat .c i.mdot { border-radius: 50%; display: inline-block; }
+.heat.ax { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mx .nm { justify-content: flex-end; padding-right: 6px; font-size: 12px; }
+.mx .hd { display: grid; place-items: center; font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.mx .c { height: var(--ch, 34px); border-radius: 7px; font-weight: 650; font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--text); }
+.mx .c.self { background: none; color: var(--text-3); }
+button.c:hover { box-shadow: 0 0 0 2px var(--accent); }
+.hist { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.hist.b { align-items: end; height: 130px; }
+.hist.b > div { display: flex; flex-direction: column; align-items: center; gap: 5px; justify-content: flex-end; height: 100%; font-weight: 600; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.hist.b i { width: 100%; min-height: 3px; border-radius: 6px 6px 0 0; background: var(--accent); }
+.hist.b i.z { background: var(--line); }
+.hist.l { font-size: 11.5px; color: var(--text-2); text-align: center; }
+
+/* ---------- agent view ---------- */
+.strip { position: relative; height: 26px; }
+.strip::before { content: ""; position: absolute; left: 0; right: 0; top: 12px; height: 2px; background: var(--line-2); }
+.strip i.span { position: absolute; top: 4px; height: 16px; min-width: 3px; border-radius: 8px; opacity: .82; }
+.strip i.mk { position: absolute; top: 1px; width: 5px; height: 22px; border-radius: 3px; transform: translateX(-2px); }
+.axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.drow { display: grid; grid-template-columns: 46px 104px minmax(0, 1fr); gap: 10px; width: 100%; padding: 8px 6px; border-bottom: 1px solid var(--line-2); align-items: baseline; border-radius: 6px; }
+button.drow:hover { background: var(--hover); }
+.drow.priv-row { background: color-mix(in srgb, var(--priv-soft) 40%, transparent); }
+.drow time { font-size: 11.5px; color: var(--text-3); }
+.drow .kd { font-size: 12px; font-weight: 600; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drow .kd.good { color: var(--done-ink); }
+.drow .kd.bad { color: var(--canceled); }
+.drow .kd.priv { color: var(--priv-ink); }
+.drow .kd.pub { color: var(--pub-ink); }
+
+/* ---------- trace inspector ---------- */
+.tturn { border: 1px solid var(--line); border-radius: 10px; background: var(--raise); overflow: hidden; }
+.tturn-h { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; background: var(--side); font-weight: 650; font-size: 13px; border-bottom: 1px solid var(--line-2); }
+.tturn-b { display: flex; flex-direction: column; }
+.trow { display: grid; grid-template-columns: 54px 66px minmax(0, 1fr); gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line-2); font-size: 13px; align-items: start; }
+.trow:last-child { border-bottom: 0; }
+.trow .tt { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.trow .tk { font: 600 11px var(--mono); padding: 2px 6px; border-radius: 5px; text-align: center; background: var(--cell); color: var(--ink-2); }
+.trow.k-think .tk { background: var(--priv-soft); color: var(--priv-ink); }
+.trow.k-say .tk { background: var(--accent-soft); color: var(--accent-ink); }
+.trow.k-tool .tk { background: var(--doing-soft); color: var(--doing); }
+.trow.k-err .tk { background: var(--bad-soft); color: var(--canceled); }
+.trow.k-usage .tk { background: var(--done-soft); color: var(--done-ink); }
+.trow details { margin-top: 4px; }
+.trow summary { font-size: 12px; color: var(--text-2); cursor: pointer; font-weight: 550; }
+.trow pre { margin: 5px 0 0; padding: 8px 10px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 7px; font: 12px/1.45 var(--mono); overflow-x: auto; max-height: 280px; white-space: pre-wrap; word-break: break-word; }
+
+/* ---------- diff viewer & slide-over drawer ---------- */
+#scrim { position: fixed; inset: 0; background: rgba(15, 16, 20, .35); z-index: 20; opacity: 0; pointer-events: none; transition: opacity .15s; }
+#scrim.on { opacity: 1; pointer-events: auto; }
+#drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(700px, 94vw); background: var(--bg); border-left: 1px solid var(--line); box-shadow: var(--shadow); z-index: 25; display: flex; flex-direction: column; transform: translateX(102%); transition: transform .18s ease; }
+#drawer.on { transform: translateX(0); }
+#dh { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+#dh h3 { font-size: 15.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#db { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 14px; }
+.diff-pre { margin: 0; padding: 10px 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.5 var(--mono); overflow-x: auto; }
+.diff-pre div { padding: 0 12px; white-space: pre; }
+.diff-pre .da { background: color-mix(in srgb, var(--done) 14%, transparent); color: var(--done-ink); }
+.diff-pre .dd { background: color-mix(in srgb, var(--canceled) 14%, transparent); color: var(--canceled); }
+.diff-pre .dh { background: var(--accent-soft); color: var(--accent-ink); font-weight: 600; }
+.diff-pre .df { font-weight: 700; color: var(--text); padding-top: 6px; }
+
+/* ---------- time-travel playhead bar ---------- */
+#tl { display: flex; align-items: center; gap: 12px; min-height: 54px; padding: 8px 24px calc(8px + env(safe-area-inset-bottom)); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+#liveBtn { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 20px; border: 1px solid var(--line); background: var(--raise); color: var(--ink-2); font-weight: 600; white-space: nowrap; }
+#liveBtn.at.live { border-color: var(--done); color: var(--done-ink); }
+#liveBtn.at.live .dot { background: var(--done); }
+#liveBtn:not(.at) { border-color: var(--accent); color: var(--accent-ink); }
+#liveBtn:not(.at) .dot { background: var(--accent); }
+#play { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--text); color: var(--bg); flex: none; font-size: 11px; }
+#spd { height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--raise); font-weight: 600; font-size: 12px; color: var(--text-2); }
+#tlA { font-weight: 650; min-width: 38px; }
+#tlB { color: var(--text-2); white-space: nowrap; }
+#track { flex: 1; min-width: 80px; position: relative; height: 28px; cursor: pointer; touch-action: none; }
+#track .tb, #track .tf { position: absolute; left: 0; right: 0; top: 12px; height: 4px; border-radius: 2px; background: var(--line); pointer-events: none; }
+#track .tf { right: auto; background: var(--accent); }
+#track .mk { position: absolute; top: 7px; width: 4px; height: 14px; border-radius: 2px; pointer-events: none; transform: translateX(-2px); }
+#track .mk.land { background: var(--done); }
+#track .mk.conf { background: var(--canceled); }
+#track .mk.priv { background: var(--priv); top: 10px; height: 8px; }
+#thumb { position: absolute; top: 7px; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg); box-shadow: 0 1px 4px rgba(0,0,0,.3); transform: translateX(-7px); pointer-events: none; }
+
+/* ---------- token modal / banner ---------- */
+#authBox { position: fixed; inset: 0; background: var(--bg); z-index: 40; display: none; place-items: center; padding: 24px; }
+#authBox.on { display: grid; }
+#authCard { width: min(400px, 95vw); border: 1px solid var(--line); border-radius: 14px; padding: 24px; background: var(--raise); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px; }
+#authCard input { height: 38px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: 13.5px var(--mono); }
+#authCard button { height: 38px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-weight: 650; text-align: center; }
+
+@media (max-width: 860px) {
+  #app { grid-template: "main" minmax(0, 1fr) "tl" auto / minmax(0, 1fr); }
+  #side { position: fixed; inset: 0 auto 0 0; width: 280px; z-index: 30; transform: translateX(-102%); transition: transform .18s ease; box-shadow: var(--shadow); }
+  body.nav-open #side { transform: translateX(0); }
+  .hbtn { display: grid; }
+}
 </style>
 </head>
-<body>
-<header>
-  <strong id="run-id">swarmory</strong>
-  <span id="health-pill" class="pill ok">loading</span>
-  <span>tick <strong id="tick">0</strong></span>
-  <span>budget <strong id="budget">$0.00</strong></span>
-  <span>tokens <strong id="tokens">0</strong></span>
-  <span>main pulse <strong id="pulse">0 lands / 0 pushes</strong></span>
-  <span id="tips" class="muted"></span>
-  <span class="right muted" id="refresh-info">read-only</span>
-</header>
-<nav>
-  <button class="tab active" data-tab="seats">Seats</button>
-  <button class="tab" data-tab="channels">Channels</button>
-  <button class="tab" data-tab="issues">Issues</button>
-  <button class="tab" data-tab="traces">Traces (FTS5)</button>
-  <button class="tab" data-tab="events">Events</button>
-</nav>
-<main>
-  <section id="tab-seats" class="panel active">
-    <div class="controls">
-      <select id="seat-state-filter">
-        <option value="">All states</option>
-        <option value="active">active</option>
-        <option value="waiting">waiting</option>
-        <option value="paused">paused</option>
-        <option value="removed">removed</option>
-      </select>
-      <input id="seat-search" placeholder="Filter seat / group / model..." size="28">
-      <span id="seat-count" class="muted"></span>
+<body data-mode="conv">
+<div id="app">
+  <aside id="side">
+    <div class="ws">
+      <div class="ws-top">
+        <div class="ws-name" id="wsName">Swarmory</div>
+        <div class="ws-tools">
+          <button class="iconbtn" id="briefBtn" title="Mission brief (BRIEF.md)">📄</button>
+          <button class="iconbtn" id="themeBtn" title="Toggle light / dark theme">◐</button>
+        </div>
+      </div>
+      <div class="ws-st" id="wsSt"><span class="dot"></span><span>Connecting…</span></div>
     </div>
-    <table>
-      <thead><tr><th>Seat</th><th>Group</th><th>State</th><th>Model</th><th>Turn</th><th>USD</th><th>Tokens</th><th>Heartbeat</th></tr></thead>
-      <tbody id="seat-rows"></tbody>
-    </table>
-  </section>
+    <div class="grp-row" id="grpWrap" hidden>
+      <select class="grp-sel" id="grpSel" aria-label="Filter group"></select>
+    </div>
+    <input id="filter" type="search" placeholder="Filter channels, agents, issues…" autocomplete="off">
+    <nav id="nav"></nav>
+  </aside>
 
-  <section id="tab-channels" class="panel">
-    <div class="controls">
-      <input id="chan-filter" placeholder="Filter channel or text..." size="28">
-      <button id="chan-prev">Prev</button>
-      <span id="chan-page" class="muted">page 1</span>
-      <button id="chan-next">Next</button>
-    </div>
-    <div id="chan-list"></div>
-  </section>
+  <main id="main">
+    <header id="head">
+      <button class="hbtn" id="menuBtn" aria-label="Toggle sidebar">☰</button>
+      <div id="headMain"><h1>Loading…</h1></div>
+      <div id="headRight"></div>
+    </header>
+    <div class="pane" id="pane"><div class="ghost">Loading run data…</div></div>
+  </main>
 
-  <section id="tab-issues" class="panel">
-    <div class="controls">
-      <select id="issue-status-filter">
-        <option value="">All statuses</option>
-        <option value="open">open</option>
-        <option value="claimed">claimed</option>
-        <option value="closed">closed</option>
-      </select>
-      <button id="issue-prev">Prev</button>
-      <span id="issue-page" class="muted">page 1</span>
-      <button id="issue-next">Next</button>
-    </div>
-    <table>
-      <thead><tr><th>ID</th><th>Status</th><th>Assignee</th><th>Title</th><th>Tags</th></tr></thead>
-      <tbody id="issue-rows"></tbody>
-    </table>
-  </section>
+  <aside id="rail"></aside>
 
-  <section id="tab-traces" class="panel">
-    <div class="controls">
-      <input id="trace-q" placeholder="FTS5 search across all seats..." size="32">
-      <select id="trace-seat"><option value="">All seats</option></select>
-      <select id="trace-kind">
-        <option value="">All kinds</option>
-        <option value="msg">msg</option>
-        <option value="tool">tool</option>
-        <option value="think">think</option>
-        <option value="stderr">stderr</option>
-        <option value="error">error</option>
-      </select>
-      <button id="trace-go">Search</button>
-    </div>
-    <div id="trace-list"></div>
-  </section>
+  <footer id="tl">
+    <button id="liveBtn" class="at"><span class="dot"></span><span id="liveLbl">At end</span></button>
+    <button id="play" title="Play / Pause replay (Space)">▶</button>
+    <button id="spd" title="Replay speed">10×</button>
+    <span id="tlA">0:00</span>
+    <div id="track" role="slider" aria-label="Time travel"><div class="tb"></div><div class="tf" id="tfill"></div><div id="tmarks"></div><div id="thumb"></div></div>
+    <span id="tlB">0:00</span>
+  </footer>
+</div>
 
-  <section id="tab-events" class="panel">
-    <div class="controls">
-      <input id="ev-after" type="number" value="0" min="0" style="width:90px">
-      <button id="ev-load">Load 100</button>
-      <button id="ev-next">Next Page</button>
-      <span id="ev-meta" class="muted"></span>
-    </div>
-    <div id="ev-list"></div>
-  </section>
-</main>
+<div id="scrim"></div>
+<aside id="drawer" aria-label="Detail drawer">
+  <div id="dh"><h3 id="dt">Details</h3><button class="iconbtn" id="dclose" aria-label="Close">✕</button></div>
+  <div id="db"></div>
+</aside>
+
+<div id="authBox">
+  <div id="authCard">
+    <h3>Viewer Token Required</h3>
+    <p class="cap">This live Swarmory run requires a read-only viewer token (or operator token). Paste it below or open with <code>#token</code> in the URL.</p>
+    <input id="tokIn" type="password" placeholder="Viewer bearer token">
+    <div class="cap" id="tokErr" style="color:var(--canceled)"></div>
+    <button id="tokGo">Connect</button>
+  </div>
+</div>
+
 <script>
-const params = new URLSearchParams(location.search);
-const token = params.get("token") || "";
-const authHeaders = token ? { Authorization: "Bearer " + token } : {};
-const PAGE = 25;
-let summary = null, chanPage = 0, issuePage = 0;
+(() => {
+  const $ = (s, p = document) => p.querySelector(s);
+  const $$ = (s, p = document) => [...p.querySelectorAll(s)];
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const PALETTE = 20;
 
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-async function api(path) {
-  const r = await fetch(path, { headers: authHeaders });
-  if (!r.ok) throw new Error(r.status + " " + (await r.text()));
-  return r.json();
-}
+  /* ---------- state ---------- */
+  const S = {
+    token: "",
+    meta: null,
+    summary: null,
+    brief: "",
+    events: [],
+    lastSeq: 0,
+    commitsData: { commits: [], branches: {}, seat_heads: {}, seed: null },
+    commitCache: new Map(),
+    traceCache: new Map(),
+    fts: { q: "", seat: "", kind: "", items: [], loading: false, searched: false },
 
-document.querySelectorAll(".tab").forEach(btn => btn.onclick = () => {
-  document.querySelectorAll(".tab, .panel").forEach(el => el.classList.remove("active"));
-  btn.classList.add("active");
-  document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-  if (btn.dataset.tab === "traces") loadTraces();
-  if (btn.dataset.tab === "events") loadEvents();
-});
+    // UI selection
+    route: { type: "patterns" }, // patterns | comms | channel | dm | board | cost | commits | search | agent | issue
+    groupFilter: "ALL",
+    sidebarFilter: "",
+    showAllAgents: false,
+    showAllIssues: false,
+    matrixMode: "all", // all | public | private
+    commsFilter: "all", // all | public | private
+    agentTab: "did", // did | saw | trace
+    agentActionFilter: "all", // all | public | private | git | issues | refusals
 
-function renderSummary() {
-  if (!summary) return;
-  document.getElementById("run-id").textContent = summary.run_id || "swarmory";
-  const pill = document.getElementById("health-pill");
-  const paused = (summary.seats || []).filter(s => s.state === "paused").length;
-  pill.textContent = summary.ended ? "ended" : (paused ? `paused (${paused})` : "live");
-  pill.className = "pill " + (summary.ended ? "muted" : (paused ? "warn" : "ok"));
-  document.getElementById("tick").textContent = summary.tick ?? 0;
-  const usd = (summary.spent?.usd ?? 0).toFixed(4);
-  const lim = summary.budget_usd != null ? ` / $${Number(summary.budget_usd).toFixed(2)}` : "";
-  document.getElementById("budget").textContent = `$${usd}${lim}`;
-  document.getElementById("tokens").textContent = Number(summary.spent?.tokens ?? 0).toLocaleString();
-  const mp = summary.main_pulse || {};
-  document.getElementById("pulse").textContent = `${mp.lands || 0} lands / ${mp.pushes || 0} pushes`;
-  document.getElementById("tips").textContent = Object.entries(mp.tips || {}).map(([b, s]) => `${b}:${String(s).slice(0, 8)}`).join(" ");
-  renderSeats();
-  renderChannels();
-  renderIssues();
-}
+    // Time-travel state
+    t0: 0,
+    tMax: 0,
+    cursorTs: Infinity, // Infinity == pinned to live/end
+    playing: false,
+    speed: 10,
+    playTimer: null,
+    pollTimer: null,
+    drawerOpen: false,
+  };
 
-function renderSeats() {
-  const stFilter = document.getElementById("seat-state-filter").value;
-  const q = document.getElementById("seat-search").value.trim().toLowerCase();
-  const rows = (summary?.seats || []).filter(s =>
-    (!stFilter || s.state === stFilter) &&
-    (!q || `${s.name} ${s.group} ${s.model} ${s.harness}`.toLowerCase().includes(q))
-  );
-  document.getElementById("seat-count").textContent = `${rows.length} / ${(summary?.seats || []).length} seats`;
-  document.getElementById("seat-rows").innerHTML = rows.map(s =>
-    `<tr><td><strong>${esc(s.name)}</strong></td><td>${esc(s.group)}</td><td>${esc(s.state)}${s.paused_wait_s ? ` (${s.paused_wait_s}s)` : ""}</td>` +
-    `<td>${esc(s.model || s.harness)}</td><td>${s.turn}</td><td>$${Number(s.usd || 0).toFixed(4)}</td>` +
-    `<td>${Number(s.tokens || 0).toLocaleString()}</td><td>${s.heartbeat_age_s == null ? "-" : s.heartbeat_age_s + "s ago"}</td></tr>`
-  ).join("") || `<tr><td colspan="8" class="muted">No matching seats</td></tr>`;
-}
+  /* ---------- auth & theme ---------- */
+  function initToken() {
+    const h = (location.hash || "").replace(/^#/, "");
+    const q = new URLSearchParams(location.search).get("token") || "";
+    const tok = q || (h && !h.includes("=") && !h.startsWith("/") ? h : "");
+    if (tok) {
+      S.token = tok;
+      try { sessionStorage.setItem("sw_v4_tok", tok); } catch {}
+      if (q || tok === h) history.replaceState(null, "", location.pathname);
+    } else {
+      try { S.token = sessionStorage.getItem("sw_v4_tok") || ""; } catch {}
+    }
+  }
+  function initTheme() {
+    const saved = localStorage.getItem("sw_v4_theme");
+    if (saved === "light" || saved === "dark") document.documentElement.dataset.theme = saved;
+  }
+  $("#themeBtn").onclick = () => {
+    const cur = document.documentElement.dataset.theme;
+    const prefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
+    const isDark = cur ? cur === "dark" : prefersDark;
+    const next = isDark ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("sw_v4_theme", next); } catch {}
+  };
 
-function renderChannels() {
-  const sec = summary?.sections?.channels || {};
-  const raw = sec.recent || sec.messages || Object.values(sec.channels || {}).flatMap(c => c.messages || c.recent || []);
-  const q = document.getElementById("chan-filter").value.trim().toLowerCase();
-  const filtered = raw.filter(m => !q || `${m.channel || ""} ${m.by || ""} ${m.text || ""}`.toLowerCase().includes(q));
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE));
-  chanPage = Math.min(chanPage, pages - 1);
-  document.getElementById("chan-page").textContent = `page ${chanPage + 1}/${pages} (${filtered.length})`;
-  const slice = filtered.slice(chanPage * PAGE, (chanPage + 1) * PAGE);
-  document.getElementById("chan-list").innerHTML = slice.map(m =>
-    `<div class="item"><strong>#${esc(m.channel || "general")}</strong> <span class="muted">${esc(m.by)} · seq ${esc(m.seq ?? "")}${m.thread_id ? " · thread " + esc(m.thread_id) : ""}</span><pre>${esc(m.text)}</pre></div>`
-  ).join("") || `<div class="muted">No channel messages</div>`;
-}
+  async function api(path) {
+    const headers = S.token ? { Authorization: "Bearer " + S.token } : {};
+    const res = await fetch(path, { headers });
+    if (res.status === 401 || res.status === 403) {
+      $("#authBox").classList.add("on");
+      throw new Error("auth_required");
+    }
+    if (!res.ok) throw new Error(`${res.status} ${path}`);
+    return res.json();
+  }
 
-function renderIssues() {
-  const sec = summary?.sections?.issues || {};
-  const list = Array.isArray(sec.issues) ? sec.issues : Object.values(sec.issues || {});
-  const st = document.getElementById("issue-status-filter").value;
-  const filtered = list.filter(i => !st || i.status === st);
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE));
-  issuePage = Math.min(issuePage, pages - 1);
-  document.getElementById("issue-page").textContent = `page ${issuePage + 1}/${pages} (${filtered.length})`;
-  const slice = filtered.slice(issuePage * PAGE, (issuePage + 1) * PAGE);
-  document.getElementById("issue-rows").innerHTML = slice.map(i =>
-    `<tr><td>${esc(i.id)}</td><td>${esc(i.status)}</td><td>${esc(i.assignee || "-")}</td><td>${esc(i.title)}</td><td>${esc((i.tags || []).join(", "))}</td></tr>`
-  ).join("") || `<tr><td colspan="5" class="muted">No issues</td></tr>`;
-}
+  /* ---------- color & formatting helpers ---------- */
+  const seatColorCache = new Map();
+  function seatIdx(name, seatsList) {
+    if (!name || name === "operator" || name === "sys" || name === "core" || name === "proxy") return -1;
+    if (seatColorCache.has(name)) return seatColorCache.get(name);
+    let idx = seatsList ? seatsList.indexOf(name) : -1;
+    if (idx < 0) {
+      let h = 2166136261;
+      for (let i = 0; i < name.length; i++) h = Math.imul(h ^ name.charCodeAt(i), 16777619);
+      idx = Math.abs(h) % PALETTE;
+    } else {
+      idx = idx % PALETTE;
+    }
+    seatColorCache.set(name, idx);
+    return idx;
+  }
+  function seatColor(name, seatsList) {
+    const i = seatIdx(name, seatsList);
+    return i < 0 ? "var(--human)" : `var(--p${i})`;
+  }
+  function initials(name) {
+    if (!name) return "?";
+    const p = name.replace(/[_-]+/g, " ").trim().split(/\s+/);
+    if (p.length >= 2) {
+      const a = p[0][0] || "", b = p[p.length - 1];
+      return (a + (/^\d+$/.test(b) ? b.slice(0, 2) : b[0])).toUpperCase().slice(0, 2);
+    }
+    return name.slice(0, 2).toUpperCase();
+  }
+  function av(name, cls = "", seatsList = null) {
+    return `<span class="av ${cls}" style="background:${seatColor(name, seatsList)}" title="${esc(name)}">${esc(initials(name))}</span>`;
+  }
+  function fmtUsd(v) {
+    const n = Number(v || 0);
+    if (n === 0) return "$0.00";
+    if (n < 0.01) return "$" + n.toFixed(4);
+    if (n < 10) return "$" + n.toFixed(3);
+    return "$" + n.toFixed(2);
+  }
+  function fmtTok(n) {
+    n = Number(n || 0);
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(Math.round(n));
+  }
+  function fmtRel(ts) {
+    if (!S.t0 || !ts) return "0:00";
+    const s = Math.max(0, Math.round(ts - S.t0));
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m >= 60) {
+      const h = Math.floor(m / 60), mm = m % 60;
+      return `${h}:${String(mm).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    }
+    return `${m}:${String(r).padStart(2, "0")}`;
+  }
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60), r = sec % 60;
+    return r ? `${m}m ${r}s` : `${m}m`;
+  }
+  function parseMentions(text) {
+    const out = [];
+    const re = /(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/g;
+    let m;
+    while ((m = re.exec(text || ""))) out.push(m[1]);
+    return out;
+  }
+  function shortColName(name) {
+    if (!name || name.length <= 10) return name || "";
+    return name.slice(0, 5) + "…" + name.slice(-4);
+  }
+  function cacheRate(inTok, cachedTok) {
+    const denom = (inTok || 0) + (cachedTok || 0);
+    return denom > 0 ? Math.min(100, Math.round(((cachedTok || 0) / denom) * 100)) : 0;
+  }
+  function fmtText(text) {
+    if (!text) return "";
+    // Preserve fenced code blocks safely
+    const parts = String(text).split(/(```[\s\S]*?```)/g);
+    return parts.map(part => {
+      if (part.startsWith("```") && part.endsWith("```")) {
+        const inner = part.slice(3, -3).replace(/^[a-z0-9_-]+\n/i, "");
+        return `<pre><code>${esc(inner)}</code></pre>`;
+      }
+      let h = esc(part);
+      h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      h = h.replace(/(?<![A-Za-z0-9_.-])@(all|channel|here)\b/gi, '<span class="mn all">@$1</span>');
+      h = h.replace(/(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/g, '<span class="mn">@$1</span>');
+      h = h.replace(/\b(i\d+)\b/g, '<button class="iref" data-open-issue="$1">$1</button>');
+      h = h.replace(/\b([0-9a-f]{7,40})\b/g, (m, sha) => {
+        if (/^\d+$/.test(sha)) return m;
+        return `<button class="sha csha" data-open-commit="${sha}">${sha.slice(0, 8)}</button>`;
+      });
+      return h;
+    }).join("");
+  }
 
-async function loadTraces() {
-  const q = encodeURIComponent(document.getElementById("trace-q").value.trim());
-  const seat = encodeURIComponent(document.getElementById("trace-seat").value);
-  const kind = encodeURIComponent(document.getElementById("trace-kind").value);
-  const data = await api(`/api/traces?q=${q}&seat=${seat}&kind=${kind}&limit=50`);
-  const sel = document.getElementById("trace-seat");
-  const cur = sel.value;
-  sel.innerHTML = `<option value="">All seats</option>` + (data.seats || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
-  sel.value = cur;
-  document.getElementById("trace-list").innerHTML = (data.items || []).map(t =>
-    `<div class="item"><strong>${esc(t.seat)}</strong> <span class="muted">turn ${t.turn} · ${esc(t.kind)} · #${t.id}</span><pre>${esc(t.text)}</pre></div>`
-  ).join("") || `<div class="muted">No matching traces</div>`;
-}
+  /* ---------- model projection at cursorTs + groupFilter ---------- */
+  function isPrivateMsg(ev, seatSet) {
+    if (ev.kind !== "a.channels.send") return false;
+    if (ev.to && ev.to !== "all" && ev.to !== ev.group && seatSet.has(ev.to)) return true;
+    if (Array.isArray(ev.topics) && ev.topics.length > 0) {
+      const onlySeats = ev.topics.every(t => t.startsWith("seat:"));
+      if (onlySeats && ev.topics.length <= 2) return true;
+    }
+    return false;
+  }
+  function dmKey(a, b) { return [a, b].sort().join("\u2194"); }
 
-async function loadEvents() {
-  const after = Math.max(0, Number(document.getElementById("ev-after").value || 0));
-  const data = await api(`/api/events?after=${after}&limit=100`);
-  document.getElementById("ev-meta").textContent = `showing ${data.events.length} (last_seq=${data.last_seq})`;
-  document.getElementById("ev-list").innerHTML = data.events.map(e =>
-    `<div class="item"><strong>#${e.seq} ${esc(e.kind)}</strong> <span class="muted">by ${esc(e.by)} · tick ${e.tick}${e.to ? " -> " + esc(e.to) : ""}</span><pre>${esc(JSON.stringify(e.body))}</pre></div>`
-  ).join("") || `<div class="muted">No events after ${after}</div>`;
-}
+  function seatCanSeeEvent(ev, seat, seatGroup, seatSet, embargo) {
+    if (ev.by === seat) return true;
+    const topics = Array.isArray(ev.topics) ? ev.topics : null;
+    if (topics && topics.length > 0) {
+      if (!embargo && topics.includes("all")) return true;
+      if (seatGroup && topics.includes("group:" + seatGroup)) return true;
+      if (topics.includes("seat:" + seat)) return true;
+      return false;
+    }
+    // Fallback when topics were not stored (e.g., synthetic/system events)
+    if (ev.kind === "meter.charge") return (ev.body && ev.body.seat === seat);
+    if (ev.kind === "sys.refusal") return (ev.body && ev.body.seat === seat) || ev.to === seat;
+    if (ev.to && seatSet.has(ev.to)) return ev.to === seat;
+    if (embargo && ev.group && seatGroup && ev.group !== seatGroup) return false;
+    return true;
+  }
 
-async function poll() {
-  try { summary = await api("/api/summary"); renderSummary(); } catch (e) { console.error(e); }
-}
+  function buildModel() {
+    const cut = S.cursorTs;
+    const gFilt = S.groupFilter;
+    const seatsMap = new Map();
+    const groupsSet = new Set();
+    let embargo = !!(S.meta && S.meta.embargo);
+    let budgetUsd = S.meta && S.meta.budget_usd != null ? Number(S.meta.budget_usd) : null;
 
-document.getElementById("seat-state-filter").onchange = renderSeats;
-document.getElementById("seat-search").oninput = renderSeats;
-document.getElementById("chan-filter").oninput = () => { chanPage = 0; renderChannels(); };
-document.getElementById("chan-prev").onclick = () => { chanPage = Math.max(0, chanPage - 1); renderChannels(); };
-document.getElementById("chan-next").onclick = () => { chanPage += 1; renderChannels(); };
-document.getElementById("issue-status-filter").onchange = () => { issuePage = 0; renderIssues(); };
-document.getElementById("issue-prev").onclick = () => { issuePage = Math.max(0, issuePage - 1); renderIssues(); };
-document.getElementById("issue-next").onclick = () => { issuePage += 1; renderIssues(); };
-document.getElementById("trace-go").onclick = loadTraces;
-document.getElementById("trace-q").onkeydown = e => { if (e.key === "Enter") loadTraces(); };
-document.getElementById("ev-load").onclick = loadEvents;
-document.getElementById("ev-next").onclick = () => {
-  const inp = document.getElementById("ev-after");
-  inp.value = Number(inp.value || 0) + 100;
-  loadEvents();
-};
+    // Seed seat directory from summary (so seats show even before events load)
+    if (S.summary && Array.isArray(S.summary.seats)) {
+      for (const s of S.summary.seats) {
+        groupsSet.add(s.group || "all");
+        seatsMap.set(s.name, {
+          name: s.name, group: s.group || "all", model: s.model || "", harness: s.harness || "",
+          state: s.state || "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
+          pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
+          pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+          activeSpans: [], markers: [], lastTs: 0,
+        });
+      }
+    }
 
-poll();
-setInterval(poll, 3000);
+    // First pass over all events for boot seats & global time bounds
+    for (const ev of S.events) {
+      if (ev.kind === "sys.boot" && ev.body) {
+        for (const s of (ev.body.seats || [])) {
+          groupsSet.add(s.group || "all");
+          if (!seatsMap.has(s.name)) {
+            seatsMap.set(s.name, {
+              name: s.name, group: s.group || "all", model: s.model || "", harness: s.harness || "",
+              state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
+              pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
+              pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+              activeSpans: [], markers: [], lastTs: 0,
+            });
+          }
+        }
+      } else if (ev.kind === "op.add" && ev.body && ev.body.seat) {
+        const s = ev.body.seat;
+        groupsSet.add(s.group || "all");
+        if (!seatsMap.has(s.name)) {
+          seatsMap.set(s.name, {
+            name: s.name, group: s.group || "all", model: s.model || "", harness: s.harness || "",
+            state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
+            pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
+            pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+            activeSpans: [], markers: [], lastTs: 0,
+          });
+        }
+      }
+    }
+
+    const allSeatNames = [...seatsMap.keys()].sort();
+    // Seed stable palette indices across all seats
+    allSeatNames.forEach(n => seatIdx(n, allSeatNames));
+    const allSeatSet = new Set(allSeatNames);
+
+    const visibleSeats = allSeatNames.filter(n => gFilt === "ALL" || seatsMap.get(n).group === gFilt);
+    const visSeatSet = new Set(visibleSeats);
+
+    const channels = new Map();
+    channels.set("general", { name: "general", about: "Team general channel", messages: [], members: new Set(visibleSeats) });
+    const dms = new Map(); // dmKey -> { key, a, b, messages: [] }
+    const threads = new Map(); // thread_id -> { id, channel, messages: [] }
+    const allMessages = [];
+    const issues = new Map();
+    let issueCounter = 0;
+    const issueHistory = []; // { ts, open, claimed, blocked, closed }
+    const spendPoints = []; // { ts, totalUsd, bySeat: {...} }
+    const lands = [];
+    const pushes = [];
+    const conflicts = [];
+    const refusals = [];
+    const feedEvents = []; // events <= cut matching groupFilter
+    const commMatrix = { all: new Map(), public: new Map(), private: new Map() };
+    const dmLatencies = [];
+    let totalUsd = 0, totalTokens = 0, totalIn = 0, totalCached = 0, totalOut = 0, totalCalls = 0, totalMs = 0;
+    let totalPub = 0, totalPriv = 0;
+
+    const bumpMatrix = (kind, a, b) => {
+      if (!a || !b || a === b || !visSeatSet.has(a) || !visSeatSet.has(b)) return;
+      const k = a + "\0" + b;
+      commMatrix[kind].set(k, (commMatrix[kind].get(k) || 0) + 1);
+      if (kind !== "all") commMatrix.all.set(k, (commMatrix.all.get(k) || 0) + 1);
+    };
+
+    const snapshotBoardCounts = (ts) => {
+      let open = 0, claimed = 0, blocked = 0, closed = 0;
+      for (const iss of issues.values()) {
+        if (iss.status === "closed") closed++;
+        else if (iss.needs.some(d => issues.get(d) && issues.get(d).status !== "closed")) blocked++;
+        else if (iss.assignee) claimed++;
+        else open++;
+      }
+      issueHistory.push({ ts, open, claimed, blocked, closed });
+    };
+
+    const openSpan = new Map(); // seat -> { start, end }
+    const touchActive = (seat, ts, dur = 3) => {
+      const st = seatsMap.get(seat);
+      if (!st) return;
+      st.lastTs = Math.max(st.lastTs, ts);
+      const s0 = Math.max(S.t0 || ts, ts - dur);
+      const cur = openSpan.get(seat);
+      if (cur && s0 <= cur.end + 10) {
+        cur.end = Math.max(cur.end, ts);
+      } else {
+        const sp = { start: s0, end: ts };
+        st.activeSpans.push(sp);
+        openSpan.set(seat, sp);
+      }
+    };
+
+    const lastChannelSender = new Map(); // channel -> { by, ts }
+    const lastDmByPair = new Map(); // dmKey -> { by, ts }
+
+    for (const ev of S.events) {
+      if (ev.ts > cut) break;
+      const evGrp = ev.group || (seatsMap.has(ev.by) ? seatsMap.get(ev.by).group : null);
+      if (gFilt !== "ALL" && evGrp && evGrp !== gFilt && ev.kind !== "sys.boot" && ev.kind !== "sys.end" && ev.kind !== "sys.tick") {
+        continue;
+      }
+      feedEvents.push(ev);
+      const b = ev.body || {};
+
+      if (ev.kind === "op.budget" && b.node === "run" && b.limits && b.limits.usd != null) {
+        budgetUsd = Number(b.limits.usd);
+      } else if (ev.kind === "op.remove" && b.seat && seatsMap.has(b.seat)) {
+        seatsMap.get(b.seat).state = "removed";
+      } else if (ev.kind === "meter.charge" && !b.aborted) {
+        const seat = b.seat;
+        const usd = Number(b.usd || 0);
+        const toks = Number(b.tokens || 0);
+        const u = b.usage || {};
+        const inT = Number(u.input || 0);
+        const cT = Number(u.cached || 0);
+        const outT = Number(u.output || 0);
+        const ms = Number(b.ms || 0);
+        if (gFilt === "ALL" || (seat && visSeatSet.has(seat))) {
+          totalUsd += usd;
+          totalTokens += toks;
+          totalIn += inT;
+          totalCached += cT;
+          totalOut += outT;
+          totalCalls += 1;
+          totalMs += ms;
+          if (seat && seatsMap.has(seat)) {
+            const st = seatsMap.get(seat);
+            st.usd += usd;
+            st.tokens += toks;
+            st.inTok += inT;
+            st.cachedTok += cT;
+            st.outTok += outT;
+            st.calls += 1;
+            st.totalMs += ms;
+            touchActive(seat, ev.ts, Math.max(1.5, ms / 1000));
+          }
+          spendPoints.push({ ts: ev.ts, totalUsd, seat, seatUsd: seat && seatsMap.has(seat) ? seatsMap.get(seat).usd : 0 });
+        }
+      } else if (ev.kind === "sys.turn.end" && b.seat && seatsMap.has(b.seat)) {
+        const st = seatsMap.get(b.seat);
+        st.turn = Math.max(st.turn, Number(b.turn || 0));
+        touchActive(b.seat, ev.ts, 2);
+      } else if (ev.kind === "sys.refusal") {
+        const seat = b.seat || ev.to;
+        refusals.push({ seq: ev.seq, ts: ev.ts, seat, verb: b.verb || "", kind: b.kind || "refusal", text: b.text || "" });
+        if (seat && seatsMap.has(seat)) {
+          seatsMap.get(seat).refusals++;
+          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "err", label: `${b.verb}: ${b.kind}` });
+        }
+      } else if (ev.kind === "a.channels.create") {
+        const cname = b.name || "channel";
+        if (!channels.has(cname)) channels.set(cname, { name: cname, about: b.about || "", messages: [], members: new Set() });
+        if (allSeatSet.has(ev.by)) channels.get(cname).members.add(ev.by);
+      } else if (ev.kind === "a.channels.join" && b.channel && channels.has(b.channel)) {
+        if (allSeatSet.has(ev.by)) channels.get(b.channel).members.add(ev.by);
+      } else if (ev.kind === "a.channels.leave" && b.channel && channels.has(b.channel)) {
+        channels.get(b.channel).members.delete(ev.by);
+      } else if (ev.kind === "a.channels.send") {
+        const cname = b.channel || "general";
+        const text = b.text || "";
+        const tid = b.thread_id || null;
+        const priv = isPrivateMsg(ev, allSeatSet);
+        const mentions = parseMentions(text).filter(m => visSeatSet.has(m));
+        const peer = priv ? (ev.to && allSeatSet.has(ev.to) ? ev.to : (ev.topics || []).map(t => t.replace(/^seat:/, "")).find(s => s !== ev.by) || ev.by) : null;
+        const msg = {
+          seq: ev.seq, ts: ev.ts, tick: ev.tick, by: ev.by, to: ev.to, group: evGrp || "all",
+          channel: cname, text, thread_id: tid, isPrivate: priv, peer, mentions,
+          topics: ev.topics || [],
+        };
+        allMessages.push(msg);
+        if (seatsMap.has(ev.by)) {
+          const st = seatsMap.get(ev.by);
+          touchActive(ev.by, ev.ts, 2);
+          if (priv) {
+            st.privMsgs++;
+            st.markers.push({ ts: ev.ts, type: "priv", label: `DM → ${peer}` });
+          } else {
+            st.pubMsgs++;
+            st.markers.push({ ts: ev.ts, type: "pub", label: `#${cname}` });
+          }
+        }
+        if (priv) {
+          totalPriv++;
+          const k = dmKey(ev.by, peer);
+          if (!dms.has(k)) dms.set(k, { key: k, a: [ev.by, peer].sort()[0], b: [ev.by, peer].sort()[1], messages: [] });
+          const drec = dms.get(k);
+          const prev = lastDmByPair.get(k);
+          if (prev && prev.by !== ev.by) {
+            const dt = Math.max(0, ev.ts - prev.ts);
+            dmLatencies.push(dt);
+            msg.replyDelta = dt;
+          }
+          lastDmByPair.set(k, { by: ev.by, ts: ev.ts });
+          drec.messages.push(msg);
+          bumpMatrix("private", ev.by, peer);
+        } else {
+          totalPub++;
+          if (!channels.has(cname)) channels.set(cname, { name: cname, about: "", messages: [], members: new Set(visibleSeats) });
+          channels.get(cname).messages.push(msg);
+          for (const m of mentions) bumpMatrix("public", ev.by, m);
+          if (mentions.length === 0) {
+            const prev = lastChannelSender.get(cname);
+            if (prev && prev.by !== ev.by && (ev.ts - prev.ts) <= 180) bumpMatrix("public", ev.by, prev.by);
+          }
+          lastChannelSender.set(cname, { by: ev.by, ts: ev.ts });
+        }
+        if (tid) {
+          if (!threads.has(tid)) threads.set(tid, { id: tid, channel: cname, messages: [] });
+          threads.get(tid).messages.push(msg);
+        }
+      } else if (ev.kind === "a.issues.open") {
+        issueCounter++;
+        const iid = "i" + issueCounter;
+        const iss = {
+          id: iid, seq: ev.seq, ts: ev.ts, title: b.title || "(untitled)", body: b.body || "",
+          tags: b.tags || [], needs: b.needs || [], priority: Number(b.priority || 0),
+          status: "open", resolution: null, author: ev.by, assignee: null, comments: [],
+          spans: [{ state: "open", by: ev.by, start: ev.ts, end: null }],
+        };
+        issues.set(iid, iss);
+        if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesOpened++; touchActive(ev.by, ev.ts, 2); }
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "a.issues.claim" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+        iss.assignee = ev.by;
+        iss.spans.push({ state: "doing", by: ev.by, start: ev.ts, end: null });
+        if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClaimed++; touchActive(ev.by, ev.ts, 2); }
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "issues.claimed" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+        iss.assignee = b.assignee || ev.to;
+        iss.spans.push({ state: "doing", by: iss.assignee, start: ev.ts, end: null });
+        if (iss.assignee && seatsMap.has(iss.assignee)) { seatsMap.get(iss.assignee).issuesClaimed++; touchActive(iss.assignee, ev.ts, 2); }
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "a.issues.release" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+        iss.assignee = null;
+        iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
+        if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[release] ${b.note}` });
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "a.issues.comment" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: b.text || "" });
+        if (iss.assignee && iss.assignee !== ev.by) bumpMatrix("public", ev.by, iss.assignee);
+        else if (iss.author && iss.author !== ev.by) bumpMatrix("public", ev.by, iss.author);
+      } else if (ev.kind === "a.issues.close" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+        iss.status = "closed";
+        iss.resolution = b.resolution || "done";
+        iss.assignee = null;
+        iss.spans.push({ state: "done", by: ev.by, start: ev.ts, end: ev.ts });
+        if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[close] ${b.note}` });
+        if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClosed++; touchActive(ev.by, ev.ts, 2); }
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "a.issues.reopen" && b.id && issues.has(b.id)) {
+        const iss = issues.get(b.id);
+        iss.status = "open";
+        iss.resolution = null;
+        iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
+        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "git.push") {
+        const seat = b.seat || ev.by;
+        pushes.push({ seq: ev.seq, ts: ev.ts, seat, sha: b.sha || "", bytes: b.bytes || 0, ref: b.ref || "" });
+        if (seat && seatsMap.has(seat)) {
+          seatsMap.get(seat).pushes++;
+          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "push", label: `push ${(b.sha || "").slice(0, 8)}` });
+          touchActive(seat, ev.ts, 2);
+        }
+      } else if (ev.kind === "git.landed") {
+        const seat = b.by || ev.by;
+        lands.push({ seq: ev.seq, ts: ev.ts, by: seat, branch: b.branch || "main", commit: b.commit || "", tip: b.tip || "", old_tip: b.old_tip || "" });
+        if (seat && seatsMap.has(seat)) {
+          seatsMap.get(seat).lands++;
+          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "land", label: `land ${(b.tip || b.commit || "").slice(0, 8)}` });
+          touchActive(seat, ev.ts, 2);
+        }
+      } else if (ev.kind === "git.conflict") {
+        const seat = b.by || ev.by;
+        conflicts.push({ seq: ev.seq, ts: ev.ts, by: seat, branch: b.branch || "main", commit: b.commit || "", reason: b.reason || "conflict", conflicts: b.conflicts || [] });
+        if (seat && seatsMap.has(seat)) {
+          seatsMap.get(seat).conflicts++;
+          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "err", label: `conflict (${b.reason || ""})` });
+          touchActive(seat, ev.ts, 2);
+        }
+      }
+    }
+
+    const effT = Math.min(cut, S.tMax || S.t0);
+    return {
+      effT,
+      allSeatNames,
+      visibleSeats,
+      allSeatSet,
+      visSeatSet,
+      seatsMap,
+      groups: [...groupsSet].sort(),
+      embargo,
+      budgetUsd,
+      channels,
+      dms,
+      threads,
+      allMessages,
+      issues,
+      issueHistory,
+      spendPoints,
+      lands,
+      pushes,
+      conflicts,
+      refusals,
+      feedEvents,
+      commMatrix,
+      dmLatencies,
+      totals: { usd: totalUsd, tokens: totalTokens, inTok: totalIn, cachedTok: totalCached, outTok: totalOut, calls: totalCalls, ms: totalMs, pub: totalPub, priv: totalPriv },
+    };
+  }
+
+  /* ---------- navigation & drawer ---------- */
+  function go(route) {
+    S.route = route;
+    document.body.classList.remove("nav-open");
+    renderAll();
+  }
+
+  function openDrawer(title, html) {
+    $("#dt").textContent = title;
+    $("#db").innerHTML = html;
+    $("#scrim").classList.add("on");
+    $("#drawer").classList.add("on");
+    S.drawerOpen = true;
+  }
+  function closeDrawer() {
+    $("#scrim").classList.remove("on");
+    $("#drawer").classList.remove("on");
+    S.drawerOpen = false;
+  }
+  $("#scrim").onclick = closeDrawer;
+  $("#dclose").onclick = closeDrawer;
+  $("#menuBtn").onclick = () => document.body.classList.toggle("nav-open");
+
+  $("#briefBtn").onclick = () => {
+    const txt = S.brief || "(No BRIEF.md found for this run)";
+    openDrawer("Mission Brief (BRIEF.md)", `<div class="tx">${fmtText(txt)}</div>`);
+  };
+
+  async function openCommitDrawer(sha) {
+    openDrawer(`Commit ${sha.slice(0, 8)}`, `<div class="cap">Loading diff…</div>`);
+    try {
+      let d = S.commitCache.get(sha);
+      if (!d) {
+        d = await api(`/api/commit?sha=${encodeURIComponent(sha)}`);
+        S.commitCache.set(sha, d);
+      }
+      const filesHtml = (d.files || []).map(f =>
+        `<div style="display:flex;justify-content:space-between;gap:12px;font:12.5px var(--mono);padding:3px 0;border-bottom:1px solid var(--line-2)">
+          <span style="overflow:hidden;text-overflow:ellipsis">${esc(f.path)}</span>
+          <span style="flex:none">${f.binary ? '<span class="cap">binary</span>' : `<span class="add">+${f.add}</span> <span class="del">-${f.del}</span>`}</span>
+        </div>`
+      ).join("");
+      const diffLines = (d.patch || "").split("\n").map(ln => {
+        if (ln.startsWith("diff --git") || ln.startsWith("+++") || ln.startsWith("---")) return `<div class="df">${esc(ln)}</div>`;
+        if (ln.startsWith("@@")) return `<div class="dh">${esc(ln)}</div>`;
+        if (ln.startsWith("+")) return `<div class="da">${esc(ln)}</div>`;
+        if (ln.startsWith("-")) return `<div class="dd">${esc(ln)}</div>`;
+        return `<div>${esc(ln)}</div>`;
+      }).join("");
+      openDrawer(`Commit ${d.short} — ${d.subject}`, `
+        <div class="card">
+          <div class="mh">${av(d.author, "s26")} <b class="nm">${esc(d.author)}</b> <span class="csha cap">${esc(d.sha)}</span></div>
+          ${d.body ? `<div class="tx">${fmtText(d.body)}</div>` : ""}
+          <div><h2>Files (${(d.files || []).length})</h2>${filesHtml || '<div class="none">No file changes</div>'}</div>
+        </div>
+        <div class="diff-pre">${diffLines || '<div class="cap" style="padding:12px">Empty diff</div>'}</div>
+      `);
+    } catch (err) {
+      openDrawer(`Commit ${sha.slice(0, 8)}`, `<div class="cap" style="color:var(--canceled)">Could not load commit: ${esc(err.message)}</div>`);
+    }
+  }
+
+  function openThreadDrawer(tid, M) {
+    const tr = M.threads.get(tid);
+    if (!tr) return;
+    const html = tr.messages.map(m => renderMessageHtml(m, M, { inDrawer: true })).join("");
+    openDrawer(`Thread in #${tr.channel} (${tr.messages.length})`, `<div class="msgs" style="padding:0">${html}</div>`);
+  }
+
+  function openIssueDrawer(iid, M) {
+    const iss = M.issues.get(iid);
+    if (!iss) return;
+    const unmet = iss.needs.filter(d => M.issues.get(d) && M.issues.get(d).status !== "closed");
+    const statusBadge = iss.status === "closed" ? `<span class="badge ok">Closed (${esc(iss.resolution || "done")})</span>`
+      : unmet.length ? `<span class="badge bad">Blocked by ${esc(unmet.join(", "))}</span>`
+      : iss.assignee ? `<span class="badge warn">Claimed by ${esc(iss.assignee)}</span>`
+      : `<span class="badge neu">Ready / Open</span>`;
+    const commentsHtml = iss.comments.map(c => `
+      <div class="msg" style="padding:8px 0">
+        <div>${av(c.by, "s32", M.allSeatNames)}</div>
+        <div><div class="mh"><button class="nm" data-open-agent="${esc(c.by)}">${esc(c.by)}</button><time>${fmtRel(c.ts)}</time></div><div class="tx">${fmtText(c.text)}</div></div>
+      </div>`).join("");
+    openDrawer(`${iss.id} · ${iss.title}`, `
+      <div class="card">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${statusBadge}
+          <span class="cap">Opened by <b>${esc(iss.author)}</b> at ${fmtRel(iss.ts)}</span>
+          ${iss.tags.map(t => `<span class="badge neu">${esc(t)}</span>`).join("")}
+        </div>
+        ${iss.needs.length ? `<div class="cap">Depends on: ${iss.needs.map(d => `<button class="iref" data-open-issue="${esc(d)}">${esc(d)}</button>`).join(", ")}</div>` : ""}
+        ${iss.body ? `<div class="tx">${fmtText(iss.body)}</div>` : '<div class="none">No description provided.</div>'}
+      </div>
+      <section><h2>Comments (${iss.comments.length})</h2>${commentsHtml || '<div class="none">No comments yet.</div>'}</section>
+    `);
+  }
+
+  /* ---------- sidebar rendering ---------- */
+  function renderSidebar(M) {
+    const title = (S.meta && S.meta.brief_title) || (S.meta && S.meta.run_id) || "Swarmory";
+    $("#wsName").textContent = title;
+    $("#wsName").title = title;
+    const ended = !!(S.meta && S.meta.ended);
+    const atEnd = !isFinite(S.cursorTs) || S.cursorTs >= S.tMax - 0.05;
+    const statusDot = !atEnd ? `<span class="dot" style="background:var(--accent)"></span>` : (ended ? `<span class="dot"></span>` : `<span class="dot on"></span>`);
+    const statusLbl = !atEnd ? `Replay ${fmtRel(M.effT)}` : (ended ? "Finished" : "Live");
+    $("#wsSt").innerHTML = `${statusDot}<span>${statusLbl}</span><span>·</span><span>${M.visibleSeats.length} agents</span><span>·</span><span>${fmtUsd(M.totals.usd)}</span>${S.meta && S.meta.embargo ? `<span class="badge priv">Embargo</span>` : ""}`;
+
+    // Group selector
+    const grpWrap = $("#grpWrap"), grpSel = $("#grpSel");
+    if (M.groups.length > 1) {
+      grpWrap.hidden = false;
+      const opts = [`<option value="ALL">All groups (${M.groups.length})</option>`]
+        .concat(M.groups.map(g => `<option value="${esc(g)}" ${S.groupFilter === g ? "selected" : ""}>Group: ${esc(g)}</option>`));
+      grpSel.innerHTML = opts.join("");
+    } else {
+      grpWrap.hidden = true;
+    }
+
+    const q = S.sidebarFilter.trim().toLowerCase();
+    const match = s => !q || String(s).toLowerCase().includes(q);
+    const isSel = (type, id) => S.route.type === type && (id === undefined || S.route.id === id);
+
+    const navViews = [
+      { type: "patterns", ic: "◈", lb: "Patterns & Comms Map", cnt: M.totals.pub + M.totals.priv },
+      { type: "comms", ic: "⇄", lb: "All Communication", cnt: M.allMessages.length },
+      { type: "board", ic: "☰", lb: "Issues Board", cnt: M.issues.size },
+      { type: "cost", ic: "$", lb: "Cost & Tokens", cnt: fmtUsd(M.totals.usd) },
+      { type: "commits", ic: "⎇", lb: "Commits & Git", cnt: M.lands.length + (M.conflicts.length ? ` / ${M.conflicts.length}!` : "") },
+      { type: "search", ic: "⌕", lb: "Trace Search (FTS5)", cnt: "" },
+    ];
+
+    let html = `<div class="sec"><div class="sec-h">Overview</div>`;
+    for (const v of navViews) {
+      html += `<button class="row view ${isSel(v.type) ? "sel" : ""}" data-nav="${v.type}"><span class="ic">${v.ic}</span><span class="lb">${v.lb}</span>${v.cnt !== "" ? `<span class="cnt">${esc(v.cnt)}</span>` : ""}</button>`;
+    }
+    html += `</div>`;
+
+    // Public channels
+    const chList = [...M.channels.values()].filter(c => match(c.name)).sort((a, b) => a.name === "general" ? -1 : b.name === "general" ? 1 : a.name.localeCompare(b.name));
+    html += `<div class="sec"><div class="sec-h"><span>Public Channels</span><span>${chList.length}</span></div>`;
+    for (const c of chList) {
+      html += `<button class="row ${isSel("channel", c.name) ? "sel" : ""}" data-nav="channel" data-id="${esc(c.name)}"><span class="ic">#</span><span class="lb">${esc(c.name)}</span><span class="cnt">${c.messages.length}</span></button>`;
+    }
+    html += `</div>`;
+
+    // Private DMs
+    const dmList = [...M.dms.values()].filter(d => match(d.a) || match(d.b)).sort((a, b) => b.messages.length - a.messages.length);
+    html += `<div class="sec"><div class="sec-h"><span>Private DMs 🔒</span><span>${dmList.length}</span></div>`;
+    if (dmList.length === 0) {
+      html += `<div class="none">No private DMs yet</div>`;
+    } else {
+      for (const d of dmList.slice(0, 20)) {
+        html += `<button class="row ${isSel("dm", d.key) ? "sel" : ""}" data-nav="dm" data-id="${esc(d.key)}">
+          <span class="pairs">${av(d.a, "s16", M.allSeatNames)}${av(d.b, "s16", M.allSeatNames)}</span>
+          <span class="lb">${esc(d.a)} ↔ ${esc(d.b)}</span>
+          <span class="cnt">${d.messages.length}</span>
+        </button>`;
+      }
+    }
+    html += `</div>`;
+
+    // Agents
+    const agents = M.visibleSeats.filter(match);
+    const maxShow = S.showAllAgents ? agents.length : 14;
+    html += `<div class="sec"><div class="sec-h"><span>Agents</span><span>${agents.length}</span></div>`;
+    for (const name of agents.slice(0, maxShow)) {
+      const st = M.seatsMap.get(name);
+      const active = !ended && st.state === "running";
+      const ringCls = st.state === "paused" ? "paused" : (active || (M.effT - st.lastTs < 15 && st.lastTs > 0) ? "on" : "");
+      html += `<button class="row ${isSel("agent", name) ? "sel" : ""}" data-nav="agent" data-id="${esc(name)}">
+        ${av(name, "s20", M.allSeatNames)}
+        <span class="lb">${esc(name)}</span>
+        <span class="cnt">${fmtUsd(st.usd)}</span>
+        <span class="ring ${ringCls}" title="${esc(st.state)}"></span>
+      </button>`;
+    }
+    if (agents.length > maxShow) {
+      html += `<button class="tog" id="moreAgents">+ ${agents.length - maxShow} more agents</button>`;
+    } else if (S.showAllAgents && agents.length > 14) {
+      html += `<button class="tog" id="lessAgents">Show fewer</button>`;
+    }
+    html += `</div>`;
+
+    // Issues quick list
+    const issList = [...M.issues.values()].filter(i => match(i.id) || match(i.title));
+    if (issList.length) {
+      const iShow = S.showAllIssues ? issList.length : 8;
+      html += `<div class="sec"><div class="sec-h"><span>Issues</span><span>${issList.length}</span></div>`;
+      for (const iss of issList.slice(0, iShow)) {
+        const ic = iss.status === "closed" ? "✓" : iss.assignee ? "◐" : "○";
+        html += `<button class="row" data-open-issue="${esc(iss.id)}"><span class="ic">${ic}</span><span class="iid">${esc(iss.id)}</span><span class="lb">${esc(iss.title)}</span></button>`;
+      }
+      if (issList.length > iShow) html += `<button class="tog" id="moreIssues">+ ${issList.length - iShow} more issues</button>`;
+      html += `</div>`;
+    }
+
+    $("#nav").innerHTML = html;
+  }
+
+  /* ---------- right contextual rail ---------- */
+  function renderRail(M) {
+    const showRail = ["comms", "channel", "dm"].includes(S.route.type);
+    document.body.dataset.mode = showRail ? "conv" : "page";
+    if (!showRail) return;
+
+    const pct = M.budgetUsd ? Math.min(100, (M.totals.usd / M.budgetUsd) * 100) : 0;
+    const totalMsgs = M.totals.pub + M.totals.priv;
+    const pubPct = totalMsgs ? (M.totals.pub / totalMsgs) * 100 : 50;
+    const privPct = totalMsgs ? (M.totals.priv / totalMsgs) * 100 : 0;
+
+    // Board counts
+    let open = 0, claimed = 0, closed = 0;
+    for (const iss of M.issues.values()) {
+      if (iss.status === "closed") closed++;
+      else if (iss.assignee) claimed++;
+      else open++;
+    }
+    const iTot = Math.max(1, open + claimed + closed);
+
+    const topSeats = M.visibleSeats.map(n => M.seatsMap.get(n)).sort((a, b) => b.usd - a.usd).slice(0, 12);
+
+    $("#rail").innerHTML = `
+      <section>
+        <h2>Run Spend</h2>
+        <div class="big"><b>${fmtUsd(M.totals.usd)}</b>${M.budgetUsd ? `<span>/ ${fmtUsd(M.budgetUsd)}</span>` : ""}</div>
+        ${M.budgetUsd ? `<div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}
+        <div class="cap tnum">${fmtTok(M.totals.tokens)} tokens · ${M.totals.calls} LLM calls · ${cacheRate(M.totals.inTok, M.totals.cachedTok)}% cached</div>
+      </section>
+
+      <section>
+        <h2>Public vs Private Comms</h2>
+        <div class="stackbar">
+          <div style="width:${pubPct}%;background:var(--pub)"></div>
+          <div style="width:${privPct}%;background:var(--priv)"></div>
+        </div>
+        <div class="key">
+          <span><i class="sw" style="background:var(--pub)"></i>Public (${M.totals.pub})</span>
+          <span><i class="sw" style="background:var(--priv)"></i>Private DMs (${M.totals.priv})</span>
+        </div>
+      </section>
+
+      <section>
+        <h2>Agents (${M.visibleSeats.length})</h2>
+        <div style="display:flex;flex-direction:column;gap:4px">
+          ${topSeats.map(st => `
+            <button class="now" data-open-agent="${esc(st.name)}">
+              ${av(st.name, "s26", M.allSeatNames)}
+              <div style="min-width:0">
+                <span class="nm">${esc(st.name)}</span>
+                <span class="stt">${esc(st.model || st.harness)} · ${st.pubMsgs}p / ${st.privMsgs}dm</span>
+              </div>
+              <span class="usd">${fmtUsd(st.usd)}</span>
+            </button>`).join("")}
+        </div>
+      </section>
+
+      ${M.issues.size ? `
+      <section>
+        <h2>Board (${M.issues.size})</h2>
+        <div class="stackbar">
+          <div style="width:${(closed / iTot) * 100}%;background:var(--done)"></div>
+          <div style="width:${(claimed / iTot) * 100}%;background:var(--doing-fill)"></div>
+          <div style="width:${(open / iTot) * 100}%;background:var(--todo-fill)"></div>
+        </div>
+        <div class="key">
+          <span><i class="sw" style="background:var(--done)"></i>Done ${closed}</span>
+          <span><i class="sw" style="background:var(--doing-fill)"></i>Claimed ${claimed}</span>
+          <span><i class="sw" style="background:var(--todo-fill)"></i>Open ${open}</span>
+        </div>
+      </section>` : ""}
+    `;
+  }
+
+  /* ---------- shared message row renderer ---------- */
+  function renderMessageHtml(m, M, opts = {}) {
+    const badge = m.isPrivate
+      ? `<span class="badge priv">🔒 Private · ${esc(m.by)} ↔ ${esc(m.peer)}</span>`
+      : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}">🌐 #${esc(m.channel)}</button>`;
+    const reach = m.isPrivate
+      ? `<span class="pill reach priv">Visible only to ${esc(m.by)} & ${esc(m.peer)}${m.replyDelta != null ? ` · reply in ${fmtDur(m.replyDelta)}` : ""}</span>`
+      : `<span class="pill reach">Public in #${esc(m.channel)}${M.embargo ? ` (group ${esc(m.group)} only)` : ` (${M.visibleSeats.length} seats)`}</span>`;
+    const tr = m.thread_id && !opts.inDrawer ? M.threads.get(m.thread_id) : null;
+    const thrBtn = tr ? `<button class="thr" data-open-thread="${esc(m.thread_id)}">💬 ${tr.messages.length} in thread</button>` : "";
+    return `
+      <div class="msg ${m.isPrivate ? "priv-msg" : ""}">
+        <div>${av(m.by, "", M.allSeatNames)}</div>
+        <div style="min-width:0">
+          <div class="mh">
+            <button class="nm" data-open-agent="${esc(m.by)}">${esc(m.by)}</button>
+            ${opts.showCtx ? badge : ""}
+            <time title="seq #${m.seq} · tick ${m.tick}">${fmtRel(m.ts)}</time>
+          </div>
+          <div class="tx">${fmtText(m.text)}</div>
+          <div>${reach}${thrBtn}</div>
+        </div>
+      </div>`;
+  }
+
+  /* ---------- VIEW 1: Patterns & Group Communication Map ---------- */
+  function renderPatterns(M) {
+    $("#headMain").innerHTML = `<h1>Patterns &amp; Communication Map</h1><span class="hsub">Group activity, public vs. private communication, and action roles</span>`;
+    $("#headRight").innerHTML = `<span class="badge pub">🌐 ${M.totals.pub} public</span><span class="badge priv">🔒 ${M.totals.priv} private</span>`;
+
+    const seats = M.visibleSeats.map(n => M.seatsMap.get(n));
+    // Sort by activity for clean display, cap to top 24 at massive scale
+    const topSeats = [...seats].sort((a, b) => (b.pubMsgs + b.privMsgs + b.pushes + b.lands + b.calls) - (a.pubMsgs + a.privMsgs + a.pushes + a.lands + a.calls)).slice(0, 24);
+    const totalMsgs = M.totals.pub + M.totals.priv;
+    const privShare = totalMsgs ? Math.round((M.totals.priv / totalMsgs) * 100) : 0;
+
+    // 1. "Who was busy when" heatmap (16 time buckets)
+    const buckets = 16;
+    const span = Math.max(1, M.effT - S.t0);
+    const bDur = span / buckets;
+    let heatHtml = `<div class="heat" style="--n:${buckets};--lab:130px">`;
+    for (const st of topSeats) {
+      heatHtml += `<button class="nm" data-open-agent="${esc(st.name)}">${av(st.name, "s16", M.allSeatNames)}<span>${esc(st.name)}</span></button>`;
+      for (let i = 0; i < buckets; i++) {
+        const b0 = S.t0 + i * bDur, b1 = b0 + bDur;
+        let busy = 0;
+        for (const sp of st.activeSpans) {
+          const ov = Math.min(sp.end, b1) - Math.max(sp.start, b0);
+          if (ov > 0) busy += ov;
+        }
+        const frac = Math.min(1, busy / bDur);
+        const pubIn = st.markers.filter(mk => mk.type === "pub" && mk.ts >= b0 && mk.ts < b1).length;
+        const privIn = st.markers.filter(mk => mk.type === "priv" && mk.ts >= b0 && mk.ts < b1).length;
+        const landIn = st.markers.filter(mk => mk.type === "land" && mk.ts >= b0 && mk.ts < b1).length;
+        const errIn = st.markers.filter(mk => mk.type === "err" && mk.ts >= b0 && mk.ts < b1).length;
+        const bg = frac > 0.02 ? `color-mix(in srgb, ${seatColor(st.name, M.allSeatNames)} ${Math.round(14 + frac * 62)}%, var(--cell))` : "var(--cell)";
+        const dots = [
+          pubIn ? `<i class="mdot" style="width:${Math.min(10, 5 + pubIn)}px;height:${Math.min(10, 5 + pubIn)}px;background:var(--bg);box-shadow:0 0 0 1.5px var(--pub)" title="${pubIn} public msg"></i>` : "",
+          privIn ? `<i class="mdot" style="width:${Math.min(10, 5 + privIn)}px;height:${Math.min(10, 5 + privIn)}px;background:var(--priv)" title="${privIn} private DM"></i>` : "",
+          landIn ? `<i class="mdot" style="width:7px;height:7px;background:var(--done)" title="${landIn} land"></i>` : "",
+          errIn ? `<i class="mdot" style="width:6px;height:6px;background:var(--canceled)" title="${errIn} conflict/refusal"></i>` : "",
+        ].join("");
+        heatHtml += `<div class="c" style="background:${bg}" title="${esc(st.name)} · ${fmtRel(b0)}–${fmtRel(b1)} · active ${Math.round(frac * 100)}%${pubIn ? ` · ${pubIn} pub` : ""}${privIn ? ` · ${privIn} dm` : ""}${landIn ? ` · ${landIn} land` : ""}">${dots}</div>`;
+      }
+    }
+    heatHtml += `</div><div class="heat ax" style="--n:${buckets};--lab:130px"><span></span>${Array.from({ length: buckets }, (_, i) => `<span>${i % 4 === 0 || i === buckets - 1 ? fmtRel(S.t0 + i * bDur) : ""}</span>`).join("")}</div>`;
+
+    // 2. "Who communicates with whom" directed matrix
+    const matMap = M.commMatrix[S.matrixMode] || M.commMatrix.all;
+    const matSeats = topSeats.slice(0, 14).map(s => s.name);
+    let maxEdge = 1;
+    for (const v of matMap.values()) maxEdge = Math.max(maxEdge, v);
+    const matColor = S.matrixMode === "private" ? "var(--priv)" : S.matrixMode === "public" ? "var(--pub)" : "var(--accent)";
+    let matHtml = "";
+    if (matSeats.length >= 2) {
+      matHtml = `<div class="heat mx" style="--n:${matSeats.length};--lab:110px"><span></span>`;
+      for (const col of matSeats) matHtml += `<div class="hd" title="${esc(col)}">${esc(shortColName(col))}</div>`;
+      for (const row of matSeats) {
+        matHtml += `<button class="nm" data-open-agent="${esc(row)}">${esc(row)}</button>`;
+        for (const col of matSeats) {
+          if (row === col) {
+            matHtml += `<div class="c self">·</div>`;
+          } else {
+            const v = matMap.get(row + "\0" + col) || 0;
+            const pct = v ? Math.round(16 + (v / maxEdge) * 68) : 0;
+            const bg = v ? `color-mix(in srgb, ${matColor} ${pct}%, var(--cell))` : "var(--cell)";
+            const dk = dmKey(row, col);
+            const hasDm = M.dms.has(dk);
+            matHtml += `<button class="c" style="background:${bg}" ${hasDm ? `data-nav="dm" data-id="${esc(dk)}"` : `data-open-agent="${esc(row)}"`} title="${esc(row)} → ${esc(col)}: ${v} (${S.matrixMode})">${v || ""}</button>`;
+          }
+        }
+      }
+      matHtml += `</div>`;
+    } else {
+      matHtml = `<div class="none">Need at least 2 agents to render communication matrix.</div>`;
+    }
+
+    // 3. Action Pattern Fingerprint (Agent × Action Types)
+    const actionRows = topSeats.map(st => `
+      <tr data-agent="${esc(st.name)}">
+        <td><div class="nm">${av(st.name, "s20", M.allSeatNames)}<span>${esc(st.name)}</span></div></td>
+        <td><span class="cap">${esc(st.model || st.harness)}</span></td>
+        <td><span class="${st.pubMsgs ? "badge pub" : "cap"}">${st.pubMsgs}</span></td>
+        <td><span class="${st.privMsgs ? "badge priv" : "cap"}">${st.privMsgs}</span></td>
+        <td>${st.issuesOpened} / ${st.issuesClaimed} / ${st.issuesClosed}</td>
+        <td>${st.pushes}</td>
+        <td><span class="${st.lands ? "badge ok" : "cap"}">${st.lands}</span></td>
+        <td><span class="${st.conflicts + st.refusals ? "badge bad" : "cap"}">${st.conflicts} / ${st.refusals}</span></td>
+        <td><b>${fmtUsd(st.usd)}</b></td>
+      </tr>`).join("");
+
+    // 4. DM response latency histogram
+    const bins = [
+      { lb: "<10s", n: 0 }, { lb: "10–30s", n: 0 }, { lb: "30s–2m", n: 0 }, { lb: "2–5m", n: 0 }, { lb: "5m+", n: 0 }
+    ];
+    for (const d of M.dmLatencies) {
+      if (d < 10) bins[0].n++; else if (d < 30) bins[1].n++; else if (d < 120) bins[2].n++; else if (d < 300) bins[3].n++; else bins[4].n++;
+    }
+    const maxBin = Math.max(1, ...bins.map(b => b.n));
+
+    // Leaders
+    const topBy = fn => [...seats].sort((a, b) => fn(b) - fn(a))[0];
+    const lPub = topBy(s => s.pubMsgs), lPriv = topBy(s => s.privMsgs), lCode = topBy(s => s.lands * 10 + s.pushes), lSpend = topBy(s => s.usd);
+
+    $("#pane").innerHTML = `<div class="page">
+      <div class="tiles">
+        <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
+        <div class="tile"><div class="k">Public Messages</div><div class="v" style="color:var(--pub-ink)">${M.totals.pub}</div><div class="s">across ${M.channels.size} channel${M.channels.size === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Private DMs</div><div class="v" style="color:var(--priv-ink)">${M.totals.priv}</div><div class="s">${privShare}% of comms · ${M.dms.size} pair${M.dms.size === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Git Lands / Pushes</div><div class="v">${M.lands.length} <span style="font-size:16px;color:var(--text-3)">/ ${M.pushes.length}</span></div><div class="s">${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"} · ${M.refusals.length} refusal${M.refusals.length === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Issues</div><div class="v">${M.issues.size}</div><div class="s">${[...M.issues.values()].filter(i => i.status === "closed").length} closed · ${[...M.issues.values()].filter(i => i.status === "open" && i.assignee).length} claimed</div></div>
+      </div>
+
+      <section class="card">
+        <div class="sh">
+          <div class="sh-l"><h2>Who Was Busy When (Activity + Comms + Lands)</h2><span class="cap">Click any agent to open its individual perspective &amp; trace</span></div>
+          <div class="key">
+            <span><i class="sw" style="background:var(--pub);border-radius:50%"></i>Public msg</span>
+            <span><i class="sw" style="background:var(--priv);border-radius:50%"></i>Private DM</span>
+            <span><i class="sw" style="background:var(--done);border-radius:50%"></i>Git land</span>
+            <span><i class="sw" style="background:var(--canceled);border-radius:50%"></i>Conflict/refusal</span>
+          </div>
+        </div>
+        <div class="ox">${heatHtml}</div>
+      </section>
+
+      <div class="split">
+        <section class="card g2">
+          <div class="sh">
+            <div class="sh-l"><h2>Who Communicates With Whom</h2><span class="cap">Row → Column</span></div>
+            <div class="seg">
+              <button class="${S.matrixMode === "all" ? "on" : ""}" data-mat="all">All</button>
+              <button class="${S.matrixMode === "public" ? "on" : ""}" data-mat="public">🌐 Public</button>
+              <button class="${S.matrixMode === "private" ? "on" : ""}" data-mat="private">🔒 Private DMs</button>
+            </div>
+          </div>
+          <div class="ox">${matHtml}</div>
+          <div class="cap">Public edges count @mentions, channel replies, and issue comments; Private edges count 1-to-1 DMs. Click a cell to jump to that conversation.</div>
+        </section>
+
+        <section class="card g1">
+          <h2>DM Turnaround &amp; Leaders</h2>
+          ${M.dmLatencies.length ? `
+            <div class="hist b">${bins.map(b => `<div><span>${b.n || ""}</span><i class="${b.n ? "" : "z"}" style="height:${b.n ? Math.max(8, (b.n / maxBin) * 100) : 3}%"></i></div>`).join("")}</div>
+            <div class="hist l">${bins.map(b => `<span>${b.lb}</span>`).join("")}</div>
+          ` : `<div class="cap">No back-and-forth private DM replies yet in this time window.</div>`}
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:10px;border-top:1px solid var(--line-2)">
+            ${lPub && lPub.pubMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most public msgs</span><button class="lk" data-open-agent="${esc(lPub.name)}">${esc(lPub.name)} (${lPub.pubMsgs})</button></div>` : ""}
+            ${lPriv && lPriv.privMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most private DMs</span><button class="lk" data-open-agent="${esc(lPriv.name)}">${esc(lPriv.name)} (${lPriv.privMsgs})</button></div>` : ""}
+            ${lCode && (lCode.lands || lCode.pushes) ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Top code shipper</span><button class="lk" data-open-agent="${esc(lCode.name)}">${esc(lCode.name)} (${lCode.lands}L / ${lCode.pushes}P)</button></div>` : ""}
+            ${lSpend ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Highest spend</span><button class="lk" data-open-agent="${esc(lSpend.name)}">${esc(lSpend.name)} (${fmtUsd(lSpend.usd)})</button></div>` : ""}
+          </div>
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="sh">
+          <div class="sh-l"><h2>Group Action Patterns by Agent</h2><span class="cap">Compare public vs. private messaging, issue coordination, and git outcomes</span></div>
+          ${seats.length > 24 ? `<span class="cap">Showing top 24 of ${seats.length} agents</span>` : ""}
+        </div>
+        <div class="ox">
+          <table class="tbl">
+            <thead><tr>
+              <th>Agent</th><th>Model</th><th>🌐 Public</th><th>🔒 Private DMs</th><th>Issues (O/C/✓)</th><th>Pushes</th><th>Lands</th><th>Conflicts / Refusals</th><th>Spend</th>
+            </tr></thead>
+            <tbody>${actionRows}</tbody>
+          </table>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  /* ---------- VIEW 2: All Communication (Unified Public + Private stream) ---------- */
+  function renderComms(M) {
+    $("#headMain").innerHTML = `<h1>All Communication</h1><span class="hsub">Unified public channels &amp; private DM stream</span>`;
+    $("#headRight").innerHTML = `
+      <div class="seg">
+        <button class="${S.commsFilter === "all" ? "on" : ""}" data-cf="all">All (${M.allMessages.length})</button>
+        <button class="${S.commsFilter === "public" ? "on" : ""}" data-cf="public">🌐 Public (${M.totals.pub})</button>
+        <button class="${S.commsFilter === "private" ? "on" : ""}" data-cf="private">🔒 Private (${M.totals.priv})</button>
+      </div>`;
+
+    const msgs = M.allMessages.filter(m => S.commsFilter === "all" || (S.commsFilter === "private" ? m.isPrivate : !m.isPrivate));
+    if (!msgs.length) {
+      $("#pane").innerHTML = `<div class="ghost">No ${S.commsFilter === "all" ? "" : S.commsFilter + " "}messages yet at ${fmtRel(M.effT)}.</div>`;
+      return;
+    }
+    $("#pane").innerHTML = `
+      <div class="intro">
+        <span class="badge pub">🌐 Public</span> visible to channel/group members ·
+        <span class="badge priv">🔒 Private</span> tinted purple, visible only to sender &amp; recipient
+      </div>
+      <div class="msgs">${msgs.map(m => renderMessageHtml(m, M, { showCtx: true })).join("")}</div>`;
+  }
+
+  /* ---------- VIEW 3: Single Channel ---------- */
+  function renderChannel(M, cname) {
+    const ch = M.channels.get(cname) || { name: cname, about: "", messages: [] };
+    $("#headMain").innerHTML = `<h1>#${esc(ch.name)}</h1><span class="badge pub">🌐 Public Channel</span><span class="hsub">${esc(ch.about || "")}</span>`;
+    $("#headRight").innerHTML = `<span>${ch.messages.length} message${ch.messages.length === 1 ? "" : "s"}</span>`;
+    if (!ch.messages.length) {
+      $("#pane").innerHTML = `<div class="ghost">No messages in #${esc(ch.name)} at ${fmtRel(M.effT)}.</div>`;
+      return;
+    }
+    $("#pane").innerHTML = `<div class="msgs">${ch.messages.map(m => renderMessageHtml(m, M)).join("")}</div>`;
+  }
+
+  /* ---------- VIEW 4: Private DM Thread ---------- */
+  function renderDm(M, key) {
+    const d = M.dms.get(key);
+    if (!d) { $("#pane").innerHTML = `<div class="ghost">Private thread not found at ${fmtRel(M.effT)}.</div>`; return; }
+    $("#headMain").innerHTML = `<span class="pairs">${av(d.a, "s20", M.allSeatNames)}${av(d.b, "s20", M.allSeatNames)}</span><h1>${esc(d.a)} ↔ ${esc(d.b)}</h1><span class="badge priv">🔒 Private DM</span>`;
+    $("#headRight").innerHTML = `<span>${d.messages.length} private message${d.messages.length === 1 ? "" : "s"}</span>`;
+    $("#pane").innerHTML = `
+      <div class="intro">🔒 The private thread between <b>${esc(d.a)}</b> and <b>${esc(d.b)}</b>. Other agents in the swarm cannot see these messages.</div>
+      <div class="msgs">${d.messages.map(m => renderMessageHtml(m, M)).join("")}</div>`;
+  }
+
+  /* ---------- VIEW 5: Agent Perspective View (Did / Saw / Session Trace) ---------- */
+  async function loadAgentTrace(seat) {
+    if (S.traceCache.has(seat)) return S.traceCache.get(seat);
+    const data = await api(`/api/agent/${encodeURIComponent(seat)}/trace?after=0&limit=1500`);
+    S.traceCache.set(seat, data);
+    return data;
+  }
+
+  function renderAgent(M, name) {
+    const st = M.seatsMap.get(name);
+    if (!st) { $("#pane").innerHTML = `<div class="ghost">Agent ${esc(name)} not found.</div>`; return; }
+    const cachePct = cacheRate(st.inTok, st.cachedTok);
+    const usdPct = M.totals.usd ? Math.round((st.usd / M.totals.usd) * 100) : 0;
+
+    $("#headMain").innerHTML = `${av(name, "s32", M.allSeatNames)}<h1>${esc(name)}</h1><span class="badge neu">${esc(st.model || st.harness)}</span>${M.groups.length > 1 ? `<span class="badge pub">group: ${esc(st.group)}</span>` : ""}`;
+    $("#headRight").innerHTML = `
+      <div class="seg">
+        <button class="${S.agentTab === "did" ? "on" : ""}" data-atab="did">Actions &amp; Comms</button>
+        <button class="${S.agentTab === "saw" ? "on" : ""}" data-atab="saw">What ${esc(name)} Saw</button>
+        <button class="${S.agentTab === "trace" ? "on" : ""}" data-atab="trace">Session Trace</button>
+      </div>`;
+
+    // Activity timeline strip
+    const span = Math.max(1, M.effT - S.t0);
+    const pctX = ts => Math.max(0, Math.min(100, ((ts - S.t0) / span) * 100));
+    const stripSpans = st.activeSpans.map(sp => {
+      const l = pctX(sp.start), r = pctX(sp.end);
+      return `<i class="span" style="left:${l}%;width:${Math.max(0.6, r - l)}%;background:${seatColor(name, M.allSeatNames)}" title="${fmtRel(sp.start)}–${fmtRel(sp.end)}"></i>`;
+    }).join("");
+    const stripMarks = st.markers.map(mk => {
+      const col = mk.type === "priv" ? "var(--priv)" : mk.type === "pub" ? "var(--pub)" : mk.type === "land" ? "var(--done)" : mk.type === "err" ? "var(--canceled)" : "var(--accent)";
+      return `<i class="mk" style="left:${pctX(mk.ts)}%;background:${col}" title="${fmtRel(mk.ts)} · ${esc(mk.label)}"></i>`;
+    }).join("");
+
+    // Communication partners breakdown (Public vs Private)
+    const partnerStats = new Map();
+    for (const [k, v] of M.commMatrix.public.entries()) {
+      const [a, b] = k.split("\0");
+      if (a === name) { const r = partnerStats.get(b) || { peer: b, pubOut: 0, privOut: 0, inC: 0 }; r.pubOut += v; partnerStats.set(b, r); }
+      if (b === name) { const r = partnerStats.get(a) || { peer: a, pubOut: 0, privOut: 0, inC: 0 }; r.inC += v; partnerStats.set(a, r); }
+    }
+    for (const [k, v] of M.commMatrix.private.entries()) {
+      const [a, b] = k.split("\0");
+      if (a === name) { const r = partnerStats.get(b) || { peer: b, pubOut: 0, privOut: 0, inC: 0 }; r.privOut += v; partnerStats.set(b, r); }
+      if (b === name) { const r = partnerStats.get(a) || { peer: a, pubOut: 0, privOut: 0, inC: 0 }; r.inC += v; partnerStats.set(a, r); }
+    }
+    const partners = [...partnerStats.values()].sort((a, b) => (b.pubOut + b.privOut + b.inC) - (a.pubOut + a.privOut + a.inC));
+    const maxP = Math.max(1, ...partners.map(p => p.pubOut + p.privOut + p.inC));
+
+    let mainBody = "";
+    if (S.agentTab === "did") {
+      const items = [];
+      for (const ev of M.feedEvents) {
+        const b = ev.body || {};
+        if (ev.kind === "a.channels.send" && ev.by === name) {
+          const priv = isPrivateMsg(ev, M.allSeatSet);
+          const peer = priv ? (ev.to || "") : "";
+          items.push({ ts: ev.ts, cat: priv ? "private" : "public", priv, kdCls: priv ? "priv" : "pub", kd: priv ? `🔒 DM → ${peer}` : `🌐 #${b.channel || "general"}`, html: fmtText(b.text || "") });
+        } else if (ev.kind === "git.push" && (b.seat || ev.by) === name) {
+          items.push({ ts: ev.ts, cat: "git", kdCls: "", kd: "git push", html: `<button class="sha csha" data-open-commit="${esc(b.sha || "")}">${esc((b.sha || "").slice(0, 8))}</button> <span class="cap">(${Math.round((b.bytes || 0) / 1024)} KB)</span>` });
+        } else if (ev.kind === "git.landed" && b.by === name) {
+          items.push({ ts: ev.ts, cat: "git", kdCls: "good", kd: "✓ landed", html: `Landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> onto <code>${esc(b.branch || "main")}</code>` });
+        } else if (ev.kind === "git.conflict" && b.by === name) {
+          items.push({ ts: ev.ts, cat: "git", kdCls: "bad", kd: "✕ conflict", html: `${esc(b.reason || "merge conflict")} on <code>${esc(b.branch || "main")}</code> (${(b.conflicts || []).length} files)` });
+        } else if (ev.kind.startsWith("a.issues.") && ev.by === name) {
+          const verb = ev.kind.replace("a.issues.", "");
+          items.push({ ts: ev.ts, cat: "issues", kdCls: "", kd: `issue ${verb}`, html: `${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || b.note || (b.tags ? "tags: " + b.tags.join(", ") : ""))}` });
+        } else if (ev.kind === "issues.claimed" && b.assignee === name) {
+          items.push({ ts: ev.ts, cat: "issues", kdCls: "good", kd: "claimed", html: `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ${esc(b.title || "")}` });
+        } else if (ev.kind === "sys.refusal" && (b.seat || ev.to) === name) {
+          items.push({ ts: ev.ts, cat: "refusals", kdCls: "bad", kd: `refused`, html: `<code>${esc(b.verb || "")}</code> — ${esc(b.kind || "")}: ${esc(b.text || "")}` });
+        }
+      }
+      const flt = items.filter(it => S.agentActionFilter === "all" || it.cat === S.agentActionFilter);
+      mainBody = `
+        <div class="sh">
+          <h2>Everything ${esc(name)} Did (${flt.length})</h2>
+          <div class="seg">
+            ${["all", "public", "private", "git", "issues", "refusals"].map(k => `<button class="${S.agentActionFilter === k ? "on" : ""}" data-af="${k}">${k === "public" ? "🌐 Public" : k === "private" ? "🔒 Private" : k[0].toUpperCase() + k.slice(1)}</button>`).join("")}
+          </div>
+        </div>
+        <div>
+          ${flt.length ? flt.map(it => `<div class="drow ${it.priv ? "priv-row" : ""}"><time>${fmtRel(it.ts)}</time><span class="kd ${it.kdCls}">${esc(it.kd)}</span><div class="tx">${it.html}</div></div>`).join("") : `<div class="none">No matching actions at ${fmtRel(M.effT)}.</div>`}
+        </div>`;
+    } else if (S.agentTab === "saw") {
+      // Exact information environment delivered to this agent!
+      const seenEvs = M.feedEvents.filter(ev => {
+        if (["meter.charge", "sys.tick", "sys.heartbeat", "sys.turn.end", "sys.session", "sys.boot"].includes(ev.kind)) return false;
+        return seatCanSeeEvent(ev, name, st.group, M.allSeatSet, M.embargo);
+      });
+      const rows = seenEvs.map(ev => {
+        const b = ev.body || {};
+        const isSelf = ev.by === name;
+        const priv = isPrivateMsg(ev, M.allSeatSet) || (Array.isArray(ev.topics) && ev.topics.length > 0 && ev.topics.every(t => t.startsWith("seat:")));
+        const visBadge = isSelf
+          ? `<span class="badge neu">Sent by ${esc(name)}</span>`
+          : priv
+            ? `<span class="badge priv">🔒 Private to ${esc(name)}</span>`
+            : `<span class="badge pub">🌐 Public${M.embargo ? ` (${esc(st.group)})` : ""}</span>`;
+        let summary = "";
+        if (ev.kind === "a.channels.send") summary = `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "")}`;
+        else if (ev.kind === "a.git.land") summary = `<b>${esc(ev.by)}</b> requested land of <button class="sha csha" data-open-commit="${esc(b.commit || "")}">${esc((b.commit || "HEAD").slice(0, 8))}</button> → <code>${esc(b.branch || "main")}</code>`;
+        else if (ev.kind === "git.landed") summary = `<b>${esc(b.by)}</b> landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> on <code>${esc(b.branch || "main")}</code>`;
+        else if (ev.kind === "git.conflict") summary = `<b>${esc(b.by)}</b> merge conflict (${esc(b.reason || "")})`;
+        else if (ev.kind === "git.push") summary = `<b>${esc(b.seat || ev.by)}</b> pushed <button class="sha csha" data-open-commit="${esc(b.sha || "")}">${esc((b.sha || "").slice(0, 8))}</button>`;
+        else if (ev.kind.startsWith("a.issues.")) summary = `<b>${esc(ev.by)}</b> ${esc(ev.kind.replace("a.issues.", "issue "))} ${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || "")}`;
+        else if (ev.kind === "issues.claimed") summary = `Assigned <button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> (${esc(b.title || "")})`;
+        else if (ev.kind === "winddown.notice") summary = `<b>Winddown:</b> ${esc(b.text || "")}`;
+        else if (ev.kind === "sys.refusal") summary = `<b>Refused</b> <code>${esc(b.verb || "")}</code>: ${esc(b.text || "")}`;
+        else summary = `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 160))}`;
+        return `<div class="drow ${priv && !isSelf ? "priv-row" : ""}" style="grid-template-columns:46px 145px minmax(0,1fr)"><time>${fmtRel(ev.ts)}</time><div>${visBadge}</div><div class="tx">${summary}</div></div>`;
+      }).join("");
+      mainBody = `
+        <div class="sh">
+          <h2>What ${esc(name)} Could See (${seenEvs.length} events)</h2>
+          <span class="cap">Filtered strictly by <code>event_topics</code> — excludes other agents' private DMs${M.embargo ? " and other embargoed groups" : ""}</span>
+        </div>
+        <div>${rows || `<div class="none">No visible events for ${esc(name)} yet.</div>`}</div>`;
+    } else {
+      mainBody = `<div id="traceMount"><div class="cap">Loading session-by-session trace for ${esc(name)}…</div></div>`;
+    }
+
+    const agentIssues = [...M.issues.values()].filter(i => i.author === name || i.assignee === name);
+    const agentLands = M.lands.filter(l => l.by === name);
+
+    $("#pane").innerHTML = `<div class="page">
+      <div class="tiles">
+        <div class="tile"><div class="k">Spent</div><div class="v">${fmtUsd(st.usd)}</div><div class="s">${usdPct}% of run · ${st.calls} calls</div></div>
+        <div class="tile"><div class="k">Tokens In</div><div class="v">${fmtTok(st.inTok + st.cachedTok)}</div><div class="s">${cachePct}% cache hit</div></div>
+        <div class="tile"><div class="k">Tokens Out</div><div class="v">${fmtTok(st.outTok)}</div><div class="s">avg ${st.calls ? Math.round(st.totalMs / st.calls) : 0} ms/call</div></div>
+        <div class="tile"><div class="k">Comms Split</div><div class="v">${st.pubMsgs} <span style="font-size:15px;color:var(--priv-ink)">/ ${st.privMsgs} dm</span></div><div class="s">public vs. private</div></div>
+        <div class="tile"><div class="k">Git</div><div class="v">${st.lands} <span style="font-size:15px;color:var(--text-3)">/ ${st.pushes}p</span></div><div class="s">${st.conflicts} conflict${st.conflicts === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Issues</div><div class="v">${st.issuesClaimed}</div><div class="s">${st.issuesOpened} opened · ${st.issuesClosed} closed</div></div>
+      </div>
+
+      <section class="card">
+        <div class="sh">
+          <h2>When ${esc(name)} Was Active</h2>
+          <div class="key">
+            <span><i class="sw" style="background:var(--pub)"></i>Public msg</span>
+            <span><i class="sw" style="background:var(--priv)"></i>Private DM</span>
+            <span><i class="sw" style="background:var(--done)"></i>Land</span>
+            <span><i class="sw" style="background:var(--canceled)"></i>Conflict/refusal</span>
+          </div>
+        </div>
+        <div class="strip">${stripSpans}${stripMarks}</div>
+        <div class="axis"><span>0:00</span><span>${fmtRel(S.t0 + span * 0.5)}</span><span>${fmtRel(M.effT)}</span></div>
+      </section>
+
+      <div class="split">
+        <section class="card g3">${mainBody}</section>
+        <div class="g1" style="display:flex;flex-direction:column;gap:18px">
+          <section class="card">
+            <h2>Communicates With</h2>
+            ${partners.length ? `<div class="bars">${partners.map(p => {
+              const tot = p.pubOut + p.privOut + p.inC;
+              const dk = dmKey(name, p.peer);
+              return `
+                <button class="nm" ${M.dms.has(dk) ? `data-nav="dm" data-id="${esc(dk)}"` : `data-open-agent="${esc(p.peer)}"`}>${av(p.peer, "s20", M.allSeatNames)}<span>${esc(p.peer)}</span></button>
+                <div class="stackbar" style="height:7px">
+                  <div style="width:${(p.pubOut / maxP) * 100}%;background:var(--pub)" title="Public out: ${p.pubOut}"></div>
+                  <div style="width:${(p.privOut / maxP) * 100}%;background:var(--priv)" title="Private DM out: ${p.privOut}"></div>
+                  <div style="width:${(p.inC / maxP) * 100}%;background:var(--todo-fill)" title="Inbound: ${p.inC}"></div>
+                </div>
+                <span class="n">${tot}</span>`;
+            }).join("")}</div>` : `<div class="none">No direct peer interactions yet.</div>`}
+          </section>
+
+          <section class="card">
+            <h2>Landed Commits (${agentLands.length})</h2>
+            ${agentLands.length ? agentLands.map(l => `<button class="qcard done" data-open-commit="${esc(l.tip || l.commit)}"><span class="csha">${esc((l.tip || l.commit).slice(0, 8))}</span><span class="what">${esc(l.branch)}</span><span class="cap">${fmtRel(l.ts)}</span></button>`).join("") : `<div class="none">No landed commits yet.</div>`}
+          </section>
+
+          <section class="card">
+            <h2>Touched Issues (${agentIssues.length})</h2>
+            ${agentIssues.length ? agentIssues.map(i => `<button class="row" style="height:28px;padding:0 4px" data-open-issue="${esc(i.id)}"><span class="iid">${esc(i.id)}</span><span class="lb">${esc(i.title)}</span></button>`).join("") : `<div class="none">No issues touched.</div>`}
+          </section>
+        </div>
+      </div>
+    </div>`;
+
+    if (S.agentTab === "trace") {
+      loadAgentTrace(name).then(tr => {
+        const mount = $("#traceMount");
+        if (!mount) return;
+        renderTraceInspector(mount, tr, M.effT);
+      }).catch(err => {
+        const mount = $("#traceMount");
+        if (mount) mount.innerHTML = `<div class="cap" style="color:var(--canceled)">Failed to load trace: ${esc(err.message)}</div>`;
+      });
+    }
+  }
+
+  function renderTraceInspector(mount, traceData, effT) {
+    const raw = (traceData.items || []).filter(it => !effT || !it.ts || it.ts <= effT + 1);
+    if (!raw.length) {
+      mount.innerHTML = `<div class="none">No trace entries recorded for ${esc(traceData.seat)} up to ${fmtRel(effT)}.</div>`;
+      return;
+    }
+    // Pair tool results by tool id so each tool call shows its collapsible output inline!
+    const resultsById = new Map();
+    for (const it of raw) {
+      const d = it.data || {};
+      if (it.kind === "result" && d.id) resultsById.set(d.id, it);
+    }
+    // Group by turn
+    const turns = new Map();
+    for (const it of raw) {
+      const d = it.data || {};
+      if (it.kind === "result" && d.id && resultsById.get(d.id) === it) continue; // rendered inside tool row
+      if (it.kind === "warn" || it.kind === "other") continue; // skip noisy parser chatter
+      const t = it.turn || 1;
+      if (!turns.has(t)) turns.set(t, []);
+      turns.get(t).push(it);
+    }
+    let html = `<div class="sh"><h2>Session Trace (${raw.length} events across ${turns.size} turns)</h2><span class="cap">Paired tool calls, thinking, responses &amp; errors</span></div>`;
+    let prevEnd = 0;
+    for (const [turnNo, list] of [...turns.entries()].sort((a, b) => a[0] - b[0])) {
+      const tStart = list[0]?.ts || 0, tEnd = list[list.length - 1]?.ts || 0;
+      if (prevEnd && tStart - prevEnd > 5) {
+        html += `<div class="divider">Idle / waiting ${fmtDur(tStart - prevEnd)}</div>`;
+      }
+      prevEnd = tEnd;
+      const rows = list.map(it => {
+        const d = it.data || {};
+        if (it.kind === "init") {
+          return `<div class="trow"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">init</span><div class="cap">Session started · model <code>${esc(d.model || "")}</code>${Array.isArray(d.tools) ? ` · ${d.tools.length} tools` : ""}</div></div>`;
+        }
+        if (it.kind === "think") {
+          const txt = d.text || "";
+          const tok = d.tokens ? `${d.tokens} thinking tokens` : "thinking";
+          return `<div class="trow k-think"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">think</span><div>${txt ? `<details><summary>${esc(tok)}</summary><pre>${esc(txt)}</pre></details>` : `<span class="cap">${esc(tok)}</span>`}</div></div>`;
+        }
+        if (it.kind === "say") {
+          return `<div class="trow k-say"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">say</span><div class="tx">${fmtText(d.text || it.text || "")}</div></div>`;
+        }
+        if (it.kind === "tool") {
+          const tname = d.name || "tool";
+          const inp = d.input || {};
+          const brief = inp.command || inp.file_path || inp.path || inp.pattern || inp.description || JSON.stringify(inp).slice(0, 140);
+          const res = d.id ? resultsById.get(d.id) : null;
+          const resData = res ? (res.data || {}) : null;
+          const isErr = !!(resData && (resData.error || (resData.exit != null && resData.exit !== 0)));
+          const outTxt = resData ? (resData.text || res.text || "") : "";
+          return `<div class="trow k-tool"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">${esc(tname.slice(0, 8))}</span><div style="min-width:0">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><code class="mono" style="font-size:12px">${esc(String(brief).slice(0, 180))}</code>${isErr ? `<span class="badge bad">error</span>` : res ? `<span class="badge ok">ok</span>` : ""}</div>
+            ${outTxt ? `<details ${isErr ? "open" : ""}><summary>Output (${outTxt.length} chars)</summary><pre>${esc(outTxt.slice(0, 6000))}</pre></details>` : ""}
+          </div></div>`;
+        }
+        if (it.kind === "error" || it.kind === "stderr") {
+          return `<div class="trow k-err"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">${esc(it.kind)}</span><pre style="margin:0">${esc(d.text || d.error || it.text || "")}</pre></div>`;
+        }
+        if (it.kind === "usage") {
+          return `<div class="trow k-usage"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">usage</span><div class="cap tnum">${esc(JSON.stringify(d.usage || d).slice(0, 180))}</div></div>`;
+        }
+        return `<div class="trow"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">${esc(it.kind)}</span><div class="cap">${esc((it.text || "").slice(0, 240))}</div></div>`;
+      }).join("");
+      html += `<details class="tturn" open><summary class="tturn-h"><span>Turn ${turnNo} · ${list.length} steps</span><span class="cap tnum">${fmtRel(tStart)} – ${fmtRel(tEnd)}</span></summary><div class="tturn-b">${rows}</div></details>`;
+    }
+    mount.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">${html}</div>`;
+  }
+
+  /* ---------- VIEW 6: Issues Board + Stacked Area + Issue Gantt ---------- */
+  function renderBoard(M) {
+    const all = [...M.issues.values()];
+    const doing = [], ready = [], blocked = [], closed = [];
+    for (const iss of all) {
+      if (iss.status === "closed") closed.push(iss);
+      else if (iss.needs.some(d => M.issues.get(d) && M.issues.get(d).status !== "closed")) blocked.push(iss);
+      else if (iss.assignee) doing.push(iss);
+      else ready.push(iss);
+    }
+    $("#headMain").innerHTML = `<h1>Issues Board</h1><span class="hsub">${all.length} issues · ${doing.length} claimed · ${ready.length} ready · ${closed.length} closed</span>`;
+    $("#headRight").innerHTML = "";
+
+    const renderGroup = (label, list, color) => {
+      if (!list.length) return "";
+      return `<section>
+        <div class="gh"><span class="sw" style="background:${color}"></span><span>${label}</span><span class="n">${list.length}</span></div>
+        ${list.map(i => `
+          <button class="irow" data-open-issue="${esc(i.id)}">
+            <span class="sw" style="background:${color};border-radius:50%"></span>
+            <span class="iid">${esc(i.id)}</span>
+            <span class="ttl"><span class="ttl-tx">${esc(i.title)}</span>${i.tags.length ? `<span class="tags">${i.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</span>` : ""}</span>
+            <span class="who">${i.assignee ? `${av(i.assignee, "s20", M.allSeatNames)}<span>${esc(i.assignee)}</span>` : `<span class="cap">${esc(i.author)}</span>`}</span>
+            <span class="when">${fmtRel(i.ts)}</span>
+          </button>`).join("")}
+      </section>`;
+    };
+
+    // Stacked area SVG ("How the board moved")
+    const span = Math.max(1, M.effT - S.t0);
+    const W = 420, H = 140, pad = { l: 28, r: 10, t: 10, b: 22 };
+    const maxI = Math.max(1, all.length);
+    const pts = M.issueHistory.length ? [...M.issueHistory, { ...M.issueHistory[M.issueHistory.length - 1], ts: M.effT }] : [];
+    const sx = ts => pad.l + ((ts - S.t0) / span) * (W - pad.l - pad.r);
+    const sy = v => H - pad.b - (v / maxI) * (H - pad.t - pad.b);
+    const areaPath = (topFn, botFn) => {
+      if (!pts.length) return "";
+      const top = pts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.ts).toFixed(1)},${sy(topFn(p)).toFixed(1)}`).join(" ");
+      const bot = [...pts].reverse().map(p => `L${sx(p.ts).toFixed(1)},${sy(botFn(p)).toFixed(1)}`).join(" ");
+      return `${top} ${bot} Z`;
+    };
+    const boardSvg = pts.length ? `
+      <svg class="chart" viewBox="0 0 ${W} ${H}">
+        <line class="ax" x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}"/>
+        <path d="${areaPath(p => p.closed, () => 0)}" fill="var(--done)" opacity=".75"/>
+        <path d="${areaPath(p => p.closed + p.claimed, p => p.closed)}" fill="var(--doing-fill)" opacity=".8"/>
+        <path d="${areaPath(p => p.closed + p.claimed + p.open + p.blocked, p => p.closed + p.claimed)}" fill="var(--todo-fill)" opacity=".6"/>
+        <text x="${pad.l}" y="${H - 6}">0:00</text>
+        <text x="${W - pad.r}" y="${H - 6}" text-anchor="end">${fmtRel(M.effT)}</text>
+        <text x="${pad.l - 4}" y="${pad.t + 8}" text-anchor="end">${maxI}</text>
+      </svg>` : `<div class="none">No issue transitions yet.</div>`;
+
+    // Gantt ("Each issue's life")
+    const lifeRows = all.slice(0, 30).map(iss => {
+      const bars = iss.spans.map(sp => {
+        const l = Math.max(0, Math.min(100, ((sp.start - S.t0) / span) * 100));
+        const r = Math.max(l + 1, Math.min(100, (((sp.end || M.effT) - S.t0) / span) * 100));
+        const col = sp.state === "doing" && sp.by ? seatColor(sp.by, M.allSeatNames) : "";
+        return `<i class="${sp.state}" style="left:${l}%;width:${r - l}%${col ? `;background:${col}` : ""}" title="${esc(iss.id)} · ${sp.state}${sp.by ? " (" + sp.by + ")" : ""}"></i>`;
+      }).join("");
+      return `<button class="life" data-open-issue="${esc(iss.id)}"><span class="iid">${esc(iss.id)}</span><span>${bars}</span></button>`;
+    }).join("");
+
+    $("#pane").innerHTML = `<div class="board">
+      <div class="blist">
+        ${all.length ? (
+          renderGroup("Claimed / In Progress", doing, "var(--doing-fill)") +
+          renderGroup("Ready / Open", ready, "var(--todo-fill)") +
+          renderGroup("Blocked (unmet dependencies)", blocked, "var(--canceled)") +
+          renderGroup("Closed / Done", closed, "var(--done)")
+        ) : `<div class="ghost">No issues opened in this run yet.</div>`}
+      </div>
+      <div class="bside">
+        <section>
+          <h2>How the Board Moved</h2>
+          ${boardSvg}
+          <div class="key">
+            <span><i class="sw" style="background:var(--done)"></i>Closed</span>
+            <span><i class="sw" style="background:var(--doing-fill)"></i>Claimed</span>
+            <span><i class="sw" style="background:var(--todo-fill)"></i>Open</span>
+          </div>
+        </section>
+        <section>
+          <h2>Each Issue's Life</h2>
+          <div style="display:flex;flex-direction:column;gap:2px">${lifeRows || `<div class="none">No issues yet.</div>`}</div>
+        </section>
+      </div>
+    </div>`;
+  }
+
+  /* ---------- VIEW 7: Cost & Tokens ---------- */
+  function renderCost(M) {
+    const seats = M.visibleSeats.map(n => M.seatsMap.get(n)).sort((a, b) => b.usd - a.usd);
+    const cachePct = cacheRate(M.totals.inTok, M.totals.cachedTok);
+    $("#headMain").innerHTML = `<h1>Cost &amp; Tokens</h1><span class="hsub">${fmtUsd(M.totals.usd)} across ${M.totals.calls} metered LLM calls</span>`;
+    $("#headRight").innerHTML = M.budgetUsd ? `<span class="badge neu">Cap ${fmtUsd(M.budgetUsd)}</span>` : "";
+
+    // Spend curve SVG
+    const W = 860, H = 190, pad = { l: 52, r: 16, t: 16, b: 26 };
+    const span = Math.max(1, M.effT - S.t0);
+    const maxY = Math.max(0.01, M.totals.usd * 1.1, M.budgetUsd ? M.budgetUsd * 1.05 : 0);
+    const sx = ts => pad.l + ((ts - S.t0) / span) * (W - pad.l - pad.r);
+    const sy = v => H - pad.b - (v / maxY) * (H - pad.t - pad.b);
+    const linePts = [{ ts: S.t0, totalUsd: 0 }, ...M.spendPoints, { ts: M.effT, totalUsd: M.totals.usd }];
+    const lineD = linePts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.ts).toFixed(1)},${sy(p.totalUsd).toFixed(1)}`).join(" ");
+    const areaD = `${lineD} L${sx(M.effT).toFixed(1)},${(H - pad.b).toFixed(1)} L${pad.l},${(H - pad.b).toFixed(1)} Z`;
+
+    const svg = `
+      <svg class="chart" viewBox="0 0 ${W} ${H}">
+        <line class="ax" x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}"/>
+        <line class="gl" x1="${pad.l}" y1="${sy(maxY / 2)}" x2="${W - pad.r}" y2="${sy(maxY / 2)}"/>
+        ${M.budgetUsd ? `<line x1="${pad.l}" y1="${sy(M.budgetUsd)}" x2="${W - pad.r}" y2="${sy(M.budgetUsd)}" stroke="var(--canceled)" stroke-dasharray="4 4"/><text x="${W - pad.r}" y="${sy(M.budgetUsd) - 4}" text-anchor="end" fill="var(--canceled)">Budget cap ${fmtUsd(M.budgetUsd)}</text>` : ""}
+        <path d="${areaD}" fill="var(--accent)" opacity=".14"/>
+        <path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+        <text x="${pad.l - 6}" y="${H - pad.b + 4}" text-anchor="end">$0</text>
+        <text x="${pad.l - 6}" y="${sy(maxY / 2) + 4}" text-anchor="end">${fmtUsd(maxY / 2)}</text>
+        <text x="${pad.l - 6}" y="${pad.t + 4}" text-anchor="end">${fmtUsd(maxY)}</text>
+        <text x="${pad.l}" y="${H - 6}">0:00</text>
+        <text x="${W - pad.r}" y="${H - 6}" text-anchor="end">${fmtRel(M.effT)}</text>
+      </svg>`;
+
+    const rows = seats.map(st => `
+      <tr data-agent="${esc(st.name)}">
+        <td><div class="nm">${av(st.name, "s20", M.allSeatNames)}<span>${esc(st.name)}</span></div></td>
+        <td class="mono">${esc(st.model || st.harness)}</td>
+        <td><b>${fmtUsd(st.usd)}</b></td>
+        <td>${M.totals.usd ? Math.round((st.usd / M.totals.usd) * 100) : 0}%</td>
+        <td>${st.calls}</td>
+        <td>${fmtTok(st.inTok + st.cachedTok)}</td>
+        <td>${cacheRate(st.inTok, st.cachedTok)}%</td>
+        <td>${fmtTok(st.outTok)}</td>
+        <td>${st.calls ? Math.round(st.totalMs / st.calls) + " ms" : "—"}</td>
+      </tr>`).join("");
+
+    $("#pane").innerHTML = `<div class="page">
+      <div class="tiles">
+        <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of cap` : "uncapped"}</div></div>
+        <div class="tile"><div class="k">Total Tokens</div><div class="v">${fmtTok(M.totals.tokens)}</div><div class="s">${fmtTok(M.totals.inTok + M.totals.cachedTok)} in · ${fmtTok(M.totals.outTok)} out</div></div>
+        <div class="tile"><div class="k">Cache Hit Rate</div><div class="v">${cachePct}%</div><div class="s">${fmtTok(M.totals.cachedTok)} cached tokens</div></div>
+        <div class="tile"><div class="k">LLM Calls</div><div class="v">${M.totals.calls}</div><div class="s">avg ${M.totals.calls ? Math.round(M.totals.ms / M.totals.calls) : 0} ms</div></div>
+      </div>
+      <section class="card"><h2>Cumulative Spend Over Time</h2>${svg}</section>
+      <section class="card">
+        <h2>Spend &amp; Token Breakdown by Agent</h2>
+        <div class="ox">
+          <table class="tbl">
+            <thead><tr><th>Agent</th><th>Model</th><th>Spent</th><th>Share</th><th>Calls</th><th>Input</th><th>Cache %</th><th>Output</th><th>Avg Latency</th></tr></thead>
+            <tbody>${rows}</tbody>
+            <tfoot><tr><td>Total</td><td></td><td>${fmtUsd(M.totals.usd)}</td><td>100%</td><td>${M.totals.calls}</td><td>${fmtTok(M.totals.inTok + M.totals.cachedTok)}</td><td>${cachePct}%</td><td>${fmtTok(M.totals.outTok)}</td><td>${M.totals.calls ? Math.round(M.totals.ms / M.totals.calls) + " ms" : "—"}</td></tr></tfoot>
+          </table>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  /* ---------- VIEW 8: Commits & Git ---------- */
+  function renderCommits(M) {
+    const cd = S.commitsData || { commits: [], branches: {}, seat_heads: {} };
+    const commits = cd.commits || [];
+    $("#headMain").innerHTML = `<h1>Commits &amp; Git</h1><span class="hsub">${commits.length} landed commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} pushes · ${M.conflicts.length} conflicts</span>`;
+    $("#headRight").innerHTML = Object.entries(cd.branches || {}).map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("");
+
+    const commitRows = commits.map(c => `
+      <button class="qcard done" style="max-width:none" data-open-commit="${esc(c.sha)}">
+        ${av(c.author, "s26", M.allSeatNames)}
+        <span class="csha">${esc(c.short)}</span>
+        <span class="what"><b>${esc(c.subject)}</b> <span class="cap">by ${esc(c.author)} on ${esc((c.branches || [c.branch]).join(", "))}</span></span>
+        <span class="cap">${c.files} files</span>
+        <span class="add">+${c.add}</span>
+        <span class="del">-${c.del}</span>
+      </button>`).join("");
+
+    const conflictRows = M.conflicts.map(cf => `
+      <button class="qcard failed" style="max-width:none" data-open-commit="${esc(cf.commit)}">
+        ${av(cf.by, "s26", M.allSeatNames)}
+        <span class="csha">${esc((cf.commit || "").slice(0, 8))}</span>
+        <span class="what"><b>${esc(cf.by)}</b> · ${esc(cf.reason)} on <code>${esc(cf.branch)}</code>${cf.conflicts.length ? ` <span class="cap">(${esc(cf.conflicts.slice(0, 4).join(", "))}${cf.conflicts.length > 4 ? ` +${cf.conflicts.length - 4}` : ""})</span>` : ""}</span>
+        <span class="cap">${fmtRel(cf.ts)}</span>
+      </button>`).join("");
+
+    const seatHeadRows = Object.entries(cd.seat_heads || {}).map(([seat, sha]) => `
+      <button class="qcard" style="max-width:none" data-open-commit="${esc(sha)}">
+        ${av(seat, "s26", M.allSeatNames)}
+        <span class="what"><b>${esc(seat)}</b> <span class="cap">refs/seats/${esc(seat)}/head</span></span>
+        <span class="csha">${esc(sha.slice(0, 10))}</span>
+        <span class="lk">View diff →</span>
+      </button>`).join("");
+
+    $("#pane").innerHTML = `<div class="page">
+      <section class="card">
+        <div class="sh"><h2>Landed Commits (${commits.length})</h2><span class="cap">Click any commit to inspect full syntax-highlighted diff</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px">${commitRows || `<div class="none">No landed commits on branch yet.</div>`}</div>
+      </section>
+      <div class="split">
+        <section class="card g2">
+          <h2>Seat Heads (Latest Pushes)</h2>
+          <div style="display:flex;flex-direction:column;gap:6px">${seatHeadRows || `<div class="none">No seat pushes recorded.</div>`}</div>
+        </section>
+        <section class="card g2">
+          <h2>Merge Conflicts &amp; Refused Lands (${M.conflicts.length})</h2>
+          <div style="display:flex;flex-direction:column;gap:6px">${conflictRows || `<div class="none">Zero merge conflicts!</div>`}</div>
+        </section>
+      </div>
+    </div>`;
+  }
+
+  /* ---------- VIEW 9: Cross-Seat FTS5 Trace Search ---------- */
+  async function runFtsSearch() {
+    S.fts.loading = true;
+    renderAll();
+    const params = new URLSearchParams({ limit: "80" });
+    if (S.fts.q.trim()) params.set("q", S.fts.q.trim());
+    if (S.fts.seat) params.set("seat", S.fts.seat);
+    if (S.fts.kind) params.set("kind", S.fts.kind);
+    try {
+      const res = await api(`/api/traces?${params.toString()}`);
+      S.fts.items = res.items || [];
+      S.fts.searched = true;
+    } catch (e) {
+      S.fts.items = [];
+    } finally {
+      S.fts.loading = false;
+      renderAll();
+    }
+  }
+
+  function renderSearch(M) {
+    $("#headMain").innerHTML = `<h1>Cross-Seat Trace Search</h1><span class="hsub">Instant SQLite FTS5 search across every agent's thoughts, tool calls, outputs &amp; errors</span>`;
+    $("#headRight").innerHTML = "";
+    const seatOpts = [`<option value="">All seats</option>`].concat(M.allSeatNames.map(s => `<option value="${esc(s)}" ${S.fts.seat === s ? "selected" : ""}>${esc(s)}</option>`)).join("");
+    const kindOpts = ["", "tool", "result", "say", "think", "error", "stderr", "usage"].map(k => `<option value="${k}" ${S.fts.kind === k ? "selected" : ""}>${k || "All kinds"}</option>`).join("");
+
+    const resultsHtml = S.fts.loading ? `<div class="cap">Searching traces…</div>`
+      : S.fts.items.length ? S.fts.items.map(it => `
+        <button class="drow" style="grid-template-columns:120px 64px minmax(0,1fr)" data-jump-trace="${esc(it.seat)}">
+          <div style="display:flex;align-items:center;gap:6px">${av(it.seat, "s16", M.allSeatNames)}<b>${esc(it.seat)}</b></div>
+          <span class="badge neu">${esc(it.kind)}</span>
+          <div style="min-width:0">
+            <div class="cap tnum">turn ${it.turn} · ${fmtRel(it.ts)}</div>
+            <div class="tx" style="font-size:13px">${esc((it.text || "").slice(0, 320))}</div>
+          </div>
+        </button>`).join("")
+      : `<div class="none">${S.fts.searched ? "No matching trace entries found." : "Enter a keyword (e.g. pytest, conflict, parser, error) or pick a seat/kind and press Search."}</div>`;
+
+    $("#pane").innerHTML = `<div class="page">
+      <form id="ftsForm" class="card" style="flex-direction:row;flex-wrap:wrap;align-items:center;gap:10px">
+        <input id="ftsQ" type="search" value="${esc(S.fts.q)}" placeholder="Search all agent traces (FTS5)…" style="flex:1;min-width:220px;height:36px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
+        <select id="ftsSeat" style="height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">${seatOpts}</select>
+        <select id="ftsKind" style="height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">${kindOpts}</select>
+        <button type="submit" style="height:36px;padding:0 16px;border-radius:8px;background:var(--accent);color:var(--on-accent);font-weight:600">Search</button>
+      </form>
+      <section class="card">
+        <h2>Results (${S.fts.items.length})</h2>
+        <div>${resultsHtml}</div>
+      </section>
+    </div>`;
+
+    $("#ftsForm").onsubmit = e => {
+      e.preventDefault();
+      S.fts.q = $("#ftsQ").value;
+      S.fts.seat = $("#ftsSeat").value;
+      S.fts.kind = $("#ftsKind").value;
+      runFtsSearch();
+    };
+  }
+
+  /* ---------- Time-travel playhead bar ---------- */
+  function renderTimeline(M) {
+    const span = Math.max(1, S.tMax - S.t0);
+    const atEnd = !isFinite(S.cursorTs) || S.cursorTs >= S.tMax - 0.05;
+    const ended = !!(S.meta && S.meta.ended);
+    const pct = atEnd ? 100 : Math.max(0, Math.min(100, ((S.cursorTs - S.t0) / span) * 100));
+
+    $("#tfill").style.width = pct + "%";
+    $("#thumb").style.left = pct + "%";
+    $("#tlA").textContent = fmtRel(atEnd ? S.tMax : S.cursorTs);
+    $("#tlB").textContent = fmtRel(S.tMax);
+    $("#play").textContent = S.playing ? "❚❚" : "▶";
+    $("#spd").textContent = S.speed + "×";
+
+    const lb = $("#liveBtn");
+    lb.classList.toggle("at", atEnd);
+    lb.classList.toggle("live", atEnd && !ended);
+    $("#liveLbl").textContent = atEnd ? (ended ? "At end" : "Live") : (ended ? "Jump to end" : "Back to live");
+
+    // Draw markers for lands, conflicts, private DMs across the full run
+    const marks = [];
+    for (const ev of S.events) {
+      if (ev.kind === "git.landed") marks.push({ ts: ev.ts, cls: "land", t: `Land by ${(ev.body && ev.body.by) || ""}` });
+      else if (ev.kind === "git.conflict") marks.push({ ts: ev.ts, cls: "conf", t: `Conflict by ${(ev.body && ev.body.by) || ""}` });
+      else if (ev.kind === "a.channels.send" && isPrivateMsg(ev, M.allSeatSet)) marks.push({ ts: ev.ts, cls: "priv", t: `Private DM` });
+    }
+    $("#tmarks").innerHTML = marks.slice(0, 200).map(mk => `<div class="mk ${mk.cls}" style="left:${Math.max(0, Math.min(100, ((mk.ts - S.t0) / span) * 100)).toFixed(2)}%" title="${esc(mk.t)} at ${fmtRel(mk.ts)}"></div>`).join("");
+  }
+
+  /* ---------- master render & delegation ---------- */
+  let lastModel = null;
+  function renderAll() {
+    const M = buildModel();
+    lastModel = M;
+    renderSidebar(M);
+    renderRail(M);
+    renderTimeline(M);
+
+    const r = S.route;
+    if (r.type === "patterns") renderPatterns(M);
+    else if (r.type === "comms") renderComms(M);
+    else if (r.type === "channel") renderChannel(M, r.id || "general");
+    else if (r.type === "dm") renderDm(M, r.id);
+    else if (r.type === "board") renderBoard(M);
+    else if (r.type === "cost") renderCost(M);
+    else if (r.type === "commits") renderCommits(M);
+    else if (r.type === "search") renderSearch(M);
+    else if (r.type === "agent") renderAgent(M, r.id);
+  }
+
+  // Global delegated click handler
+  document.addEventListener("click", e => {
+    const btn = e.target.closest("button, tr[data-agent]");
+    if (!btn) return;
+    if (btn.id === "moreAgents") { S.showAllAgents = true; renderAll(); return; }
+    if (btn.id === "lessAgents") { S.showAllAgents = false; renderAll(); return; }
+    if (btn.id === "moreIssues") { S.showAllIssues = true; renderAll(); return; }
+    if (btn.dataset.nav) { go({ type: btn.dataset.nav, id: btn.dataset.id }); return; }
+    if (btn.dataset.openAgent) { go({ type: "agent", id: btn.dataset.openAgent }); return; }
+    if (btn.dataset.agent) { go({ type: "agent", id: btn.dataset.agent }); return; }
+    if (btn.dataset.openCommit) { openCommitDrawer(btn.dataset.openCommit); return; }
+    if (btn.dataset.openThread && lastModel) { openThreadDrawer(btn.dataset.openThread, lastModel); return; }
+    if (btn.dataset.openIssue && lastModel) { openIssueDrawer(btn.dataset.openIssue, lastModel); return; }
+    if (btn.dataset.mat) { S.matrixMode = btn.dataset.mat; renderAll(); return; }
+    if (btn.dataset.cf) { S.commsFilter = btn.dataset.cf; renderAll(); return; }
+    if (btn.dataset.atab) { S.agentTab = btn.dataset.atab; renderAll(); return; }
+    if (btn.dataset.af) { S.agentActionFilter = btn.dataset.af; renderAll(); return; }
+    if (btn.dataset.jumpTrace) { S.agentTab = "trace"; go({ type: "agent", id: btn.dataset.jumpTrace }); return; }
+  });
+
+  $("#filter").oninput = e => { S.sidebarFilter = e.target.value; renderAll(); };
+  $("#grpSel").onchange = e => { S.groupFilter = e.target.value; renderAll(); };
+
+  // Timeline scrubbing & playback
+  function scrubAtClientX(clientX) {
+    const rect = $("#track").getBoundingClientRect();
+    const f = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    S.cursorTs = f >= 0.995 ? Infinity : S.t0 + f * Math.max(1, S.tMax - S.t0);
+    renderAll();
+  }
+  $("#track").addEventListener("pointerdown", e => {
+    stopPlay();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubAtClientX(e.clientX);
+    const move = ev => scrubAtClientX(ev.clientX);
+    const up = () => {
+      $("#track").removeEventListener("pointermove", move);
+      $("#track").removeEventListener("pointerup", up);
+    };
+    $("#track").addEventListener("pointermove", move);
+    $("#track").addEventListener("pointerup", up);
+  });
+  $("#liveBtn").onclick = () => { stopPlay(); S.cursorTs = Infinity; renderAll(); };
+  $("#spd").onclick = () => {
+    const spds = [1, 10, 60];
+    S.speed = spds[(spds.indexOf(S.speed) + 1) % spds.length];
+    renderTimeline(lastModel || buildModel());
+  };
+  function stopPlay() {
+    S.playing = false;
+    if (S.playTimer) { clearInterval(S.playTimer); S.playTimer = null; }
+  }
+  $("#play").onclick = () => {
+    if (S.playing) { stopPlay(); renderTimeline(lastModel || buildModel()); return; }
+    if (!isFinite(S.cursorTs) || S.cursorTs >= S.tMax - 0.1) S.cursorTs = S.t0;
+    S.playing = true;
+    S.playTimer = setInterval(() => {
+      S.cursorTs += S.speed * 0.2;
+      if (S.cursorTs >= S.tMax) { S.cursorTs = Infinity; stopPlay(); }
+      renderAll();
+    }, 200);
+    renderAll();
+  };
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && S.drawerOpen) closeDrawer();
+    if (e.key === " " && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
+      e.preventDefault();
+      $("#play").click();
+    }
+  });
+
+  /* ---------- data polling ---------- */
+  async function pullAllEvents() {
+    let pulled = 0;
+    while (true) {
+      const page = await api(`/api/events?after=${S.lastSeq}&limit=2000`);
+      const evs = page.events || [];
+      if (!evs.length) break;
+      for (const ev of evs) {
+        S.events.push(ev);
+        if (!S.t0 || ev.ts < S.t0) S.t0 = ev.ts;
+        if (ev.ts > S.tMax) S.tMax = ev.ts;
+      }
+      S.lastSeq = evs[evs.length - 1].seq;
+      pulled += evs.length;
+      if (evs.length < 2000 || S.lastSeq >= (page.last_seq || 0)) break;
+    }
+    return pulled;
+  }
+
+  async function refresh(initial = false) {
+    try {
+      const [meta, summary] = await Promise.all([api("/api/meta"), api("/api/summary")]);
+      S.meta = meta;
+      S.summary = summary;
+      if (initial) {
+        const [br, cm] = await Promise.all([
+          api("/api/brief").catch(() => ({ text: "" })),
+          api("/api/commits?limit=500").catch(() => ({ commits: [], branches: {}, seat_heads: {} })),
+        ]);
+        S.brief = br.text || "";
+        S.commitsData = cm;
+      } else if (meta.has_git) {
+        S.commitsData = await api("/api/commits?limit=500").catch(() => S.commitsData);
+      }
+      await pullAllEvents();
+      $("#authBox").classList.remove("on");
+      renderAll();
+      if (!meta.ended) {
+        clearTimeout(S.pollTimer);
+        S.pollTimer = setTimeout(() => refresh(false), 2500);
+      }
+    } catch (err) {
+      if (err.message !== "auth_required") {
+        $("#wsSt").innerHTML = `<span class="dot err"></span><span>${esc(err.message)}</span>`;
+      }
+    }
+  }
+
+  $("#tokGo").onclick = () => {
+    S.token = $("#tokIn").value.trim();
+    $("#tokErr").textContent = "";
+    try { sessionStorage.setItem("sw_v4_tok", S.token); } catch {}
+    refresh(true).catch(() => { $("#tokErr").textContent = "Invalid token"; });
+  };
+  $("#tokIn").addEventListener("keydown", e => { if (e.key === "Enter") $("#tokGo").click(); });
+
+  initTheme();
+  initToken();
+  refresh(true);
+})();
 </script>
 </body>
 </html>

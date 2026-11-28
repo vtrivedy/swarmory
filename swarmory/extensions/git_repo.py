@@ -30,6 +30,7 @@ from swarmory.extensions.view import scope_group
 from swarmory.paths import check_collisions, check_mode, check_path, in_paths
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+SHORT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}\Z")
 GIT_PATHS = frozenset({"/info/refs", "/git-upload-pack", "/git-receive-pack"})
 GIT_SERVICES = frozenset({"git-upload-pack", "git-receive-pack"})
@@ -202,7 +203,7 @@ class GitRepoExtension(BaseExtension):
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
         self.verify_fn = verify_fn or _sandbox_verify_tree
-        self.verbs = {"git.land": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
+        self.verbs = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
 
         self._groups: dict[str, _GroupGitState] = {}
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
@@ -266,6 +267,34 @@ class GitRepoExtension(BaseExtension):
         if self._store_path is not None and self._store_path.exists():
             return run_git(self.store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False) == sha
         return False
+
+    def resolve_seat_commit(self, seat: str, raw_commit: str | None, group: str | None = None) -> tuple[str | None, str | None]:
+        """Resolve omitted/HEAD/short-SHA commit to a full 40-char SHA pushed by seat. Returns (sha, error_kind)."""
+        states = [self._grp(group)] if group is not None else list(self._groups.values())
+        c = (raw_commit or "").strip()
+        if not c or c.upper() == "HEAD":
+            for st in states:
+                if head := st.latest_seat_head.get(seat):
+                    return head, None
+            if self._store_path is not None and self._store_path.exists():
+                if head := run_git(self._store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False):
+                    return head, None
+            return None, "not_pushed"
+        cl = c.lower()
+        if not SHORT_SHA_RE.match(cl):
+            return None, "bad_schema"
+        if len(cl) == 40:
+            return (cl, None) if self.has_push(seat, cl, group=group) else (None, "not_pushed")
+        matches = {s for st in states for s in st.pushed_by_seat.get(seat, ()) if s.startswith(cl)}
+        if self._store_path is not None and self._store_path.exists():
+            if head := run_git(self._store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False):
+                if head.startswith(cl):
+                    matches.add(head)
+        if len(matches) == 1:
+            return next(iter(matches)), None
+        if len(matches) > 1:
+            return None, "ambiguous"
+        return None, "not_pushed"
 
     def author_of_commit(self, sha: str, group: str | None = None) -> str | None:
         states = [self._grp(group)] if group is not None else list(self._groups.values())
@@ -396,9 +425,13 @@ class GitRepoExtension(BaseExtension):
         return None, sorted(set(conflicts))
 
     def land_commit_sync(self, rt: Any, ev: Event) -> Event:
-        commit = ev.body["commit"]
+        raw_commit = ev.body.get("commit")
+        resolved, _err = self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)
+        commit = resolved or str(raw_commit or "")
         branch = ev.body.get("branch") or self.group_branch(ev.group)
         message = ev.body.get("message") or f"land {commit[:12]} by {ev.by}"
+        if not SHA_RE.match(commit):
+            return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), f"unresolved commit {raw_commit!r}")
 
         for _ in range(5):
             with self._branch_locks[branch]:
@@ -475,16 +508,20 @@ class GitRepoExtension(BaseExtension):
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.git.land":
             return None
-        commit, branch = act.body["commit"], act.body.get("branch")
-        if not SHA_RE.match(commit):
-            return Refusal("bad_schema", "commit must be a 40-char lowercase hex SHA")
+        raw_commit, branch = act.body.get("commit"), act.body.get("branch")
+        resolved, err = self.resolve_seat_commit(act.by, raw_commit, group=act.group)
+        if err == "bad_schema":
+            return Refusal("bad_schema", "commit must be a 7-40 char hex SHA, HEAD, or omitted")
+        if err == "ambiguous":
+            return Refusal("bad_schema", f"short commit {raw_commit!r} is ambiguous; pass full 40-char SHA")
         if branch is not None:
             if not BRANCH_RE.match(branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
                 return Refusal("bad_schema", f"invalid branch name {branch!r}")
             if self._embargo_active and branch != self.group_branch(act.group):
                 return Refusal("embargoed", f"group {act.group!r} may only land on its own branch", 403)
-        if not self.has_push(act.by, commit, group=act.group):
-            return Refusal("not_pushed", f"commit {commit[:12]} was not pushed by seat {act.by!r}")
+        if resolved is None:
+            label = str(raw_commit)[:12] if raw_commit else "HEAD"
+            return Refusal("not_pushed", f"commit {label} was not pushed by seat {act.by!r}")
         return None
 
     async def on_start(self, rt: Any) -> None:

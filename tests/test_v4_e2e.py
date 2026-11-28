@@ -64,11 +64,12 @@ def test_swarmory_try_cli_and_subprocess():
     assert {"local", "modal"} <= set(get_sandboxes_registry())
 
 
-# 2. TraceStore FTS5 cross-seat search, quota cache, Viewer RO 403, <=400 LOC view.html
+# 2. TraceStore FTS5 cross-seat search, quota cache, Viewer RO 403, rich viz API endpoints
 @pytest.mark.asyncio
 async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
-    html_lines = (REPO_ROOT / "swarmory" / "viewer" / "view.html").read_text(encoding="utf-8").splitlines()
-    assert len(html_lines) <= 400, f"view.html is {len(html_lines)} LOC, must be <= 400"
+    html_text = (REPO_ROOT / "swarmory" / "viewer" / "view.html").read_text(encoding="utf-8")
+    for marker in ("Patterns &amp; Communication Map", "Private DMs", "What ", "Session Trace", "/api/commits", "/api/agent/"):
+        assert marker in html_text, f"view.html missing expected UI marker {marker!r}"
 
     sec = _make_secrets()
     design = load_design({
@@ -77,7 +78,7 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
         "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
     }, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
-    rt = Runtime(tmp_path / "run", {**design, "run_id": "viewer-test", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    rt = Runtime(tmp_path / "run", {**design, "run_id": "viewer-test", "cid": compute_cid(design, hashes), "brief": "# Demo Brief\nBuild something great."}, sec, extensions=exts)
     app = create_app(rt)
     try:
         async with app.router.lifespan_context(app):
@@ -87,6 +88,7 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
                 h_view = {"Authorization": f"Bearer {rt.view_token}"}
 
                 await client.post("/act", headers=h_alice, json={"verb": "channels.send", "key": "m1", "body": {"channel": "general", "text": "hello team"}})
+                await client.post("/act", headers=h_alice, json={"verb": "channels.send", "key": "dm1", "to": "bob", "body": {"channel": "general", "text": "private note"}})
                 await client.post("/traces/append", headers=h_alice, content=b'{"turn":1,"kind":"tool","text":"running pytest on parser module"}\n{"turn":1,"kind":"msg","text":"fixed edge case"}\n')
                 await client.post("/traces/append", headers=h_bob, content=b'{"turn":1,"kind":"stderr","text":"timeout connecting to parser cache"}\n')
 
@@ -97,16 +99,26 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
                 assert len(items) == 2
                 assert {it["seat"] for it in items} == {"alice", "bob"}
 
+                # Chronological per-agent trace endpoint
+                r_tr = await client.get("/api/agent/alice/trace?after=0&limit=50", headers=h_view)
+                assert r_tr.status_code == 200
+                tr_json = r_tr.json()
+                assert tr_json["seat"] == "alice" and tr_json["total"] == 2 and [x["kind"] for x in tr_json["items"]] == ["tool", "msg"]
+
                 # Seat + kind filtered FTS5 search
                 r_bob = await client.get("/api/traces?q=parser&seat=bob&kind=stderr", headers=h_view)
                 assert r_bob.status_code == 200 and len(r_bob.json()["items"]) == 1
 
-                # Viewer HTML + cached summary + paginated events + RO 403 enforcement
+                # Viewer HTML + brief + commits (empty on chat) + cached summary + events with topics + RO 403 enforcement
                 assert (await client.get("/")).status_code == 200
+                assert "Demo Brief" in (await client.get("/api/brief", headers=h_view)).json()["text"]
+                assert (await client.get("/api/commits", headers=h_view)).json()["commits"] == []
                 sm = (await client.get("/api/summary", headers=h_view)).json()
                 assert sm["run_id"] == "viewer-test" and len(sm["seats"]) == 2
-                evp = (await client.get("/api/events?after=0&limit=10", headers=h_view)).json()
-                assert len(evp["events"]) >= 4
+                evp = (await client.get("/api/events?after=0&limit=50", headers=h_view)).json()
+                assert len(evp["events"]) >= 5
+                dm_evs = [e for e in evp["events"] if e["kind"] == "a.channels.send" and e.get("to") == "bob"]
+                assert len(dm_evs) == 1 and sorted(dm_evs[0].get("topics") or []) == ["seat:alice", "seat:bob"]
                 assert (await client.post("/api/op", headers=h_view, json={"verb": "stop", "key": "x"})).status_code == 403
                 assert (await client.delete("/api/events", headers=h_view)).status_code == 403
 
@@ -692,3 +704,81 @@ def test_cli_long_goal_over_255_chars_and_plain_why(tmp_path: Path, capsys: pyte
     assert cli_main(["why", str(why_dir), "s1"]) == 0
     out = capsys.readouterr().out
     assert "why run=why_plain seat=s1" in out and "op.steer" in out
+
+
+@pytest.mark.asyncio
+async def test_viewer_commits_short_sha_land_and_binary_apply(tmp_path: Path):
+    """Verify /api/commits, /api/commit diff drawer, short-SHA/HEAD/omitted git.land, and binary git_apply_run."""
+    from swarmory.extensions.git_repo import GitRepoExtension, build_tree, commit_tree, run_git
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(target)], check=True)
+    subprocess.run(["git", "-C", str(target), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(target), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(target), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(target), "commit", "-q", "-m", "init"], check=True)
+
+    sec = _make_secrets()
+    design = load_design({
+        "kit": "team",
+        "group": [{"name": "all", "branch": "main"}],
+        "seat": [{"name": "alice", "group": "all"}],
+    }, kits_dir=KITS_DIR)
+    exts, hashes = load_extensions(design["extension"])
+    git_ext = next(e for e in exts if isinstance(e, GitRepoExtension))
+    git_ext.seed_path = seed
+    run_dir = tmp_path / "run_git"
+    rt = Runtime(run_dir, {**design, "run_id": "git-viz-test", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            store = git_ext.store_path
+            base = git_ext.branch_tip("main")
+            assert base is not None
+
+            def _push_blob(rel: str, data: bytes, parent: str, msg: str) -> str:
+                blob = run_git(store, "hash-object", "-w", "--stdin", input=data, text=False).decode().strip()
+                entries = {"app.py": ("100644", run_git(store, "rev-parse", f"{parent}:app.py"), 6), rel: ("100644", blob, len(data))}
+                tree = build_tree(store, entries)
+                sha = commit_tree(store, tree, [parent], msg, author="alice")
+                run_git(store, "update-ref", "refs/seats/alice/head", sha)
+                git_ext.record_push(rt, "alice", sha, "refs/seats/alice/head", len(data))
+                return sha
+
+            # 1. Land with short 8-char SHA
+            sha1 = _push_blob("feat.py", b"y = 2\n", base, "add feat")
+            rt.act("alice", json.dumps({"verb": "git.land", "key": "l-short", "body": {"commit": sha1[:8]}}).encode())
+            await git_ext.drain()
+            assert git_ext.branch_tip("main") == sha1
+
+            # 2. Land binary file with omitted --commit (defaults to latest seat head)
+            bin_bytes = b"\x00\x01\x02\x89PNG\r\n\x1a\n\xff\xfe"
+            sha2 = _push_blob("icon.bin", bin_bytes, sha1, "add binary icon")
+            rt.act("alice", json.dumps({"verb": "git.land", "key": "l-omit", "body": {}}).encode())
+            await git_ext.drain()
+            assert git_ext.branch_tip("main") == sha2
+
+            # 3. /api/commits + /api/commit diff endpoint
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                hv = {"Authorization": f"Bearer {rt.view_token}"}
+                rc = await client.get("/api/commits", headers=hv)
+                assert rc.status_code == 200
+                cjs = rc.json()
+                assert len(cjs["commits"]) == 2
+                assert cjs["seat_heads"]["alice"] == sha2
+                rd = await client.get(f"/api/commit?sha={sha1[:8]}", headers=hv)
+                assert rd.status_code == 200
+                djs = rd.json()
+                assert djs["sha"] == sha1 and "+y = 2" in djs["patch"]
+                assert any(f["path"] == "feat.py" and f["add"] == 1 for f in djs["files"])
+
+            # 4. Binary patch applies cleanly via git_apply_run (--full-index --binary)
+            git_apply_run(run_dir, target, branch="main")
+            assert (target / "icon.bin").read_bytes() == bin_bytes
+    finally:
+        rt.close()

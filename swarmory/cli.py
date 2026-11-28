@@ -75,7 +75,8 @@ def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> 
     store = Path(run_dir).resolve() / "store.git"
     if not store.is_dir():
         raise FileNotFoundError(f"no git store in {run_dir}")
-    return subprocess.run(["git", "--git-dir", str(store), "diff", *(["--stat"] if stat else []), f"refs/seed..refs/heads/{branch}"], capture_output=True, text=True, check=True).stdout
+    flags = ["--stat"] if stat else ["--full-index", "--binary"]
+    return subprocess.run(["git", "--git-dir", str(store), "diff", *flags, f"refs/seed..refs/heads/{branch}"], capture_output=True, text=True, check=True).stdout
 
 
 def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> str:

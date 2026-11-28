@@ -12,7 +12,7 @@ from starlette.routing import Route
 
 from swarmory.core import KeyMismatch, OverBudget, Refusal, Runtime
 from swarmory.traces import TraceStore
-from swarmory.viewer.server import VIEW_HTML_PATH, ViewerState
+from swarmory.viewer.server import ViewerState, viewer_routes
 
 MAX_WAIT_S, MAX_TRACE_BYTES = 30.0, 2 * 1024 * 1024
 
@@ -309,7 +309,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         return _err(403, "read_only", "viewer API is read-only")
 
     routes: list[Route] = [
-        Route("/", lambda _r: HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8")), methods=["GET"]),
+        *viewer_routes(srt.viewer),
         Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended, "stop_done": srt._stop_done}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
         Route("/brief.md", handle_brief_md, methods=["GET"]),
@@ -322,14 +322,6 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         Route("/view/{ext}", _view_ext(False), methods=["GET"]),
         Route("/op", handle_op, methods=["POST"]),
         Route("/status", handle_status, methods=["GET"]),
-        Route("/api/meta", _ro_get(lambda _q: srt.viewer.meta()), methods=["GET"]),
-        Route("/api/summary", _ro_get(lambda _q: srt.viewer.summary()), methods=["GET"]),
-        Route("/api/status", _ro_get(lambda _q: runtime.status()), methods=["GET"]),
-        Route("/api/events", _ro_get(lambda q: srt.viewer.events_page(after=max(0, int(q.query_params.get("after", "0"))), limit=min(500, max(1, int(q.query_params.get("limit", "100")))))), methods=["GET"]),
-        Route("/api/traces", _ro_get(lambda q: srt.traces.search(q=q.query_params.get("q") or None, seat=q.query_params.get("seat") or None, kind=q.query_params.get("kind") or None, after=max(0, int(q.query_params.get("after", "0"))), limit=min(500, max(1, int(q.query_params.get("limit", "50")))))), methods=["GET"]),
-        Route("/api/view/brief", _ro_get(lambda _q: build_brief(runtime, runtime.view())), methods=["GET"]),
-        Route("/api/view/{ext}", _view_ext(True), methods=["GET"]),
-        Route("/api/{path:path}", handle_api_ro_reject, methods=["POST", "PUT", "PATCH", "DELETE"]),
         Route("/internal/boot", _gw_call(runtime.internal_boot), methods=["GET", "POST"]),
         Route("/internal/hold", _gw_call(runtime.internal_hold), methods=["POST"]),
         Route("/internal/charge", _gw_call(runtime.internal_charge), methods=["POST"]),
