@@ -782,3 +782,86 @@ async def test_viewer_commits_short_sha_land_and_binary_apply(tmp_path: Path):
             assert (target / "icon.bin").read_bytes() == bin_bytes
     finally:
         rt.close()
+
+
+@pytest.mark.asyncio
+async def test_viewer_custom_extension_auto_panel_and_custom_ui(tmp_path: Path):
+    """Verify custom extensions auto-appear in live & offline viewer summaries, and --ui swaps served HTML."""
+    from swarmory.cli import build_parser
+    from swarmory.core.extensions import BaseExtension, EmittedEvent
+
+    class VotesExtension(BaseExtension):
+        name = "votes"
+        verbs = {"votes.cast": {"choice": ("str", 32)}}
+
+        def __init__(self) -> None:
+            self.tallies: dict[str, int] = {}
+            self.ballots: list[dict[str, str]] = []
+
+        def on_event(self, ev) -> None:
+            if ev.kind == "a.votes.cast":
+                ch = ev.body["choice"]
+                self.tallies[ch] = self.tallies.get(ch, 0) + 1
+                self.ballots.append({"seat": ev.by, "choice": ch})
+
+        def emit(self, ev, view) -> list[EmittedEvent]:
+            if ev.kind == "a.votes.cast":
+                return [EmittedEvent(kind="votes.tallied", key=f"tally:{ev.seq}", body={"tallies": dict(self.tallies)})]
+            return []
+
+        def snapshot(self, params, view) -> dict:
+            return {"total_votes": len(self.ballots), "leading": max(self.tallies, key=self.tallies.get) if self.tallies else "", "ballots": list(self.ballots)}
+
+    sec = _make_secrets()
+    design = load_design({
+        "kit": "chat",
+        "group": [{"name": "all"}],
+        "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
+    }, kits_dir=KITS_DIR)
+    exts, hashes = load_extensions(design["extension"])
+    exts.append(VotesExtension())
+    run_dir = tmp_path / "run_votes"
+    rt = Runtime(run_dir, {**design, "run_id": "votes-run", "cid": compute_cid(design, hashes)}, sec, extensions=exts)
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                ha = {"Authorization": f"Bearer {rt.seat_token('alice')}"}
+                hb = {"Authorization": f"Bearer {rt.seat_token('bob')}"}
+                hv = {"Authorization": f"Bearer {rt.view_token}"}
+
+                assert (await client.post("/act", headers=ha, json={"verb": "votes.cast", "key": "v1", "body": {"choice": "plan-a"}})).status_code == 200
+                assert (await client.post("/act", headers=hb, json={"verb": "votes.cast", "key": "v2", "body": {"choice": "plan-a"}})).status_code == 200
+
+                # Live viewer exposes custom extension snapshot in /api/summary and /api/view/votes
+                sm = (await client.get("/api/summary", headers=hv)).json()
+                assert sm["sections"]["votes"]["total_votes"] == 2
+                assert sm["sections"]["votes"]["leading"] == "plan-a"
+                rv = (await client.get("/api/view/votes", headers=hv)).json()
+                assert len(rv["ballots"]) == 2
+    finally:
+        rt.close()
+
+    # Offline viewer auto-folds custom extension events into sections["votes"] and supports custom --ui HTML
+    custom_html = tmp_path / "custom_ui.html"
+    custom_html.write_text("<!doctype html><html><body>CUSTOM SWARMORY UI</body></html>", encoding="utf-8")
+    vs = ViewerState(run_dir=run_dir, ui_path=custom_html)
+    try:
+        vapp = create_viewer_app(vs)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=vapp), base_url="http://v") as vc:
+            idx = await vc.get("/")
+            assert idx.status_code == 200 and "CUSTOM SWARMORY UI" in idx.text
+            off_sm = (await vc.get("/api/summary")).json()
+            assert off_sm["sections"]["votes"]["count"] == 4  # 2 casts + 2 tallies
+            assert off_sm["sections"]["votes"]["by_seat"] == {"alice": 1, "bob": 1}
+            off_ext = (await vc.get("/api/view/votes")).json()
+            assert off_ext["count"] == 4
+    finally:
+        vs.close()
+
+    with pytest.raises(FileNotFoundError):
+        ViewerState(run_dir=run_dir, ui_path=tmp_path / "missing.html")
+
+    parsed = build_parser().parse_args(["view", str(run_dir), "--ui", str(custom_html)])
+    assert parsed.ui == str(custom_html)
+    assert "Auto-rendered plugin panel" in (REPO_ROOT / "swarmory" / "viewer" / "view.html").read_text(encoding="utf-8")

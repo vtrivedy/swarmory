@@ -52,6 +52,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     tick, ended, end_why, run_id, cid = 0, False, None, cfg.get("run_id") or run.name, cfg.get("cid", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, ch_recent, scores, best_score, cutoff_seq = set(), [], [], {}, None
+    ext_activity: dict[str, dict[str, Any]] = {}
+    _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "git", "git_repo"})
 
     def _add_seat(s: dict[str, Any], ts: float) -> None:
         seats[s["name"]] = {"name": s["name"], "group": s.get("group", "all"), "model": s.get("model", ""), "harness": s.get("harness", ""),
@@ -105,17 +107,33 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             tid = str(b.get("target") or kind)
             scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "by": b.get("by") or b.get("seat") or ev.by, "landed": bool(b.get("landed", True))})
             best_score[tid] = float(val) if tid not in best_score else (min if b.get("better") == "lower" else max)(best_score[tid], float(val))
+        # Track custom / extra extension namespaces for offline viewer auto-rendering
+        ns = (kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0])
+        if ns and ns not in _BUILTIN_NS:
+            rec = ext_activity.setdefault(ns, {"count": 0, "kinds": {}, "by_seat": {}, "recent": []})
+            rec["count"] += 1
+            rec["kinds"][kind] = rec["kinds"].get(kind, 0) + 1
+            if ev.by in seats:
+                rec["by_seat"][ev.by] = rec["by_seat"].get(ev.by, 0) + 1
+            rec["recent"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "to": ev.to, "kind": kind, "body": b})
+            if len(rec["recent"]) > 50:
+                del rec["recent"][:-50]
         issues_ext.on_event(ev)
 
     all_iss = [iss for st in getattr(issues_ext, "_groups", {}).values() for iss in st.issues.values()]
     counts = {"total": len(all_iss), "open": sum(i["status"] == "open" for i in all_iss),
               "claimed": sum(i["status"] == "open" and bool(i.get("assignee")) for i in all_iss), "closed": sum(i["status"] == "closed" for i in all_iss)}
+    sections: dict[str, Any] = {
+        "channels": {"recent": ch_recent[-50:]},
+        "issues": {"counts": counts, "issues": all_iss},
+        "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
+        **ext_activity,
+    }
     return {
         "run_id": run_id, "cid": cid, "tick": tick, "ended": ended, "end_why": end_why, "last_seq": last_seq,
         "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "seats": seats,
         "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
         "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,
         "main_pulse": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},
-        "sections": {"channels": {"recent": ch_recent[-50:]}, "issues": {"counts": counts, "issues": all_iss},
-                     "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts}},
+        "sections": sections,
     }

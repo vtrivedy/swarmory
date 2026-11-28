@@ -961,6 +961,22 @@ button.drow:hover { background: var(--hover); }
     }
 
     const effT = Math.min(cut, S.tMax || S.t0);
+    // Discover extra/custom extensions from summary.sections + event namespaces
+    const CORE_NS = new Set(["sys", "op", "meter", "channels", "issues", "git", "git_repo"]);
+    const extEvents = new Map();
+    const sections = (S.summary && S.summary.sections) || {};
+    for (const k of Object.keys(sections)) {
+      if (!CORE_NS.has(k)) extEvents.set(k, []);
+    }
+    for (const ev of feedEvents) {
+      const ns = ev.kind.startsWith("a.") && ev.kind.indexOf(".", 2) > 0
+        ? ev.kind.slice(2, ev.kind.indexOf(".", 2))
+        : (ev.kind.includes(".") ? ev.kind.split(".")[0] : "");
+      if (ns && !CORE_NS.has(ns)) {
+        if (!extEvents.has(ns)) extEvents.set(ns, []);
+        extEvents.get(ns).push(ev);
+      }
+    }
     return {
       effT,
       allSeatNames,
@@ -983,6 +999,8 @@ button.drow:hover { background: var(--hover); }
       conflicts,
       refusals,
       feedEvents,
+      extEvents,
+      sections,
       commMatrix,
       dmLatencies,
       totals: { usd: totalUsd, tokens: totalTokens, inTok: totalIn, cachedTok: totalCached, outTok: totalOut, calls: totalCalls, ms: totalMs, pub: totalPub, priv: totalPriv },
@@ -1171,6 +1189,16 @@ button.drow:hover { background: var(--hover); }
       html += `<button class="tog" id="lessAgents">Show fewer</button>`;
     }
     html += `</div>`;
+
+    // Custom / extra extensions (auto-discovered from summary.sections & event log)
+    const extList = [...M.extEvents.entries()].filter(([k]) => match(k)).sort((a, b) => a[0].localeCompare(b[0]));
+    if (extList.length) {
+      html += `<div class="sec"><div class="sec-h"><span>Extensions</span><span>${extList.length}</span></div>`;
+      for (const [ename, evs] of extList) {
+        html += `<button class="row ${isSel("ext", ename) ? "sel" : ""}" data-nav="ext" data-id="${esc(ename)}"><span class="ic">❖</span><span class="lb">${esc(ename)}</span><span class="cnt">${evs.length}</span></button>`;
+      }
+      html += `</div>`;
+    }
 
     // Issues quick list
     const issList = [...M.issues.values()].filter(i => match(i.id) || match(i.title));
@@ -2028,6 +2056,74 @@ button.drow:hover { background: var(--hover); }
     };
   }
 
+  /* ---------- VIEW 10: Auto-Rendered Custom Extension Panel ---------- */
+  function renderExtension(M, name) {
+    const snap = (M.sections && M.sections[name]) || null;
+    const evs = M.extEvents.get(name) || [];
+    $("#headMain").innerHTML = `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered plugin panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
+    $("#headRight").innerHTML = "";
+
+    // Extract scalar KPIs, object arrays, and nested objects from snapshot
+    const scalars = [];
+    const tables = [];
+    if (snap && typeof snap === "object" && !Array.isArray(snap)) {
+      for (const [k, v] of Object.entries(snap)) {
+        if (k === "recent") continue;
+        if (typeof v === "number" || typeof v === "boolean" || (typeof v === "string" && v.length <= 48)) {
+          scalars.push([k, v]);
+        } else if (Array.isArray(v) && v.length && v.every(x => x && typeof x === "object" && !Array.isArray(x))) {
+          tables.push([k, v]);
+        }
+      }
+    }
+
+    // Per-agent activity counts for this extension
+    const bySeat = new Map();
+    for (const ev of evs) {
+      if (M.allSeatSet.has(ev.by)) bySeat.set(ev.by, (bySeat.get(ev.by) || 0) + 1);
+    }
+    const seatBars = [...bySeat.entries()].sort((a, b) => b[1] - a[1]);
+    const maxS = Math.max(1, ...seatBars.map(x => x[1]));
+
+    const tilesHtml = scalars.length ? `<div class="tiles">${scalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
+    const tablesHtml = tables.map(([k, arr]) => {
+      const cols = [...new Set(arr.slice(0, 20).flatMap(o => Object.keys(o)))].slice(0, 8);
+      return `<section class="card"><h2>${esc(k)} (${arr.length})</h2><div class="ox"><table class="tbl"><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${arr.slice(0, 50).map(o => `<tr>${cols.map(c => `<td>${esc(typeof o[c] === "object" ? JSON.stringify(o[c]) : o[c] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>`;
+    }).join("");
+
+    const evRows = evs.slice().reverse().slice(0, 200).map(ev => {
+      const priv = Array.isArray(ev.topics) && ev.topics.length > 0 && ev.topics.every(t => t.startsWith("seat:"));
+      const badge = priv ? `<span class="badge priv">🔒 Private</span>` : `<span class="badge pub">🌐 Public</span>`;
+      return `<div class="drow ${priv ? "priv-row" : ""}" style="grid-template-columns:46px 140px 84px minmax(0,1fr)">
+        <time>${fmtRel(ev.ts)}</time>
+        <div style="display:flex;align-items:center;gap:6px;min-width:0">${av(ev.by, "s16", M.allSeatNames)}<button class="nm" style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis" data-open-agent="${esc(ev.by)}">${esc(ev.by)}</button></div>
+        <div>${badge}</div>
+        <div class="tx" style="font-size:13px"><code>${esc(ev.kind)}</code> ${esc(JSON.stringify(ev.body || {}).slice(0, 260))}</div>
+      </div>`;
+    }).join("");
+
+    $("#pane").innerHTML = `<div class="page">
+      ${tilesHtml}
+      ${tablesHtml}
+      <div class="split">
+        <section class="card g3">
+          <div class="sh"><h2>Extension Event Stream (${evs.length})</h2><span class="cap">Time-travel synced to ${fmtRel(M.effT)}</span></div>
+          <div>${evRows || `<div class="none">No events recorded for ${esc(name)} up to ${fmtRel(M.effT)}.</div>`}</div>
+        </section>
+        <div class="g1" style="display:flex;flex-direction:column;gap:18px">
+          <section class="card">
+            <h2>Activity by Agent</h2>
+            ${seatBars.length ? `<div class="bars">${seatBars.map(([s, n]) => `
+              <button class="nm" data-open-agent="${esc(s)}">${av(s, "s20", M.allSeatNames)}<span>${esc(s)}</span></button>
+              <div class="meter"><i style="width:${(n / maxS) * 100}%;background:${seatColor(s, M.allSeatNames)}"></i></div>
+              <span class="n">${n}</span>`).join("")}</div>` : `<div class="none">No per-agent actions yet.</div>`}
+          </section>
+          ${snap ? `<section class="card"><h2>Live / Folded Snapshot</h2><details open><summary class="cap">Raw JSON (/api/view/${esc(name)})</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(snap, null, 2))}</pre></details></section>` : ""}
+        </div>
+      </div>
+    </div>`;
+  }
+
   /* ---------- Time-travel playhead bar ---------- */
   function renderTimeline(M) {
     const span = Math.max(1, S.tMax - S.t0);
@@ -2076,6 +2172,7 @@ button.drow:hover { background: var(--hover); }
     else if (r.type === "commits") renderCommits(M);
     else if (r.type === "search") renderSearch(M);
     else if (r.type === "agent") renderAgent(M, r.id);
+    else if (r.type === "ext") renderExtension(M, r.id);
   }
 
   // Global delegated click handler

@@ -239,7 +239,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_view(args: argparse.Namespace) -> int:
     import uvicorn
     from swarmory.viewer import ViewerState, create_viewer_app
-    state = ViewerState(run_dir=Path(args.run), view_token=args.token or "")
+    ui = Path(args.ui) if getattr(args, "ui", None) else None
+    state = ViewerState(run_dir=Path(args.run), view_token=args.token or "", ui_path=ui)
     print(f"viewer listening on http://{args.host}:{args.port}/")
     try: uvicorn.run(create_viewer_app(state), host=args.host, port=args.port, log_level="warning")
     finally: state.close()
@@ -428,6 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--host", default="127.0.0.1")
     pv.add_argument("--port", type=int, default=8787)
     pv.add_argument("--token", default="")
+    pv.add_argument("--ui", default=None, help="Path to custom HTML viewer file to serve instead of built-in UI")
     pv.set_defaults(fn=_cmd_view)
 
     pst = sub.add_parser("steer", help="Send operator steer")

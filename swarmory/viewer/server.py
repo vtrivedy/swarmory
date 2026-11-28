@@ -60,11 +60,19 @@ class ViewerState:
         view_token: str | None = None,
         op_token: str | None = None,
         cache_ttl: float = 2.5,
+        ui_path: Path | None = None,
     ):
         self.runtime = runtime
         self.run_dir = Path(run_dir) if run_dir else (runtime.folder if runtime is not None else None)
         if self.run_dir is None:
             raise ValueError("ViewerState requires runtime or run_dir")
+        if ui_path is not None:
+            resolved_ui = Path(ui_path).expanduser().resolve()
+            if not resolved_ui.is_file():
+                raise FileNotFoundError(f"custom viewer UI not found: {resolved_ui}")
+            self.ui_path = resolved_ui
+        else:
+            self.ui_path = VIEW_HTML_PATH
         self.view_token = view_token if view_token is not None else (runtime.view_token if runtime else "")
         self.op_token = op_token if op_token is not None else (runtime.op_token if runtime else "")
         self.cache_ttl = float(cache_ttl)
@@ -320,7 +328,7 @@ class ViewerState:
 
 def viewer_routes(state: ViewerState) -> list[Route]:
     async def handle_index(_request: Request) -> Response:
-        return HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8"))
+        return HTMLResponse(state.ui_path.read_text(encoding="utf-8"))
 
     async def handle_meta(request: Request) -> Response:
         state.check_auth(request)
