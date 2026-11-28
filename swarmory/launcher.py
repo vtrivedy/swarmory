@@ -115,6 +115,9 @@ def load_secrets(run_id: str, base: Path = None) -> dict:
     d.mkdir(parents=True, exist_ok=True)
     os.chmod(d, 0o750)
     for name, mode in (("secret", 0o600), ("op", 0o600), ("view", 0o600), ("gateway", 0o640)):
+        if name == "gateway" and (gw_file := os.environ.get("SWARMORY_GW_AUTH_FILE")) and Path(gw_file).is_file():
+            out["gateway"] = Path(gw_file).read_text().strip()
+            continue
         p = d / name
         if not p.exists():
             with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
@@ -209,9 +212,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/op":
                 if self.command != "POST":
                     raise Refusal("method_not_allowed", "POST required", 405)
+                raw_op = read_http_body(self, cap)
                 if not hmac.compare_digest(tok, k.op_token):
                     raise Refusal("stale_token", "operator token required", 403)
-                req = json.loads(read_http_body(self, cap) or b"{}")
+                req = json.loads(raw_op or b"{}")
                 return self.send_json(200, handle_op(k, req, getattr(self.server, "launcher", None)))
             if path in ("/log", "/status") or path == "/traces" or path.startswith("/traces/"):
                 if self.command != "GET":

@@ -1,14 +1,17 @@
 """Modal cloud backend: 4-verb ModalBox, 3-UID server secret-splitter, bounded Volume sync, and export."""
 import argparse
 import io
+import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tarfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from swarmory.backends import BoxStartError, validate_net
 from swarmory.launcher import check_seat_env
@@ -89,18 +92,98 @@ def split_secrets(env: dict, runtime_dir: Path, *, scrub_parent: bool = False,
     return {"front": front_env, "gateway": gw_env, "kernel": kern_env, "gw_auth_file": str(gw_auth_path)}
 
 
+PACKAGE_DIR = Path(__file__).resolve().parents[1]
+AGENT_APT = ("git", "ca-certificates", "curl", "build-essential", "procps", "jq", "ripgrep", "less")
+AGENT_RUN = (
+    "curl -fsSL https://deb.nodesource.com/setup_22.x | bash -",
+    "apt-get install -y nodejs",
+    "npm install -g @anthropic-ai/claude-code@2.1.312",
+    "npm install -g @openai/codex@0.166.0",
+    "npm install -g @mariozechner/pi-coding-agent@0.73.1",
+    "curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin",
+)
+SERVER_USERS = ("swfront", "swgateway", "swkernel")
+
+
+def _baked(image, package_dir: Path = None):
+    pkg = Path(package_dir) if package_dir else PACKAGE_DIR
+    image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__"])
+    kits = pkg.parent / "kits"
+    if kits.is_dir():
+        image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
+    return image.run_commands(
+        f"printf '#!/bin/sh\\nPYTHONPATH={CODE_DIR} exec python3 -m swarmory.cli \"$@\"\\n' "
+        "> /usr/local/bin/swarmory && chmod 755 /usr/local/bin/swarmory"
+    ).env({"PYTHONPATH": CODE_DIR})
+
+
+def agent_image(package_dir: Path = None, modal_mod=None):
+    """Modal agent image: Python 3.12, git, Node 22, claude-code, codex, pi, agy, and baked swarmory CLI."""
+    m = _modal(modal_mod)
+    base = m.Image.debian_slim(python_version="3.12").apt_install(*AGENT_APT).run_commands(*AGENT_RUN)
+    return _baked(base, package_dir)
+
+
+def server_image(package_dir: Path = None, modal_mod=None):
+    """Modal 3-UID server image: Python 3.12, git, procps, modal==1.6.3, 3 unprivileged users, baked swarmory."""
+    m = _modal(modal_mod)
+    user_cmds = (
+        " && ".join(f"(id -u {u} >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin {u})" for u in SERVER_USERS)
+        + " && usermod -aG swfront,swgateway swkernel"
+    )
+    base = (
+        m.Image.debian_slim(python_version="3.12")
+        .apt_install("git", "ca-certificates", "procps")
+        .pip_install("modal==1.6.3")
+        .run_commands(user_cmds)
+    )
+    return _baked(base, package_dir)
+
+
+def resolve_server_uids() -> dict[str, tuple[int, int]] | None:
+    if os.geteuid() != 0:
+        return None
+    try:
+        import pwd
+        return {
+            "front": (pwd.getpwnam("swfront").pw_uid, pwd.getpwnam("swfront").pw_gid),
+            "gateway": (pwd.getpwnam("swgateway").pw_uid, pwd.getpwnam("swgateway").pw_gid),
+            "kernel": (pwd.getpwnam("swkernel").pw_uid, pwd.getpwnam("swkernel").pw_gid),
+        }
+    except (ImportError, KeyError):
+        return None
+
+
 def modal_server_entrypoint(runtime_dir: Path, data_dir: Path = Path(DATA_DIR), port: int = 8080,
                             uids: dict[str, tuple[int, int]] | None = None, spawn=None,
-                            env: dict | None = None) -> dict:
+                            env: dict | None = None, subscription: bool = False) -> dict:
     """Splits modal.Secret env for 3 UIDs, scrubs parent env, and spawns gateway + front (+ runs dir)."""
     target_env = os.environ if env is None else env
+    uids = resolve_server_uids() if uids is None else uids
     kernel_uid = uids["kernel"][0] if (uids and "kernel" in uids) else None
     gw_gid = uids["gateway"][1] if (uids and "gateway" in uids) else None
+    front_gid = uids["front"][1] if (uids and "front" in uids) else None
     split = split_secrets(target_env, runtime_dir, scrub_parent=True, kernel_uid=kernel_uid, gw_gid=gw_gid)
-    runs_dir = Path(data_dir) / "runs"
+    if (Path(CODE_DIR) / "swarmory").is_dir():
+        for role in ("front", "gateway", "kernel"):
+            cur = split[role].get("PYTHONPATH", "")
+            parts = [p for p in cur.split(os.pathsep) if p]
+            if CODE_DIR not in parts:
+                split[role]["PYTHONPATH"] = os.pathsep.join([CODE_DIR, *parts])
+    runs_dir = Path(runtime_dir) / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("runs", "seats", "state"):
+        d = Path(data_dir) / sub
+        d.mkdir(parents=True, exist_ok=True)
+        if uids and os.geteuid() == 0 and "kernel" in uids:
+            os.chown(d, uids["kernel"][0], uids["kernel"][1])
     gw_dir = Path(runtime_dir) / "gw"
     gw_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(gw_dir, 0o755)
+    os.chmod(gw_dir, 0o750 if (uids and os.geteuid() == 0) else 0o755)
+    if uids and os.geteuid() == 0 and "gateway" in uids and front_gid is not None:
+        os.chown(gw_dir, uids["gateway"][0], front_gid)
+        os.chown(runs_dir, uids["kernel"][0], front_gid)
+        os.chmod(runs_dir, 0o755)
     gw_sock = gw_dir / "gateway.sock"
     popen = spawn or subprocess.Popen
 
@@ -109,7 +192,11 @@ def modal_server_entrypoint(runtime_dir: Path, data_dir: Path = Path(DATA_DIR), 
             return {}
         return {"user": uids[role][0], "group": uids[role][1]}
 
-    gw_cmd = [sys.executable, "-m", "swarmory.gateway", "--socket", str(gw_sock)]
+    gw_cmd = [
+        sys.executable, "-m", "swarmory.gateway", "--socket", str(gw_sock),
+        "--runs-dir", str(runs_dir), "--gw-auth-file", split["gw_auth_file"],
+        *(["--subscription"] if subscription else []),
+    ]
     front_cmd = [sys.executable, "-m", "swarmory.front", "--host", "0.0.0.0", "--port", str(port),
                  "--gateway", f"unix:{gw_sock}", "--runs-dir", str(runs_dir)]
     procs = {
@@ -374,7 +461,8 @@ class ModalBox:
             raise ValueError("candidate run requires net='none'")
         check_seat_env(spec.get("env") or {})
         m = _modal(self._mod)
-        sb_timeout = max(30, int(timeout) + 30)
+        eff_timeout = max(float(timeout), 90.0)
+        sb_timeout = max(60, int(eff_timeout) + 60)
         try:
             sb = m.Sandbox.create(
                 "sleep", str(sb_timeout),
@@ -398,21 +486,22 @@ class ModalBox:
             except Exception:
                 pass
 
-        timer = threading.Timer(timeout, _kill)
-        timer.start()
+        timer = None
         try:
             payload = _pack_candidate_tar(spec["cwd"], list(spec.get("ro_mounts") or ()))
             stage = sb.exec("sh", "-c", "mkdir -p /work /judge && tar -x -C / && chmod -R a-w /work /judge",
-                            text=False, timeout=max(15, int(timeout)))
+                            text=False, timeout=30)
             stage.stdin.write(payload)
             stage.stdin.write_eof()
             stage.stdin.drain()
             if stage.wait() != 0:
                 raise BoxStartError("failed to stage candidate tree into modal sandbox")
 
+            timer = threading.Timer(eff_timeout, _kill)
+            timer.start()
             run_env = {"TMPDIR": "/tmp", "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", **(spec.get("env") or {})}
             unpriv_cmd = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--", *spec["cmd"])
-            proc = sb.exec(*unpriv_cmd, workdir="/work", env=run_env, text=False, timeout=max(5, int(timeout)))
+            proc = sb.exec(*unpriv_cmd, workdir="/work", env=run_env, text=False, timeout=int(eff_timeout))
             stdin, stdout = _ModalStdin(proc.stdin), _ModalStdout(proc.stdout)
             result = io_handler(stdin, stdout)
             try:
@@ -427,7 +516,8 @@ class ModalBox:
             _kill()
             return None, None
         finally:
-            timer.cancel()
+            if timer is not None:
+                timer.cancel()
             try:
                 sb.terminate(wait=True)
             except Exception:
@@ -447,7 +537,8 @@ def export_run(run_id: str, out_dir: Path, volume_name: str = VOLUME_NAME, modal
     for ent in entries:
         epath = str(getattr(ent, "path", ent)).lstrip("/")
         etype = getattr(ent, "type", None)
-        if str(etype).endswith("DIRECTORY") or epath.endswith("/"):
+        is_file = (etype is None or etype == 1 or getattr(etype, "name", "") == "FILE" or str(etype).endswith("FILE"))
+        if not is_file or epath.endswith("/"):
             continue
         if not epath.startswith(prefix + "/"):
             continue
@@ -466,6 +557,213 @@ def export_run(run_id: str, out_dir: Path, volume_name: str = VOLUME_NAME, modal
     return {"run_id": run_id, "out": str(out), "files": files, "bytes": total_bytes}
 
 
+class ModalLauncher:
+    """Supervises seat Modal Sandboxes via ModalBox: fail-closed allowlist, sub_path, zero Secrets, tag re-adoption."""
+
+    def __init__(self, kernel, modal_box: ModalBox, public_url: str, data_dir: str | Path = DATA_DIR):
+        self.k = kernel
+        self.box = modal_box
+        self.public_url = public_url.rstrip("/")
+        self.server_host = urlsplit(self.public_url).hostname or ""
+        if not self.server_host:
+            raise ValueError(f"invalid public_url for ModalLauncher: {public_url!r}")
+        self.data_dir = Path(data_dir)
+        self.run_id = self.k.boot.get("run_id") or self.k.folder.name
+        self.box_ids: dict[str, str] = {}
+
+    def finished(self, name: str) -> bool:
+        ex = self.k.exits.get(name, [])
+        return 0 in ex or len(ex) >= 5
+
+    def start(self, seat_box: dict, reset_to: str = None, fresh_session: bool = False):
+        name = seat_box["name"]
+        sdir = self.data_dir / "seats" / self.run_id / name
+        (sdir / "home").mkdir(parents=True, exist_ok=True)
+        tok_file = sdir / ".door_token"
+        with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400), "w") as f:
+            f.write(self.k.door_token(name))
+        os.chmod(tok_file, 0o400)
+        src_guide = self.k.folder / "guides" / f"{name}.md"
+        if src_guide.is_file():
+            shutil.copyfile(src_guide, sdir / "guide.md")
+        raw_args = seat_box.get("args")
+        cli_args = raw_args if isinstance(raw_args, list) else []
+        model_name = seat_box.get("model") or ""
+        mmeta = (self.k.boot.get("model_meta") or {}).get(model_name)
+        hspec = {k: seat_box[k] for k in ("run", "resume", "setup") if k in seat_box}
+        env = {
+            "SWARMORY_URL": f"{self.public_url}/r/{self.run_id}",
+            "SWARMORY_GATEWAY_URL": f"{self.public_url}/r/{self.run_id}/model",
+            "SWARMORY_TOKEN_FILE": f"{SEAT_MOUNT}/.door_token",
+            "SWARMORY_GW_TOKEN": self.k.gw_token(name),
+            "SWARMORY_NAME": name,
+            "SWARMORY_CELL": seat_box["cell"],
+            "SWARMORY_LINE": seat_box["line"],
+            "SWARMORY_SEED": str(self.k.boot["seed"]),
+            "SWARMORY_TICK_DRIVER": self.k.tick_driver,
+            "SWARMORY_HARNESS": seat_box["harness"],
+            **({"SWARMORY_HARNESS_SPEC": json.dumps(hspec)} if hspec else {}),
+            "SWARMORY_MODEL": model_name,
+            **({"SWARMORY_MODEL_META": json.dumps(mmeta)} if mmeta else {}),
+            "SWARMORY_DIR": SEAT_MOUNT,
+            "SWARMORY_GUIDE": f"{SEAT_MOUNT}/guide.md",
+            "SWARMORY_ARGS": json.dumps(cli_args),
+            "SWARMORY_HOOKS_MIDTURN": "1" if self.k.design.get("hooks_midturn") else "0",
+            "SWARMORY_DEADLINE": str(round(time.time() + float(self.k.boot.get("seconds", 600)), 1)),
+            "PYTHONPATH": CODE_DIR,
+        }
+        if reset_to:
+            env["SWARMORY_RESET_TO"] = reset_to
+        if fresh_session:
+            env["SWARMORY_FRESH_SESSION"] = "1"
+        cmd = [
+            "bash", "-c",
+            f"mkdir -p {SEAT_MOUNT}/home {CACHE_DIR}/bin && "
+            f"PATH={CACHE_DIR}/bin:{SEAT_MOUNT}/home/.local/bin:$PATH "
+            f"exec python3 -m swarmory.worker >> {SEAT_MOUNT}/out.log 2>&1",
+        ]
+        gen = str(self.k.sessions.get(name, 1))
+        sb_id = self.box.start({
+            "net": [self.server_host],
+            "cmd": cmd,
+            "env": env,
+            "sub_path": f"seats/{self.run_id}/{name}",
+            "tags": {"run": self.run_id, "role": "seat", "id": name, "gen": gen},
+            "timeout": min(LONGEST, int(self.k.boot.get("seconds", 600)) + 300),
+        })
+        self.box_ids[name] = sb_id
+        self.k.append("kernel", "sys.proc", {"box": name, "event": "start", "box_id": sb_id}, group=seat_box["cell"])
+
+    def restart_seat(self, name: str, reset_to: str = None, fresh_session: bool = False):
+        if sb_id := self.box_ids.pop(name, None):
+            try:
+                self.box.stop(sb_id)
+            except Exception:
+                pass
+        self.k.bump_session(name, state="restarted", reset_to=reset_to, fresh_session=fresh_session)
+        seat_box = self.k.boxes[name]
+        if seat_box.get("harness") and not self.k.ended:
+            self.start(seat_box, reset_to=reset_to, fresh_session=fresh_session)
+
+    def stop_all(self):
+        for name, sb_id in list(self.box_ids.items()):
+            try:
+                self.box.stop(sb_id)
+            except Exception:
+                pass
+        self.box_ids.clear()
+        for rem in self.box.live({"run": self.run_id, "role": "seat"}):
+            try:
+                self.box.stop(rem["id"], sync_mount=False)
+            except Exception:
+                pass
+
+    def supervise(self):
+        deadline = time.time() + float(self.k.boot.get("seconds", 600))
+        self.box.syncer.start_periodic()
+        try:
+            for name, seat_box in list(self.k.boxes.items()):
+                if seat_box.get("harness") and not self.finished(name):
+                    self.start(seat_box)
+            last_poll = 0.0
+            while not self.k.ended:
+                time.sleep(0.25)
+                for req in self.k.sight.pop_restarts():
+                    self.restart_seat(req["seat"], req.get("reset_to"), bool(req.get("fresh_session")))
+                now = time.monotonic()
+                if now - last_poll >= 3.0:
+                    last_poll = now
+                    live_ids = {item["id"] for item in self.box.live({"run": self.run_id, "role": "seat"})}
+                    for name, sb_id in list(self.box_ids.items()):
+                        if sb_id not in live_ids:
+                            del self.box_ids[name]
+                            sb = self.box._handles.pop(sb_id, None)
+                            rc = sb.poll() if sb is not None else None
+                            self.k.append("kernel", "sys.proc", {"box": name, "event": "exit", "code": 0 if rc is None else int(rc)},
+                                          group=self.k.boxes[name]["cell"])
+                seats = [n for n, b in self.k.boxes.items() if b.get("harness")]
+                if (seats and all(self.finished(n) for n in seats) and not self.k.judge.pending()) or time.time() > deadline:
+                    self.stop_all()
+                    self.box.syncer.before_end()
+                    self.k.end("completed" if time.time() <= deadline else "ticks")
+                    return
+            self.stop_all()
+            self.box.syncer.before_end()
+        finally:
+            self.box.syncer.stop_periodic()
+            self.stop_all()
+
+
+def serve_modal_run(folder: Path, public_url: str, modal_box: ModalBox, data_dir: Path = Path(DATA_DIR),
+                    sock_dir: Path | None = None, front_gid: int | None = None, gw_gid: int | None = None):
+    """Serve a Modal run on public.sock + internal.sock and supervise Modal seat sandboxes."""
+    from swarmory.kernel.kernel import Kernel
+    from swarmory.launcher import Handler, UnixServer, replay_live_ops
+    from swarmory.traces import make_trace_sink
+
+    k = Kernel(folder.resolve())
+    replay_live_ops(k)
+    k.judge.box = modal_box
+    run_id = k.boot.get("run_id") or k.folder.name
+    k.url = f"{public_url.rstrip('/')}/r/{run_id}"
+    launcher = ModalLauncher(k, modal_box, public_url, data_dir=data_dir)
+    sroot = Path(sock_dir) if sock_dir is not None else k.folder
+    sroot.mkdir(parents=True, exist_ok=True)
+    os.chmod(sroot, 0o755)
+    pub_sock, int_sock = sroot / "public.sock", sroot / "internal.sock"
+    for p in (pub_sock, int_sock):
+        if p.exists() or p.is_symlink():
+            p.unlink()
+    sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))
+    old_umask = os.umask(0o117)
+    try:
+        pub = UnixServer(str(pub_sock), Handler)
+        pub.kernel, pub.internal, pub.launcher, pub.trace_sink = k, False, launcher, sink
+        os.chmod(pub_sock, 0o660)
+        if front_gid is not None:
+            try:
+                os.chown(pub_sock, -1, front_gid)
+            except PermissionError:
+                pass
+        internal = UnixServer(str(int_sock), Handler)
+        internal.kernel, internal.internal = k, True
+        os.chmod(int_sock, 0o660)
+        if gw_gid is not None:
+            try:
+                os.chown(int_sock, -1, gw_gid)
+            except PermissionError:
+                pass
+    finally:
+        os.umask(old_umask)
+    k.store.internal_sock = str(int_sock)
+    for srv in (pub, internal):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    for _ in range(k.boot.get("checkers", 4)):
+        threading.Thread(target=k.judge.work, daemon=True).start()
+    if k.tick_driver == "wall":
+        def wall_loop():
+            period, last = float(k.tick_cfg.get("period", 30)), time.time()
+            while not k.ended:
+                time.sleep(min(period, 0.25))
+                if not k.ended and k.meter.paused_wait() <= 0 and time.time() - last >= period:
+                    last = time.time()
+                    k.step_tick()
+        threading.Thread(target=wall_loop, daemon=True).start()
+    try:
+        if not k.ended:
+            launcher.supervise()
+    finally:
+        pub.shutdown(); pub.server_close()
+        internal.shutdown(); internal.server_close()
+        if hasattr(pub.trace_sink, "close"):
+            pub.trace_sink.close()
+        for p in (pub_sock, int_sock):
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        modal_box.syncer.before_end()
+        k.close()
+
+
 def server_image_spec() -> dict:
     """Declarative specification for the max_containers=1 3-UID Modal server container."""
     return {
@@ -482,11 +780,13 @@ def main(argv=None):
     ap.add_argument("--data", default=DATA_DIR, help="Volume data directory")
     ap.add_argument("--runtime-dir", default="/run/swarmory", help="Runtime socket/auth directory")
     ap.add_argument("--port", type=int, default=8080, help="Front HTTP listen port")
+    ap.add_argument("--subscription", action="store_true", help="Use OAuth subscription credentials in gateway")
     ns = ap.parse_args(argv)
     if not ns.serve:
         ap.print_help()
         return
-    started = modal_server_entrypoint(Path(ns.runtime_dir), data_dir=Path(ns.data), port=ns.port)
+    started = modal_server_entrypoint(Path(ns.runtime_dir), data_dir=Path(ns.data), port=ns.port,
+                                      subscription=ns.subscription)
     try:
         while True:
             for p in started["procs"].values():

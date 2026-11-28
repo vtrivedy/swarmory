@@ -54,10 +54,18 @@ class ViewerState:
             if (boot_p := self.folder / "boot.json").is_file():
                 boot = json.loads(boot_p.read_text())
                 sdir = Path(boot["state_dir"]) if boot.get("state_dir") else None
-                sec = load_secrets(boot.get("run_id") or self.folder.name, sdir)
-                self.view_token = self.view_token or sec["view"]
-                if self.steer and not self.op_token:
-                    self.op_token = sec["op"]
+                rid = boot.get("run_id") or self.folder.name
+                rstate = (sdir / rid) if sdir is not None else (
+                    Path(os.environ.get("SWARMORY_STATE_DIR") or Path.home() / ".swarmory" / "state") / rid
+                )
+                if rstate.is_dir():
+                    try:
+                        sec = load_secrets(rid, sdir)
+                        self.view_token = self.view_token or sec["view"]
+                        if self.steer and not self.op_token:
+                            self.op_token = sec["op"]
+                    except OSError:
+                        pass
             if (url_p := self.folder / "url").is_file():
                 self.live_url = url_p.read_text().strip().rstrip("/")
         if not self.view_token:
@@ -86,6 +94,21 @@ class ViewerState:
         if self.folder and (lp := self.folder / "log.jsonl").is_file():
             return [json.loads(ln) for ln in lp.read_text().splitlines() if ln.strip()][after:]
         return []
+
+    def get_status(self) -> dict:
+        if self.live_url and self.view_token:
+            try:
+                code, data = self._proxy("GET", "/status", self.view_token)
+                if code == 200 and isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        evs = self.get_log(0)
+        return {
+            "ended": any(e.get("kind") == "sys.end" for e in evs),
+            "tick": max((int(e.get("tick", 0)) for e in evs), default=0),
+            "events": len(evs),
+        }
 
     def get_traces(self, seat: str = None, turn: int | None = None, q: str | None = None, after: int = 0) -> dict:
         if seat is not None:
@@ -155,6 +178,8 @@ class _ViewHandler(BaseHTTPRequestHandler):
         if path == "/api/meta":
             return self._json(200, {"run": st.name, "mode": "live" if st.live_url else "folder",
                                     "can_steer": bool(st.steer and st.op_token and st.live_url)})
+        if path == "/api/status":
+            return self._json(200, st.get_status())
         if path == "/api/log":
             raw_after = (parse_qs(query).get("after") or ["0"])[0]
             try:

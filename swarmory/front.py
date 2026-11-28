@@ -117,12 +117,16 @@ class FrontRouter:
                     return await _send_err(writer, 404, "unknown run")
                 out_path = rest + (qsep + query if qsep else "")
             headers.append(("Connection", "close"))
-            up_r, up_w = await asyncio.wait_for(_open_upstream(upstream), timeout=15.0)
+            try:
+                up_r, up_w = await asyncio.wait_for(_open_upstream(upstream), timeout=15.0)
+            except OSError:
+                return await _send_err(writer, 502, "upstream unavailable")
             head = f"{method} {out_path} {version}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
             up_w.write(head.encode("latin-1"))
             await up_w.drain()
             if chunked:
                 total = 0
+                up_alive = True
                 while True:
                     sz_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
                     if not sz_line or not sz_line.endswith(b"\r\n"):
@@ -134,30 +138,49 @@ class FrontRouter:
                     if sz < 0 or total + sz > MAX_BODY:
                         return await _send_err(writer, 413, "body too large")
                     total += sz
-                    up_w.write(sz_line)
+                    if up_alive:
+                        up_w.write(sz_line)
                     if sz:
                         data = await asyncio.wait_for(reader.readexactly(sz + 2), timeout=30.0)
                         if not data.endswith(b"\r\n"):
                             return await _send_err(writer, 400, "malformed chunk terminator")
-                        up_w.write(data)
+                        if up_alive:
+                            up_w.write(data)
                     else:
                         tr = await asyncio.wait_for(reader.readline(), timeout=30.0)
                         if tr != b"\r\n":
                             return await _send_err(writer, 400, "chunked trailers not allowed")
-                        up_w.write(tr)
+                        if up_alive:
+                            up_w.write(tr)
+                            try:
+                                await up_w.drain()
+                            except (BrokenPipeError, ConnectionResetError):
+                                up_alive = False
                         break
-                    await up_w.drain()
+                    if up_alive:
+                        try:
+                            await up_w.drain()
+                        except (BrokenPipeError, ConnectionResetError):
+                            up_alive = False
             elif cl:
                 rem = cl
+                up_alive = True
                 while rem > 0:
                     chunk = await asyncio.wait_for(reader.read(min(65536, rem)), timeout=30.0)
                     if not chunk:
                         break
-                    up_w.write(chunk)
-                    await up_w.drain()
+                    if up_alive:
+                        try:
+                            up_w.write(chunk)
+                            await up_w.drain()
+                        except (BrokenPipeError, ConnectionResetError):
+                            up_alive = False
                     rem -= len(chunk)
             while True:
-                chunk = await up_r.read(65536)
+                try:
+                    chunk = await up_r.read(65536)
+                except ConnectionResetError:
+                    break
                 if not chunk:
                     break
                 writer.write(chunk)
@@ -168,6 +191,10 @@ class FrontRouter:
             if up_w is not None:
                 up_w.close()
             writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
 
 
 async def serve_front(host: str, port: int, router: FrontRouter):

@@ -241,8 +241,6 @@ class GeminiRoute:
         return None
 
     def signin(self, env: dict, subscription: bool):
-        if subscription:
-            return None
         key = env.get(self.env_key) or ""
         if not key:
             return None

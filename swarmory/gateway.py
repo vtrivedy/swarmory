@@ -93,6 +93,43 @@ def send_json(h, status: int, obj: dict):
     h.wfile.write(data)
 
 
+def _read_gateway_body(h, max_body: int) -> tuple[int, str, bytes]:
+    te = (h.headers.get("Transfer-Encoding") or "").strip()
+    cl_hdr = h.headers.get("Content-Length")
+    if te and cl_hdr is not None:
+        return 400, "ambiguous Content-Length and Transfer-Encoding", b""
+    if te:
+        if te.lower() != "chunked":
+            return 400, "unsupported Transfer-Encoding", b""
+        out = bytearray()
+        while True:
+            sz_line = h.rfile.readline()
+            if not sz_line or not sz_line.endswith(b"\r\n"):
+                return 400, "truncated chunk", b""
+            tok = sz_line[:-2].split(b";", 1)[0].strip()
+            if not tok or len(tok) > 8 or not all(c in b"0123456789abcdefABCDEF" for c in tok):
+                return 400, "invalid chunk size", b""
+            n = int(tok, 16)
+            if n == 0:
+                if h.rfile.readline() != b"\r\n":
+                    return 400, "chunked trailers not allowed", b""
+                return 200, "", bytes(out)
+            if len(out) + n > max_body:
+                return 413, "request exceeds 32 MB", b""
+            chunk = h.rfile.read(n)
+            term = h.rfile.read(2)
+            if len(chunk) != n or term != b"\r\n":
+                return 400, "malformed chunk", b""
+            out += chunk
+    raw_cl = (cl_hdr or "0").strip()
+    if not raw_cl.isascii() or not raw_cl.isdigit():
+        return 411, "Content-Length required", b""
+    cl = int(raw_cl)
+    if cl > max_body:
+        return 413, "request exceeds 32 MB", b""
+    return 200, "", (h.rfile.read(cl) if cl else b"")
+
+
 def relay(fn) -> bool:
     try:
         fn()
@@ -104,7 +141,8 @@ def relay(fn) -> bool:
 class Gateway:
     def __init__(self, env: dict = None, runs: dict = None, default_run: str = None,
                  subscription: bool = False, upstream_timeout: float = 900.0,
-                 charge_retries: int = 30, outage_base_s: float = 60.0):
+                 charge_retries: int = 30, outage_base_s: float = 60.0,
+                 runs_dir: str = None, gw_auth_file: str = None):
         self.env = dict(os.environ if env is None else env)
         self.runs: dict[str, tuple[str, str]] = dict(runs or {})
         self.default_run = default_run
@@ -112,6 +150,10 @@ class Gateway:
         self.upstream_timeout = upstream_timeout
         self.charge_retries = charge_retries
         self.outage_base_s = outage_base_s
+        self.runs_dir = Path(runs_dir) if runs_dir else None
+        self.gw_auth_file = Path(gw_auth_file) if gw_auth_file else (
+            Path(self.env["SWARMORY_GW_AUTH_FILE"]) if self.env.get("SWARMORY_GW_AUTH_FILE") else None
+        )
         self.lock = threading.Lock()
         self.boot_cache: dict[str, dict] = {}
         self.streak: dict[str, int] = {}
@@ -134,7 +176,13 @@ class Gateway:
         if not run_id or not RUN_ID_RE.match(run_id):
             return None
         with self.lock:
-            return self.runs.get(run_id)
+            if run_id in self.runs:
+                return self.runs[run_id]
+        if self.runs_dir is not None and self.gw_auth_file is not None and self.gw_auth_file.is_file():
+            sock = self.runs_dir / run_id / "internal.sock"
+            if sock.exists() or sock.is_symlink():
+                return str(sock), self.gw_auth_file.read_text().strip()
+        return None
 
     def boot_run(self, run_id: str) -> dict:
         target = self._run_target(run_id)
@@ -213,13 +261,9 @@ class Gateway:
         if not resolved:
             return send_json(h, 404, {"error": f"gateway does not serve {h.command} {raw_path}"})
         route, model_call, route_key, subpath, path_model = resolved
-        raw_cl = (h.headers.get("Content-Length") or "0").strip()
-        if not raw_cl.isdigit() or h.headers.get("Transfer-Encoding"):
-            return send_json(h, 411, route.error_body(411, "Content-Length required"))
-        cl = int(raw_cl)
-        if cl > MAX_BODY:
-            return send_json(h, 413, route.error_body(413, "request exceeds 32 MB"))
-        body = h.rfile.read(cl) if cl else b""
+        bcode, berr, body = _read_gateway_body(h, MAX_BODY)
+        if bcode != 200:
+            return send_json(h, bcode, route.error_body(bcode, berr))
         token = self._extract_token(h)
         if not token:
             return send_json(h, 401, route.error_body(401, "missing gateway token"))
@@ -250,15 +294,17 @@ class Gateway:
         asked = (req.get("model") if isinstance(req.get("model"), str) else "") or (path_model or "")
         if not asked:
             return send_json(h, 400, route.error_body(400, "model is required"))
-        signed = route.signin(self.env, self.subscription)
+        seat_hint = token.rsplit(".", 2)[0] if "." in token else ""
+        seat_info = next((s for s in (boot.get("seats") or ()) if s.get("name") == seat_hint), {})
+        use_sub = self.subscription and seat_info.get("harness") in ("claude-code", "codex", None)
+        signed = route.signin(self.env, use_sub)
         if not signed:
-            what = route.login_var if self.subscription else route.env_key
+            what = route.login_var if use_sub else route.env_key
             return send_json(h, 503, route.error_body(503, f"gateway holds no {route.name} credential ({what})"))
         sign_fn, base_url, expires = signed
         if expires is not None and expires < time.time():
             return send_json(h, 503, route.error_body(503, f"{route.name} subscription login expired"))
 
-        seat_hint = token.rsplit(".", 2)[0] if "." in token else ""
         hold_model = self._canonical_hold_model(boot, seat_hint, route.name, asked)
         call_id = f"c-{secrets.token_hex(8)}"
         with self.lock:
@@ -402,13 +448,15 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--run", dest="run_id", help="Single run id")
     ap.add_argument("--internal-sock", help="Kernel internal.sock for --run")
-    ap.add_argument("--gw-auth-file", help="Path to 0640 GwAuth file for --run")
+    ap.add_argument("--runs-dir", help="Directory containing <run>/internal.sock")
+    ap.add_argument("--gw-auth-file", help="Path to 0640 GwAuth file")
     ap.add_argument("--subscription", action="store_true")
     ns = ap.parse_args(argv)
     runs = {}
     if ns.run_id and ns.internal_sock and ns.gw_auth_file:
         runs[ns.run_id] = (ns.internal_sock, Path(ns.gw_auth_file).read_text().strip())
-    gw = Gateway(runs=runs, default_run=ns.run_id, subscription=ns.subscription)
+    gw = Gateway(runs=runs, default_run=ns.run_id, subscription=ns.subscription,
+                 runs_dir=ns.runs_dir, gw_auth_file=ns.gw_auth_file)
     if ns.run_id:
         gw.boot_run(ns.run_id)
     srv, _ = start_gateway_server(gw, Path(ns.socket) if ns.socket else None, ns.host, ns.port)

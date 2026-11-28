@@ -416,10 +416,11 @@ def test_swarmory_export_cli_and_traversal_guard(tmp_path, monkeypatch, capsys):
         "runs/r420/boot.json": b'{"run_id":"r420"}',
     }
     mod, _ = _make_fake_modal(vol_files=vol_files)
-    # Also simulate a Volume.listdir that returns sibling prefix entries (runs/r420/...)
-    orig_listdir = _FakeVolume.listdir
+    # Also simulate a Volume.listdir that returns sibling prefix entries (runs/r420/...) and IntEnum DIRECTORY (type=2)
     mod.Volume.from_name("test-vol").listdir = lambda prefix, recursive=False: [
-        SimpleNamespace(path=k, type="FILE") for k in sorted(vol_files)
+        SimpleNamespace(path="runs/r42/traces", type=2),
+        SimpleNamespace(path="runs/r42/public.sock", type=5),
+        *(SimpleNamespace(path=k, type=1) for k in sorted(vol_files)),
     ]
     out_dir = tmp_path / "exported"
     res = export_run("r42", out_dir, volume_name="test-vol", modal_mod=mod)
@@ -442,3 +443,81 @@ def test_swarmory_export_cli_and_traversal_guard(tmp_path, monkeypatch, capsys):
     printed = json.loads(capsys.readouterr().out)
     assert printed["run_id"] == "r42" and printed["files"] == 3
     assert (cli_out / "log.jsonl").is_file()
+
+
+def test_modal_launcher_and_dynamic_gateway_runs_dir(tmp_path):
+    """ModalLauncher supervises zero-secret seat sandboxes with allowlist & sub_path; Gateway resolves runs_dir dynamically."""
+    from swarmory.backends.modal import ModalLauncher
+    from swarmory.gateway import Gateway
+
+    mod, state = _make_fake_modal()
+    syncer = VolumeSyncer(data_dir=tmp_path, sync_fn=lambda: None)
+    mbox = ModalBox(app_name="smoke-app", volume_name="smoke-vol", syncer=syncer, modal_mod=mod)
+    ddir = tmp_path / "design"
+    ddir.mkdir()
+    (ddir / "design.toml").write_text("")
+    design = {
+        "tick": {"driver": "lockstep"},
+        "kit": "classic",
+        "group": [{"name": "team", "line": "main"}],
+        "seat": [
+            {"name": "c1", "group": "team", "harness": "claude-code", "model": "claude-haiku-4-5"},
+            {"name": "x1", "group": "team", "harness": "codex", "model": "gpt-6.2-astra"},
+        ],
+    }
+    run_dir = tmp_path / "runs" / "r99"
+    lab.prepare(run_dir, GOLF, ddir, design=design, budget={"usd": 1.0, "ticks": 2}, state_dir=tmp_path / "state")
+    k = Kernel(run_dir)
+    try:
+        ml = ModalLauncher(k, mbox, "https://srv.modal.host", data_dir=tmp_path)
+        ml.start(k.boxes["c1"])
+        ml.start(k.boxes["x1"])
+        assert len(state["created"]) == 2
+        for sb in state["created"]:
+            assert sb.kwargs["secrets"] == []
+            assert sb.kwargs["outbound_domain_allowlist"] == ["srv.modal.host"]
+            assert sb.kwargs["volumes"][SEAT_MOUNT]["sub_path"].startswith(f"seats/{k.boot['run_id']}/")
+            assert sb.kwargs["env"]["SWARMORY_URL"] == f"https://srv.modal.host/r/{k.boot['run_id']}"
+            assert sb.kwargs["env"]["SWARMORY_GATEWAY_URL"] == f"https://srv.modal.host/r/{k.boot['run_id']}/model"
+        ml.stop_all()
+        assert all(sb.terminated for sb in state["created"])
+    finally:
+        k.close()
+
+    # Gateway dynamic --runs-dir + --gw-auth-file resolution
+    gw_auth_f = tmp_path / "gw_auth"
+    gw_auth_f.write_text("secret-gw-auth")
+    fake_sock = tmp_path / "runs" / "abc123" / "internal.sock"
+    fake_sock.parent.mkdir(parents=True, exist_ok=True)
+    fake_sock.write_text("")
+    gw = Gateway(runs_dir=str(tmp_path / "runs"), gw_auth_file=str(gw_auth_f))
+    assert gw._run_target("abc123") == (str(fake_sock), "secret-gw-auth")
+    assert gw._run_target("../escape") is None
+
+    # Viewer opens an exported Modal run folder whose boot.json references /data/state without touching /data
+    from swarmory.view import ViewerState, create_viewer_server
+    import urllib.request
+    exp_dir = tmp_path / "exported_modal_run"
+    exp_dir.mkdir()
+    (exp_dir / "boot.json").write_text(json.dumps({"run_id": "r-modal", "state_dir": "/data/state"}))
+    (exp_dir / "log.jsonl").write_text('{"seq":1,"tick":0,"by":"kernel","kind":"sys.boot","body":{"seats":[]}}\n')
+    vs = ViewerState(exp_dir, steer=False)
+    assert len(vs.get_log(0)) == 1 and vs.op_token == ""
+    vsrv = create_viewer_server(exp_dir, steer=False)
+    threading.Thread(target=vsrv.serve_forever, daemon=True).start()
+    try:
+        vurl = f"http://127.0.0.1:{vsrv.server_address[1]}"
+        with urllib.request.urlopen(vurl + "/api/status", timeout=5) as r:
+            st = json.loads(r.read())
+        assert st == {"ended": False, "tick": 0, "events": 1}
+    finally:
+        vsrv.shutdown()
+        vsrv.server_close()
+
+    # Gateway accepts bounded Transfer-Encoding: chunked and rejects trailers / ambiguous CL+TE
+    from swarmory.gateway import _read_gateway_body
+    fake_h = lambda hdrs, raw: SimpleNamespace(headers=hdrs, rfile=io.BytesIO(raw))
+    assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"5\r\nhello\r\n0\r\n\r\n"), 1024) == (200, "", b"hello")
+    assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked", "Content-Length": "5"}, b""), 1024)[0] == 400
+    assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"0\r\nX-Smug: 1\r\n\r\n"), 1024)[0] == 400
+    assert _read_gateway_body(fake_h({"Transfer-Encoding": "chunked"}, b"a\r\n0123456789\r\n0\r\n\r\n"), 5)[0] == 413
