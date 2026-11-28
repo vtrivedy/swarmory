@@ -1,0 +1,29 @@
+# Non-coding Swarm Kit: channels + issues + wake + stagger + winddown + stall.
+# Runs cleanly with NO store.git, NO mission.toml, and NO judge.
+
+[[extension]]
+use = "channels"
+
+[[extension]]
+use = "issues"
+lease_seconds = 300
+
+[[extension]]
+use = "wake"
+settle = 0
+
+[[extension]]
+use = "stagger"
+batch_size = 4
+max_wait_seconds = 30
+
+[[extension]]
+use = "winddown"
+wall_seconds_left = 60
+ticks_left = 2
+budget_frac = 0.9
+
+[[extension]]
+use = "stall"
+heartbeat_timeout = 120
+activity_timeout_ticks = 10

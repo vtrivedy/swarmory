@@ -1,0 +1,42 @@
+# Coding Swarm Kit (2 to 1,000+ seats): channels + issues + git_repo + jobs + review + wake + stagger + winddown + stall.
+# No judge required; commits land onto main via git.land merge queue.
+
+[[extension]]
+use = "channels"
+
+[[extension]]
+use = "issues"
+lease_seconds = 300
+
+[[extension]]
+use = "git_repo"
+default_branch = "main"
+
+[[extension]]
+use = "jobs"
+max_concurrent_swarm = 8
+max_concurrent_per_seat = 2
+
+[[extension]]
+use = "review"
+require_review = false
+
+[[extension]]
+use = "wake"
+settle = 0
+
+[[extension]]
+use = "stagger"
+batch_size = 4
+max_wait_seconds = 30
+
+[[extension]]
+use = "winddown"
+wall_seconds_left = 60
+ticks_left = 2
+budget_frac = 0.9
+
+[[extension]]
+use = "stall"
+heartbeat_timeout = 120
+activity_timeout_ticks = 10
