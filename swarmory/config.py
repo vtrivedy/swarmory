@@ -8,6 +8,7 @@ from typing import Any
 from swarmory.paths import norm_rel_path
 
 IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
+SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
 RESERVED_EXTS = frozenset({"core", "sys", "meter", "op"})
@@ -15,6 +16,13 @@ RESERVED_FIELDS = frozenset({"to", "on"})
 SCALAR_TAGS = frozenset({"str", "int", "float", "bool", "enum", "seat"})
 MAX_LIST_LEN = 256
 KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
+BLIND_POLICY_DEFAULTS: dict[str, Any] = {
+    "strip_fields": ["mcp_servers", "container", "context_management"],
+    "force_store_false": True,
+    "strip_tool_prefixes": ["web_search", "web_fetch", "mcp", "computer", "bash", "code_execution"],
+    "strip_gemini_tool_keys": ["googleSearch", "google_search", "googleSearchRetrieval", "urlContext", "url_context", "codeExecution", "code_execution"],
+    "allowed_anthropic_betas": ["prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14"],
+}
 
 
 class ConfigError(ValueError):
@@ -65,17 +73,22 @@ def load_limits(raw: dict[str, Any] | None = None) -> Limits:
 
 def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     data = raw or {}
-    allowed = {"strip_tools", "strip_betas", "strip_headers", "block_web_search", "max_tokens", "allowed_models", "blind"}
+    allowed = {
+        "strip_fields", "force_store_false", "strip_tool_prefixes", "strip_gemini_tool_keys",
+        "allowed_anthropic_betas", "strip_betas", "strip_headers", "blind",
+    }
     _strict(data, allowed, set(), "proxy_policy")
-    for k in ("strip_tools", "strip_betas", "strip_headers", "allowed_models"):
+    for k in ("strip_fields", "strip_tool_prefixes", "strip_gemini_tool_keys", "allowed_anthropic_betas", "strip_betas", "strip_headers"):
         if k in data and (not isinstance(data[k], list) or not all(isinstance(x, str) for x in data[k])):
             raise ConfigError(f"proxy_policy.{k}: expected list[str]")
-    for k in ("block_web_search", "blind"):
+    for k in ("force_store_false", "blind"):
         if k in data and type(data[k]) is not bool:
             raise ConfigError(f"proxy_policy.{k}: expected bool")
-    if "max_tokens" in data and (type(data["max_tokens"]) is not int or data["max_tokens"] <= 0):
-        raise ConfigError("proxy_policy.max_tokens: expected positive int")
-    return dict(data)
+    out = dict(data)
+    if out.get("blind"):
+        for k, v in BLIND_POLICY_DEFAULTS.items():
+            out.setdefault(k, list(v) if isinstance(v, list) else v)
+    return out
 
 
 def _check_scalar(spec: Any, path: str) -> None:
@@ -198,6 +211,8 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
                     "budget", "args", "cmd", "resume", "setup", "private_prompt"}, {"name"}, p)
         if s["name"] == "judge":
             raise ConfigError(f"{p}.name: reserved legacy seat name 'judge' is not allowed")
+        if type(s["name"]) is not str or not SEAT_NAME_RE.match(s["name"]) or ".." in s["name"]:
+            raise ConfigError(f"{p}.name: invalid seat name {s['name']!r}")
         count = s.get("count", 1)
         if type(count) is not int or count <= 0:
             raise ConfigError(f"{p}.count: expected positive int")

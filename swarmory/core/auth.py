@@ -2,8 +2,9 @@
 import hashlib, hmac, json, math, re
 from typing import Any
 
-ACT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
+ACT_KEY_RE, SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 RESERVED_NS, RESERVED_FIELDS, MAX_LIST_LEN, MAX_META_BYTES = ("sys.", "meter.", "op."), frozenset({"to", "on"}), 256, 2048
+valid_seat_name = lambda s: type(s) is str and bool(SEAT_NAME_RE.match(s)) and ".." not in s
 
 class Refusal(Exception):
     def __init__(self, kind: str, text: str, status: int = 400):

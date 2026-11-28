@@ -252,7 +252,26 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         return JSONResponse(ev.to_dict(include_meta=False))
 
     async def handle_status(request: Request) -> Response:
-        srt.auth_view(request)
+        seat_info = srt.auth_view(request)
+        if seat_info is not None and runtime.embargoed:
+            grp = seat_info["group"]
+            view = runtime.view(viewer_seat=seat_info["name"])
+            return JSONResponse({
+                "run_id": runtime.config.get("run_id") or runtime.folder.name,
+                "tick": runtime.tick,
+                "ended": runtime.ended,
+                "group": grp,
+                "spent": {ax: runtime.budgets.spent_of(f"group/{grp}", ax) for ax in sorted(runtime.budgets.axes)},
+                "seats": {
+                    s: {
+                        "group": grp,
+                        "state": view.seat_state(s),
+                        "turn": view.turn(s),
+                        "heartbeat": view.last_heartbeat(s),
+                    }
+                    for s in view.seats
+                },
+            })
         return JSONResponse(runtime.status())
 
     async def handle_api_status(request: Request) -> Response:

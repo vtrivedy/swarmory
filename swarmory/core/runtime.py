@@ -3,7 +3,7 @@ from collections import defaultdict
 import math, threading, time
 from pathlib import Path
 from typing import Any, Callable
-from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, verify_token
+from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_seat_name, verify_token
 from .budgets import Budgets, nodes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
 from .extensions import Act, ExtensionHost, RunView
@@ -45,6 +45,7 @@ class Runtime:
         return self._view_factory(self, viewer_seat=viewer_seat, viewer_group=(self.seats[viewer_seat]["group"] if viewer_group is None and viewer_seat is not None and self.embargoed else viewer_group), now=now)
     def _reg_seat(self, raw: dict[str, Any]) -> None:
         info = {**raw, "group": raw.get("group", "all")}
+        if not valid_seat_name(info.get("name")): raise Refusal("bad_schema", f"invalid seat name {info.get('name')!r}")
         self.seats[info["name"]], _ = info, self.groups.add(info["group"])
         self.seat_states.setdefault(info["name"], "waiting")
         if info.get("budget"): self.budgets.update_limits(f"seat/{info['name']}", info["budget"])
@@ -100,7 +101,9 @@ class Runtime:
     def act(self, seat: str, raw: bytes) -> Event:
         with self.lock:
             info, grp = self.seats[seat], self.seats[seat]["group"]
-            p = parse_act(raw, seat, grp, info.get("verbs"), self.exts.verbs, set(self.seats), set(self.seats) | set(self.groups) | {"all"}, self.max_act_bytes, self.max_str_bytes)
+            vis_seats = {s for s, i in self.seats.items() if i["group"] == grp} if self.embargoed else set(self.seats)
+            aud = vis_seats | ({grp, "all"} if self.embargoed else (set(self.groups) | {"all"}))
+            p = parse_act(raw, seat, grp, info.get("verbs"), self.exts.verbs, vis_seats, aud, self.max_act_bytes, self.max_str_bytes)
             if prev := self.log.find_key(seat, p["kind"], p["key"]):
                 if prev[1] != payload_hash(p["to"], p["on"], p["body"]): raise KeyMismatch("key mismatch")
                 return prev[0]
@@ -142,7 +145,7 @@ class Runtime:
                 return ev
             if verb == "add":
                 seat = {**dict(req.get("seat") or {}), "group": (req.get("seat") or {}).get("group", "all")}
-                if not seat.get("name") or seat["name"] in self.seats: raise Refusal("bad_schema", "add requires unique seat.name")
+                if not valid_seat_name(seat.get("name")) or seat["name"] in self.seats: raise Refusal("bad_schema", "add requires valid unique seat.name")
                 ev = self.append("op", "op.add", {"seat": seat}, key=key, group=seat["group"])
                 self.append("core", "sys.session", {"seat": seat["name"], "n": 1, "state": "added"}, key=f"#session:{seat['name']}:1", group=seat["group"])
                 return ev

@@ -347,6 +347,59 @@ def test_sutva_group_scoped_embargo(tmp_path: Path):
         # Snapshot isolation
         snap = rt.exts.by_name["ping"].snapshot({}, rv)
         assert [x["text"] for x in snap["items"]] == ["secret-red"]
+
+        # Runtime.act() SUTVA guard: cross-group ("seat",) field and cross-group `to` rejected
+        with pytest.raises(Refusal) as r_seat:
+            rt.act("r1", json.dumps({"verb": "ping.whisper", "key": "x-1", "body": {"text": "hi", "target": "b1"}}).encode())
+        assert r_seat.value.kind == "bad_schema"
+        with pytest.raises(Refusal) as r_to:
+            rt.act("r1", json.dumps({"verb": "ping.say", "key": "x-2", "to": "blue", "body": {"text": "hi"}}).encode())
+        assert r_to.value.kind == "bad_schema"
+        with pytest.raises(Refusal) as r_to2:
+            rt.act("r1", json.dumps({"verb": "ping.say", "key": "x-3", "to": "b1", "body": {"text": "hi"}}).encode())
+        assert r_to2.value.kind == "bad_schema"
+        # Same-group ("seat",) field still works
+        ok_w = rt.act("r1", json.dumps({"verb": "ping.whisper", "key": "x-4", "body": {"text": "self", "target": "r1"}}).encode())
+        assert ok_w.body["target"] == "r1"
+    finally:
+        rt.close()
+
+
+# 5b. Embargoed GET /status scoping + unsafe seat name rejection in Runtime
+@pytest.mark.asyncio
+async def test_embargo_status_scoping_and_seat_name_validation(tmp_path: Path):
+    cfg = _base_config(
+        seats=[{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}],
+        groups=[{"name": "red"}, {"name": "blue"}],
+        embargo=True,
+    )
+    rt = Runtime(tmp_path / "emb", cfg, _make_secrets(), extensions=[PingExt(), EmbargoTestExt()])
+    try:
+        # Unsafe seat names rejected on op.add
+        for bad in ("../evil", "foo/bar", ".dot", "a..b"):
+            with pytest.raises(Refusal):
+                rt.op({"verb": "add", "key": f"bad-{abs(hash(bad))}", "seat": {"name": bad, "group": "red"}})
+
+        rt.internal_charge({"call": "c-r", "seat": "r1", "usd": 0.25, "tokens": 100})
+        rt.internal_charge({"call": "c-b", "seat": "b1", "usd": 0.75, "tokens": 300})
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                r_red = await client.get("/status", headers={"Authorization": f"Bearer {rt.seat_token('r1')}"})
+                assert r_red.status_code == 200
+                body = r_red.json()
+                assert body["group"] == "red"
+                assert set(body["seats"]) == {"r1"}
+                assert "b1" not in body["seats"]
+                assert "last_seq" not in body
+                assert body["spent"]["usd"] == pytest.approx(0.25)
+
+                # ViewToken gets full unscoped status
+                r_view = await client.get("/status", headers={"Authorization": f"Bearer {rt.view_token}"})
+                assert r_view.status_code == 200
+                vbody = r_view.json()
+                assert set(vbody["seats"]) == {"r1", "b1"}
+                assert vbody["spent"]["usd"] == pytest.approx(1.0)
     finally:
         rt.close()
 
@@ -390,19 +443,26 @@ def test_external_extension_loading_config_and_paths(tmp_path: Path):
     cid = compute_cid({"seat": []}, {"s3": h1})
     assert len(cid) == 16
 
-    # Config strictness: private_prompt, proxy_policy, no fake judge seat
+    # Config strictness: private_prompt, canonical proxy_policy + blind preset, safe seat names, no fake judge seat
     design = load_design({
         "group": [{"name": "all", "branch": "main"}],
         "seat": [{"name": "coder", "group": "all", "private_prompt": "Be concise."}],
         "extension": [{"use": "./s3_scorer.py:Scorer"}],
-        "proxy_policy": {"strip_tools": ["web_search"], "blind": True},
+        "proxy_policy": {"strip_tool_prefixes": ["web_search"], "blind": True},
     })
     assert design["seats"][0]["private_prompt"] == "Be concise."
     assert design["proxy_policy"]["blind"] is True
+    assert design["proxy_policy"]["strip_tool_prefixes"] == ["web_search"]
+    assert design["proxy_policy"]["force_store_false"] is True
+    assert "mcp_servers" in design["proxy_policy"]["strip_fields"]
     with pytest.raises(ConfigError):
         load_design({"seat": [{"name": "judge"}]})
+    for bad_seat in ("../escape", "a/b", ".hidden", "a..b"):
+        with pytest.raises(ConfigError):
+            load_design({"seat": [{"name": bad_seat}]})
     assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
-    assert load_proxy_policy({"block_web_search": True})["block_web_search"] is True
+    pol = load_proxy_policy({"force_store_false": True, "strip_fields": ["mcp_servers"]})
+    assert pol == {"force_store_false": True, "strip_fields": ["mcp_servers"]}
     assert parse_team_spec("pi:deepseek/deepseek-chat=3", kit="chat")["seat"][0]["count"] == 3
 
     # Paths guards
