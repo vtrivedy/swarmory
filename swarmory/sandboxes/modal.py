@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -189,7 +190,7 @@ def server_asgi_app() -> Any:
             base_dir = cand_dir
             break
 
-    if not config.get("seed_path") and (backup_run / "seed").is_dir():
+    if (backup_run / "seed").is_dir():
         config["seed_path"] = str(backup_run / "seed")
     if (backup_run / "mission").is_dir():
         config["mission_dir"] = str(backup_run / "mission")
@@ -197,6 +198,7 @@ def server_asgi_app() -> Any:
             config["mission"] = load_mission(backup_run / "mission")
     if modal_app := os.environ.get("SWARMORY_MODAL_APP"):
         config["modal_app"] = modal_app
+    config.setdefault("sandbox_kind", "modal")
 
     exts, _ = load_extensions(config.get("extension") or [], base_dir=base_dir)
     rt = Runtime(
@@ -703,6 +705,13 @@ async def run_modal_swarm(
         "SWARMORY_VOL_NAME": vol_nm,
         "SWARMORY_MODAL_APP": app_nm,
     }
+    if modal_mod is None and "MODAL_TOKEN_ID" not in server_env:
+        with contextlib.suppress(Exception):
+            tid = m.config.config.get("token_id")
+            tsec = m.config.config.get("token_secret")
+            if tid and tsec:
+                server_env["MODAL_TOKEN_ID"] = str(tid)
+                server_env["MODAL_TOKEN_SECRET"] = str(tsec)
     base_proxy_env = {
         **split["proxy"],
         "SWARMORY_GW_AUTH": run_secrets["gateway"],
@@ -857,9 +866,14 @@ async def run_modal_swarm(
 
             with contextlib.suppress(Exception):
                 await client.post(f"{server_url}/op", headers=op_hdr, json={"verb": "stop", "key": f"modal-stop-{tag}", "why": "completed"})
-                # Give async on_stop (incl. sealed holdout + final backup_now -> vol.commit) time to flush
-                if modal_mod is None:
-                    await asyncio.sleep(3.0)
+                # Poll /healthz until async stop_extensions() (incl. sealed holdout + backup_now + vol.commit) completes
+                end_wait = time.monotonic() + (180.0 if modal_mod is None else 2.0)
+                step = 2.0 if modal_mod is None else max(0.01, poll_interval)
+                while time.monotonic() < end_wait:
+                    hr = await client.get(f"{server_url}/healthz", timeout=15.0)
+                    if hr.status_code == 200 and hr.json().get("stop_done") is True:
+                        break
+                    await asyncio.sleep(step)
 
         await modal_sb.stop_all_for_run(run_id)
         exp = await asyncio.to_thread(export_run, run_id, run_dir, volume_name=vol_nm, modal_mod=m)
@@ -870,5 +884,5 @@ async def run_modal_swarm(
                 await modal_sb.stop_all_for_run(run_id)
         if not keep_remote and modal_mod is None:
             if deployed:
-                subprocess.run(["modal", "app", "stop", "-y", app_nm], stdin=subprocess.DEVNULL, capture_output=True)
-            subprocess.run(["modal", "volume", "delete", "--allow-missing", "-y", vol_nm], stdin=subprocess.DEVNULL, capture_output=True)
+                subprocess.run([sys.executable, "-m", "modal", "app", "stop", "-y", app_nm], stdin=subprocess.DEVNULL, capture_output=True)
+            subprocess.run([sys.executable, "-m", "modal", "volume", "delete", "--allow-missing", "-y", vol_nm], stdin=subprocess.DEVNULL, capture_output=True)

@@ -949,10 +949,14 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
         def __init__(self) -> None:
             self.polls = 0
             self.stopped = False
+            self.stop_health_checks = 0
 
         async def get(self, url: str, **kw: Any) -> _FakeHttpResp:
             if url.endswith("/healthz"):
-                return _FakeHttpResp({"ok": True})
+                if self.stopped:
+                    self.stop_health_checks += 1
+                    return _FakeHttpResp({"ok": True, "ended": True, "stop_done": self.stop_health_checks >= 2})
+                return _FakeHttpResp({"ok": True, "ended": False, "stop_done": False})
             if "/api/status" in url:
                 self.polls += 1
                 return _FakeHttpResp({"ended": self.polls >= 2})
@@ -997,4 +1001,5 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
     assert prx_sec.values["SWARMORY_SERVER_URL"] == result["server_url"]
     assert "127.0.0.1" not in prx_sec.values["SWARMORY_SERVER_URL"]
     assert http_c.stopped is True
+    assert http_c.stop_health_checks >= 2
     assert await sb.list_live({"run": "modal-e2e-off"}) == []
