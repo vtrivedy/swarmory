@@ -5,10 +5,10 @@ description = "swarm x factory: run a team of coding agents on one mission, on y
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["starlette", "uvicorn", "httpx"]
 
 [dependency-groups]
-dev = ["pytest"]  # `uv run pytest`
+dev = ["pytest", "pytest-asyncio"]  # `uv run pytest`
 
 [project.scripts]
 swarmory = "swarmory.cli:main"
@@ -23,3 +23,4 @@ packages = ["swarmory"]
 [tool.pytest.ini_options]
 pythonpath = [".", "tests", "skills/eval-factory/scripts"]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
