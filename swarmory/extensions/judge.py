@@ -176,16 +176,11 @@ class JudgeExtension(BaseExtension):
     ) -> dict[str, Any]:
         if self.grader_fn is not None:
             return self.grader_fn(target_cfg, store_path, tree_sha, tier, size_bytes, seed_tree)
-        try:
-            from swarmory.sandboxes import make_sandbox
-            from swarmory.sandboxes.local import grade_tree
-            factory = make_sandbox
-        except ImportError:
-            from swarmory.backends import make_box as factory
-            from swarmory.backends.local import grade_tree
+        from swarmory.sandboxes import make_sandbox
+        from swarmory.sandboxes.local import grade_tree
 
         if self._sandbox is None:
-            self._sandbox = factory(self.sandbox_kind)
+            self._sandbox = make_sandbox(self.sandbox_kind)
         mdir = self.mission_dir or (self._sync_rt.folder if self._sync_rt else Path("."))
         cases_path = mdir / "private" / f"{target_cfg['id']}.{tier}.jsonl"
         tests_host = mdir / "private" / target_cfg["id"]
@@ -532,8 +527,10 @@ class JudgeExtension(BaseExtension):
         self._git_ext = self._sync_rt.exts.by_name.get("git_repo")
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()
-        for item in self._pending_aids:
-            self._queue.put_nowait(item)
+        for grp_key, aid in self._pending_aids:
+            st = self._groups.get(grp_key)
+            if st is not None and aid in st.attempts and aid not in st.verdicts:
+                self._queue.put_nowait((grp_key, aid))
         self._pending_aids.clear()
         self._worker_task = asyncio.create_task(self._grade_worker())
 

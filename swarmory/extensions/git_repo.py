@@ -371,6 +371,7 @@ class GitRepoExtension(BaseExtension):
         self._land_worker_task: asyncio.Task[Any] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending_lands: deque[Event] = deque()
+        self._settled_land_seqs: set[int] = set()
 
     @property
     def store_path(self) -> Path:
@@ -831,6 +832,8 @@ class GitRepoExtension(BaseExtension):
                 st.latest_seat_head[seat] = sha
                 st.total_pushes += 1
         elif kind == "git.landed":
+            if ev.on is not None:
+                self._settled_land_seqs.add(ev.on)
             branch = body.get("branch", self.default_branch)
             tip = body.get("tip")
             if tip:
@@ -848,6 +851,8 @@ class GitRepoExtension(BaseExtension):
                 }
             )
         elif kind == "git.conflict":
+            if ev.on is not None:
+                self._settled_land_seqs.add(ev.on)
             st.conflicts.append(
                 {
                     "seq": ev.seq,
@@ -903,7 +908,9 @@ class GitRepoExtension(BaseExtension):
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         self._land_queue = asyncio.Queue()
         while self._pending_lands:
-            self._land_queue.put_nowait(self._pending_lands.popleft())
+            pending_ev = self._pending_lands.popleft()
+            if pending_ev.seq not in self._settled_land_seqs:
+                self._land_queue.put_nowait(pending_ev)
         self._land_worker_task = asyncio.create_task(self._merge_worker(sync_rt))
 
     async def _merge_worker(self, sync_rt: Any) -> None:
@@ -911,6 +918,8 @@ class GitRepoExtension(BaseExtension):
         while True:
             ev = await self._land_queue.get()
             try:
+                if ev.seq in self._settled_land_seqs:
+                    continue
                 await asyncio.to_thread(self.land_commit_sync, sync_rt, ev)
             except Exception as exc:
                 sync_rt.append(

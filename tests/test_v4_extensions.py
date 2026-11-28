@@ -457,24 +457,21 @@ def test_issues_50_concurrent_claim_next_racers_and_dag_and_leases(tmp_path: Pat
         rt.act("worker-1", _act_bytes("issues.claim", "claim-i11", {"id": "i11"}))
 
         # Lease expiry: worker-1 holds i11 with 300s lease.
-        # Active heartbeat extends lease past original 300s deadline:
+        # Logged activity (turn_end / act) deterministically renews lease in on_event() & replay:
         iss11 = issues_ext.state_for("all").issues["i11"]
         orig_until = iss11["lease_until"]
         assert orig_until is not None
-        # Simulate heartbeat at orig_until - 50s -> still alive at orig_until + 10s
-        rt.heartbeats["worker-1"] = orig_until - 50.0
-        view_alive = rt.view(viewer_seat="worker-2", now=orig_until + 10.0)
-        assert not issues_ext.state_for("all").is_lease_expired(iss11, view_alive.now, view_alive)
-
-        # Without further heartbeat, at orig_until + 260s (> (orig_until - 50) + 300) lease IS expired!
-        view_expired = rt.view(viewer_seat="worker-2", now=orig_until + 260.0)
-        assert issues_ext.state_for("all").is_lease_expired(iss11, view_expired.now, view_expired)
+        # Backdate lease_until slightly so turn_end visibly extends it past orig_until
+        iss11["lease_until"] = time.time() + 10.0
+        rt.turn_end("worker-1", {"turn": 1})
+        assert iss11["lease_until"] > time.time() + 200.0
+        assert not issues_ext.state_for("all").is_lease_expired(iss11, time.time() + 100.0)
+        assert issues_ext.state_for("all").is_lease_expired(iss11, iss11["lease_until"] + 1.0)
 
         # Backdate lease_until to prove live claim takeover + tick expiry emission
         import heapq
 
         iss11["lease_until"] = time.time() - 5.0
-        rt.heartbeats.pop("worker-1", None)
         heapq.heappush(issues_ext.state_for("all").lease_heap, (iss11["lease_until"], "i11", iss11["lease_gen"]))
         rt.step_tick()
         exp_evs = [e for e in rt.log.iter_events() if e.kind == "issues.lease_expired"]
@@ -766,10 +763,18 @@ async def test_eval_kit_judge_embargo_sutva_isolation_and_sealed_holdout(tmp_pat
             rt.act("a1", _act_bytes("channels.send", "ca1", {"channel": "general", "text": "Group A confidential"}))
             rt.act("b1", _act_bytes("channels.send", "cb1", {"channel": "general", "text": "Group B confidential"}))
 
-            # Cross-group addressing blocked in validate()
-            with pytest.raises(Refusal) as exc_emb:
+            # Cross-group addressing blocked with zero existence oracle in Runtime.act() + defense-in-depth in EmbargoExtension.validate()
+            with pytest.raises(Refusal) as exc_cross:
                 rt.act("a1", _act_bytes("channels.send", "xgrp", {"channel": "general", "text": "leak"}, to="b1"))
-            assert exc_emb.value.kind == "embargoed"
+            with pytest.raises(Refusal) as exc_nonexist:
+                rt.act("a1", _act_bytes("channels.send", "xgrp2", {"channel": "general", "text": "leak"}, to="no_such_seat"))
+            assert exc_cross.value.kind == exc_nonexist.value.kind
+            from swarmory.core import Act
+            ref_emb = embargo_ext.validate(
+                Act("a1", "channels.send", "a.channels.send", "k-emb", "b1", None, "group_a", {"channel": "general", "text": "x"}),
+                rt.view(viewer_seat="a1"),
+            )
+            assert ref_emb is not None and ref_emb.kind == "embargoed"
 
             # SUTVA snapshot() & ext_state(): a1 NEVER sees group_b data, and cross-group param raises PermissionError
             view_a = rt.view(viewer_seat="a1")
@@ -1002,3 +1007,135 @@ def test_extensions_deterministic_sqlite_replay(tmp_path: Path):
         assert snap2["channels"]["threads"]["t1"]["count"] == 1
     finally:
         rt2.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Verifier Audit Regression Tests (heap DFS, jobs SUTVA, replay idempotency, zero metaphors)
+# ---------------------------------------------------------------------------
+
+
+def test_issues_binary_heap_traversal_handles_out_of_order_siblings(tmp_path: Path):
+    """Regression: binary min-heap [10, 50, 20] at now=30 must find expired right child (20)."""
+    import heapq
+
+    issues_ext = IssuesExtension(lease_seconds=300.0)
+    rt = Runtime(
+        tmp_path / "heap-run",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "s1"}, {"name": "s2"}, {"name": "s3"}]},
+        SECRETS,
+        extensions=[issues_ext],
+    )
+    try:
+        for i in range(1, 4):
+            rt.act("s1", _act_bytes("issues.open", f"o{i}", {"title": f"Item {i}", "priority": i}))
+        rt.act("s1", _act_bytes("issues.claim", "c1", {"id": "i1"}))
+        rt.act("s2", _act_bytes("issues.claim", "c2", {"id": "i2"}))
+        rt.act("s3", _act_bytes("issues.claim", "c3", {"id": "i3"}))
+
+        st = issues_ext.state_for("all")
+        # Construct exact valid binary min-heap: [10 (i1), 50 (i2), 20 (i3)]
+        st.issues["i1"]["lease_until"] = 10.0
+        st.issues["i2"]["lease_until"] = 50.0
+        st.issues["i3"]["lease_until"] = 20.0
+        st.lease_heap.clear()
+        heapq.heappush(st.lease_heap, (10.0, "i1", st.issues["i1"]["lease_gen"]))
+        heapq.heappush(st.lease_heap, (50.0, "i2", st.issues["i2"]["lease_gen"]))
+        heapq.heappush(st.lease_heap, (20.0, "i3", st.issues["i3"]["lease_gen"]))
+        assert st.lease_heap[1][0] == 50.0 and st.lease_heap[2][0] == 20.0
+
+        # At now=30.0, BOTH i1 (10.0) and i3 (20.0) are expired; i3 has higher priority (3 > 1)!
+        assert st.ready_count(now=30.0) == 2
+        assert st.pick_next_ready((), now=30.0) == "i3"
+    finally:
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_jobs_sutva_embargo_isolation_and_replay_non_reexecution(tmp_path: Path):
+    """Regression: under embargo group A cannot 429 group B; replaying settled jobs & lands does not re-execute."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    loop_ref: dict[str, Any] = {}
+    exec_calls: list[str] = []
+
+    def runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
+        exec_calls.append(f"{job['group']}:{job['id']}")
+        if not release.is_set():
+            loop = loop_ref["loop"]
+            loop.call_soon_threadsafe(started.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=5.0)
+        return {"ok": True, "passed": 1, "total": 1}
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "f.txt").write_text("v1\n", encoding="utf-8")
+
+    run_dir = tmp_path / "sutva-replay-run"
+    cfg = {
+        "embargo": True,
+        "seed_path": str(seed_dir),
+        "groups": [{"name": "ga", "branch": "ga"}, {"name": "gb", "branch": "gb"}],
+        "seats": [{"name": "a1", "group": "ga"}, {"name": "b1", "group": "gb"}],
+    }
+
+    jobs1 = JobsExtension(max_concurrent_swarm=1, max_concurrent_per_seat=1, runner_fn=runner)
+    git1 = GitRepoExtension(seed_path=seed_dir)
+    rt1 = Runtime(run_dir, cfg, SECRETS, extensions=[EmbargoExtension(), git1, jobs1])
+    app1 = create_app(rt1)
+    try:
+        async with app1.router.lifespan_context(app1):
+            loop_ref["loop"] = asyncio.get_running_loop()
+            # Group A fills its concurrency cap (1)
+            rt1.act("a1", _act_bytes("jobs.run", "ja1", {"path": "t1", "agent": "mock"}))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            # Under embargo, Group B MUST still be able to run its own job (no cross-group 429 leak!)
+            rt1.act("b1", _act_bytes("jobs.run", "jb1", {"path": "t1", "agent": "mock"}))
+
+            release.set()
+            await jobs1.drain()
+            assert len(exec_calls) == 2
+
+            # Also land one commit in group A
+            tip_a = git1.branch_tip("ga")
+            assert tip_a
+            sha_a = _make_commit_in_bare(git1.store_path, tip_a, {"f.txt": b"v2\n"}, author="a1")
+            _push_commit_as_seat(rt1, git1, "a1", sha_a)
+            rt1.act("a1", _act_bytes("git.land", "la1", {"commit": sha_a}))
+            await git1.drain()
+            assert git1.branch_tip("ga") == sha_a
+            land_events_before = len([e for e in rt1.log.iter_events() if e.kind in ("git.landed", "git.conflict")])
+            assert land_events_before == 1
+    finally:
+        rt1.close()
+
+    # Reopen from SQLite with fresh ServiceExtensions: settled jobs & lands MUST NOT re-execute!
+    replay_execs: list[str] = []
+
+    def replay_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
+        replay_execs.append(job["id"])
+        return {"ok": True, "passed": 1, "total": 1}
+
+    jobs2 = JobsExtension(max_concurrent_swarm=1, max_concurrent_per_seat=1, runner_fn=replay_runner)
+    git2 = GitRepoExtension(seed_path=seed_dir)
+    rt2 = Runtime(run_dir, cfg, SECRETS, extensions=[EmbargoExtension(), git2, jobs2])
+    app2 = create_app(rt2)
+    try:
+        async with app2.router.lifespan_context(app2):
+            await jobs2.drain()
+            await git2.drain()
+            assert replay_execs == []
+            land_events_after = len([e for e in rt2.log.iter_events() if e.kind in ("git.landed", "git.conflict")])
+            assert land_events_after == land_events_before
+    finally:
+        rt2.close()
+
+
+def test_extensions_have_zero_legacy_metaphors():
+    import re
+
+    ext_dir = Path(__file__).resolve().parents[1] / "swarmory" / "extensions"
+    banned = re.compile(r"\b(make_box|box_kind|door|sight|front|hire|fire)\b")
+    for py_file in ext_dir.glob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        assert banned.search(src) is None, f"banned legacy metaphor in {py_file.name}"

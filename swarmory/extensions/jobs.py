@@ -234,7 +234,8 @@ class JobsExtension(BaseExtension):
                     f"seat {act.by!r} reached max concurrent jobs ({self.max_concurrent_per_seat})",
                     429,
                 )
-            if self._active_swarm >= self.max_concurrent_swarm:
+            active_cap_count = st.active_total if view.is_embargoed else self._active_swarm
+            if active_cap_count >= self.max_concurrent_swarm:
                 return Refusal(
                     "too_many_jobs",
                     f"swarm reached max concurrent jobs ({self.max_concurrent_swarm})",
@@ -284,14 +285,14 @@ class JobsExtension(BaseExtension):
         if st is None or jid not in st.jobs:
             return
         job = st.jobs[jid]
-        if job["status"] == "canceled":
+        if job["status"] != "queued":
             return
         seat = job["by"]
         grp = job.get("group")
 
         async with self._swarm_sem:
             async with self._seat_sem(seat):
-                if job["status"] == "canceled":
+                if job["status"] != "queued":
                     return
                 self._sync_rt.append(
                     "jobs",
@@ -329,7 +330,9 @@ class JobsExtension(BaseExtension):
         pending = list(self._pending_jobs)
         self._pending_jobs.clear()
         for grp_key, jid in pending:
-            self._schedule_job(grp_key, jid)
+            st = self._groups.get(grp_key)
+            if st is not None and jid in st.jobs and st.jobs[jid]["status"] == "queued":
+                self._schedule_job(grp_key, jid)
 
     async def drain(self) -> None:
         while self._tasks:

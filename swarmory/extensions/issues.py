@@ -26,27 +26,48 @@ class _GroupIssues:
         self.unblocked_by_seq: dict[int, list[str]] = {}
         self.expired_by_seq: dict[int, list[tuple[str, str]]] = {}
 
-    def effective_lease_until(self, issue: dict[str, Any], view: RunView | None = None) -> float | None:
+    def effective_lease_until(self, issue: dict[str, Any]) -> float | None:
         if issue["assignee"] is None:
             return None
-        until = issue["lease_until"]
-        if until is None:
-            return None
-        if view is not None:
-            try:
-                hb = view.last_heartbeat(issue["assignee"])
-            except (KeyError, PermissionError):
-                hb = None
-            claimed_at = issue.get("claimed_at")
-            if hb is not None and claimed_at is not None and claimed_at <= hb < until:
-                until = max(until, hb + issue["lease_ttl"])
-        return until
+        return issue["lease_until"]
 
-    def is_lease_expired(self, issue: dict[str, Any], now: float, view: RunView | None = None) -> bool:
+    def is_lease_expired(self, issue: dict[str, Any], now: float) -> bool:
         if issue["assignee"] is None:
             return False
-        until = self.effective_lease_until(issue, view)
+        until = issue["lease_until"]
         return until is not None and now >= until
+
+    def _iter_expired_heap(self, now: float) -> list[str]:
+        """Traverse binary min-heap branches with until <= now without skipping valid sibling subtrees."""
+        heap = self.lease_heap
+        n = len(heap)
+        if not n or heap[0][0] > now:
+            return []
+        expired_ids: list[str] = []
+        seen: set[str] = set()
+        stack = [0]
+        while stack:
+            idx = stack.pop()
+            until, iid, gen = heap[idx]
+            if until > now:
+                continue
+            iss = self.issues.get(iid)
+            if (
+                iid not in seen
+                and iss is not None
+                and iss["lease_gen"] == gen
+                and iss["status"] == "open"
+                and self.unmet_count.get(iid, 0) == 0
+            ):
+                seen.add(iid)
+                expired_ids.append(iid)
+            left = 2 * idx + 1
+            if left < n:
+                stack.append(left)
+            right = left + 1
+            if right < n:
+                stack.append(right)
+        return expired_ids
 
     def expire_leases(self, now: float) -> list[tuple[str, str]]:
         """Pop all expired leases up to `now` in O(k log n) where k = expired count."""
@@ -109,28 +130,16 @@ class _GroupIssues:
         self.seat_claims[seat].add(iid)
         heapq.heappush(self.lease_heap, (iss["lease_until"], iid, iss["lease_gen"]))
 
-    def pick_next_ready(self, tags: tuple[str, ...], now: float, view: RunView | None = None) -> str | None:
+    def pick_next_ready(self, tags: tuple[str, ...], now: float) -> str | None:
         """Pick highest-priority (highest priority int, lowest seq, lowest id) ready issue matching tags."""
         req_tags = set(tags)
         candidates: list[tuple[int, int, str]] = []
-        # Check ready_set first, plus any issue whose lease has just expired at `now`
-        candidate_ids = set(self.ready_set)
-        for until, iid, gen in self.lease_heap:
-            if until > now:
-                break
-            iss = self.issues.get(iid)
-            if (
-                iss is not None
-                and iss["lease_gen"] == gen
-                and iss["status"] == "open"
-                and self.unmet_count.get(iid, 0) == 0
-            ):
-                candidate_ids.add(iid)
+        candidate_ids = set(self.ready_set) | set(self._iter_expired_heap(now))
         for iid in candidate_ids:
             iss = self.issues.get(iid)
             if iss is None or iss["status"] != "open" or self.unmet_count.get(iid, 0) != 0:
                 continue
-            if iss["assignee"] is not None and not self.is_lease_expired(iss, now, view):
+            if iss["assignee"] is not None and not self.is_lease_expired(iss, now):
                 continue
             if req_tags and not req_tags.issubset(iss["tags"]):
                 continue
@@ -143,22 +152,7 @@ class _GroupIssues:
     def ready_count(self, now: float | None = None) -> int:
         if now is None:
             return len(self.ready_set)
-        extra = 0
-        seen: set[str] = set()
-        for until, iid, gen in self.lease_heap:
-            if until > now:
-                break
-            if iid in seen or iid in self.ready_set:
-                continue
-            iss = self.issues.get(iid)
-            if (
-                iss is not None
-                and iss["lease_gen"] == gen
-                and iss["status"] == "open"
-                and self.unmet_count.get(iid, 0) == 0
-            ):
-                seen.add(iid)
-                extra += 1
+        extra = sum(1 for iid in self._iter_expired_heap(now) if iid not in self.ready_set)
         return len(self.ready_set) + extra
 
 
@@ -242,20 +236,21 @@ class IssuesExtension(BaseExtension):
                     st.expired_by_seq[ev.seq] = expired
             return
 
-        if kind == "sys.heartbeat":
+        if kind in ("sys.heartbeat", "sys.turn.end"):
             seat = ev.body.get("seat") or ev.by
             if ev.group is not None:
                 st = self._grp(ev.group)
                 expired = st.expire_leases(now)
                 if expired:
                     st.expired_by_seq[ev.seq] = expired
-                st.renew_seat(seat, now)
+                if seat:
+                    st.renew_seat(seat, now)
             else:
                 for st in self._groups.values():
                     expired = st.expire_leases(now)
                     if expired:
                         st.expired_by_seq[ev.seq] = expired
-                    if seat in st.seat_claims:
+                    if seat and seat in st.seat_claims:
                         st.renew_seat(seat, now)
             return
 
@@ -269,12 +264,20 @@ class IssuesExtension(BaseExtension):
             return
 
         if not kind.startswith("a.issues."):
+            if kind.startswith("a.") and ev.by and ev.group is not None:
+                st = self._grp(ev.group)
+                expired = st.expire_leases(now)
+                if expired:
+                    st.expired_by_seq[ev.seq] = expired
+                st.renew_seat(ev.by, now)
             return
 
         st = self._grp(ev.group)
         expired = st.expire_leases(now)
         if expired:
             st.expired_by_seq[ev.seq] = expired
+        if ev.by:
+            st.renew_seat(ev.by, now)
 
         body = ev.body
         by = ev.by
@@ -402,7 +405,7 @@ class IssuesExtension(BaseExtension):
 
         if kind == "a.issues.claim_next":
             tags = tuple(body.get("tags") or ())
-            if st.pick_next_ready(tags, view.now, view) is None:
+            if st.pick_next_ready(tags, view.now) is None:
                 return Refusal("no_ready_issue", "no ready unclaimed issue available", 404)
             return None
 
@@ -417,7 +420,7 @@ class IssuesExtension(BaseExtension):
             if st.unmet_count.get(iid, 0) > 0:
                 unmet = [d for d in iss["needs"] if st.issues[d]["status"] != "closed"]
                 return Refusal("blocked", f"issue {iid} is blocked by {', '.join(unmet)}", 409)
-            if iss["assignee"] not in (None, act.by) and not st.is_lease_expired(iss, view.now, view):
+            if iss["assignee"] not in (None, act.by) and not st.is_lease_expired(iss, view.now):
                 return Refusal("already_claimed", f"issue {iid} is leased by {iss['assignee']}", 409)
             return None
 
@@ -546,8 +549,8 @@ class IssuesExtension(BaseExtension):
 
         for iid, iss in st.issues.items():
             unmet = st.unmet_count.get(iid, 0)
-            eff_until = st.effective_lease_until(iss, view)
-            expired = st.is_lease_expired(iss, now, view)
+            eff_until = st.effective_lease_until(iss)
+            expired = st.is_lease_expired(iss, now)
             eff_assignee = None if expired else iss["assignee"]
             is_ready = iss["status"] == "open" and unmet == 0 and eff_assignee is None
             if iss["status"] == "closed":
