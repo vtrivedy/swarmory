@@ -32,6 +32,12 @@ class WakeupHub:
         return [*(self._topics.setdefault(t, asyncio.Event()) for t in topics), self._seats.setdefault(seat, asyncio.Event())]
 
     def _fire(self, topics: set[str], seats: set[str]) -> None:
+        if "all" in topics:
+            for d in (self._topics, self._seats):
+                for ev in d.values():
+                    ev.set()
+                d.clear()
+            return
         for d, keys in ((self._topics, topics), (self._seats, seats)):
             for k in keys:
                 if (ev := d.pop(k, None)) is not None:
@@ -74,7 +80,7 @@ class ServerRuntime:
         self.traces_dir = self.folder / "traces"
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
-        self._stopped_exts, self._stop_tasks = False, []
+        self._stopped_exts, self._stop_done, self._stop_tasks = False, False, []
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -139,11 +145,14 @@ class ServerRuntime:
             return
         self._stopped_exts = True
         self.hub.wake_all()
-        for ext in reversed(self.rt.exts.list):
-            if fn := getattr(ext, "on_stop", None):
-                await fn(self, why)
-        if self.backup_dir and not self.rt.log._closed:
-            await asyncio.to_thread(self.backup_now)
+        try:
+            for ext in reversed(self.rt.exts.list):
+                if fn := getattr(ext, "on_stop", None):
+                    await fn(self, why)
+            if self.backup_dir and not self.rt.log._closed:
+                await asyncio.to_thread(self.backup_now)
+        finally:
+            self._stop_done = True
 
 
 def build_brief(rt: Runtime, view: Any) -> dict[str, Any]:
@@ -187,12 +196,13 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         info = srt.auth_seat(req)
         seat, grp = info["name"], info["group"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
-        topics, deadline = ((f"group:{grp}", f"seat:{seat}") if runtime.embargoed else ("all", f"group:{grp}", f"seat:{seat}")), time.monotonic() + wait
+        topics, deadline, was_budget_spent = ((f"group:{grp}", f"seat:{seat}") if runtime.embargoed else ("all", f"group:{grp}", f"seat:{seat}")), time.monotonic() + wait, False
         while True:
             evs = srt.hub.capture(topics, seat)
             res = runtime.deliver(seat, after=after, limit=limit)
-            if res["events"] or res["status"] in ("ended", "paused", "removed") or wait <= 0 or (left := deadline - time.monotonic()) <= 0:
+            if res["events"] or res["status"] in ("ended", "paused", "removed") or (was_budget_spent and res["status"] == "ok") or wait <= 0 or (left := deadline - time.monotonic()) <= 0:
                 return JSONResponse(res)
+            was_budget_spent = was_budget_spent or (res["status"] == "budget_spent")
             tasks = [asyncio.create_task(e.wait()) for e in evs]
             try:
                 await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
@@ -300,7 +310,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
 
     routes: list[Route] = [
         Route("/", lambda _r: HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8")), methods=["GET"]),
-        Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended}), methods=["GET"]),
+        Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended, "stop_done": srt._stop_done}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
         Route("/brief.md", handle_brief_md, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),

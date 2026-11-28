@@ -586,7 +586,17 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
     finally:
         vs.close()
 
-    # 4. Global op.steer under embargo reaches ALL groups + budget_spent -> op.budget raise -> resume + GET /brief.md
+    # 4. Global op.steer under embargo reaches ALL groups + instant embargo wakeups on op.budget/op.stop + /healthz stop_done
+    from swarmory.core import BaseExtension
+
+    stop_gate = asyncio.Event()
+
+    class SlowStopExt(BaseExtension):
+        name = "slow_stop"
+
+        async def on_stop(self, srt, why: str) -> None:
+            await asyncio.wait_for(stop_gate.wait(), timeout=2.0)
+
     emb_dir = tmp_path / "emb_steer"
     rt_e = Runtime(
         emb_dir,
@@ -596,7 +606,7 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
             "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}],
         },
         sec,
-        extensions=[EmbargoExtension()],
+        extensions=[EmbargoExtension(), SlowStopExt()],
     )
     op_seen: list[str] = []
     app_e = create_app(rt_e, op_callback=lambda ev: op_seen.append(ev.kind))
@@ -608,9 +618,10 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
                 h_op = {"Authorization": f"Bearer {rt_e.op_token}"}
                 h_v = {"Authorization": f"Bearer {rt_e.view_token}"}
 
-                # GET /brief.md & GET /api/meta
+                # GET /brief.md & GET /api/meta & /healthz stop_done=False
                 assert "Ship it." in (await c.get("/brief.md", headers=h_r)).text
                 assert (await c.get("/api/meta", headers=h_v)).json()["mode"] == "live"
+                assert (await c.get("/healthz")).json()["stop_done"] is False
 
                 # Global op.steer reaches both red and blue under embargo
                 assert (await c.post("/op", headers=h_op, json={"verb": "steer", "key": "st-1", "text": "wrap up soon"})).status_code == 200
@@ -620,17 +631,30 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
                 assert [e["kind"] for e in dr["events"]] == ["op.steer"]
                 assert [e["kind"] for e in db["events"]] == ["op.steer"]
 
-                # Budget cap -> deliver returns budget_spent -> long-poll wakes immediately on op.budget raise
+                # Budget cap -> deliver returns budget_spent -> embargoed long-poll wakes IMMEDIATELY (<1s) on op.budget
                 rt_e.internal_charge({"call": "c-cap", "seat": "r1", "usd": 0.12, "tokens": 500})
                 assert (await c.get("/deliver?after=0&wait=0", headers=h_r)).json()["status"] == "budget_spent"
+                t0 = time.monotonic()
                 wait_task = asyncio.create_task(c.get(f"/deliver?after={dr['cursor']}&wait=5", headers=h_r))
                 await asyncio.sleep(0.05)
                 assert (await c.post("/op", headers=h_op, json={"verb": "budget", "key": "bg-1", "node": "run", "limits": {"usd": 5.0}})).status_code == 200
                 resumed = await wait_task
                 assert resumed.status_code == 200 and resumed.json()["status"] == "ok"
+                assert (time.monotonic() - t0) < 1.0, "embargoed seat did not wake immediately on op.budget"
 
-                # POST /op stop returns immediately (background on_stop)
+                # Embargoed seat blocked on /deliver wakes IMMEDIATELY on op.stop + /healthz stop_done flips after on_stop finishes
+                t1 = time.monotonic()
+                stop_wait = asyncio.create_task(c.get(f"/deliver?after={db['cursor']}&wait=5", headers=h_b))
+                await asyncio.sleep(0.05)
                 st_r = await c.post("/op", headers=h_op, json={"verb": "stop", "key": "stop-1", "why": "done"})
                 assert st_r.status_code == 200 and rt_e.ended is True
+                ended_res = await stop_wait
+                assert ended_res.json()["status"] == "ended"
+                assert (time.monotonic() - t1) < 1.0, "embargoed seat did not wake immediately on op.stop"
+                assert (await c.get("/healthz")).json()["stop_done"] is False
+                stop_gate.set()
+                await asyncio.sleep(0.05)
+                assert (await c.get("/healthz")).json()["stop_done"] is True
     finally:
+        stop_gate.set()
         rt_e.close()
