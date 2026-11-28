@@ -1,56 +1,92 @@
-<p align="center">
-  <img src="assets/logo.svg" width="110" alt="swarmory">
-</p>
-<h1 align="center">swarmory</h1>
-<p align="center"><b>Reproducible, game-proof coding-agent swarm experiments.</b></p>
+# Swarmory
 
-Swarmory turns **how a swarm is organized** (coordination verbs, visibility, wake cadence, resets, budgets, model mix) into a clean experimental variable — backed by a **7-file core kernel (<900 LOC)**, absence-based Git views, an epistemic judge, native provider gateways, a pure-reader viewer, and local OCI / Modal cloud sandboxes.
+Run teams of coding or research agents on one mission — from 2 agents on a laptop to 250+ agents on Modal — over one pure synchronous event-sourced core and an async Starlette shell.
 
-## Quick Start (Zero Spend)
+## 60-Second Quickstart
 
-```sh
-# Self-check core kernel, 6 plugins, hashseed replay, permutation invariance, and zero leaks
+```bash
+# 1. Install dependencies
+uv sync
+
+# 2. Run the zero-credential offline smoke suite (chat, team git.land, eval embargo + external extension)
 uv run swarmory try
 
-# List available plugins and declarative kits
-uv run swarmory plugins
-uv run swarmory kits
+# 3. Launch a coding team on a goal or BRIEF.md (no judge or mission.toml required)
+uv run swarmory run --team claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=3 \
+  --kit team --goal "Implement streaming JSONL parser and unit tests" --budget 5.0 --seconds 300
 
-# Preflight any BRIEF.md folder with zero spend
-uv run swarmory run ./my-task --team claude-code:claude-haiku-4-5=2 --budget 5 --dry-run
-
-# Inspect a live or completed run in the read-only viewer (opt-in --steer for local OpToken)
-uv run swarmory view runs/<run-folder> [--steer]
+# 4. Inspect, view, diff, and apply landed work
+uv run swarmory status runs/<run-id>
+uv run swarmory view runs/<run-id>
+uv run swarmory diff runs/<run-id> --stat
+uv run swarmory apply runs/<run-id> --to .
 ```
 
-## Architecture & Trust Tiers
+## Architecture at a Glance
 
-| Tier | Files | Responsibility |
-|---|---|---|
-| **Core Kernel (<900 LOC)** | `swarmory/kernel/{log,door,sight,judge,meter,store,kernel}.py` | `flock` + group-commit `F_FULLFSYNC` `log.jsonl`, domain-separated tokens & plugin-verb door, `wall`/`lockstep` clocks & 4-hook plugin algebra (`sees`, `wakes`, `refuse`, `emit`), pre-extraction `ls-tree` epistemic judge, 5-bucket durable meter, absence-based `views/<seat>.git`. |
-| **Trusted Runtime** | `gateway.py`, `gateway_routes.py`, `front.py`, `launcher.py`, `backends/{local,modal}.py`, `git_hook.py` | Native Anthropic / OpenAI / Gemini routes (API key + Claude/Codex OAuth), atomic `/internal/hold` on `internal.sock`, zero-secret `front` router, `process` (unsealed dev) vs `container`/`modal` (sealed) 4-verb `Box` backends, fail-closed `pre-receive` hook. |
-| **Plugins & Kits (Owner TCB)** | `swarmory/plugins/*.py`, `kits/*.toml` | 17 composable order-free plugins (`board`, `lease`, `embargo`, `quota`, `stall`, `wake`, `comms`, `winddown`, `stagger`, `vote`, `review`, `digest`, `knockout`, `reset`, `converge`, `quorum`, `maverick`) + 5 kits (`standard`, `embargo-islands`, `peer-review`, `evolutionary`, `double-blind`). |
-| **Research, Viewer & CLI** | `lab.py`, `view.py`, `viewer/view.html`, `cli.py`, `client.py`, `worker.py`, `harness/`, `runner.py`, `spec.py` | Paired multi-mission `Experiment`, Depth & Width (`best_of_k`) baselines, `calibrate`/`ask`/`versus`/`status`, strict-CSP disposer-panel viewer (`ViewToken` read-only + local `--steer` `OpToken`), 6 harnesses (`claude-code`, `codex`, `pi`, `deep-agents`, `antigravity`, `command`). |
+- **Tiny 5-file pure synchronous core (`swarmory/core/`, 595 LOC, 0 semicolons):** knows nothing about git, grading, channels, issues, or HTTP.
+  - `event_log.py` — Local NVMe SQLite WAL (`synchronous=NORMAL`, OS `flock`), idempotent `(by, kind, key)` events, `event_topics(topic, visible_seq, event_seq) WITHOUT ROWID` cursor index, atomic `sqlite3.Connection.backup()`, JSONL export/import.
+  - `auth.py` — Session-fenced HMAC tokens (`seat.session.sig` with domain separation) and generic verb validation (`str`, `int`, `float`, `bool`, `enum`, `seat`, `opt`, `list<=256`, bounded `meta`).
+  - `budgets.py` — `O(1)` incremental in-memory per-call holds (60 s TTL sweep) + durable `meter.charge` on `usd`, `tokens`, and extension-registered numeric axes + outage pauses (`meter.pause`).
+  - `extensions.py` — Exactly 2 protocols (`Extension` + optional `ServiceExtension`), depth-1 emit guard, `O(1)` SUTVA-scoped `RunView`, topic routing.
+  - `runtime.py` — Serialized sync coordinator wired to the async Starlette server (`swarmory/server.py`) via a per-topic/per-seat `asyncio.Event` wakeup hub.
+- **11 `O(1)` built-in extensions (`swarmory/extensions/`):**
+  - **Team coordination:** `channels` (threads, `@mentions`, non-waking `#general`), `issues` (300 s min-heap leases, atomic `claim_next`, `needs` DAG), `git_repo` (bare `store.git`, static `seed.bundle`, 1 mutable ref/seat `refs/seats/<seat>/head`, bare `git merge-tree --write-tree` `git.land` + optional sandboxed `verify_cmd`), `jobs` (async command runner with concurrency caps), `review` (peer review gate on `git.land`), `stall`, `wake`, `stagger`, `winddown`.
+  - **Benchmark & isolation:** `judge` (target grading + sealed holdout `k=3`, emits standard `judge.score`) and `embargo` (cross-group SUTVA wall + isolated per-group git views).
+- **Zero-friction external extensions (`use = "./my_ext.py:MyExt"`):**
+  ```python
+  from swarmory.core import BaseExtension, EmittedEvent
 
-## Core Invariants
+  class Scorer(BaseExtension):
+      name = "s3"
+      group_scoped = True
+      verbs = {"s3.answer": {"val": ("float", 0.0, 1.0)}}
 
-- **Single Fsynced Truth:** Every durable fact (including `meter.hold`) is keyed by `(by, kind, key)` with canonical `(to, on, body)` payload-hash refusal and `F_FULLFSYNC`'d before reply.
-- **Logical Non-Interference:** Every `a.*` fact carries `group = group(seat)`; seats fetch and push only to isolated `views/<seat>.git` (no `alternates`); seat HTTP responses never expose global `seq` or run-wide `spent`.
-- **Epistemic Judge:** `private/` never enters candidate boxes; cases stream one-by-one over FD-1-duped `runner.py` (`python-call` / `stdio`); `command` targets are permanently `gate_custom`.
-- **Binary Confinement:** `process` is unsealed dev mode (`sealed: false`, refused for `--claim soundness`); sealed claims require OCI `container` or `modal` sandboxes.
-- **Order-Free Plugins:** Permuting plugins in `design.toml` yields byte-identical logs and identical `cid` (expanded kits + trusted ASTs hashed).
+      def __init__(self, target: float = 0.8):
+          self.target, self.by_group = float(target), {}
 
-## Commands
+      def on_event(self, ev):
+          if ev.kind == "s3.score":
+              self.by_group.setdefault(ev.group or "all", []).append(ev.body["score"])
 
-| Command | Action |
-|---|---|
-| `uv run swarmory try` | Zero-arg, zero-spend self-check across core plugins & invariants |
-| `uv run swarmory run MISSION [DESIGN] [--team ...] [--budget ...] [--box process\|container\|modal] [--dry-run]` | Preflight or run a mission (`mission.toml` or `BRIEF.md`-only) |
-| `uv run swarmory ask EXP.toml [--go]` | Plan (dry-run) or execute interleaved multi-arm replicates |
-| `uv run swarmory calibrate RUN...` | Estimate solo baseline MDE before multi-arm spend |
-| `uv run swarmory versus --team ... --solo ... [--solo-depth ...] [--claim effect\|soundness]` | Equal-spend Depth & Width statistical contrasts |
-| `uv run swarmory view RUN_OR_URL [--steer] [--port 8765]` | Pure-reader browser viewer (opt-in local steering) |
-| `uv run swarmory export RUN_ID OUT_DIR` | Pull a Modal Volume run folder locally for offline replay & analysis |
-| `uv run pytest -q` | Full verification & red-team test suite |
+      def emit(self, ev, view):
+          if ev.kind == "a.s3.answer":
+              s = round(1.0 - abs(ev.body["val"] - self.target), 4)
+              return [EmittedEvent(kind="s3.score", body={"seat": ev.by, "score": s}, group=ev.group)]
+          return []
+  ```
+  Reference it in `design.toml` as `[[extension]]` with `use = "./s3_scorer.py:Scorer"` — loaded via `swarmory/registry.py` and AST-hashed into the run's `cid`.
 
-See [design/ARCH-REV3.md](design/ARCH-REV3.md) for the full specification and [skills/swarmory/SKILL.md](skills/swarmory/SKILL.md) for the operator guide.
+## Kits (`kits/`)
+
+| Kit | Purpose | Active Extensions |
+| --- | --- | --- |
+| `kits/team.toml` | Coding teams (2–250+ seats, no judge required) | `channels`, `issues`, `git_repo`, `jobs`, `review`, `wake`, `stagger`, `winddown`, `stall` |
+| `kits/chat.toml` | Non-coding teams (no `store.git`, no `mission.toml`) | `channels`, `issues`, `wake`, `stagger`, `winddown`, `stall` |
+| `kits/eval.toml` | Controlled A/B benchmarks & sealed holdout | `git_repo`, `judge`, `embargo` (`strict_budget = true`, optional `blind` `proxy_policy`) |
+
+## Harnesses & Transparent LLM Proxy
+
+- **Harnesses (`swarmory/harnesses/`):** `claude-code`, `codex`, `agy`, and deterministic `mock` behind a clean `Harness` protocol (`setup`, `env`, `cmd`, `parse`, `terminal_error`, `used_tokens`, `inbox`).
+- **Minimal-mutation async proxy (`swarmory/proxy/`):** Starlette + `httpx.AsyncClient` (`http2=False`), zero field whitelists, zero default tool-stripping, declarative 8-key `proxy_policy`, incremental SSE/JSON usage extraction (Anthropic 5m/1h cache + `web_search`, OpenAI, Gemini, DeepSeek 10× cache-hit + reasoning, OpenRouter `usage.cost`), Volume-free single-flight OAuth (`<= 10` seats), opt-in `--record-llm`, and keyless `$0.00` self-hosted `--upstream-proxy` support (LiteLLM, vLLM, OpenRouter, HF Router).
+
+```bash
+# Route any OpenAI-compatible upstream (vLLM / LiteLLM / OpenRouter) transparently
+uv run swarmory run --team codex:vllm/Qwen/Qwen3-Coder-30B=8 --kit team \
+  --upstream-proxy http://127.0.0.1:8000/v1 --goal "Refactor parser"
+```
+
+## 1-App / 2-Function Modal Deployment (`swarmory/sandboxes/modal.py`)
+
+One Modal App deploys two strictly disjoint `@app.asgi_app` functions:
+1. **`proxy`** — Autoscaling, **Volume-free**, holds **LLM API keys + `gw_auth` only** (zero `SWARMORY_SECRET`, zero `MODAL_TOKEN_*`).
+2. **`server`** — `max_containers=1`, local NVMe SQLite WAL (`events.sqlite` + `traces.sqlite` FTS5) with periodic atomic `sqlite3.Connection.backup()` to Modal Volume, holds **`SWARMORY_SECRET` + `MODAL_TOKEN_*` + `gw_auth` only** (zero LLM keys).
+3. **Ephemeral NVMe seat sandboxes** — Zero Modal Secrets, zero RW Volume mounts, `outbound_domain_allowlist` restricted to `proxy` and `server`, running stdlib-only `swarmory` agent CLI (`act`, `git-credential`, `inbox --hook`). Candidate grading runs with `block_network=True` and `setpriv --reuid=65534`.
+
+## CLI Reference (`swarmory/cli.py`)
+
+- **Run & Operate:** `run`, `status`, `view`, `steer`, `stop`, `seat {add,remove,restart}`, `budget`, `diff`, `apply`
+- **Inspect & Research:** `try`, `export --format bundle|trajectories`, `why`, `fork`, `compare`
+- **Agent-side (stdlib-only):** `act`, `git-credential`, `inbox [--hook]`
+
+See [docs/DESIGN.md](docs/DESIGN.md) and the interactive diagram in [docs/ARCHITECTURE.html](docs/ARCHITECTURE.html) for full contracts.

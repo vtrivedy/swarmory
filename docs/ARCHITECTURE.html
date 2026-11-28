@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swarmory v4 — Interactive Architecture Diagram</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131823; --card: #192030; --line: #283247;
+    --fg: #e8edf5; --muted: #8b98b0; --blue: #60a5fa; --green: #34d399;
+    --amber: #fbbf24; --purple: #a78bfa; --rose: #fb7185; --cyan: #22d3ee;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.01em; }
+  .badge { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--cyan); }
+  .flows { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+  .flow-btn { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; transition: 0.15s; }
+  .flow-btn:hover { border-color: var(--blue); }
+  .flow-btn.active { background: #1e2d4d; border-color: var(--blue); color: #bfdbfe; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: calc(100vh - 58px); }
+  @media (max-width: 1024px) { .layout { grid-template-columns: 1fr; } }
+  .canvas-wrap { padding: 16px; overflow: auto; display: flex; align-items: flex-start; justify-content: center; }
+  svg { width: 100%; max-width: 1080px; height: auto; display: block; }
+  .zone { fill: rgba(25, 32, 48, 0.55); stroke: var(--line); stroke-width: 1.5; rx: 12; }
+  .zone-title { font: 600 11px ui-monospace, Menlo, monospace; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .node { cursor: pointer; transition: opacity 0.2s, filter 0.2s; }
+  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; rx: 8; transition: stroke 0.15s, stroke-width 0.15s; }
+  .node:hover rect, .node.selected rect { stroke: var(--blue); stroke-width: 2.2; }
+  .node text.title { font: 600 12px ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
+  .node text.sub { font: 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); }
+  .edge { fill: none; stroke: #465470; stroke-width: 1.6; marker-end: url(#arrow); transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+  .edge.dashed { stroke-dasharray: 5 4; }
+  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); transition: opacity 0.2s, fill 0.2s; }
+  .dimmed { opacity: 0.18; }
+  .edge.hl { stroke: var(--cyan); stroke-width: 2.6; opacity: 1; marker-end: url(#arrow-hl); }
+  .edge-label.hl { fill: #cffafe; opacity: 1; font-weight: 600; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 18px; overflow-y: auto; }
+  aside h2 { margin: 0 0 6px; font-size: 15px; color: var(--fg); }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .tag { font: 11px ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--muted); }
+  .tag.sec { color: var(--rose); border-color: #5b2333; }
+  .tag.ok { color: var(--green); border-color: #1c5442; }
+  .tag.ext { color: var(--purple); border-color: #3f2f6b; }
+  aside p { color: #c7d1e0; margin: 0 0 12px; }
+  aside h3 { font: 600 11px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 0 6px; }
+  aside ul { margin: 0; padding-left: 18px; color: #c7d1e0; }
+  aside li { margin-bottom: 5px; }
+  code { font: 11.5px ui-monospace, Menlo, monospace; background: #0e131d; padding: 1px 5px; border-radius: 4px; color: #93c5fd; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Swarmory v4 Architecture</h1>
+  <span class="badge">5-file sync core · 595 LOC · 0 semicolons</span>
+  <span class="badge">1 Modal App · 2 Disjoint Functions</span>
+  <div class="flows">
+    <button class="flow-btn active" data-flow="all">All Flows</button>
+    <button class="flow-btn" data-flow="llm">LLM Proxy</button>
+    <button class="flow-btn" data-flow="coord">Channels &amp; Issues</button>
+    <button class="flow-btn" data-flow="git">git.land Merge Queue</button>
+    <button class="flow-btn" data-flow="traces">FTS5 Traces &amp; Viewer</button>
+    <button class="flow-btn" data-flow="modal">Modal Security Boundary</button>
+  </div>
+</header>
+
+<div class="layout">
+  <div class="canvas-wrap">
+    <svg viewBox="0 0 1060 720" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#465470"/>
+        </marker>
+        <marker id="arrow-hl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee"/>
+        </marker>
+      </defs>
+
+      <!-- Zones -->
+      <rect class="zone" x="16" y="16" width="238" height="446"/>
+      <text class="zone-title" x="30" y="38">Ephemeral NVMe Sandboxes (Zero Secrets)</text>
+
+      <rect class="zone" x="288" y="16" width="474" height="534" style="stroke:#38bdf8;"/>
+      <text class="zone-title" x="304" y="38" style="fill:#7dd3fc;">1 Modal App: swarmory (or 2 Local Processes)</text>
+
+      <rect class="zone" x="304" y="54" width="442" height="122" style="stroke:#fb7185;fill:rgba(50,20,32,0.35);"/>
+      <text class="zone-title" x="318" y="74" style="fill:#fda4af;">@app.asgi_app: proxy — Volume-FREE · LLM Keys ONLY</text>
+
+      <rect class="zone" x="304" y="192" width="442" height="342" style="stroke:#34d399;fill:rgba(16,45,38,0.3);"/>
+      <text class="zone-title" x="318" y="212" style="fill:#6ee7b7;">@app.asgi_app: server (max_containers=1) — ZERO LLM Keys</text>
+
+      <rect class="zone" x="794" y="16" width="250" height="534"/>
+      <text class="zone-title" x="808" y="38">External &amp; Persistent Storage</text>
+
+      <rect class="zone" x="16" y="576" width="1028" height="126"/>
+      <text class="zone-title" x="30" y="598">Operator, Read-Only Viewer &amp; Offline Analysis</text>
+
+      <!-- Edges -->
+      <path class="edge" data-flows="llm,modal" d="M 238 118 L 320 118"/>
+      <text class="edge-label" data-flows="llm,modal" x="252" y="110">proxy_token</text>
+
+      <path class="edge" data-flows="llm,modal" d="M 730 118 L 810 118"/>
+      <text class="edge-label" data-flows="llm,modal" x="742" y="110">raw SSE</text>
+
+      <path class="edge" data-flows="llm,modal" d="M 525 162 L 525 224"/>
+      <text class="edge-label" data-flows="llm,modal" x="534" y="198">/internal/{hold,charge,pause}</text>
+
+      <path class="edge" data-flows="coord,git,traces,modal" d="M 238 258 L 320 258"/>
+      <text class="edge-label" data-flows="coord,git,traces,modal" x="252" y="250">seat_token</text>
+
+      <path class="edge" data-flows="coord,git,llm" d="M 416 292 L 416 322"/>
+      <path class="edge" data-flows="coord,git" d="M 498 360 L 538 360"/>
+      <path class="edge" data-flows="coord,git,llm" d="M 416 400 L 416 436"/>
+      <path class="edge" data-flows="traces" d="M 634 292 L 634 436"/>
+
+      <path class="edge dashed" data-flows="modal" d="M 498 474 L 810 340"/>
+      <text class="edge-label" data-flows="modal" x="742" y="425">backup_to()</text>
+
+      <path class="edge" data-flows="git" d="M 730 360 L 810 232"/>
+      <text class="edge-label" data-flows="git" x="738" y="305">merge-tree</text>
+
+      <path class="edge dashed" data-flows="git,modal" d="M 238 386 L 810 474"/>
+      <text class="edge-label" data-flows="git,modal" x="256" y="422">block_network=True</text>
+
+      <path class="edge" data-flows="traces,modal" d="M 320 618 L 416 534"/>
+      <text class="edge-label" data-flows="traces,modal" x="260" y="564">ViewToken (RO 403 writes)</text>
+
+      <path class="edge dashed" data-flows="traces" d="M 898 400 L 898 618"/>
+      <text class="edge-label" data-flows="traces" x="906" y="544">export / why / fork</text>
+
+      <!-- Nodes: Sandboxes -->
+      <g class="node" data-id="seats" data-flows="llm,coord,git,traces,modal">
+        <rect x="32" y="66" width="206" height="106"/>
+        <text class="title" x="46" y="90">Agent Seats (2..250+)</text>
+        <text class="sub" x="46" y="109">claude-code · codex · agy · mock</text>
+        <text class="sub" x="46" y="126">worker.py + stdlib client.py</text>
+        <text class="sub" x="46" y="143">act · git-credential · inbox</text>
+        <text class="sub" x="46" y="160">SWARMORY_HAS_GIT=1 optional</text>
+      </g>
+
+      <g class="node" data-id="agent_cli" data-flows="coord,git,traces">
+        <rect x="32" y="206" width="206" height="104"/>
+        <text class="title" x="46" y="230">Worker Loop &amp; Traces</text>
+        <text class="sub" x="46" y="249">GET /deliver?wait=25</text>
+        <text class="sub" x="46" y="266">POST /act (seen_cursor meta)</text>
+        <text class="sub" x="46" y="283">live harness.parse() -> /traces</text>
+        <text class="sub" x="46" y="300">flock cursor · 30s heartbeat</text>
+      </g>
+
+      <g class="node" data-id="candidates" data-flows="git,modal">
+        <rect x="32" y="344" width="206" height="98"/>
+        <text class="title" x="46" y="368">Sealed Candidate Sandboxes</text>
+        <text class="sub" x="46" y="387">git_repo verify_cmd / judge</text>
+        <text class="sub" x="46" y="404">block_network=True</text>
+        <text class="sub" x="46" y="421">setpriv --reuid=65534</text>
+      </g>
+
+      <!-- Nodes: Proxy -->
+      <g class="node" data-id="proxy" data-flows="llm,modal">
+        <rect x="320" y="88" width="410" height="74" style="stroke:#fb7185;"/>
+        <text class="title" x="336" y="110">swarmory/proxy/ — Minimal-Mutation Async Relay</text>
+        <text class="sub" x="336" y="128">Starlette + httpx(http2=False) · 0 whitelists · 8-key proxy_policy</text>
+        <text class="sub" x="336" y="145">incremental UsageExtractor · shield(post_charge) · OAuth &lt;=10</text>
+      </g>
+
+      <!-- Nodes: Server -->
+      <g class="node" data-id="http_shell" data-flows="llm,coord,git,traces,modal">
+        <rect x="320" y="224" width="410" height="68" style="stroke:#34d399;"/>
+        <text class="title" x="336" y="246">swarmory/server.py — Async Starlette + WakeupHub</text>
+        <text class="sub" x="336" y="264">/act · /deliver · /heartbeat · /turn-end · /view/{ext,brief} · /op</text>
+        <text class="sub" x="336" y="280">/internal/* (gw_auth) · /api/* (RO ViewToken) · Service routes</text>
+      </g>
+
+      <g class="node" data-id="core" data-flows="llm,coord,git,modal">
+        <rect x="320" y="322" width="178" height="78" style="stroke:#60a5fa;"/>
+        <text class="title" x="334" y="344">core/ (5 files · 595 LOC)</text>
+        <text class="sub" x="334" y="362">event_log · auth · budgets</text>
+        <text class="sub" x="334" y="378">extensions · runtime</text>
+        <text class="sub" x="334" y="393">pure sync · 0 semicolons</text>
+      </g>
+
+      <g class="node" data-id="extensions" data-flows="coord,git">
+        <rect x="538" y="322" width="192" height="78" style="stroke:#a78bfa;"/>
+        <text class="title" x="552" y="344">11 O(1) Extensions + Ext</text>
+        <text class="sub" x="552" y="362">channels · issues · git_repo</text>
+        <text class="sub" x="552" y="378">review · jobs · judge · embargo</text>
+        <text class="sub" x="552" y="393">+ ./my_ext.py:Ext (AST cid)</text>
+      </g>
+
+      <g class="node" data-id="sqlite_wal" data-flows="coord,git,llm,modal">
+        <rect x="320" y="436" width="178" height="82"/>
+        <text class="title" x="334" y="458">NVMe events.sqlite WAL</text>
+        <text class="sub" x="334" y="476">synchronous=NORMAL</text>
+        <text class="sub" x="334" y="492">event_topics WITHOUT ROWID</text>
+        <text class="sub" x="334" y="508">O(1) visible_seq cursor</text>
+      </g>
+
+      <g class="node" data-id="traces_fts" data-flows="traces">
+        <rect x="538" y="436" width="192" height="82"/>
+        <text class="title" x="552" y="458">traces.sqlite (FTS5)</text>
+        <text class="sub" x="552" y="476">live normalized JSONL</text>
+        <text class="sub" x="552" y="492">O(1) (count, bytes) quota</text>
+        <text class="sub" x="552" y="508">GET /api/traces?q=...</text>
+      </g>
+
+      <!-- Nodes: External & Storage -->
+      <g class="node" data-id="upstreams" data-flows="llm,modal">
+        <rect x="810" y="74" width="218" height="88"/>
+        <text class="title" x="824" y="96">Model Upstreams</text>
+        <text class="sub" x="824" y="114">Anthropic · OpenAI · Gemini</text>
+        <text class="sub" x="824" y="130">DeepSeek · OpenRouter · HF</text>
+        <text class="sub" x="824" y="146">vLLM / --upstream-proxy ($0)</text>
+      </g>
+
+      <g class="node" data-id="git_store" data-flows="git">
+        <rect x="810" y="190" width="218" height="96"/>
+        <text class="title" x="824" y="212">Bare store.git + seed.bundle</text>
+        <text class="sub" x="824" y="230">1 ref/seat: refs/seats/*/head</text>
+        <text class="sub" x="824" y="246">bare merge-tree + CAS main</text>
+        <text class="sub" x="824" y="262">gc.auto=0 · Semaphore(16)</text>
+        <text class="sub" x="824" y="278">views/&lt;group&gt;.git under embargo</text>
+      </g>
+
+      <g class="node" data-id="volume" data-flows="modal,traces">
+        <rect x="810" y="314" width="218" height="86"/>
+        <text class="title" x="824" y="336">Modal Volume / Backup Dir</text>
+        <text class="sub" x="824" y="354">periodic sqlite3.backup()</text>
+        <text class="sub" x="824" y="370">atomic os.replace() + on end</text>
+        <text class="sub" x="824" y="386">NOT mounted on proxy or seats</text>
+      </g>
+
+      <g class="node" data-id="launcher" data-flows="modal,git">
+        <rect x="810" y="428" width="218" height="96"/>
+        <text class="title" x="824" y="450">AsyncLauncher + Preflight</text>
+        <text class="sub" x="824" y="468">2s preflight · OAuth &lt;=10</text>
+        <text class="sub" x="824" y="484">bounded wave startup</text>
+        <text class="sub" x="824" y="500">live op.{add,remove,restart}</text>
+        <text class="sub" x="824" y="516">0-leak teardown</text>
+      </g>
+
+      <!-- Bottom Bar: Viewer, CLI, Tools -->
+      <g class="node" data-id="viewer" data-flows="traces,modal">
+        <rect x="32" y="612" width="310" height="74"/>
+        <text class="title" x="46" y="634">Lean Read-Only Viewer (261 LOC HTML)</text>
+        <text class="sub" x="46" y="652">2.5s cached /api/summary · paginated /api/events</text>
+        <text class="sub" x="46" y="668">FTS5 trace search · ViewToken RO (403 on writes)</text>
+      </g>
+
+      <g class="node" data-id="cli" data-flows="coord,git,modal">
+        <rect x="374" y="612" width="310" height="74"/>
+        <text class="title" x="388" y="634">Plain Quiet CLI (swarmory/cli.py)</text>
+        <text class="sub" x="388" y="652">run · status · view · steer · stop · seat · budget</text>
+        <text class="sub" x="388" y="668">diff · apply · export · try (3/3 zero-cred PASS)</text>
+      </g>
+
+      <g class="node" data-id="tools" data-flows="traces,git">
+        <rect x="716" y="612" width="312" height="74"/>
+        <text class="title" x="730" y="634">Offline Research Tools (swarmory/tools/)</text>
+        <text class="sub" x="730" y="652">why (O(1) seen_cursor) · fork (SQLite + git rewind)</text>
+        <text class="sub" x="730" y="668">compare (equal-budget *.score + comms) · trajectories</text>
+      </g>
+    </svg>
+  </div>
+
+  <aside id="inspector">
+    <h2 id="ins-title">Click any component</h2>
+    <div class="meta-row" id="ins-tags"></div>
+    <p id="ins-desc">Select a node in the diagram to inspect its exact modules, contracts, and security boundaries, or use the flow buttons above to trace a request path.</p>
+    <h3>Key Details</h3>
+    <ul id="ins-list">
+      <li>Pure sync 5-file core: <code>595 LOC</code>, <code>0</code> semicolons, <code>0</code> git/judge/HTTP imports.</li>
+      <li>1 Modal App with 2 disjoint ASGI functions: <code>proxy</code> (Volume-free, LLM keys only) and <code>server</code> (<code>max_containers=1</code>, zero LLM keys).</li>
+      <li><code>kits/chat.toml</code> runs git-free; <code>kits/team.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces SUTVA via <code>embargo</code>.</li>
+    </ul>
+  </aside>
+</div>
+
+<script>
+const INFO = {
+  seats: {
+    title: "Ephemeral NVMe Agent Sandboxes",
+    tags: [["zero secrets", "sec"], ["stdlib-only CLI", "ok"], ["2..250+ seats", ""]],
+    desc: "Each seat runs in an ephemeral local process or Modal NVMe sandbox with zero LLM keys and zero shared RW Volume mounts.",
+    items: [
+      "Harnesses: claude-code, codex, agy, mock behind swarmory/harnesses/base.py.",
+      "Agent CLI subcommands (act, git-credential, inbox --hook) run with Python stdlib only.",
+      "Modal outbound_domain_allowlist restricts egress exclusively to proxy and server hosts."
+    ]
+  },
+  agent_cli: {
+    title: "SeatWorker & Stdlib SeatClient",
+    tags: [["flock cursor", "ok"], ["live traces", ""]],
+    desc: "Drives each seat turn loop, heartbeats, conditional git setup, and line-aligned normalized trace streaming.",
+    items: [
+      "Clones from static GET /seed.bundle ONLY when SWARMORY_HAS_GIT=1 (kits/chat.toml is 100% git-free).",
+      "Stamps meta.seen_cursor and meta.turn onto POST /act and POST /turn-end for O(1) causality.",
+      "Flushes harness.parse() JSONL every ~2s to POST /traces/append; preserves sessions on transient 429/5xx."
+    ]
+  },
+  candidates: {
+    title: "Sealed Candidate Sandboxes",
+    tags: [["block_network=True", "sec"], ["UID 65534", "sec"]],
+    desc: "Isolated execution for git_repo optional verify_cmd and judge target grading / sealed holdout (k=3).",
+    items: [
+      "Runs unprivileged via setpriv --reuid=65534 with network completely blocked.",
+      "Reads swarmory/runner.py read-only; stdout FD 1 is isolated from candidate code."
+    ]
+  },
+  proxy: {
+    title: "Minimal-Mutation Async LLM Proxy",
+    tags: [["Volume-FREE", "sec"], ["LLM keys ONLY", "sec"], ["0 whitelists", "ok"]],
+    desc: "Stateless Starlette + httpx.AsyncClient (http2=False) pass-through relay authenticating holds BEFORE any OAuth refresh or signing.",
+    items: [
+      "Zero field whitelists and zero default tool-stripping; declarative 8-key proxy_policy only when configured.",
+      "Incremental UsageExtractor (Anthropic 5m/1h/web_search, DeepSeek 10x cache + reasoning, OpenRouter cost, Gemini SSE/JSON).",
+      "asyncio.shield(post_charge) commits before SSE EOF; keyless $0.00 --upstream-proxy; single-flight OAuth <=10 seats."
+    ]
+  },
+  http_shell: {
+    title: "Unified Async Server Shell",
+    tags: [["Starlette", "ok"], ["WakeupHub", ""], ["max_containers=1", "sec"]],
+    desc: "Wraps pure sync Runtime in async Starlette with per-topic and per-seat asyncio.Event wakeups bridged via loop.call_soon_threadsafe.",
+    items: [
+      "Zero race conditions: /deliver captures Event handles before querying SQLite event_topics.",
+      "Strict auth separation: seat tokens (/act, /deliver), op token (/op), RO ViewToken (/api/*, 403 on writes), gw_auth (/internal/*).",
+      "Mounts ServiceExtension routes (/git/*, /seed.bundle, /internal/push) and periodic sqlite3.backup()."
+    ]
+  },
+  core: {
+    title: "5-File Pure Synchronous Core",
+    tags: [["595 LOC <= 600", "ok"], ["0 semicolons", "ok"], ["0 git/judge/HTTP", "sec"]],
+    desc: "Deterministic, replay-safe event-sourced core under swarmory/core/{event_log,auth,budgets,extensions,runtime}.py.",
+    items: [
+      "2 protocols only: pure sync Extension + optional ServiceExtension.",
+      "Depth-1 emit guard (depth 0 -> depth 1, never recursive) and stripped meta on agent delivery.",
+      "O(1) in-memory per-call holds (60s TTL sweep) + durable multi-axis budgets + SUTVA RunView enforcement."
+    ]
+  },
+  extensions: {
+    title: "11 O(1) Built-in Extensions + External Loader",
+    tags: [["O(1) folded", "ok"], ["AST-hashed cid", "ext"]],
+    desc: "All coordination, git landing, grading, and isolation live outside core in swarmory/extensions/ or external ./my_ext.py:Ext modules.",
+    items: [
+      "Team: channels, issues (300s min-heap leases, atomic claim_next), git_repo, jobs, review, stall, wake, stagger, winddown.",
+      "Eval: judge (emits judge.score + sealed holdout) and embargo (SUTVA routing wall + per-group git views).",
+      "Zero dead research/ plugins; researchers load custom extensions directly from TOML."
+    ]
+  },
+  sqlite_wal: {
+    title: "Local NVMe SQLite WAL",
+    tags: [["synchronous=NORMAL", "ok"], ["WITHOUT ROWID", ""]],
+    desc: "Direct serialized NVMe SQLite WAL delivering 10k-30k commits/s without background writer threads.",
+    items: [
+      "events table enforces UNIQUE(by, kind, key) idempotency with SHA-256 payload_hash KeyMismatch checks.",
+      "event_topics(topic, visible_seq, event_seq) WITHOUT ROWID powers O(1) cursor pagination.",
+      "Rebuilds event_topics automatically when replaying imported JSONL logs."
+    ]
+  },
+  traces_fts: {
+    title: "Live Normalized Traces & SQLite FTS5",
+    tags: [["FTS5 search", "ok"], ["path guard", "sec"]],
+    desc: "Local NVMe JSONL + SQLite FTS5 store (swarmory/traces.py) with O(1) in-memory per-seat (count, bytes) quota cache.",
+    items: [
+      "Cross-seat search via GET /api/traces?q=&seat=&kind=&limit=50.",
+      "Strict ERR_FILE_RE + is_relative_to() path-traversal validation on .err uploads.",
+      "export_trajectories() merges events, *.score outcomes, traces, and optional llm_calls."
+    ]
+  },
+  upstreams: {
+    title: "Model Upstreams & Self-Hosted Routers",
+    tags: [["pass-through", "ok"], ["$0 local default", ""]],
+    desc: "Supports Anthropic, OpenAI, Google Gemini, DeepSeek, OpenRouter, HF Router, vLLM, and LiteLLM via one OpenAICompatRoute.",
+    items: [
+      "Safe KNOWN_PROVIDERS splitting preserves HuggingFace/vLLM slugs like Qwen/Qwen3-Coder-30B.",
+      "Bundled offline pricing_catalog.json with $0.00 default for keyless vLLM / --upstream-proxy."
+    ]
+  },
+  git_store: {
+    title: "Bare store.git & Merge Queue (git.land)",
+    tags: [["bare merge-tree", "ok"], ["1 ref/seat", "sec"]],
+    desc: "Shared bare repository with static seed.bundle, gc.auto=0, Semaphore(16) on git http-backend, and millisecond bare merge-tree landing.",
+    items: [
+      "Pre-receive hook enforces REMOTE_USER == SWARMORY_SEAT, refs/seats/<seat>/head only, and path/mode/collision guards.",
+      "git.land performs bare git merge-tree --write-tree + CAS update-ref with optional off-lock sandbox verify_cmd.",
+      "Isolated views/<group>.git created only when embargo is active."
+    ]
+  },
+  volume: {
+    title: "Modal Volume / Backup Destination",
+    tags: [["server-only mount", "sec"], ["atomic replace", "ok"]],
+    desc: "Durable persistence via 10-line sqlite3.Connection.backup() + atomic os.replace() every 30-60s and on shutdown.",
+    items: [
+      "Never mounted on proxy function or seat sandboxes.",
+      "Cold-starting Modal server restores events.sqlite back onto fast local NVMe automatically."
+    ]
+  },
+  launcher: {
+    title: "AsyncLauncher & 2-Second Preflight",
+    tags: [["2s preflight", "ok"], ["0-leak teardown", "ok"]],
+    desc: "Reconciles seat sandboxes across local processes and Modal with bounded wave concurrency and live operator controls.",
+    items: [
+      "Preflight checks sandbox, seats, harnesses, model routes, credentials, and OAuth <=10 seat / max_containers=1 guards.",
+      "Handles live op.{add,remove,restart,budget,steer,stop} and tracks heartbeat liveness."
+    ]
+  },
+  viewer: {
+    title: "Lean Read-Only Web Viewer",
+    tags: [["261 LOC <= 400", "ok"], ["RO ViewToken 403", "sec"]],
+    desc: "Single-file zero-build UI served from swarmory/viewer/view.html over a 2.5s cached ViewerState (live or offline).",
+    items: [
+      "Top health/budget/main-pulse bar, state-filtered seat table, paginated channels & issues tabs, FTS5 trace search.",
+      "All POST/PUT/PATCH/DELETE on /api/* return 403 read_only."
+    ]
+  },
+  cli: {
+    title: "Plain Quiet CLI",
+    tags: [["12+ commands", "ok"], ["3/3 try PASS", "ok"]],
+    desc: "Direct operator and research CLI with lazy imports so agent-side commands stay 100% stdlib-only.",
+    items: [
+      "run, status (self-explaining health + main pulse), view, steer, stop, seat {add,remove,restart}, budget, diff, apply, export, why, fork, compare, try."
+    ]
+  },
+  tools: {
+    title: "Standalone Offline Research Tools",
+    tags: [["zero core weight", "ext"]],
+    desc: "Post-run analysis directly over exported events.sqlite, traces, and store.git.",
+    items: [
+      "why.py proves causal delivery via O(1) meta.seen_cursor watermarks and event_topics.",
+      "fork.py truncates events.sqlite at at_seq and rewinds refs/seats/*/head and refs/heads/*.",
+      "compare.py computes equal-budget *.score outcomes, messages, broadcasts, and silent_seat_frac."
+    ]
+  }
+};
+
+function selectNode(id) {
+  document.querySelectorAll(".node").forEach(n => n.classList.toggle("selected", n.dataset.id === id));
+  const d = INFO[id];
+  if (!d) return;
+  document.getElementById("ins-title").textContent = d.title;
+  document.getElementById("ins-tags").innerHTML = d.tags.map(([t, c]) => `<span class="tag ${c}">${t}</span>`).join("");
+  document.getElementById("ins-desc").textContent = d.desc;
+  document.getElementById("ins-list").innerHTML = d.items.map(x => `<li>${x}</li>`).join("");
+}
+
+function setFlow(flow) {
+  document.querySelectorAll(".flow-btn").forEach(b => b.classList.toggle("active", b.dataset.flow === flow));
+  document.querySelectorAll(".node").forEach(n => {
+    const match = flow === "all" || (n.dataset.flows || "").split(",").includes(flow);
+    n.classList.toggle("dimmed", !match);
+  });
+  document.querySelectorAll(".edge, .edge-label").forEach(el => {
+    const match = flow === "all" || (el.dataset.flows || "").split(",").includes(flow);
+    el.classList.toggle("dimmed", !match);
+    el.classList.toggle("hl", flow !== "all" && match);
+  });
+}
+
+document.querySelectorAll(".node").forEach(n => n.onclick = () => selectNode(n.dataset.id));
+document.querySelectorAll(".flow-btn").forEach(b => b.onclick = () => setFlow(b.dataset.flow));
+selectNode("core");
+</script>
+</body>
+</html>
