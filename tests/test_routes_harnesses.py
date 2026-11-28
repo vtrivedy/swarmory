@@ -513,3 +513,28 @@ def test_step7_audit_regressions(tmp_path, monkeypatch):
         lab.SWARMORY_DIR / "harness" / "deepagents_session.py",
     ])
     assert prov_da["driver_ast"]["d1"] == expected_da
+
+    # 5. Live-run regressions: sealed OpenAI v1/responses forces store=False (blocks server-side persistence + satisfies ChatGPT Codex)
+    from swarmory.gateway_routes import OpenAIRoute
+    oai = OpenAIRoute()
+    out_b, _, _ = oai.forward("v1/responses", {"model": "gpt-5.4", "input": "hi", "store": True, "previous_response_id": "r1"},
+                              {}, "v1/responses", "", True, lambda h, p: (h, p))
+    out_d = json.loads(out_b)
+    assert out_d["store"] is False and "previous_response_id" not in out_d
+
+    # 6. Live-run regression: cli `swarmory submit` is non-blocking under lockstep (prevents tick-boundary deadlock)
+    from swarmory import cli
+    seen_wait = []
+    class _FakeSubmitBox:
+        name = "s1"
+        def git(self, repo, *args, **kw):
+            return "a" * 40 if "rev-parse" in args else ""
+        def submit(self, sha, target, expect, note, key=None, wait=True):
+            seen_wait.append(wait)
+            return {"attempt": "s1-1"}
+    monkeypatch.setattr(cli, "Box", _FakeSubmitBox)
+    monkeypatch.setenv("SWARMORY_TICK_DRIVER", "lockstep")
+    cli.main(["submit", "golf"])
+    monkeypatch.setenv("SWARMORY_TICK_DRIVER", "wall")
+    cli.main(["submit", "golf"])
+    assert seen_wait == [False, True]

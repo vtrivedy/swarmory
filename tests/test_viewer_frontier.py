@@ -439,6 +439,6 @@ def test_brief_only_quick_run_dry_run_and_discovery_cli(tmp_path, capsys):
     b_a, _, p_a = AnthropicRoute().forward("v1/messages", {"model": "m", "tools": [{"type": "code_execution_2025"}]}, {}, "v1/messages", "evil=1", True, lambda h, p: (h, p))
     assert "?" not in p_a and json.loads(b_a)["tools"] == []
     b_o, h_o, p_o = OpenAIRoute().forward("v1/responses", {"model": "m", "store": True, "previous_response_id": "x", "tools": [{"type": "code_interpreter"}]}, {"openai-beta": "assistants=v2"}, "v1/responses", "evil=1", True, lambda h, p: (h, p))
-    assert "?" not in p_o and "openai-beta" not in h_o and "store" not in json.loads(b_o) and "previous_response_id" not in json.loads(b_o) and json.loads(b_o)["tools"] == []
+    assert "?" not in p_o and "openai-beta" not in h_o and json.loads(b_o).get("store") is False and "previous_response_id" not in json.loads(b_o) and json.loads(b_o)["tools"] == []
     b_g, _, _ = GeminiRoute().forward("v1beta/models/*:generateContent", {"cachedContent": "x", "tools": [{"codeExecution": {}}]}, {}, "v1beta/models/g:generateContent", "", True, lambda h, p: (h, p))
     assert "cachedContent" not in json.loads(b_g) and json.loads(b_g)["tools"] == []

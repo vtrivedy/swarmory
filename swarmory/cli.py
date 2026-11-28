@@ -291,7 +291,9 @@ def main(argv=None):
                 sha = box.git(".", "rev-parse", "HEAD")
                 box.git(".", "push", "-q", "-f", "origin", f"HEAD:refs/heads/seat/{box.name}")
                 turn_n = os.environ.get("SWARMORY_TURN", "0")
-                out = box.submit(sha, ns.target, ns.expect, ns.note, key=f"{box.name}:{turn_n}:{secrets.token_hex(8)}")
+                wait_v = os.environ.get("SWARMORY_TICK_DRIVER") != "lockstep"
+                out = box.submit(sha, ns.target, ns.expect, ns.note,
+                                 key=f"{box.name}:{turn_n}:{secrets.token_hex(8)}", wait=wait_v)
             elif rest:
                 out = _run_plugin_verb(box, verb, rest[0], rest[1:], _all_acts(box))
             else:

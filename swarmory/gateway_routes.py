@@ -187,7 +187,10 @@ class OpenAIRoute:
             opts = clean.get("stream_options") if isinstance(clean.get("stream_options"), dict) else {}
             clean["stream_options"] = {**opts, "include_usage": True}
         if sealed:
-            clean.pop("store", None)
+            if route_key == "v1/responses":
+                clean["store"] = False
+            else:
+                clean.pop("store", None)
             clean.pop("previous_response_id", None)
             if isinstance(clean.get("tools"), list):
                 clean["tools"] = _strip_tools(clean["tools"], SEALED_TOOL_PREFIXES)

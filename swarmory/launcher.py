@@ -79,7 +79,10 @@ def preflight(design: dict, env: dict = None, box_kind: str = "process", seat_en
         if model := seat.get("model"):
             prov = model_provider(model)
             if h.providers and prov and prov not in h.providers:
-                raise PreflightError(f"seat {seat['name']}: harness {h.name!r} does not support provider {prov!r} for model {model!r}")
+                raise PreflightError(
+                    f"seat {seat['name']}: harness {h.name!r} does not support provider {prov!r} for model {model!r} "
+                    f"(use a multi-provider harness such as 'pi' or 'deepagents')"
+                )
         if check_cli and box_kind == "process" and h.cli and not shutil.which(h.cli):
             raise PreflightError(f"seat {seat['name']}: CLI {h.cli!r} not found on PATH")
         if subscription and h.login and not host_env.get(h.login):
@@ -359,6 +362,7 @@ class Launcher:
             SWARMORY_CELL=box["cell"],
             SWARMORY_LINE=box["line"],
             SWARMORY_SEED=str(self.k.boot["seed"]),
+            SWARMORY_TICK_DRIVER=self.k.tick_driver,
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
         if box.get("harness"):
