@@ -120,7 +120,8 @@ class ExtensionHost:
         return min(refs, key=lambda r: (r.kind, r.text, r.status)) if refs else None
     def route(self, ev: Event, view: RunView, seats: dict[str, dict], groups: set[str]) -> tuple[list[str], int, set[str], set[str]]:
         if ev.kind in INTERNAL_KINDS: return [], ev.seq, set(), set()
-        topics = ([f"seat:{ev.to}"] if ev.to else []) if ev.kind == "sys.refusal" else (["all"] if ev.to in (None, "all") else ([f"group:{ev.to}"] if ev.to in groups else ([f"seat:{ev.to}", *([f"seat:{ev.by}"] if ev.by in seats and ev.by != ev.to else [])] if ev.to in seats else ([f"group:{ev.group}"] if ev.group else ["all"]))))
+        all_t = [f"group:{g}" for g in sorted(groups)] if (view.is_embargoed and ev.kind == "op.steer") else ["all"]
+        topics = ([f"seat:{ev.to}"] if ev.to else []) if ev.kind == "sys.refusal" else (all_t if ev.to in (None, "all") else ([f"group:{ev.to}"] if ev.to in groups else ([f"seat:{ev.to}", *([f"seat:{ev.by}"] if ev.by in seats and ev.by != ev.to else [])] if ev.to in seats else ([f"group:{ev.group}"] if ev.group else all_t))))
         vseq, wt, ws, sup = ev.seq, None, set(), False
         for ext in self.list:
             if (fn := getattr(ext, "route", None)) and (d := fn(ev, view)) is not None:

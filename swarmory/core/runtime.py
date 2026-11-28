@@ -73,7 +73,7 @@ class Runtime:
         if topics: self.log.add_topics([(t, vseq, ev.seq) for t in topics])
         active = {s for s in self.seats if self.seat_states.get(s) != "removed" and s != ev.by}
         self._woke[ev.seq] = len(active if "all" in wt else ({s for s in active if f"group:{self.seats[s]['group']}" in wt or f"seat:{s}" in wt} | (ws & active)))
-        if ev.kind in ("sys.end", "sys.tick", "op.stop"): wt.add("all")
+        if ev.kind in ("sys.end", "sys.tick", "op.stop", "op.budget"): wt.add("all")
         elif ev.kind in ("op.remove", "op.restart", "meter.pause"): (ws.add(ev.body["seat"]) if ev.body.get("seat") else wt.add("all"))
         return wt, ws
     def append(self, by: str, kind: str, body: dict[str, Any], *, key: str | None = None, on: int | None = None,
@@ -118,6 +118,7 @@ class Runtime:
             if pw := self.budgets.paused_wait(seat): return reply("paused", wait_s=round(pw, 3))
             if self.seat_states.get(seat) == "removed": return reply("removed")
             grp = self.seats[seat]["group"]
+            if self.budgets.is_over(seat, grp): return reply("budget_spent")
             evs, cursor, more = self.log.query_topics((f"group:{grp}", f"seat:{seat}") if self.embargoed else ("all", f"group:{grp}", f"seat:{seat}"), after=after, limit=limit)
             if (wt := self.exts.wake(seat, len(evs), self.view(viewer_seat=seat))) is None or wt > self.tick: return reply("wait")
             if self.record_deliveries and evs: self.append("core", "sys.deliver", {"seat": seat, "after": after, "cursor": cursor, "seqs": [e.seq for e in evs]}, key=f"#deliver:{seat}:{after}:{cursor}", group=grp)

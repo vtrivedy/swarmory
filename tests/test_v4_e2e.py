@@ -187,7 +187,7 @@ async def test_agent_cli_stdlib_only_act_credential_and_inbox(tmp_path: Path):
         }
         (tmp_path / "alice_dir").mkdir()
 
-        # 1. `swarmory act channels.send --channel general --text "hi @bob"`
+        # 1. `swarmory act channels.send --channel general --text "hi @bob"` + `issues.open --tags bug` list coercion
         p_act = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, "-c", stdlib_blocker, "act", "channels.send", "--channel", "general", "--text", "hi @bob"],
@@ -195,6 +195,14 @@ async def test_agent_cli_stdlib_only_act_credential_and_inbox(tmp_path: Path):
         )
         act_out = json.loads(p_act.stdout)
         assert act_out["kind"] == "a.channels.send" and act_out["body"]["text"] == "hi @bob"
+
+        p_iss = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "act", "issues.open", "--title", "Fix bug", "--tags", "bug"],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        iss_out = json.loads(p_iss.stdout)
+        assert iss_out["kind"] == "a.issues.open" and iss_out["body"]["tags"] == ["bug"]
 
         # 2. `swarmory git-credential get` (matching host returns token; foreign host returns empty)
         p_gc = await asyncio.to_thread(
@@ -508,3 +516,121 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
     finally:
         tracemalloc.stop()
         rt.close()
+
+
+# 5. Stream 3 regressions: run <plain_dir> --goal, --mission, standalone view (/api/meta,/api/status,/api/view/issues i1),
+#    global op.steer under embargo, budget-cap -> raise -> resume, GET /brief.md, async op.stop
+@pytest.mark.asyncio
+async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_path: Path):
+    from swarmory.cli import build_parser, prepare_run_config
+    from swarmory.extensions.embargo import EmbargoExtension
+    from swarmory.extensions.issues import IssuesExtension
+
+    # 1. `swarmory run <plain_dir> --goal "..."` stages BRIEF.md into BOTH run_dir and seeded repo (team & chat)
+    plain = tmp_path / "proj"
+    plain.mkdir()
+    (plain / "main.py").write_text("x = 1\n", encoding="utf-8")
+    ns_team = build_parser().parse_args(["run", str(plain), "--team", "mock:mock=2", "--kit", "team", "--goal", "Build calculator", "--out", str(tmp_path / "runs")])
+    cfg_t, rdir_t, seed_t, _, brief_t, staged_t = prepare_run_config(ns_team)
+    try:
+        assert brief_t == "Build calculator\n"
+        assert (rdir_t / "BRIEF.md").read_text(encoding="utf-8") == "Build calculator\n"
+        assert seed_t is not None and (seed_t / "BRIEF.md").read_text(encoding="utf-8") == "Build calculator\n"
+        assert (seed_t / "main.py").is_file()
+        assert cfg_t["sandbox_kind"] == "local"
+    finally:
+        if staged_t:
+            import shutil
+            shutil.rmtree(staged_t, ignore_errors=True)
+
+    ns_chat = build_parser().parse_args(["run", str(plain), "--team", "mock:mock=2", "--kit", "chat", "--goal", "Discuss plan", "--out", str(tmp_path / "runs")])
+    cfg_c, rdir_c, seed_c, _, _, staged_c = prepare_run_config(ns_chat)
+    assert (rdir_c / "BRIEF.md").read_text(encoding="utf-8") == "Discuss plan\n"
+    assert staged_c is None and seed_c == plain.resolve()
+
+    # 2. `--mission` loads mission.toml into cfg["mission"] and cfg["mission_dir"]
+    mdir = tmp_path / "m1"
+    (mdir / "seed").mkdir(parents=True)
+    (mdir / "seed" / "sol.py").write_text("ans = 1\n", encoding="utf-8")
+    (mdir / "mission.toml").write_text('brief = "solve"\n[[target]]\nid = "t1"\nrunner = "command"\nmetric = "pass"\n', encoding="utf-8")
+    ns_m = build_parser().parse_args(["run", "--mission", str(mdir), "--team", "mock:mock=1", "--kit", "eval", "--out", str(tmp_path / "runs")])
+    cfg_m, _, seed_m, mdir_out, _, staged_m = prepare_run_config(ns_m)
+    try:
+        assert cfg_m["mission"]["target"][0]["id"] == "t1"
+        assert Path(cfg_m["mission_dir"]) == mdir.resolve() and mdir_out == mdir.resolve()
+        assert seed_m is not None and (seed_m / "sol.py").is_file()
+    finally:
+        if staged_m:
+            import shutil
+            shutil.rmtree(staged_m, ignore_errors=True)
+
+    # 3. Standalone `swarmory view` returns 200 on /api/meta, /api/status, /api/view/issues (i1 IDs!) + budget_usd
+    sec = _make_secrets()
+    vrun = tmp_path / "view_run"
+    rt_v = Runtime(vrun, {"run_id": "v-run", "budget": {"usd": 4.5}, "seats": [{"name": "a1", "group": "all"}]}, sec, extensions=[IssuesExtension()])
+    (vrun / "config.json").write_text(json.dumps({"run_id": "v-run", "budget": {"usd": 4.5}}), encoding="utf-8")
+    rt_v.act("a1", json.dumps({"verb": "issues.open", "key": "o1", "body": {"title": "Real ID check", "tags": ["bug"]}}).encode())
+    rt_v.close()
+    vs = ViewerState(run_dir=vrun, view_token="vtok")
+    try:
+        vapp = create_viewer_app(vs)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=vapp), base_url="http://v") as vc:
+            hdr = {"Authorization": "Bearer vtok"}
+            assert (await vc.get("/api/meta", headers=hdr)).status_code == 200
+            assert (await vc.get("/api/status", headers=hdr)).status_code == 200
+            sm = (await vc.get("/api/summary", headers=hdr)).json()
+            assert sm["budget_usd"] == pytest.approx(4.5)
+            iss_r = await vc.get("/api/view/issues", headers=hdr)
+            assert iss_r.status_code == 200
+            assert iss_r.json()["issues"][0]["id"] == "i1"
+    finally:
+        vs.close()
+
+    # 4. Global op.steer under embargo reaches ALL groups + budget_spent -> op.budget raise -> resume + GET /brief.md
+    emb_dir = tmp_path / "emb_steer"
+    rt_e = Runtime(
+        emb_dir,
+        {
+            "run_id": "emb-steer", "embargo": True, "budget": {"usd": 0.10}, "brief": "# Mission Goal\nShip it.\n",
+            "groups": [{"name": "red"}, {"name": "blue"}],
+            "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}],
+        },
+        sec,
+        extensions=[EmbargoExtension()],
+    )
+    op_seen: list[str] = []
+    app_e = create_app(rt_e, op_callback=lambda ev: op_seen.append(ev.kind))
+    try:
+        async with app_e.router.lifespan_context(app_e):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_e), base_url="http://e") as c:
+                h_r = {"Authorization": f"Bearer {rt_e.seat_token('r1')}"}
+                h_b = {"Authorization": f"Bearer {rt_e.seat_token('b1')}"}
+                h_op = {"Authorization": f"Bearer {rt_e.op_token}"}
+                h_v = {"Authorization": f"Bearer {rt_e.view_token}"}
+
+                # GET /brief.md & GET /api/meta
+                assert "Ship it." in (await c.get("/brief.md", headers=h_r)).text
+                assert (await c.get("/api/meta", headers=h_v)).json()["mode"] == "live"
+
+                # Global op.steer reaches both red and blue under embargo
+                assert (await c.post("/op", headers=h_op, json={"verb": "steer", "key": "st-1", "text": "wrap up soon"})).status_code == 200
+                assert "op.steer" in op_seen
+                dr = (await c.get("/deliver?after=0&wait=0", headers=h_r)).json()
+                db = (await c.get("/deliver?after=0&wait=0", headers=h_b)).json()
+                assert [e["kind"] for e in dr["events"]] == ["op.steer"]
+                assert [e["kind"] for e in db["events"]] == ["op.steer"]
+
+                # Budget cap -> deliver returns budget_spent -> long-poll wakes immediately on op.budget raise
+                rt_e.internal_charge({"call": "c-cap", "seat": "r1", "usd": 0.12, "tokens": 500})
+                assert (await c.get("/deliver?after=0&wait=0", headers=h_r)).json()["status"] == "budget_spent"
+                wait_task = asyncio.create_task(c.get(f"/deliver?after={dr['cursor']}&wait=5", headers=h_r))
+                await asyncio.sleep(0.05)
+                assert (await c.post("/op", headers=h_op, json={"verb": "budget", "key": "bg-1", "node": "run", "limits": {"usd": 5.0}})).status_code == 200
+                resumed = await wait_task
+                assert resumed.status_code == 200 and resumed.json()["status"] == "ok"
+
+                # POST /op stop returns immediately (background on_stop)
+                st_r = await c.post("/op", headers=h_op, json={"verb": "stop", "key": "stop-1", "why": "done"})
+                assert st_r.status_code == 200 and rt_e.ended is True
+    finally:
+        rt_e.close()

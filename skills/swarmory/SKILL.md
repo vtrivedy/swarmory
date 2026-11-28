@@ -1,84 +1,87 @@
 ---
 name: swarmory
-description: Set up, run, watch, and analyze coding-agent swarms with Swarmory v3. Use when writing a mission or BRIEF.md, composing kits/plugins, running local or sealed container swarms, viewing/steering live runs, or analyzing paired multi-mission experiments.
+description: Set up, run, watch, and analyze coding or research agent swarms with Swarmory v4. Use when writing a goal or BRIEF.md, configuring kits or external extensions, running local or Modal swarms, inspecting/steering live runs, or comparing equal-budget runs.
 ---
 
-# Swarmory v3 Guide
+# Swarmory v4 Guide
 
-Swarmory makes **how a coding-agent swarm is organized** (coordination verbs, visibility, wake cadence, resets, budgets, model mix) a reproducible, game-proof experimental variable.
+Swarmory runs teams of AI agents (2 to 250+ seats) over a 5-file pure synchronous SQLite WAL core (`swarmory/core/`, <= 600 LOC) and an async Starlette shell, with 11 `O(1)` built-in extensions, external `./my_ext.py:Ext` loading, a minimal-mutation pass-through LLM proxy, and a 1-App / 2-Function Modal deployment.
 
 ## Mandatory Owner Rules
 
 | Rule | Requirement |
-|---|---|
-| **Inference & Spend** | Subscription first (`claude-code` OAuth, `codex` ChatGPT OAuth). **Zero** model or Modal spend without explicit owner go-ahead. Always run `--dry-run` or `calibrate` first. |
-| **Secrets** | Never read, print, or pass provider keys, OAuth tokens, or operator tokens into seat boxes or chat output. |
-| **Confinement** | Strict binary line: `process` = unsealed dev/smoke (`sealed: false`, never eligible for soundness claims); `container` (OCI `--network none` / `--internal` bridge) and `modal` = sealed (`sealed: true`). |
+| --- | --- |
+| **Spend & Preflight** | Never incur model or Modal spend without explicit owner go-ahead. Run `uv run swarmory try` (0 spend, 0 credentials) first; `swarmory run` runs a 2-second preflight before launching seats. |
+| **Secrets** | Never print, log, or commit API keys, OAuth tokens, Modal tokens, or operator tokens. Seat sandboxes hold zero LLM secrets. |
+| **Isolation** | `local` runs subprocesses for dev/smoke; `modal` deploys 1 Modal App with disjoint `proxy` (Volume-free, LLM keys only) and `server` (`max_containers=1`, zero LLM keys) functions plus ephemeral NVMe seats and `block_network=True` UID 65534 candidates. |
 | **Git** | Never push or merge to `main` without explicit approval. No commit attribution lines. |
 
 ## Quick Start (Zero Spend)
 
 ```bash
-# 1. Verify kernel, 6 core plugins, replay, permutation invariance, and zero leaks (0 spend, 0 keys)
+# 1. Run offline smoke checks across chat (no git), team (git.land w/o judge), and eval (embargo + external .py ext)
 uv run swarmory try
 
-# 2. Discover available plugins and declarative kits
-uv run swarmory plugins
-uv run swarmory kits
+# 2. Launch a coding team on any folder with --goal or BRIEF.md (no judge or mission.toml needed)
+uv run swarmory run ./my-repo --team claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=3 \
+  --kit team --goal "Implement parser and unit tests" --budget 5.0 --seconds 300
 
-# 3. Preflight a BRIEF.md-only folder without spending a cent
-uv run swarmory run ./my-task --team claude-code:claude-haiku-4-5=2 --budget 5 --dry-run
+# 3. Launch a non-coding team (no git repo created)
+uv run swarmory run --team claude-code:claude-haiku-4-5=4 --kit chat --goal "Draft RFC and review edge cases"
+
+# 4. Run on Modal (requires `uv sync --extra modal`)
+uv run swarmory run ./my-repo --team claude-code:claude-haiku-4-5=3,codex:gpt-5.4-mini=3 \
+  --kit team --sandbox modal --goal "Build feature X" --budget 2.5 --seconds 210
 ```
 
-## Quick-Run (`BRIEF.md` Only) vs Full Missions
+## Kits (`kits/`) & External Extensions
 
-| Mission Type | Files Required | Runner Mode | Epistemic Tier |
-|---|---|---|---|
-| **Quick-run folder** | `BRIEF.md` (+ optional `check.sh`) | `command` (auto-synthesized) | `gate_custom` (dev / real repos) |
-| **Data-form mission** | `mission.toml`, `seed/`, `private/<id>.{gate,holdout}.jsonl` | `python-call` or `stdio` | **Sound** (when `box_kind = container` or `modal`) |
-| **Repo test mission** | `mission.toml`, `seed/`, `private/<id>/` | `command` | `gate_custom` (never soundness-eligible) |
+| Kit | Purpose | Active Extensions |
+| --- | --- | --- |
+| `team` | Coding teams (`git.land` bare merge-tree onto `main`, no judge required) | `channels`, `issues`, `git_repo`, `jobs`, `review`, `wake`, `stagger`, `winddown`, `stall` |
+| `chat` | Non-coding teams (no `store.git`, no `mission.toml`) | `channels`, `issues`, `wake`, `stagger`, `winddown`, `stall` |
+| `eval` | Controlled A/B benchmarks & sealed holdout (`k=3`, SUTVA isolation) | `git_repo`, `judge`, `embargo` (`strict_budget = true`, optional `--blind`) |
 
-- **Sound missions** stream cases one-by-one over stdin/FD-1 via `runner.py` with `private/` absent from candidate boxes and `bytes` measured pre-extraction from `git ls-tree`.
-- **Landing modes:** `landing = "replace"` (default, non-overlapping `paths`) or `landing = "merge"` (3-way `git merge-tree`, overlapping paths allowed).
+Load custom Python extensions directly from `design.toml` with `[[extension]]` (`use = "./my_ext.py:MyExt"`). External files are AST-hashed into the run's `cid`.
 
-## Composing Kits & Plugins
+## Transparent Proxy & Open-Weight Models
 
-Expand reusable presets with `kit = "<name>"` (or `kits = [...]`) in `design.toml` — kits expand before `cid` hashing so `kit = "standard"` and its explicit plugin list share the exact same `cid`.
+- Pass `--upstream-proxy http://host:port/v1` to route self-hosted vLLM/LiteLLM models at `$0.00` default billing.
+- Pass `--subscription` to use single-flight OAuth (`<= 10` seats, `max_containers=1` proxy).
+- Pass `--blind` to enable declarative `proxy_policy` tool/beta/field stripping for controlled benchmarks (default is zero mutations).
+- Pass `--record-llm` to save normalized requests/responses/token IDs to `llm_calls/<seat>.jsonl`.
 
-| Kit | Included Plugins | Use Case |
-|---|---|---|
-| `standard` | `board`, `lease`, `wake` | Default collaborative team |
-| `embargo-islands` | `board`, `lease`, `embargo(6)`, `wake` | Periodic conference islands (separate lines per group) |
-| `peer-review` | `board`, `lease`, `review`, `wake` | Advisory peer review anchored via top-level `--on ORDINAL` |
-| `evolutionary` | `board`, `reset(3)`, `converge(8)`, `maverick(2)`, `wake` | Evolutionary resets, convergence early-stop, diversity enforcement |
-| `double-blind` | `board`, `quorum(2)`, `vote(4)`, `wake` | Delphi `WAIT`-held reveal until `k` seats act + windowed voting |
-
-All 17 trusted plugins live in `swarmory/plugins/` and compose order-freely over 4 pure hooks (`sees -> int|WAIT|None`, `wakes`, `refuse`, `emit` 1-ply) + 2 closed effects (`m.*.restart {seat, reset_to?, fresh_session?}`, `m.*.stop {why}`):
-- **Verbs (`POST /act`):** `board`, `lease`, `review`, `vote`
-- **Visibility & Cadence:** `embargo`, `quorum` (`WAIT`), `knockout` (seeded Bernoulli), `wake`, `digest`, `stagger`
-- **Budgets & Guardrails:** `quota`, `comms`, `maverick`, `stall`, `winddown`
-- **Closed Effects:** `reset` (`m.reset.restart`), `converge` (`m.converge.stop`)
-
-## Experiments & Analysis (`lab.py`)
-
-| Command | Purpose |
-|---|---|
-| `uv run swarmory calibrate RUN [RUN ...]` | Estimate baseline variance & MDE from 5–8 solo runs before multi-arm spend |
-| `uv run swarmory ask EXP.toml` | Dry-run plan: prints missing/resumed replicates and per-arm verb/guide diffs |
-| `uv run swarmory ask EXP.toml --go` | Run missing replicates interleaved by replicate block (requires owner go) |
-| `uv run swarmory versus --team ... --solo ... [--solo-depth ...]` | Paired multi-mission contrasts vs Depth (`Solo` at `B`) and Width (`best_of_k` fractional `k` at `B/k`); refuses `process`/`gate_custom` for `--claim soundness` |
-| `uv run swarmory row RUN` / `replay RUN` / `status RUN` | Pure-fold result row (`exclude` / `caveat` / `observed_models` / `comms`), disk replay check, and run health verdict |
-
-## Pure-Reader Viewer & Opt-In Steering
+## Live Operations, Viewer & Offline Tools
 
 ```bash
-# Read-only viewer (uses ViewToken; safe to share, /op rejected with 403)
-uv run swarmory view runs/<run-folder>
+# Self-explaining health, budget, main pulse, and per-seat state
+uv run swarmory status runs/<run-id>
 
-# Local steering enabled (binds strictly to 127.0.0.1; activates OpToken steer/stop box)
-uv run swarmory view runs/<run-folder> --steer --port 8765
+# Read-only web viewer (ViewToken enforced; writes return 403)
+uv run swarmory view runs/<run-id> --port 8787
+
+# Live operator controls (reads runs/<run-id>/live.json or --url/--token)
+uv run swarmory steer "Focus on failing edge cases" --run runs/<run-id>
+uv run swarmory seat add coder-4 --harness codex --model gpt-5.4-mini --run runs/<run-id>
+uv run swarmory seat restart coder-1 --run runs/<run-id>
+uv run swarmory seat remove coder-2 --run runs/<run-id>
+uv run swarmory budget run --usd 10.0 --run runs/<run-id>
+uv run swarmory stop --run runs/<run-id>
+
+# Inspect & apply landed commits
+uv run swarmory diff runs/<run-id> --stat
+uv run swarmory apply runs/<run-id> --to ./my-repo
+
+# Export & offline analysis
+uv run swarmory export runs/<run-id> --out ./exported --format bundle
+uv run swarmory export runs/<run-id> --out ./traj.jsonl --format trajectories
+uv run swarmory why runs/<run-id> claude-1
+uv run swarmory fork runs/<run-id> 120 --out ./forks
+uv run swarmory compare runs/<run-a> runs/<run-b>
 ```
 
-- **Strict CSP:** Single self-contained HTML with zero external CDNs and zero `eval`.
-- **Disposer Panels (`registerPanel(id, title, {onFact, render}) -> dispose`):** Replay Scrubber & Summary, Records Chart, Seat Lanes (`PAUSED`/`STALLED`/`restarts`), **"As Seen By Seat"** (exact delivered ordinals; embargoed facts absent), Comms & Acts Graph, Observational Traces (`traces/<seat>/`, strictly outside `log.jsonl` and ignored by `replay`/`cid`), and Opt-in Steer/Stop.
-- **Observer Non-Interference:** Attaching a read-only viewer never writes to `log.jsonl` (byte-identical digest with or without viewer).
+## Agent-Side CLI (Stdlib-Only inside Sandboxes)
+
+- `swarmory act <verb> [--field val ...] [--to AUDIENCE] [--on SEQ]`
+- `swarmory git-credential get`
+- `swarmory inbox [--hook]`

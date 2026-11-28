@@ -1,11 +1,9 @@
 """Unified async Starlette/Uvicorn server shell wrapping pure sync Runtime."""
 import asyncio
 from contextlib import asynccontextmanager
-import hmac
-import json
+import hmac, inspect, json, shutil, sqlite3, time
 from pathlib import Path
-import time
-from typing import Any
+from typing import Any, Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -16,8 +14,7 @@ from swarmory.core import KeyMismatch, OverBudget, Refusal, Runtime
 from swarmory.traces import TraceStore
 from swarmory.viewer.server import VIEW_HTML_PATH, ViewerState
 
-MAX_WAIT_S = 30.0
-MAX_TRACE_BYTES = 2 * 1024 * 1024
+MAX_WAIT_S, MAX_TRACE_BYTES = 30.0, 2 * 1024 * 1024
 
 
 class WakeupHub:
@@ -32,22 +29,16 @@ class WakeupHub:
         self._loop = loop
 
     def capture(self, topics: tuple[str, ...], seat: str) -> list[asyncio.Event]:
-        evs = [self._topics.setdefault(t, asyncio.Event()) for t in topics]
-        evs.append(self._seats.setdefault(seat, asyncio.Event()))
-        return evs
+        return [*(self._topics.setdefault(t, asyncio.Event()) for t in topics), self._seats.setdefault(seat, asyncio.Event())]
 
     def _fire(self, topics: set[str], seats: set[str]) -> None:
-        for t in topics:
-            if (ev := self._topics.pop(t, None)) is not None:
-                ev.set()
-        for s in seats:
-            if (ev := self._seats.pop(s, None)) is not None:
-                ev.set()
+        for d, keys in ((self._topics, topics), (self._seats, seats)):
+            for k in keys:
+                if (ev := d.pop(k, None)) is not None:
+                    ev.set()
 
     def notify(self, topics: set[str], seats: set[str]) -> None:
-        if not topics and not seats:
-            return
-        if self._loop is None or self._loop.is_closed():
+        if (not topics and not seats) or self._loop is None or self._loop.is_closed():
             return
         try:
             running = asyncio.get_running_loop()
@@ -62,30 +53,28 @@ class WakeupHub:
         self.notify(set(self._topics) | {"all"}, set(self._seats))
 
 
-def _bearer(request: Request) -> str:
-    auth = request.headers.get("authorization") or ""
-    return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+def _bearer(r: Request) -> str:
+    a = r.headers.get("authorization") or ""
+    return a[7:].strip() if a.lower().startswith("bearer ") else ""
 
 
-def _err(status: int, kind: str, detail: str) -> JSONResponse:
-    return JSONResponse({"error": kind, "detail": detail}, status_code=status)
+def _err(st: int, k: str, d: str) -> JSONResponse:
+    return JSONResponse({"error": k, "detail": d}, status_code=st)
 
 
 class ServerRuntime:
     """Async shell context passed to ServiceExtension hooks and route handlers."""
 
-    def __init__(self, runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0):
-        self.rt = runtime
-        self.runtime = runtime
-        self.folder = runtime.folder
-        self.config = runtime.config
-        self.gw_auth = runtime.gw_auth
-        self.hub = WakeupHub()
-        self.backup_dir = Path(backup_dir) if backup_dir else None
-        self.backup_interval = float(backup_interval)
+    def __init__(self, runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0,
+                 op_callback: Callable[[Any], Any] | None = None, on_backup: Callable[[Path], Any] | None = None):
+        self.rt = self.runtime = runtime
+        self.folder, self.config, self.gw_auth = runtime.folder, runtime.config, runtime.gw_auth
+        self.hub, self.backup_dir, self.backup_interval = WakeupHub(), (Path(backup_dir) if backup_dir else None), float(backup_interval)
+        self.op_callback, self.on_backup = op_callback, on_backup
         self.traces_dir = self.folder / "traces"
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
+        self._stopped_exts, self._stop_tasks = False, []
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -94,95 +83,77 @@ class ServerRuntime:
             self._prev_on_commit(events, wake_topics, wake_seats)
         self.hub.notify(wake_topics, wake_seats)
 
-    def notify_wake(self, topics: set[str] | None = None, seats: set[str] | None = None) -> None:
-        self.hub.notify(topics or set(), seats or set())
+    def auth_seat(self, req: Request) -> dict[str, Any]:
+        return self.rt.verify_seat_token(_bearer(req))
 
-    def auth_seat(self, request: Request) -> dict[str, Any]:
-        return self.rt.verify_seat_token(_bearer(request))
-
-    def auth_gw(self, request: Request) -> None:
-        tok = _bearer(request)
-        if not tok or not hmac.compare_digest(tok, self.rt.gw_auth):
+    def auth_gw(self, req: Request) -> None:
+        if not (tok := _bearer(req)) or not hmac.compare_digest(tok, self.rt.gw_auth):
             raise Refusal("unauthorized", "invalid gateway auth", 403)
 
-    def auth_op(self, request: Request) -> None:
-        tok = _bearer(request)
-        if not tok or not hmac.compare_digest(tok, self.rt.op_token):
+    def auth_op(self, req: Request) -> None:
+        if not (tok := _bearer(req)) or not hmac.compare_digest(tok, self.rt.op_token):
             raise Refusal("unauthorized", "operator token required", 403)
 
-    def auth_view(self, request: Request) -> dict[str, Any] | None:
-        tok = _bearer(request)
-        if not tok:
+    def auth_view(self, req: Request) -> dict[str, Any] | None:
+        if not (tok := _bearer(req)):
             raise Refusal("unauthorized", "missing token", 403)
-        if hmac.compare_digest(tok, self.rt.view_token) or hmac.compare_digest(tok, self.rt.op_token):
-            return None
-        return self.rt.verify_seat_token(tok)
+        return None if (hmac.compare_digest(tok, self.rt.view_token) or hmac.compare_digest(tok, self.rt.op_token)) else self.rt.verify_seat_token(tok)
 
-    def auth_ro_api(self, request: Request) -> None:
-        tok = _bearer(request)
-        if not tok or not (hmac.compare_digest(tok, self.rt.view_token) or hmac.compare_digest(tok, self.rt.op_token)):
+    def auth_ro_api(self, req: Request) -> None:
+        if not (tok := _bearer(req)) or not (hmac.compare_digest(tok, self.rt.view_token) or hmac.compare_digest(tok, self.rt.op_token)):
             raise Refusal("unauthorized", "viewer token required", 403)
 
     def backup_now(self) -> Path | None:
         if not self.backup_dir:
             return None
-        import shutil
-        import sqlite3
-
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         dest = self.rt.backup_to(self.backup_dir / "events.sqlite")
-        # Persist config.json, traces (SQLite + JSONL), and store.git if present
-        cfg_src = self.folder / "config.json"
-        if cfg_src.is_file():
-            shutil.copy2(cfg_src, self.backup_dir / "config.json")
-        else:
+        for fn in ("config.json", "BRIEF.md"):
+            if (src := self.folder / fn).is_file():
+                shutil.copy2(src, self.backup_dir / fn)
+        if not (self.backup_dir / "config.json").is_file():
             (self.backup_dir / "config.json").write_text(json.dumps(self.config, indent=2), encoding="utf-8")
-        tr_db = self.folder / "traces.sqlite"
-        if tr_db.is_file():
-            tr_dst = self.backup_dir / "traces.sqlite"
-            tr_tmp = self.backup_dir / "traces.sqlite.tmp"
-            with sqlite3.connect(str(tr_db)) as src_c, sqlite3.connect(str(tr_tmp)) as dst_c:
-                src_c.backup(dst_c)
-            tr_tmp.replace(tr_dst)
         if self.traces_dir.is_dir():
             dst_tr = self.backup_dir / "traces"
             dst_tr.mkdir(parents=True, exist_ok=True)
             for f in self.traces_dir.iterdir():
-                if f.is_file():
+                if f.is_file() and f.name == "traces.sqlite":
+                    tmp = dst_tr / "traces.sqlite.tmp"
+                    with sqlite3.connect(str(f)) as sc, sqlite3.connect(str(tmp)) as dc:
+                        sc.backup(dc)
+                    tmp.replace(dst_tr / "traces.sqlite")
+                elif f.is_file() and not f.name.endswith(("-wal", "-shm", ".tmp")):
                     shutil.copy2(f, dst_tr / f.name)
-        store_git = self.folder / "store.git"
-        if store_git.is_dir():
-            dst_git = self.backup_dir / "store.git"
-            tmp_git = self.backup_dir / "store.git.tmp"
-            if tmp_git.exists():
-                shutil.rmtree(tmp_git, ignore_errors=True)
+        if (store_git := self.folder / "store.git").is_dir():
+            dst_git, tmp_git = self.backup_dir / "store.git", self.backup_dir / "store.git.tmp"
+            shutil.rmtree(tmp_git, ignore_errors=True)
             shutil.copytree(store_git, tmp_git)
-            if dst_git.exists():
-                shutil.rmtree(dst_git, ignore_errors=True)
+            shutil.rmtree(dst_git, ignore_errors=True)
             tmp_git.replace(dst_git)
+        if self.on_backup:
+            self.on_backup(self.backup_dir)
         return dest
+
+    async def stop_extensions(self, why: str) -> None:
+        if self._stopped_exts:
+            return
+        self._stopped_exts = True
+        self.hub.wake_all()
+        for ext in reversed(self.rt.exts.list):
+            if fn := getattr(ext, "on_stop", None):
+                await fn(self, why)
+        if self.backup_dir and not self.rt.log._closed:
+            await asyncio.to_thread(self.backup_now)
 
 
 def build_brief(rt: Runtime, view: Any) -> dict[str, Any]:
-    """Generic 25-LOC fold over every loaded extension's compact snapshot."""
-    sections: dict[str, Any] = {}
-    for ext in rt.exts.list:
-        if fn := getattr(ext, "snapshot", None):
-            snap = fn({"compact": True}, view)
-            if snap:
-                sections[ext.name] = snap
-    return {
-        "tick": view.tick,
-        "last_seq": view.last_seq,
-        "ended": rt.ended,
-        "seats": list(view.seats),
-        "groups": list(view.groups),
-        "sections": sections,
-    }
+    sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "snapshot", None)) and (snap := fn({"compact": True}, view))}
+    return {"tick": view.tick, "last_seq": view.last_seq, "ended": rt.ended, "seats": list(view.seats), "groups": list(view.groups), "sections": sections}
 
 
-def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0) -> Starlette:
-    srt = ServerRuntime(runtime, backup_dir=backup_dir, backup_interval=backup_interval)
+def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0,
+               op_callback: Callable[[Any], Any] | None = None, on_backup: Callable[[Path], Any] | None = None) -> Starlette:
+    srt = ServerRuntime(runtime, backup_dir=backup_dir, backup_interval=backup_interval, op_callback=op_callback, on_backup=on_backup)
 
     async def _backup_loop() -> None:
         while not runtime.ended:
@@ -196,45 +167,31 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         for ext in runtime.exts.list:
             if fn := getattr(ext, "on_start", None):
                 await fn(srt)
-        backup_task = asyncio.create_task(_backup_loop()) if srt.backup_dir else None
+        btask = asyncio.create_task(_backup_loop()) if srt.backup_dir else None
         try:
             yield
         finally:
-            if backup_task:
-                backup_task.cancel()
-                try:
-                    await backup_task
-                except asyncio.CancelledError:
-                    pass
-            srt.hub.wake_all()
-            for ext in reversed(runtime.exts.list):
-                if fn := getattr(ext, "on_stop", None):
-                    await fn(srt, "shutdown")
-            if srt.backup_dir and not runtime.log._closed:
-                await asyncio.to_thread(srt.backup_now)
+            if btask:
+                btask.cancel()
+                await asyncio.gather(btask, return_exceptions=True)
+            if srt._stop_tasks:
+                await asyncio.gather(*srt._stop_tasks, return_exceptions=True)
+            await srt.stop_extensions("shutdown")
             srt.traces.close()
 
-    async def handle_act(request: Request) -> Response:
-        seat = srt.auth_seat(request)["name"]
-        raw = await request.body()
-        ev = runtime.act(seat, raw)
+    async def handle_act(req: Request) -> Response:
+        ev = runtime.act(srt.auth_seat(req)["name"], await req.body())
         return JSONResponse({**ev.to_dict(include_meta=False), "woke_count": runtime.woke_count(ev.seq)})
 
-    async def handle_deliver(request: Request) -> Response:
-        info = srt.auth_seat(request)
+    async def handle_deliver(req: Request) -> Response:
+        info = srt.auth_seat(req)
         seat, grp = info["name"], info["group"]
-        after = max(0, int(request.query_params.get("after", "0")))
-        limit = min(500, max(1, int(request.query_params.get("limit", "50"))))
-        wait = min(MAX_WAIT_S, max(0.0, float(request.query_params.get("wait", "0"))))
-        topics = (f"group:{grp}", f"seat:{seat}") if runtime.embargoed else ("all", f"group:{grp}", f"seat:{seat}")
-        deadline = time.monotonic() + wait
+        after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
+        topics, deadline = ((f"group:{grp}", f"seat:{seat}") if runtime.embargoed else ("all", f"group:{grp}", f"seat:{seat}")), time.monotonic() + wait
         while True:
             evs = srt.hub.capture(topics, seat)
             res = runtime.deliver(seat, after=after, limit=limit)
-            if res["events"] or res["status"] in ("ended", "paused", "removed") or wait <= 0:
-                return JSONResponse(res)
-            left = deadline - time.monotonic()
-            if left <= 0:
+            if res["events"] or res["status"] in ("ended", "paused", "removed") or wait <= 0 or (left := deadline - time.monotonic()) <= 0:
                 return JSONResponse(res)
             tasks = [asyncio.create_task(e.wait()) for e in evs]
             try:
@@ -245,26 +202,11 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                         t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def handle_heartbeat(request: Request) -> Response:
-        seat = srt.auth_seat(request)["name"]
-        raw = await request.body()
-        body = json.loads(raw) if raw else {}
-        return JSONResponse(runtime.heartbeat(seat, body))
-
-    async def handle_turn_end(request: Request) -> Response:
-        seat = srt.auth_seat(request)["name"]
-        raw = await request.body()
-        body = json.loads(raw) if raw else {}
-        return JSONResponse(runtime.turn_end(seat, body))
-
-    async def handle_traces_append(request: Request) -> Response:
-        seat = srt.auth_seat(request)["name"]
-        raw = await request.body()
+    async def handle_traces_append(req: Request) -> Response:
+        seat, raw = srt.auth_seat(req)["name"], await req.body()
         if len(raw) > MAX_TRACE_BYTES:
             return _err(413, "too_large", "trace chunk exceeds limit")
-        ct = (request.headers.get("content-type") or "").lower()
-        turn = request.query_params.get("turn")
-        fname = request.query_params.get("file")
+        ct, turn, fname = (req.headers.get("content-type") or "").lower(), req.query_params.get("turn"), req.query_params.get("file")
         if "application/json" in ct and raw.startswith(b"{"):
             try:
                 obj = json.loads(raw)
@@ -275,188 +217,126 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                 pass
         return JSONResponse(srt.traces.append_jsonl(seat, raw, turn=int(turn) if turn else None, file=fname))
 
-    async def handle_view_brief(request: Request) -> Response:
-        seat_info = srt.auth_view(request)
-        view = runtime.view(viewer_seat=seat_info["name"] if seat_info else None)
-        return JSONResponse(build_brief(runtime, view))
-
-    async def handle_view_ext(request: Request) -> Response:
-        seat_info = srt.auth_view(request)
-        name = request.path_params["ext"]
-        ext = runtime.exts.by_name.get(name)
-        if ext is None:
+    async def handle_view_ext(req: Request, ro_only: bool = False) -> Response:
+        si = None if ro_only else srt.auth_view(req)
+        if ro_only:
+            srt.auth_ro_api(req)
+        if (ext := runtime.exts.by_name.get(name := req.path_params["ext"])) is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
-        view = runtime.view(viewer_seat=seat_info["name"] if seat_info else None)
-        snap = ext.snapshot(dict(request.query_params), view) if hasattr(ext, "snapshot") else {}
-        return JSONResponse(snap)
+        view = runtime.view(viewer_seat=si["name"] if si else None)
+        return JSONResponse(ext.snapshot(dict(req.query_params), view) if hasattr(ext, "snapshot") else {})
 
-    async def handle_guide(request: Request) -> Response:
-        seat_info = srt.auth_seat(request)
-        seat_name = seat_info["name"]
-        guide_file = srt.folder / "guides" / f"{seat_name}.md"
-        if guide_file.is_file():
-            text = guide_file.read_text(encoding="utf-8")
+    async def handle_guide(req: Request) -> Response:
+        si = srt.auth_seat(req)
+        if (gf := srt.folder / "guides" / f"{si['name']}.md").is_file():
+            text = gf.read_text(encoding="utf-8")
         else:
             from swarmory.guide import generate_guide
-
-            text = generate_guide(
-                seat_info,
-                extensions=runtime.exts.list,
-                verbs=runtime.exts.verbs,
-                mission=runtime.config.get("mission"),
-                design=runtime.config,
-            )
+            text = generate_guide(si, extensions=runtime.exts.list, verbs=runtime.exts.verbs, mission=runtime.config.get("mission"), design=runtime.config)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
-    async def handle_healthz(_request: Request) -> Response:
-        return JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended})
+    async def handle_brief_md(req: Request) -> Response:
+        srt.auth_view(req)
+        if (bf := srt.folder / "BRIEF.md").is_file():
+            return Response(content=bf.read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8")
+        if brief_txt := runtime.config.get("brief"):
+            return Response(content=str(brief_txt), media_type="text/markdown; charset=utf-8")
+        return _err(404, "not_found", "no BRIEF.md configured")
 
-    async def handle_op(request: Request) -> Response:
-        srt.auth_op(request)
-        body = await request.json()
+    async def handle_op(req: Request) -> Response:
+        srt.auth_op(req)
+        body = await req.json()
         ev = runtime.op(body)
-        if body.get("verb") == "stop" and srt.backup_dir and not runtime.log._closed:
-            await asyncio.to_thread(srt.backup_now)
+        if srt.op_callback is not None:
+            res = srt.op_callback(ev)
+            if inspect.isawaitable(res):
+                await res
+        if body.get("verb") == "stop":
+            srt._stop_tasks.append(asyncio.create_task(srt.stop_extensions(str(body.get("why", "operator")))))
         return JSONResponse(ev.to_dict(include_meta=False))
 
-    async def handle_status(request: Request) -> Response:
-        seat_info = srt.auth_view(request)
-        if seat_info is not None and runtime.embargoed:
-            grp = seat_info["group"]
-            view = runtime.view(viewer_seat=seat_info["name"])
+    async def handle_status(req: Request) -> Response:
+        si = srt.auth_view(req)
+        if si is not None and runtime.embargoed:
+            grp, view = si["group"], runtime.view(viewer_seat=si["name"])
             return JSONResponse({
-                "run_id": runtime.config.get("run_id") or runtime.folder.name,
-                "tick": runtime.tick,
-                "ended": runtime.ended,
-                "group": grp,
+                "run_id": runtime.config.get("run_id") or runtime.folder.name, "tick": runtime.tick, "ended": runtime.ended, "group": grp,
                 "spent": {ax: runtime.budgets.spent_of(f"group/{grp}", ax) for ax in sorted(runtime.budgets.axes)},
-                "seats": {
-                    s: {
-                        "group": grp,
-                        "state": view.seat_state(s),
-                        "turn": view.turn(s),
-                        "heartbeat": view.last_heartbeat(s),
-                    }
-                    for s in view.seats
-                },
+                "seats": {s: {"group": grp, "state": view.seat_state(s), "turn": view.turn(s), "heartbeat": view.last_heartbeat(s)} for s in view.seats},
             })
         return JSONResponse(runtime.status())
 
-    async def handle_index(_request: Request) -> Response:
-        return HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8"))
+    def _seat_post(fn: Callable[[str, dict], dict]):
+        async def _h(req: Request) -> Response:
+            raw = await req.body()
+            return JSONResponse(fn(srt.auth_seat(req)["name"], json.loads(raw) if raw else {}))
+        return _h
 
-    async def handle_api_summary(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        return JSONResponse(srt.viewer.summary())
+    def _ro_get(fn: Callable[[Request], dict]):
+        async def _h(req: Request) -> Response:
+            srt.auth_ro_api(req)
+            return JSONResponse(fn(req))
+        return _h
 
-    async def handle_api_traces(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        qp = request.query_params
-        return JSONResponse(
-            srt.traces.search(
-                q=qp.get("q") or None,
-                seat=qp.get("seat") or None,
-                kind=qp.get("kind") or None,
-                after=max(0, int(qp.get("after", "0"))),
-                limit=min(500, max(1, int(qp.get("limit", "50")))),
-            )
-        )
+    def _gw_call(fn: Callable[[dict], dict]):
+        async def _h(req: Request) -> Response:
+            srt.auth_gw(req)
+            raw = await req.body()
+            return JSONResponse(fn(json.loads(raw) if raw else {}))
+        return _h
 
-    async def handle_api_status(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        return JSONResponse(runtime.status())
+    def _view_ext(ro_only: bool):
+        async def _h(req: Request) -> Response:
+            return await handle_view_ext(req, ro_only)
+        return _h
 
-    async def handle_api_events(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        after = max(0, int(request.query_params.get("after", "0")))
-        limit = min(500, max(1, int(request.query_params.get("limit", "100"))))
-        evs = runtime.log.iter_events(after=after, limit=limit)
-        return JSONResponse({"events": [e.to_dict(include_meta=True) for e in evs], "last_seq": runtime.log.last_seq()})
+    async def handle_view_brief(req: Request) -> Response:
+        si = srt.auth_view(req)
+        return JSONResponse(build_brief(runtime, runtime.view(viewer_seat=si["name"] if si else None)))
 
-    async def handle_api_view_brief(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        return JSONResponse(build_brief(runtime, runtime.view()))
-
-    async def handle_api_view_ext(request: Request) -> Response:
-        srt.auth_ro_api(request)
-        name = request.path_params["ext"]
-        ext = runtime.exts.by_name.get(name)
-        if ext is None:
-            return _err(404, "not_found", f"unknown extension {name!r}")
-        return JSONResponse(ext.snapshot(dict(request.query_params), runtime.view()) if hasattr(ext, "snapshot") else {})
-
-    async def handle_api_write_forbidden(request: Request) -> Response:
-        srt.auth_ro_api(request)
+    async def handle_api_ro_reject(req: Request) -> Response:
+        srt.auth_ro_api(req)
         return _err(403, "read_only", "viewer API is read-only")
 
-    async def handle_internal_boot(request: Request) -> Response:
-        srt.auth_gw(request)
-        raw = await request.body()
-        body = json.loads(raw) if raw else {}
-        return JSONResponse(runtime.internal_boot(body))
-
-    async def handle_internal_hold(request: Request) -> Response:
-        srt.auth_gw(request)
-        return JSONResponse(runtime.internal_hold(await request.json()))
-
-    async def handle_internal_charge(request: Request) -> Response:
-        srt.auth_gw(request)
-        return JSONResponse(runtime.internal_charge(await request.json()))
-
-    async def handle_internal_pause(request: Request) -> Response:
-        srt.auth_gw(request)
-        return JSONResponse(runtime.internal_pause(await request.json()))
-
     routes: list[Route] = [
-        Route("/", handle_index, methods=["GET"]),
-        Route("/healthz", handle_healthz, methods=["GET"]),
+        Route("/", lambda _r: HTMLResponse(VIEW_HTML_PATH.read_text(encoding="utf-8")), methods=["GET"]),
+        Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
+        Route("/brief.md", handle_brief_md, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),
-        Route("/heartbeat", handle_heartbeat, methods=["POST"]),
-        Route("/turn-end", handle_turn_end, methods=["POST"]),
+        Route("/heartbeat", _seat_post(runtime.heartbeat), methods=["POST"]),
+        Route("/turn-end", _seat_post(runtime.turn_end), methods=["POST"]),
         Route("/traces/append", handle_traces_append, methods=["POST"]),
         Route("/view/brief", handle_view_brief, methods=["GET"]),
-        Route("/view/{ext}", handle_view_ext, methods=["GET"]),
+        Route("/view/{ext}", _view_ext(False), methods=["GET"]),
         Route("/op", handle_op, methods=["POST"]),
         Route("/status", handle_status, methods=["GET"]),
-        Route("/api/summary", handle_api_summary, methods=["GET"]),
-        Route("/api/traces", handle_api_traces, methods=["GET"]),
-        Route("/api/status", handle_api_status, methods=["GET"]),
-        Route("/api/events", handle_api_events, methods=["GET"]),
-        Route("/api/view/brief", handle_api_view_brief, methods=["GET"]),
-        Route("/api/view/{ext}", handle_api_view_ext, methods=["GET"]),
-        Route("/api/{path:path}", handle_api_write_forbidden, methods=["POST", "PUT", "PATCH", "DELETE"]),
-        Route("/internal/boot", handle_internal_boot, methods=["GET", "POST"]),
-        Route("/internal/hold", handle_internal_hold, methods=["POST"]),
-        Route("/internal/charge", handle_internal_charge, methods=["POST"]),
-        Route("/internal/pause", handle_internal_pause, methods=["POST"]),
+        Route("/api/meta", _ro_get(lambda _q: srt.viewer.meta()), methods=["GET"]),
+        Route("/api/summary", _ro_get(lambda _q: srt.viewer.summary()), methods=["GET"]),
+        Route("/api/status", _ro_get(lambda _q: runtime.status()), methods=["GET"]),
+        Route("/api/events", _ro_get(lambda q: srt.viewer.events_page(after=max(0, int(q.query_params.get("after", "0"))), limit=min(500, max(1, int(q.query_params.get("limit", "100")))))), methods=["GET"]),
+        Route("/api/traces", _ro_get(lambda q: srt.traces.search(q=q.query_params.get("q") or None, seat=q.query_params.get("seat") or None, kind=q.query_params.get("kind") or None, after=max(0, int(q.query_params.get("after", "0"))), limit=min(500, max(1, int(q.query_params.get("limit", "50")))))), methods=["GET"]),
+        Route("/api/view/brief", _ro_get(lambda _q: build_brief(runtime, runtime.view())), methods=["GET"]),
+        Route("/api/view/{ext}", _view_ext(True), methods=["GET"]),
+        Route("/api/{path:path}", handle_api_ro_reject, methods=["POST", "PUT", "PATCH", "DELETE"]),
+        Route("/internal/boot", _gw_call(runtime.internal_boot), methods=["GET", "POST"]),
+        Route("/internal/hold", _gw_call(runtime.internal_hold), methods=["POST"]),
+        Route("/internal/charge", _gw_call(runtime.internal_charge), methods=["POST"]),
+        Route("/internal/pause", _gw_call(runtime.internal_pause), methods=["POST"]),
     ]
     for ext in runtime.exts.list:
         if fn := getattr(ext, "routes", None):
             routes.extend(fn(srt) or ())
 
-    async def on_refusal(_req: Request, exc: Refusal) -> Response:
-        return _err(exc.status, exc.kind, exc.text)
-
-    async def on_key_mismatch(_req: Request, exc: KeyMismatch) -> Response:
-        return _err(409, "key_mismatch", str(exc))
-
-    async def on_perm(_req: Request, exc: PermissionError) -> Response:
-        return _err(403, "forbidden", str(exc))
-
-    async def on_bad_value(_req: Request, exc: ValueError) -> Response:
-        return _err(400, "bad_schema", str(exc))
-
     app = Starlette(
-        routes=routes,
-        lifespan=lifespan,
+        routes=routes, lifespan=lifespan,
         exception_handlers={
-            OverBudget: on_refusal,
-            Refusal: on_refusal,
-            KeyMismatch: on_key_mismatch,
-            PermissionError: on_perm,
-            ValueError: on_bad_value,
+            OverBudget: lambda _r, e: _err(e.status, e.kind, e.text),
+            Refusal: lambda _r, e: _err(e.status, e.kind, e.text),
+            KeyMismatch: lambda _r, e: _err(409, "key_mismatch", str(e)),
+            PermissionError: lambda _r, e: _err(403, "forbidden", str(e)),
+            ValueError: lambda _r, e: _err(400, "bad_schema", str(e)),
         },
     )
     app.state.server_runtime = srt

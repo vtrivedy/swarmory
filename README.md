@@ -5,14 +5,14 @@ Run teams of coding or research agents on one mission — from 2 agents on a lap
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install dependencies
+# 1. Install dependencies (add `--extra modal` for Modal sandboxes)
 uv sync
 
 # 2. Run the zero-credential offline smoke suite (chat, team git.land, eval embargo + external extension)
 uv run swarmory try
 
-# 3. Launch a coding team on a goal or BRIEF.md (no judge or mission.toml required)
-uv run swarmory run --team claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=3 \
+# 3. Launch a coding team on a folder, goal, or BRIEF.md (no judge or mission.toml required)
+uv run swarmory run ./my-repo --team claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=3 \
   --kit team --goal "Implement streaming JSONL parser and unit tests" --budget 5.0 --seconds 300
 
 # 4. Inspect, view, diff, and apply landed work
@@ -24,7 +24,7 @@ uv run swarmory apply runs/<run-id> --to .
 
 ## Architecture at a Glance
 
-- **Tiny 5-file pure synchronous core (`swarmory/core/`, 595 LOC, 0 semicolons):** knows nothing about git, grading, channels, issues, or HTTP.
+- **Tiny 5-file pure synchronous core (`swarmory/core/`, 597 LOC, 0 semicolons):** knows nothing about git, grading, channels, issues, or HTTP.
   - `event_log.py` — Local NVMe SQLite WAL (`synchronous=NORMAL`, OS `flock`), idempotent `(by, kind, key)` events, `event_topics(topic, visible_seq, event_seq) WITHOUT ROWID` cursor index, atomic `sqlite3.Connection.backup()`, JSONL export/import.
   - `auth.py` — Session-fenced HMAC tokens (`seat.session.sig` with domain separation) and generic verb validation (`str`, `int`, `float`, `bool`, `enum`, `seat`, `opt`, `list<=256`, bounded `meta`).
   - `budgets.py` — `O(1)` incremental in-memory per-call holds (60 s TTL sweep) + durable `meter.charge` on `usd`, `tokens`, and extension-registered numeric axes + outage pauses (`meter.pause`).
@@ -78,7 +78,7 @@ uv run swarmory run --team codex:vllm/Qwen/Qwen3-Coder-30B=8 --kit team \
 
 ## 1-App / 2-Function Modal Deployment (`swarmory/sandboxes/modal.py`)
 
-One Modal App deploys two strictly disjoint `@app.asgi_app` functions:
+Launch directly with `uv run swarmory run [path] --sandbox modal ...` (add `--subscription` for `<= 10` OAuth seats). One Modal App deploys two strictly disjoint `@app.asgi_app` functions:
 1. **`proxy`** — Autoscaling, **Volume-free**, holds **LLM API keys + `gw_auth` only** (zero `SWARMORY_SECRET`, zero `MODAL_TOKEN_*`).
 2. **`server`** — `max_containers=1`, local NVMe SQLite WAL (`events.sqlite` + `traces.sqlite` FTS5) with periodic atomic `sqlite3.Connection.backup()` to Modal Volume, holds **`SWARMORY_SECRET` + `MODAL_TOKEN_*` + `gw_auth` only** (zero LLM keys).
 3. **Ephemeral NVMe seat sandboxes** — Zero Modal Secrets, zero RW Volume mounts, `outbound_domain_allowlist` restricted to `proxy` and `server`, running stdlib-only `swarmory` agent CLI (`act`, `git-credential`, `inbox --hook`). Candidate grading runs with `block_network=True` and `setpriv --reuid=65534`.
