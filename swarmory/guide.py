@@ -87,7 +87,7 @@ def generate_guide(
             f"- Push commits to your seat ref: `git push origin HEAD:refs/seats/{name}/head`",
         ]
         if "git.land" in all_verbs and (allowed is None or "git.land" in allowed):
-            lines.append("- Land a commit onto `main`: `swarmory act git.land --sha <commit> [--branch main]`")
+            lines.append("- Land a commit onto `main`: `swarmory act git.land --commit <commit> [--branch main]`")
 
     enabled = [(v, sc) for v, sc in sorted(all_verbs.items()) if allowed is None or v in allowed]
     if enabled:

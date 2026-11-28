@@ -471,10 +471,11 @@ def test_guide_renderer_extension_driven_and_private_prompt(tmp_path: Path):
     assert "float(0.0..1.0)" in chat_guide
     assert "<bool>" in chat_guide
 
-    # Team kit (with git_repo): includes v4 ref refs/seats/<seat>/head and git.land!
+    # Team kit (with git_repo): includes v4 ref refs/seats/<seat>/head and git.land --commit!
     team_guide = generate_guide(seat, extensions=[channels, issues, git_repo])
     assert "refs/seats/researcher-1/head" in team_guide
-    assert "git.land" in team_guide
+    assert "swarmory act git.land --commit <commit>" in team_guide
+    assert "--sha" not in team_guide
 
     # write_guides writes every seat (zero legacy "judge" filtering) and returns deterministic hashes
     hashes = write_guides(tmp_path, [seat, {"name": "judge", "group": "alpha"}], extensions=[channels])
