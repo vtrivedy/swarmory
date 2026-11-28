@@ -569,7 +569,7 @@ def row(folder: Path) -> dict:
         if len(vals) >= 2 and statistics.stdev(vals) > tol:
             sealed_sd = True
     fault = any(e["kind"] == "sys.fault" for e in evs) or (end is not None and end.get("why") == "fault")
-    steered = any(e["kind"] == "op.steer" for e in evs)
+    steered = any(e["kind"] in ("op.steer", "op.hire", "op.fire", "op.budget") for e in evs)
     log_gap = any(e["kind"] == "sys.gap" for e in evs)
     charges = [e for e in evs if e["kind"] == "meter.charge" and not e["body"].get("aborted")]
     cost_unknown = any(e["body"].get("usd") is None or bool(e["body"].get("incomplete")) for e in charges)

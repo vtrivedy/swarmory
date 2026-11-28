@@ -39,6 +39,14 @@
   .fact { padding: 6px 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-family: var(--mono); font-size: 11px; }
   .fact .meta { color: var(--muted); margin-bottom: 2px; }
   svg.chart { width: 100%; height: 180px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+  .split { display: grid; grid-template-columns: 150px 1fr; gap: 10px; }
+  .sidebar { display: flex; flex-direction: column; gap: 4px; border-right: 1px solid var(--border); padding-right: 8px; }
+  .sidebar button { text-align: left; }
+  .sidebar button.active { border-color: var(--accent); color: var(--accent); }
+  .kanban { display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 8px; }
+  .kcol { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; min-height: 120px; }
+  .kcol h3 { margin: 0 0 4px 0; font-size: 11px; text-transform: uppercase; color: var(--muted); }
+  .kcard { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
 </style>
 </head>
 <body>
@@ -60,7 +68,10 @@
     meta: { run: "", mode: "folder", can_steer: false },
     chartAxis: "tick",
     selectedSeat: "",
+    selectedChannel: "#general",
     traceSeat: "",
+    traceTurn: "",
+    traceQuery: "",
     traces: {},
   };
 
@@ -353,13 +364,16 @@
     });
   }
 
-  // Panel 6: Observational Traces (traces/<seat>/, outside log.jsonl)
+  // Panel 6: Searchable Live Trace Inspector (TraceSink: IndexedJsonlSink / SqliteFtsSink, outside log.jsonl)
   {
     let seatList = [];
     async function refreshTrace(seat) {
       if (!seat) return;
       try {
-        const r = await fetch(`/api/traces/${encodeURIComponent(seat)}`);
+        const qs = new URLSearchParams({ seat });
+        if (state.traceTurn !== "") qs.set("turn", state.traceTurn);
+        if (state.traceQuery) qs.set("q", state.traceQuery);
+        const r = await fetch(`/api/traces?${qs.toString()}`);
         if (r.ok) { state.traces[seat] = await r.json(); renderTraces(); }
       } catch (_) {}
     }
@@ -373,18 +387,141 @@
       const sel = el("select", {
         onchange(e) { state.traceSeat = e.target.value; refreshTrace(state.traceSeat); },
       }, ...seatList.map(s => el("option", { value: s, selected: s === state.traceSeat ? "selected" : null }, s)));
-      const btn = el("button", { onclick() { refreshTrace(state.traceSeat); } }, "Refresh");
-      const files = (state.traces[state.traceSeat] || {}).files || {};
-      const blocks = Object.entries(files).map(([fn, txt]) =>
-        el("div", null, el("div", { class: "pill" }, fn), el("pre", { class: "trace" }, txt || "(empty)")));
-      body.append(el("div", { class: "row" }, sel, btn), ...(blocks.length ? blocks : [el("span", { class: "pill" }, "no trace files uploaded")]));
+      const turnIn = el("input", {
+        type: "text", placeholder: "turn #", value: state.traceTurn, style: "width:70px",
+        oninput(e) { state.traceTurn = e.target.value.trim(); },
+      });
+      const qIn = el("input", {
+        type: "text", placeholder: "search traces...", value: state.traceQuery, style: "flex:1",
+        oninput(e) { state.traceQuery = e.target.value; },
+      });
+      const btn = el("button", { onclick() { refreshTrace(state.traceSeat); } }, "Search / Refresh");
+      const data = state.traces[state.traceSeat] || {};
+      const entries = data.entries || [];
+      const files = data.files || {};
+      const blocks = entries.length
+        ? entries.map(e => el("div", { class: "fact" },
+            el("div", { class: "meta" }, `#${e.seq} turn=${e.turn} ${e.file}`),
+            el("pre", { class: "trace" }, e.text || "(empty)")))
+        : Object.entries(files).map(([fn, txt]) =>
+            el("div", null, el("div", { class: "pill" }, fn), el("pre", { class: "trace" }, txt || "(empty)")));
+      body.append(el("div", { class: "row" }, sel, turnIn, qIn, btn),
+                  ...(blocks.length ? blocks : [el("span", { class: "pill" }, "no matching trace entries")]));
     }
-    registerPanel("traces", "Observational Traces", {
+    registerPanel("traces", "Live Trace Inspector", {
       reset() { seatList = []; },
       onFact(f) {
         if (f.kind === "sys.boot") for (const s of f.body.seats || []) if (s.name !== "judge") seatList.push(s.name);
       },
       render() { renderTraces(); },
+    });
+  }
+
+  // Panel 7: Slack-style Channels & DMs (channels.* + threaded replies via Fact.on)
+  {
+    let channels = new Map(), dms = new Map(), bySeq = new Map(), seats = new Set();
+    registerPanel("channels", "Channels & DMs", {
+      wide: true,
+      reset() {
+        channels = new Map([["#general", { name: "#general", members: new Set(), msgs: [] }]]);
+        dms = new Map(); bySeq = new Map(); seats = new Set();
+      },
+      onFact(f) {
+        bySeq.set(f.seq, f);
+        if (f.kind === "sys.boot") {
+          for (const s of f.body.seats || []) if (s.name !== "judge") {
+            seats.add(s.name);
+            channels.get("#general").members.add(s.name);
+          }
+        } else if (f.kind === "a.channels.create") {
+          const key = "#" + f.body.name;
+          if (!channels.has(key)) channels.set(key, { name: key, about: f.body.about || "", members: new Set([f.by]), msgs: [] });
+        } else if (f.kind === "a.channels.join") {
+          const c = channels.get("#" + f.body.channel);
+          if (c) c.members.add(f.by);
+        } else if (f.kind === "a.channels.leave") {
+          const c = channels.get("#" + f.body.channel);
+          if (c) c.members.delete(f.by);
+        } else if (f.kind === "a.channels.send") {
+          if (f.to && seats.has(f.to) && f.to !== f.by) {
+            const pair = "dm:" + [f.by, f.to].sort().join(":");
+            if (!dms.has(pair)) dms.set(pair, []);
+            dms.get(pair).push(f);
+          } else {
+            const key = "#" + (f.body.channel || "general");
+            if (!channels.has(key)) channels.set(key, { name: key, members: new Set([f.by]), msgs: [] });
+            channels.get(key).msgs.push(f);
+          }
+        }
+      },
+      render() {
+        const body = panels.get("channels").body;
+        body.replaceChildren();
+        const keys = [...channels.keys(), ...dms.keys()];
+        if (!keys.includes(state.selectedChannel)) state.selectedChannel = keys[0] || "#general";
+        const side = el("div", { class: "sidebar" }, ...keys.map(k => {
+          const cnt = channels.has(k) ? channels.get(k).msgs.length : dms.get(k).length;
+          return el("button", {
+            class: k === state.selectedChannel ? "active" : "",
+            onclick() { state.selectedChannel = k; rebuildAndRender(); },
+          }, `${k} (${cnt})`);
+        }));
+        const msgs = channels.has(state.selectedChannel) ? channels.get(state.selectedChannel).msgs : (dms.get(state.selectedChannel) || []);
+        const feed = el("div", { class: "feed" }, ...(msgs.length ? msgs.map(m => {
+          const parent = m.on && bySeq.has(m.on) ? bySeq.get(m.on) : null;
+          const replyChip = parent ? ` ↳ reply to ${parent.by} (#${parent.seq})` : "";
+          return el("div", { class: "fact" },
+            el("div", { class: "meta" }, `t=${m.tick} ${m.by}${m.to ? " -> " + m.to : ""}${replyChip}`),
+            el("div", null, m.body.text || ""));
+        }) : [el("span", { class: "pill" }, "no messages in " + state.selectedChannel)]));
+        body.append(el("div", { class: "split" }, side, feed));
+      },
+    });
+  }
+
+  // Panel 8: Kanban Issue Board (todo / doing / done / canceled folded from a.issues.*)
+  {
+    let board = new Map(), nextId = 0;
+    const COLS = ["todo", "doing", "done", "canceled"];
+    registerPanel("kanban", "Kanban Issue Board", {
+      wide: true,
+      reset() { board = new Map(); nextId = 0; },
+      onFact(f) {
+        const b = f.body || {};
+        if (f.kind === "a.issues.new") {
+          const id = `i${++nextId}`;
+          const followers = new Set([f.by]);
+          if (b.assignee) followers.add(b.assignee);
+          board.set(id, { id, title: b.title || "", status: "todo", assignee: b.assignee || null, followers, comments: [] });
+        } else if (f.kind === "a.issues.assign" && board.has(b.id)) {
+          const iss = board.get(b.id);
+          iss.assignee = b.assignee;
+          iss.followers.add(b.assignee);
+        } else if (f.kind === "a.issues.move" && board.has(b.id)) {
+          const iss = board.get(b.id);
+          iss.status = b.status;
+          if (b.note) iss.comments.push(`${f.by}: [${b.status}] ${b.note}`);
+        } else if (f.kind === "a.issues.comment" && board.has(b.id)) {
+          const iss = board.get(b.id);
+          iss.comments.push(`${f.by}: ${b.text}`);
+          iss.followers.add(f.by);
+        } else if (f.kind === "a.issues.follow" && board.has(b.id)) {
+          board.get(b.id).followers.add(f.by);
+        }
+      },
+      render() {
+        const body = panels.get("kanban").body;
+        body.replaceChildren();
+        const cols = COLS.map(st => {
+          const cards = [...board.values()].filter(i => i.status === st).map(i =>
+            el("div", { class: "kcard" },
+              el("div", { class: "row" }, el("b", null, i.id), el("span", { class: "pill" }, i.assignee || "unassigned")),
+              el("div", null, i.title),
+              el("div", { class: "meta" }, `${i.followers.size} followers · ${i.comments.length} comments`)));
+          return el("div", { class: "kcol" }, el("h3", null, `${st} (${cards.length})`), ...cards);
+        });
+        body.append(el("div", { class: "kanban" }, ...cols));
+      },
     });
   }
 

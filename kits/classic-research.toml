@@ -1,0 +1,19 @@
+# Classic Research Kit: Slack channels + Kanban issues stacked declaratively with embargo + 20% knockout!
+
+[[plugin]]
+use = "channels"
+
+[[plugin]]
+use = "issues"
+
+[[plugin]]
+use = "embargo"
+every = 3
+
+[[plugin]]
+use = "knockout"
+p = 0.2
+
+[[plugin]]
+use = "wake"
+settle = 0

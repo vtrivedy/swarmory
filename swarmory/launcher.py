@@ -17,17 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from swarmory.traces import MAX_TRACE_BYTES_PER_SEAT, MAX_TRACE_FILES, TRACE_NAME_RE, make_trace_sink, safe_trace_name
+
 SAFE_ENV = ("PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL")
-TRACE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
-MAX_TRACE_FILES = 64
-MAX_TRACE_BYTES_PER_SEAT = 4 * 1024 * 1024
-
-
-def _safe_trace_name(name: str) -> str:
-    from swarmory.kernel.door import Refusal
-    if type(name) is not str or not TRACE_NAME_RE.match(name) or ".." in name or name.startswith("."):
-        raise Refusal("bad_schema", f"invalid trace name {name!r}")
-    return name
+_safe_trace_name = safe_trace_name
 FORBIDDEN_EXACT = frozenset({
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
@@ -202,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refusal("method_not_allowed", "POST required", 405)
                 if not hmac.compare_digest(tok, k.op_token):
                     raise Refusal("stale_token", "operator token required", 403)
-                return self.send_json(200, k.op(json.loads(read_http_body(self, cap) or b"{}")))
+                req = json.loads(read_http_body(self, cap) or b"{}")
+                return self.send_json(200, handle_op(k, req, getattr(self.server, "launcher", None)))
             if path in ("/log", "/status") or path == "/traces" or path.startswith("/traces/"):
                 if self.command != "GET":
                     raise Refusal("method_not_allowed", "GET required", 405)
@@ -217,15 +211,25 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         raise Refusal("bad_schema", "invalid after") from None
                     return self.send_json(200, k.log.events[after:])
-                troot = k.folder / "traces"
+                sink = getattr(self.server, "trace_sink", None) or make_trace_sink(k.folder, k.boot.get("trace_sink"))
+                qs = parse_qs(query)
                 if path == "/traces":
-                    seats = sorted(p.name for p in troot.iterdir() if p.is_dir()) if troot.is_dir() else []
-                    return self.send_json(200, {"seats": seats})
+                    q_seat = (qs.get("seat") or [None])[0]
+                    if not q_seat:
+                        return self.send_json(200, {"seats": sink.list_seats()})
+                    q_turn = (qs.get("turn") or [None])[0]
+                    q_text = (qs.get("q") or [None])[0]
+                    q_after = (qs.get("after") or ["0"])[0]
+                    turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
+                    after_i = int(q_after) if q_after.isdigit() else 0
+                    return self.send_json(200, sink.query(q_seat, turn=turn_i, q=q_text, after=after_i))
                 seat = _safe_trace_name(path[len("/traces/"):])
-                sdir = troot / seat
-                files = ({f.name: f.read_text(errors="replace")[-65536:] for f in sorted(sdir.iterdir()) if f.is_file()}
-                         if sdir.is_dir() else {})
-                return self.send_json(200, {"seat": seat, "files": files})
+                q_turn = (qs.get("turn") or [None])[0]
+                q_text = (qs.get("q") or [None])[0]
+                q_after = (qs.get("after") or ["0"])[0]
+                turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
+                after_i = int(q_after) if q_after.isdigit() else 0
+                return self.send_json(200, sink.query(seat, turn=turn_i, q=q_text, after=after_i))
             if path.startswith("/git/"):
                 if not tok:
                     self.send_response(401)
@@ -261,19 +265,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/trace":
                 fname = _safe_trace_name(req.get("file", "session.jsonl"))
                 data = req.get("data", "")
-                if type(data) is not str:
-                    raise Refusal("bad_schema", "trace data must be string")
-                raw_b = data.encode("utf-8")
-                tdir = k.folder / "traces" / _safe_trace_name(box["name"])
-                tdir.mkdir(parents=True, exist_ok=True)
-                existing = [f for f in tdir.iterdir() if f.is_file()]
-                target_f = tdir / fname
-                if (not target_f.exists() and len(existing) >= MAX_TRACE_FILES) or (
-                        sum(f.stat().st_size for f in existing) + len(raw_b) > MAX_TRACE_BYTES_PER_SEAT):
-                    raise Refusal("too_large", "seat trace storage cap exceeded", 413)
-                with target_f.open("ab") as tf:
-                    tf.write(raw_b)
-                return self.send_json(200, {"ok": True, "bytes": len(raw_b)})
+                turn = int(req.get("turn", 0)) if not isinstance(req.get("turn", 0), bool) else 0
+                sink = getattr(self.server, "trace_sink", None) or make_trace_sink(k.folder, k.boot.get("trace_sink"))
+                nbytes = sink.append(box["name"], turn, data, file=fname)
+                return self.send_json(200, {"ok": True, "bytes": nbytes})
             raise LookupError(f"no such call {path}")
         except (BrokenPipeError, ConnectionResetError):
             self.gone()
@@ -460,11 +455,79 @@ class Launcher:
         self.stop_all()
 
 
+def handle_op(k, req: dict, launcher=None) -> dict:
+    """Handles /op verbs: core steer|stop plus outside-core live hire|fire|budget (all logged & flag `steered`)."""
+    from swarmory.kernel.door import ACT_KEY_RE, Refusal
+    verb, key = req.get("verb"), req.get("key")
+    if verb in ("steer", "stop"):
+        return k.op(req)
+    if verb not in ("hire", "fire", "budget") or type(key) is not str or not ACT_KEY_RE.match(key):
+        raise Refusal("bad_schema", "op requires verb steer|stop|hire|fire|budget and valid key")
+    if verb == "hire":
+        seat = req.get("seat")
+        if type(seat) is not dict or not isinstance(seat.get("name"), str) or not seat["name"]:
+            raise Refusal("bad_schema", "op.hire requires seat dict with non-empty name")
+        name = seat["name"]
+        if name in k.boxes or name == "judge":
+            raise Refusal("bad_schema", f"seat {name!r} already exists")
+        grp = seat.get("group") or seat.get("cell") or (next(iter(k.sight.groups), "all"))
+        line = k.sight.line_by_group.get(grp, k.lines[0] if k.lines else "main")
+        box = {**seat, "name": name, "cell": grp, "line": line, "budget": seat.get("budget") or {}}
+        with k.lock:
+            k.boxes[name] = box
+            k.sessions[name] = 0
+            k.meter.limits[f"box/{name}"] = box["budget"]
+            k.sight.seats.append(name)
+            k.sight.groups.add(grp)
+            k.sight.groups_by_seat[name] = grp
+            k.sight.line_by_group.setdefault(grp, line)
+            k.sight.seat_state[name] = "waiting"
+            ev = k.append("op", "op.hire", {"seat": box}, key=key, group=grp)
+            k.bump_session(name, state="hired")
+        if launcher is not None and (box.get("cmd") or box.get("harness")) and not k.ended:
+            launcher.start(box)
+        return ev
+    if verb == "fire":
+        name = req.get("seat")
+        if type(name) is not str or name not in k.boxes or name == "judge":
+            raise Refusal("not_found", f"unknown seat {name!r}", 404)
+        with k.lock:
+            ev = k.append("op", "op.fire", {"seat": name, "why": str(req.get("why", "operator"))}, key=key,
+                          group=k.boxes[name]["cell"])
+            k.bump_session(name, state="fired")
+            k.exits.setdefault(name, []).append(0)
+            k.sight.seat_state[name] = "fired"
+        if launcher is not None and (p := launcher.procs.pop(name, None)):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+        return ev
+    # verb == "budget"
+    node, budget = req.get("node", "run"), req.get("budget")
+    if type(node) is not str or type(budget) is not dict:
+        raise Refusal("bad_schema", "op.budget requires node and budget dict")
+    clean_b = {}
+    for ax, val in budget.items():
+        if ax not in ("usd", "tokens", "checks", "ticks") or isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+            raise Refusal("bad_schema", f"invalid budget axis {ax}={val!r}")
+        clean_b[ax] = float(val) if ax == "usd" else int(val)
+    with k.lock:
+        if node == "run" and "ticks" in clean_b:
+            k.boot.setdefault("budget", {})["ticks"] = clean_b["ticks"]
+        k.meter.limits[node] = {**k.meter.limits.get(node, {}), **{a: v for a, v in clean_b.items() if a != "ticks"}}
+        return k.append("op", "op.budget", {"node": node, "budget": clean_b}, key=key)
+
+
 def serve_run(folder: Path):
     from swarmory.kernel.kernel import Kernel
     k = Kernel(folder.resolve())
     pub = Server(("127.0.0.1", 0), Handler)
     pub.kernel, pub.internal = k, False
+    pub.trace_sink = make_trace_sink(k.folder, k.boot.get("trace_sink"))
+    launcher = Launcher(k)
+    pub.launcher = launcher
     link, sock_dir = k.folder / "internal.sock", None
     if len(str(link).encode()) > 100:
         sock_dir = Path(tempfile.mkdtemp(prefix="sw-sock-"))
@@ -501,10 +564,12 @@ def serve_run(folder: Path):
         threading.Thread(target=wall_loop, daemon=True).start()
     try:
         if not k.ended:
-            Launcher(k).supervise()
+            launcher.supervise()
     finally:
         pub.shutdown()
         internal.shutdown()
+        if hasattr(pub.trace_sink, "close"):
+            pub.trace_sink.close()
         for p in (link, target):
             if p.exists() or p.is_symlink():
                 p.unlink()

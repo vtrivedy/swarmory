@@ -1,0 +1,20 @@
+# Option 1 Classic Kit: Slack-style channels, Kanban issues, cold-start stagger, winddown warnings, and wake pacing.
+
+[[plugin]]
+use = "channels"
+
+[[plugin]]
+use = "issues"
+
+[[plugin]]
+use = "stagger"
+after = 2
+
+[[plugin]]
+use = "winddown"
+ticks_left = 2
+budget_frac = 0.9
+
+[[plugin]]
+use = "wake"
+settle = 0

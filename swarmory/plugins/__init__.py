@@ -4,10 +4,13 @@ from pathlib import Path
 from swarmory.spec import SpecError, load_design
 
 from .board import board
+from .channels import channels
 from .comms import comms
 from .converge import converge
 from .digest import digest
 from .embargo import embargo
+from .issues import issues
+from .jobs import jobs
 from .knockout import knockout
 from .lease import lease
 from .maverick import maverick
@@ -23,10 +26,13 @@ from .winddown import winddown
 
 REGISTRY = {
     "board": board,
+    "channels": channels,
     "comms": comms,
     "converge": converge,
     "digest": digest,
     "embargo": embargo,
+    "issues": issues,
+    "jobs": jobs,
     "knockout": knockout,
     "lease": lease,
     "maverick": maverick,

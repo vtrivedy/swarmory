@@ -6,9 +6,10 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from swarmory.launcher import _safe_trace_name, load_secrets
+from swarmory.traces import make_trace_sink
 
 HTML_PATH = Path(__file__).resolve().parent / "viewer" / "view.html"
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
@@ -86,23 +87,36 @@ class ViewerState:
             return [json.loads(ln) for ln in lp.read_text().splitlines() if ln.strip()][after:]
         return []
 
-    def get_traces(self, seat: str = None) -> dict:
+    def get_traces(self, seat: str = None, turn: int | None = None, q: str | None = None, after: int = 0) -> dict:
         if seat is not None:
             seat = _safe_trace_name(seat)
         if self.live_url and self.view_token:
             try:
-                code, data = self._proxy("GET", f"/traces/{seat}" if seat else "/traces", self.view_token)
+                qp = {}
+                if seat:
+                    qp["seat"] = seat
+                if turn is not None:
+                    qp["turn"] = str(turn)
+                if q:
+                    qp["q"] = q
+                if after:
+                    qp["after"] = str(after)
+                url_path = f"/traces?{urlencode(qp)}" if qp else "/traces"
+                code, data = self._proxy("GET", url_path, self.view_token)
                 if code == 200 and isinstance(data, dict):
                     return data
             except Exception:
                 pass
-        troot = (self.folder / "traces") if self.folder else None
-        if seat is None:
-            return {"seats": sorted(p.name for p in troot.iterdir() if p.is_dir()) if (troot and troot.is_dir()) else []}
-        sdir = (troot / seat) if troot else None
-        files = ({f.name: f.read_text(errors="replace")[-65536:] for f in sorted(sdir.iterdir()) if f.is_file()}
-                 if (sdir and sdir.is_dir()) else {})
-        return {"seat": seat, "files": files}
+        if not self.folder:
+            return {"seats": []} if seat is None else {"seat": seat, "files": {}, "entries": []}
+        sink = make_trace_sink(self.folder)
+        try:
+            if seat is None:
+                return {"seats": sink.list_seats()}
+            return sink.query(seat, turn=turn, q=q, after=after)
+        finally:
+            if hasattr(sink, "close"):
+                sink.close()
 
     def post_op(self, req: dict) -> tuple[int, dict]:
         if not self.steer or not self.op_token or not self.live_url:
@@ -141,11 +155,16 @@ class _ViewHandler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._json(400, {"error": "invalid after"})
             return self._json(200, st.get_log(after))
-        if path == "/api/traces":
-            return self._json(200, st.get_traces())
-        if path.startswith("/api/traces/"):
+        if path == "/api/traces" or path.startswith("/api/traces/"):
+            qs = parse_qs(query)
+            seat = path[len("/api/traces/"):] if path.startswith("/api/traces/") else (qs.get("seat") or [None])[0]
+            q_turn = (qs.get("turn") or [None])[0]
+            q_text = (qs.get("q") or [None])[0]
+            q_after = (qs.get("after") or ["0"])[0]
+            turn_i = int(q_turn) if (q_turn is not None and q_turn.lstrip("-").isdigit()) else None
+            after_i = int(q_after) if q_after.isdigit() else 0
             try:
-                return self._json(200, st.get_traces(path[len("/api/traces/"):]))
+                return self._json(200, st.get_traces(seat=seat, turn=turn_i, q=q_text, after=after_i))
             except Exception as e:
                 return self._json(400, {"error": str(e)})
         if path.startswith("/api/seat-view/"):

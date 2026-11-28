@@ -105,8 +105,8 @@ class Box:
     def turn_end(self, turn: int = 0, status: str = "ok", check_model: bool = False) -> dict:
         return self.post("/turn-end", {"turn": turn, "status": status, "check_model": check_model})
 
-    def upload_trace(self, filename: str, data: str) -> dict:
-        return self.post("/trace", {"file": filename, "data": data}, timeout=10)
+    def upload_trace(self, filename: str, data: str, turn: int = 0) -> dict:
+        return self.post("/trace", {"file": filename, "data": data, "turn": int(turn)}, timeout=10)
 
     def submit(self, commit: str, target: str = None, expect=None, note=None, key=None, wait=True) -> dict:
         a = self.post("/submit", {"target": target, "commit": commit, "expect": expect, "note": note, "key": key})

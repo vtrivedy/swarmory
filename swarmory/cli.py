@@ -71,8 +71,11 @@ def _render_help(acts: dict) -> str:
         "",
         "Operator:",
         "  swarmory try",
-        "  swarmory run MISSION [DESIGN] [--team harness:model=N] [--kit standard] [--budget 5] [--dry-run]",
+        "  swarmory run MISSION [DESIGN] [--team harness:model=N] [--kit standard|classic] [--budget 5] [--dry-run]",
         "  swarmory view RUN_OR_URL [--steer] [--port 8765]",
+        "  swarmory why RUN SEAT [--seq N] [--with PLUGIN ...]",
+        "  swarmory fork RUN --at SEQ [--out DIR] [--kit KIT]",
+        "  swarmory op RUN_OR_URL steer|stop|hire|fire|budget ...",
         "  swarmory export RUN_ID [--out DIR] [--volume NAME]",
         "  swarmory plugins | kits",
         "  swarmory row RUN | replay RUN | status RUN | ask EXPERIMENT.toml [--go]",
@@ -157,12 +160,16 @@ def _cmd_run(rest: list[str]) -> dict:
     m = Path(ns.mission).resolve()
     brief_only = not (m / "mission.toml").is_file()
     if ns.design:
-        design_src, design_dict, dname = Path(ns.design).resolve(), None, Path(ns.design).name
+        design_src, dname = Path(ns.design).resolve(), Path(ns.design).name
+        design_dict = tomllib.loads((design_src / "design.toml").read_text()) if (design_src / "design.toml").is_file() else None
+        if design_dict is not None and ns.kit != "standard":
+            design_dict["kit"] = ns.kit
+            design_dict.pop("kits", None)
     elif ns.team:
         design_src, design_dict, dname = None, parse_team_spec(ns.team, kit=ns.kit), f"team-{ns.kit}"
     else:
         raise SystemExit("swarmory run: pass DESIGN folder or --team harness:model[=count]")
-    resolved, _ = load_plugins(design_src if design_src is not None else design_dict)
+    resolved, _ = load_plugins(design_dict if design_dict is not None else design_src)
     preflight(resolved, os.environ, ns.box)
     if ns.dry_run:
         with tempfile.TemporaryDirectory(prefix="sw-brief-") as td:
@@ -218,6 +225,68 @@ def main(argv=None):
             return
         if verb == "run":
             out = _cmd_run(rest)
+        elif verb == "why":
+            from swarmory.tools.why import counterfactual, why_fact
+            ap = argparse.ArgumentParser(prog="swarmory why")
+            ap.add_argument("run_dir")
+            ap.add_argument("seat")
+            ap.add_argument("--seq", type=int, default=None)
+            ap.add_argument("--with", dest="alt", nargs="*", default=None)
+            ns = ap.parse_args(rest)
+            if ns.alt is not None:
+                out = counterfactual(Path(ns.run_dir), ns.seat, [{"use": p} for p in ns.alt])
+            else:
+                out = why_fact(Path(ns.run_dir), ns.seat, seq=ns.seq)
+        elif verb == "fork":
+            from swarmory.tools.fork import fork_run
+            ap = argparse.ArgumentParser(prog="swarmory fork")
+            ap.add_argument("run_dir")
+            ap.add_argument("--at", type=int, required=True)
+            ap.add_argument("--out", default="runs")
+            ap.add_argument("--kit", default=None)
+            ns = ap.parse_args(rest)
+            out = {"forked": str(fork_run(Path(ns.run_dir), ns.at, Path(ns.out), kit=ns.kit))}
+        elif verb == "op":
+            import urllib.request
+            from swarmory.launcher import load_secrets
+            ap = argparse.ArgumentParser(prog="swarmory op")
+            ap.add_argument("target")
+            ap.add_argument("op_verb", choices=("steer", "stop", "hire", "fire", "budget"))
+            ap.add_argument("--to", default=None)
+            ap.add_argument("--text", default="")
+            ap.add_argument("--why", default="operator")
+            ap.add_argument("--seat", default=None)
+            ap.add_argument("--group", default=None)
+            ap.add_argument("--harness", default=None)
+            ap.add_argument("--model", default=None)
+            ap.add_argument("--node", default="run")
+            ap.add_argument("--budget", default="")
+            ap.add_argument("--key", default=None)
+            ns = ap.parse_args(rest)
+            if ns.target.startswith(("http://", "https://")):
+                url, op_tok = ns.target.rstrip("/"), os.environ.get("SWARMORY_OP_TOKEN", "")
+            else:
+                rdir = Path(ns.target).resolve()
+                url = (rdir / "url").read_text().strip().rstrip("/")
+                boot = json.loads((rdir / "boot.json").read_text())
+                sdir = Path(boot["state_dir"]) if boot.get("state_dir") else None
+                op_tok = load_secrets(boot.get("run_id") or rdir.name, sdir)["op"]
+            payload = {"verb": ns.op_verb, "key": ns.key or f"op:{secrets.token_hex(8)}"}
+            if ns.op_verb == "steer":
+                payload.update(to=ns.to, text=ns.text)
+            elif ns.op_verb == "stop":
+                payload["why"] = ns.why
+            elif ns.op_verb == "hire":
+                payload["seat"] = {k: v for k, v in (("name", ns.seat), ("group", ns.group), ("harness", ns.harness), ("model", ns.model)) if v}
+            elif ns.op_verb == "fire":
+                payload.update(seat=ns.seat, why=ns.why)
+            elif ns.op_verb == "budget":
+                payload.update(node=ns.node, budget=_budget(ns.budget))
+            req = urllib.request.Request(url + "/op", data=json.dumps(payload).encode(), method="POST",
+                                         headers={"Authorization": f"Bearer {op_tok}", "Content-Type": "application/json"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=15) as r:
+                out = json.loads(r.read())
         elif verb == "export":
             from swarmory.backends.modal import VOLUME_NAME, export_run
             ap = argparse.ArgumentParser(prog="swarmory export")

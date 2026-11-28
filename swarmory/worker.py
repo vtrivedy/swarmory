@@ -86,7 +86,7 @@ class Worker:
         self.running = None
         self._trace_off: dict[str, int] = {}
 
-    def upload_trace(self, path: Path):
+    def upload_trace(self, path: Path, turn: int = 0):
         with contextlib.suppress(Exception):
             if not path.is_file():
                 return
@@ -95,7 +95,7 @@ class Worker:
             if not raw:
                 return
             for i in range(0, len(raw), 12000):
-                self.box.upload_trace(path.name, raw[i:i + 12000].decode("utf-8", errors="replace"))
+                self.box.upload_trace(path.name, raw[i:i + 12000].decode("utf-8", errors="replace"), turn=turn)
             self._trace_off[path.name] = off + len(raw)
 
     def left(self) -> float:
@@ -202,7 +202,7 @@ class Worker:
             code, _ = self.run_cmd(cmd, cwd=str(self.work), env=env, stdout=out, stderr=err)
         if code == 0 and not self.conversations:
             self.resumable.touch()
-        self.upload_trace(out_f)
+        self.upload_trace(out_f, turn=turn)
         return code
 
     def live(self):
