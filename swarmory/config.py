@@ -350,4 +350,6 @@ def parse_team_spec(team: str, kit: str = "team", *, seed: int | None = None) ->
         for harness, model, count in entries
         for _ in range(count)
     ]
-    return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "branch": "main"}], "kit": kit, "seat": seats}
+    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
+    kit_field: dict[str, Any] = {"kit": kits[0]} if len(kits) == 1 else {"kits": kits}
+    return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "branch": "main"}], **kit_field, "seat": seats}

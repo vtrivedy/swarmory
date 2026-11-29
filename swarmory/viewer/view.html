@@ -105,7 +105,7 @@ h2 { font-size: 11.5px; font-weight: 650; color: var(--text-3); letter-spacing: 
 .av.s32 { width: 32px; height: 32px; border-radius: 8px; font-size: 12.5px; }
 .av.s26 { width: 26px; height: 26px; border-radius: 7px; font-size: 11px; }
 .av.s20 { width: 20px; height: 20px; border-radius: 6px; font-size: 10px; }
-.av.s16 { width: 16px; height: 16px; border-radius: 5px; font-size: 8.5px; }
+.av.s16 { width: 18px; height: 18px; border-radius: 5px; font-size: 8.5px; }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--quiet); }
 .dot.on { background: var(--done); }
 .dot.paused { background: var(--doing-fill); }
@@ -145,8 +145,8 @@ h2 { font-size: 11.5px; font-weight: 650; color: var(--text-3); letter-spacing: 
 .row .ring { flex: none; width: 8px; height: 8px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--todo); }
 .row .ring.on { background: var(--done); box-shadow: none; }
 .row .ring.paused { background: var(--doing-fill); box-shadow: none; }
-.pairs { display: flex; flex: none; }
-.pairs .av + .av { margin-left: -6px; box-shadow: 0 0 0 2px var(--side); }
+.pairs { display: flex; flex: none; padding-left: 1px; }
+.pairs .av + .av { margin-left: -4px; box-shadow: 0 0 0 2px var(--side); }
 .row.sel .pairs .av + .av { box-shadow: 0 0 0 2px var(--sel); }
 .tog { padding: 4px 10px 0 32px; font-size: 12px; color: var(--text-2); }
 .tog:hover { color: var(--text); }
@@ -1611,7 +1611,7 @@ button.drow:hover { background: var(--hover); }
     $("#headMain").innerHTML = `<span class="pairs">${av(d.a, "s20", M.allSeatNames)}${av(d.b, "s20", M.allSeatNames)}</span><h1>${esc(d.a)} ↔ ${esc(d.b)}</h1><span class="badge priv">🔒 Private DM</span>`;
     $("#headRight").innerHTML = `<span>${d.messages.length} private message${d.messages.length === 1 ? "" : "s"}</span>`;
     $("#pane").innerHTML = `
-      <div class="intro">🔒 The private thread between <b>${esc(d.a)}</b> and <b>${esc(d.b)}</b>. Other agents in the swarm cannot see these messages.</div>
+      <div class="intro">🔒 Private thread between <b>${esc(d.a)}</b> and <b>${esc(d.b)}</b> — other agents in the swarm cannot see these messages.</div>
       <div class="msgs">${d.messages.map(m => renderMessageHtml(m, M)).join("")}</div>`;
   }
 
@@ -1717,7 +1717,9 @@ button.drow:hover { background: var(--hover); }
             ? `<span class="badge priv">🔒 Private to ${esc(name)}</span>`
             : `<span class="badge pub">🌐 Public${M.embargo ? ` (${esc(st.group)})` : ""}</span>`;
         let summary = "";
-        if (ev.kind === "a.channels.send") summary = `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "", M)}`;
+        if (ev.kind === "a.channels.send") summary = priv
+          ? `<b>${esc(ev.by)}</b> → <b>${esc(ev.to || "")}</b> <span class="cap">(DM)</span>: ${fmtText(b.text || "", M)}`
+          : `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "", M)}`;
         else if (ev.kind === "op.steer") summary = `<b>Operator steer:</b> ${fmtText(b.text || "", M)}`;
         else if (ev.kind === "a.git.land") summary = `<b>${esc(ev.by)}</b> requested land of <button class="sha csha" data-open-commit="${esc(b.commit || "")}">${esc((b.commit || "HEAD").slice(0, 8))}</button> → <code>${esc(b.branch || "main")}</code>`;
         else if (ev.kind === "git.landed") summary = `<b>${esc(b.by)}</b> landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> on <code>${esc(b.branch || "main")}</code>`;
@@ -1833,7 +1835,7 @@ button.drow:hover { background: var(--hover); }
       if (!turns.has(t)) turns.set(t, []);
       turns.get(t).push(it);
     }
-    let html = `<div class="sh"><h2>Session Trace (${raw.length} events across ${turns.size} turns)</h2><span class="cap">Paired tool calls, thinking, responses &amp; errors</span></div>`;
+    let html = `<div class="sh"><h2>Session Trace (${raw.length} event${raw.length === 1 ? "" : "s"} across ${turns.size} turn${turns.size === 1 ? "" : "s"})</h2><span class="cap">Paired tool calls, thinking, responses &amp; errors</span></div>`;
     let prevEnd = 0;
     for (const [turnNo, list] of [...turns.entries()].sort((a, b) => a[0] - b[0])) {
       const tStart = list[0]?.ts || 0, tEnd = list[list.length - 1]?.ts || 0;
@@ -1844,7 +1846,7 @@ button.drow:hover { background: var(--hover); }
       const rows = list.map(it => {
         const d = it.data || {};
         if (it.kind === "init") {
-          return `<div class="trow"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">init</span><div class="cap">Session started · model <code>${esc(d.model || "")}</code>${Array.isArray(d.tools) ? ` · ${d.tools.length} tools` : ""}</div></div>`;
+          return `<div class="trow"><span class="tt">${fmtRel(it.ts)}</span><span class="tk">init</span><div class="cap">Session started${d.model ? ` · model <code>${esc(d.model)}</code>` : ""}${Array.isArray(d.tools) && d.tools.length ? ` · ${d.tools.length} tools` : ""}</div></div>`;
         }
         if (it.kind === "think") {
           const txt = d.text || "";
@@ -2038,9 +2040,13 @@ button.drow:hover { background: var(--hover); }
   /* ---------- VIEW 8: Commits & Git ---------- */
   function renderCommits(M) {
     const cd = S.commitsData || { commits: [], branches: {}, seat_heads: {} };
-    const commits = cd.commits || [];
+    const gf = S.groupFilter;
+    const activeSeats = new Set(M.seats.map(s => s.name));
+    const commits = (cd.commits || []).filter(c => gf === "all" || activeSeats.has(c.author) || (c.branches || [c.branch]).includes(gf));
+    const branches = Object.entries(cd.branches || {}).filter(([b]) => gf === "all" || b === gf);
+    const seatHeads = Object.entries(cd.seat_heads || {}).filter(([seat]) => gf === "all" || activeSeats.has(seat));
     $("#headMain").innerHTML = `<h1>Commits &amp; Git</h1><span class="hsub">${commits.length} landed commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} pushes · ${M.conflicts.length} conflicts</span>`;
-    $("#headRight").innerHTML = Object.entries(cd.branches || {}).map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("");
+    $("#headRight").innerHTML = branches.map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("");
 
     const commitRows = commits.map(c => `
       <button class="qcard done" style="max-width:none" data-open-commit="${esc(c.sha)}">
@@ -2060,7 +2066,7 @@ button.drow:hover { background: var(--hover); }
         <span class="cap">${fmtRel(cf.ts)}</span>
       </button>`).join("");
 
-    const seatHeadRows = Object.entries(cd.seat_heads || {}).map(([seat, sha]) => `
+    const seatHeadRows = seatHeads.map(([seat, sha]) => `
       <button class="qcard" style="max-width:none" data-open-commit="${esc(sha)}">
         ${av(seat, "s26", M.allSeatNames)}
         <span class="what"><b>${esc(seat)}</b> <span class="cap">refs/seats/${esc(seat)}/head</span></span>
@@ -2175,7 +2181,8 @@ button.drow:hover { background: var(--hover); }
     const seatBars = [...bySeat.entries()].sort((a, b) => b[1] - a[1]);
     const maxS = Math.max(1, ...seatBars.map(x => x[1]));
 
-    const tilesHtml = scalars.length ? `<div class="tiles">${scalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
+    const adjScalars = scalars.map(([k, v]) => (S.groupFilter !== "all" && k === "count" ? [k, evs.length] : [k, v]));
+    const tilesHtml = adjScalars.length ? `<div class="tiles">${adjScalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
     const tablesHtml = tables.map(([k, arr]) => {
       const cols = [...new Set(arr.slice(0, 20).flatMap(o => Object.keys(o)))].slice(0, 8);
       return `<section class="card"><h2>${esc(k)} (${arr.length})</h2><div class="ox"><table class="tbl"><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${arr.slice(0, 50).map(o => `<tr>${cols.map(c => `<td>${esc(typeof o[c] === "object" ? JSON.stringify(o[c]) : o[c] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>`;
@@ -2184,11 +2191,13 @@ button.drow:hover { background: var(--hover); }
     const evRows = evs.slice().reverse().slice(0, 200).map(ev => {
       const priv = !!(ev.to && ev.to !== "all" && ev.to !== ev.group && M.allSeatSet.has(ev.to));
       const badge = priv ? `<span class="badge priv">🔒 Private</span>` : `<span class="badge pub">🌐 Public</span>`;
+      const rawJson = JSON.stringify(ev.body || {});
+      const preview = rawJson.length > 260 ? rawJson.slice(0, 260) + "…" : rawJson;
       return `<div class="drow ${priv ? "priv-row" : ""}" style="grid-template-columns:46px 140px 84px minmax(0,1fr)">
         <time>${fmtRel(ev.ts)}</time>
         <div style="display:flex;align-items:center;gap:6px;min-width:0">${av(ev.by, "s16", M.allSeatNames)}<button class="nm" style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis" data-open-agent="${esc(ev.by)}">${esc(ev.by)}</button></div>
         <div>${badge}</div>
-        <div class="tx" style="font-size:13px"><code>${esc(ev.kind)}</code> ${esc(JSON.stringify(ev.body || {}).slice(0, 260))}</div>
+        <div class="tx" style="font-size:13px"><code>${esc(ev.kind)}</code> ${esc(preview)}</div>
       </div>`;
     }).join("");
 

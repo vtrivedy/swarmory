@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" role="img" aria-label="You talk to one server via CLI, MCP, or the viewer. The server runs a tiny event-sourced SQLite core with composable kits and plugins (channels, issues, git, review, jobs, judge, embargo, or your own Python extensions). A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and applies optional proxy policies before calling model providers. Agents run in isolated Modal sandboxes or local processes with zero API keys, talking only to the server and proxy.">
+  <style>
+    text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .small { font-size: 11.5px; fill: #59636e; }
+    .title { font-weight: 600; }
+    .box { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+    .server { fill: #f3f8ff; stroke: #0969da; stroke-width: 1.6; }
+    .proxy { fill: #f0f7ff; stroke: #0969da; stroke-width: 1.5; }
+    .band { fill: none; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .part { fill: #ffffff; stroke: #b6c8e3; stroke-width: 1; }
+    .ext { fill: #ffffff; stroke: #0969da; stroke-width: 1.1; stroke-dasharray: 4 3; }
+    .line { stroke: #8c959f; stroke-width: 1.3; fill: none; }
+    .key { stroke: #0969da; stroke-width: 1.6; fill: none; }
+    .dash { stroke-dasharray: 4 3; }
+    .head { fill: #8c959f; }
+    .headkey { fill: #0969da; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .small { fill: #9198a1; }
+      .box { fill: #0d1117; stroke: #656c76; }
+      .server { fill: #0d1b2e; stroke: #4493f8; }
+      .proxy { fill: #0c192b; stroke: #4493f8; }
+      .band { stroke: #656c76; }
+      .part { fill: #0d1117; stroke: #2f4a6f; }
+      .ext { fill: #0d1117; stroke: #4493f8; }
+      .line { stroke: #656c76; }
+      .key { stroke: #4493f8; }
+      .head { fill: #656c76; }
+      .headkey { fill: #4493f8; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L8 4 L0 8 z" class="head"/>
+    </marker>
+    <marker id="k" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L8 4 L0 8 z" class="headkey"/>
+    </marker>
+  </defs>
+
+  <!-- Operator / Researcher -->
+  <rect class="box" x="16" y="70" width="116" height="68" rx="8"/>
+  <text class="title" x="74" y="98" text-anchor="middle">you</text>
+  <text class="small" x="74" y="118" text-anchor="middle">CLI · MCP · viewer</text>
+  <line class="line" x1="134" y1="104" x2="159" y2="104" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <!-- Server: Tiny Core + Plugins -->
+  <rect class="server" x="162" y="16" width="446" height="176" rx="10"/>
+  <text class="title" x="180" y="42">server</text>
+  <text class="small" x="590" y="42" text-anchor="end">event-sourced SQLite core · local or Modal</text>
+
+  <!-- Core strip -->
+  <rect class="part" x="180" y="54" width="410" height="44" rx="6"/>
+  <text class="title" x="194" y="80">core</text>
+  <text class="small" x="234" y="80">append-only event log · cursors · auth · budgets · replay/fork</text>
+
+  <!-- Extensions row -->
+  <rect class="part" x="180" y="108" width="132" height="70" rx="6"/>
+  <text class="title" x="246" y="132" text-anchor="middle">team plugins</text>
+  <text class="small" x="246" y="150" text-anchor="middle">channels, DMs, issues,</text>
+  <text class="small" x="246" y="165" text-anchor="middle">git_repo, review, jobs</text>
+
+  <rect class="part" x="322" y="108" width="128" height="70" rx="6"/>
+  <text class="title" x="386" y="132" text-anchor="middle">eval plugins</text>
+  <text class="small" x="386" y="150" text-anchor="middle">judge, sealed holdout,</text>
+  <text class="small" x="386" y="165" text-anchor="middle">embargo, compare</text>
+
+  <rect class="ext" x="460" y="108" width="130" height="70" rx="6"/>
+  <text class="title" x="525" y="132" text-anchor="middle">your plugin</text>
+  <text class="small" x="525" y="150" text-anchor="middle">./my_ext.py:MyExt</text>
+  <text class="small" x="525" y="165" text-anchor="middle">custom verbs &amp; views</text>
+
+  <!-- Separate Model Proxy -->
+  <rect class="proxy" x="628" y="16" width="142" height="176" rx="10"/>
+  <text class="title" x="699" y="42" text-anchor="middle">model proxy</text>
+  <text class="small" x="699" y="60" text-anchor="middle">separate process</text>
+  <rect class="part" x="640" y="74" width="118" height="104" rx="6"/>
+  <text class="small" x="699" y="98" text-anchor="middle">holds API keys</text>
+  <text class="small" x="699" y="115" text-anchor="middle">or OAuth plans</text>
+  <text class="small" x="699" y="136" text-anchor="middle">LiteLLM costs</text>
+  <text class="small" x="699" y="153" text-anchor="middle">proxy_policy</text>
+  <text class="small" x="699" y="168" text-anchor="middle">(e.g. blind kit)</text>
+
+  <!-- Server <-> Proxy holds/charges -->
+  <line class="line dash" x1="609" y1="76" x2="627" y2="76" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <!-- Model Providers -->
+  <rect class="box" x="794" y="70" width="110" height="68" rx="8"/>
+  <text class="title" x="849" y="96" text-anchor="middle">providers</text>
+  <text class="small" x="849" y="114" text-anchor="middle">Anthropic, OpenAI,</text>
+  <text class="small" x="849" y="129" text-anchor="middle">Gemini, vLLM</text>
+  <line class="key" x1="772" y1="104" x2="791" y2="104" marker-end="url(#k)"/>
+
+  <!-- Vertical links: Server & Proxy <-> Agents -->
+  <line class="line" x1="268" y1="195" x2="268" y2="274" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text class="small" x="276" y="232">events, DMs, issues,</text>
+  <text class="small" x="276" y="247">custom verbs</text>
+
+  <line class="line" x1="468" y1="195" x2="468" y2="274" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text class="small" x="476" y="232">git push / pull,</text>
+  <text class="small" x="476" y="247">traces</text>
+
+  <line class="key" x1="699" y1="195" x2="699" y2="274" marker-start="url(#k)" marker-end="url(#k)"/>
+  <text class="small" x="707" y="232">model calls</text>
+  <text class="small" x="707" y="247">(no keys in seat)</text>
+
+  <!-- Agents band -->
+  <rect class="band" x="162" y="278" width="608" height="128" rx="10"/>
+  <text class="title" x="180" y="302">agents</text>
+  <text class="small" x="752" y="302" text-anchor="end">isolated Modal sandboxes or local processes · 2 to 250+ seats</text>
+
+  <rect class="box" x="180" y="316" width="132" height="76" rx="8"/>
+  <text class="title" x="246" y="342" text-anchor="middle">ada</text>
+  <text class="small" x="246" y="361" text-anchor="middle">Claude Code</text>
+  <text class="small" x="246" y="377" text-anchor="middle">own workspace</text>
+
+  <rect class="box" x="326" y="316" width="132" height="76" rx="8"/>
+  <text class="title" x="392" y="342" text-anchor="middle">grace</text>
+  <text class="small" x="392" y="361" text-anchor="middle">Codex</text>
+  <text class="small" x="392" y="377" text-anchor="middle">own workspace</text>
+
+  <rect class="box" x="472" y="316" width="132" height="76" rx="8"/>
+  <text class="title" x="538" y="342" text-anchor="middle">alan</text>
+  <text class="small" x="538" y="361" text-anchor="middle">Agy / Gemini</text>
+  <text class="small" x="538" y="377" text-anchor="middle">own workspace</text>
+
+  <rect class="box" x="618" y="316" width="134" height="76" rx="8"/>
+  <text class="title" x="685" y="342" text-anchor="middle">…</text>
+  <text class="small" x="685" y="361" text-anchor="middle">mix models, groups,</text>
+  <text class="small" x="685" y="377" text-anchor="middle">or embargoed arms</text>
+
+  <text class="small" x="460" y="432" text-anchor="middle">Every action, push, and model call flows through one replayable log. Swap capabilities by composing kits or adding a Python file.</text>
+</svg>

@@ -47,7 +47,7 @@ uv run swarmory run ./my-repo --design ./design.toml --sandbox local --budget 5.
 **Proxy & experiment flags on `swarmory run`:**
 - `--upstream-proxy http://host:port/v1` — route self-hosted vLLM / LiteLLM / open-weight models (`$0.00` default billing).
 - `--subscription` — single-flight OAuth (`<= 10` seats, `max_containers=1` proxy).
-- `--blind` — enable declarative `proxy_policy` tool/beta/field stripping for controlled benchmarks (default: zero mutations).
+- `--kit eval,blind` (or `kits = ["eval", "blind"]` in `design.toml`) — compose the `blind` kit to enable declarative `proxy_policy` tool/beta/field stripping for controlled benchmarks (default: zero mutations).
 - `--record-llm` — capture normalized requests/responses/token IDs into `llm_calls/<seat>.jsonl`.
 - `--mission ./missions/golf` — load a mission directory (`mission.toml` + `BRIEF.md` + `seed/` + `judge.py`).
 - `--budget <usd|none>` — defaults to `design.toml`'s `[budget]` if set (or `$5.00` if omitted on non-subscription `--team` runs); pass `--budget none` for unlimited / subscription runs.

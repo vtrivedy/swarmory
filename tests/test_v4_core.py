@@ -842,3 +842,10 @@ def test_expand_kits_merges_extension_overrides_and_disables_and_export_copies_e
     res = export_run_bundle(src, out)
     assert "ext" in res["files"]
     assert (out / "ext" / "0_custom.py").read_text(encoding="utf-8") == "x = 1\n"
+
+    # Composable comma-separated kits (e.g. --kit eval,blind) apply kits/blind.toml cleanly without special-case CLI flags
+    from swarmory.config import parse_team_spec
+    blind_cfg = load_design(parse_team_spec("mock:mock=2", kit="eval,blind"))
+    assert blind_cfg["proxy_policy"]["blind"] is True
+    assert "web_search" in blind_cfg["proxy_policy"]["strip_tool_prefixes"]
+    assert any(e["use"] == "judge" for e in blind_cfg["extension"])

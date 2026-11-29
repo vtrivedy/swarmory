@@ -69,14 +69,13 @@ TOOLS: list[dict[str, Any]] = [
             "repo": {"type": "string", "description": "Optional seed repository or folder path."},
             "team": {"type": "string", "description": "Team spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "design": {"type": "string", "description": "Optional path to design.toml (alternative to team/kit)."},
-            "kit": {"type": "string", "enum": ["team", "chat", "eval"], "default": "team"},
+            "kit": {"type": "string", "default": "team", "description": "Kit preset(s), comma-separated (e.g. 'team', 'chat', 'eval', 'eval,blind')."},
             "goal": {"type": "string", "description": "Inline goal text or path to BRIEF.md."},
             "mission": {"type": "string", "description": "Optional path to mission directory (mission.toml)."},
             "sandbox": {"type": "string", "enum": ["local", "modal"], "default": "local"},
             "budget": {"type": "number", "description": "Optional USD spend cap."},
             "seconds": {"type": "number", "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},
-            "blind": {"type": "boolean", "default": False},
             "record_llm": {"type": "boolean", "default": False},
             "subscription": {"type": "boolean", "default": False},
             "upstream_proxy": {"type": "string"},
@@ -240,8 +239,6 @@ class SwarmoryMCPServer:
             cmd += ["--budget", str(a["budget"])]
         if a.get("seconds") is not None:
             cmd += ["--seconds", str(int(round(float(a["seconds"]))))]
-        if a.get("blind"):
-            cmd.append("--blind")
         if a.get("record_llm"):
             cmd.append("--record-llm")
         if a.get("subscription"):

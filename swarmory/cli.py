@@ -158,7 +158,6 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
     elif args.team: design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
     else: raise SystemExit("error: specify --design <path> or --team harness:model[=count]")
-    if args.blind: design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "blind": True})
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
@@ -523,13 +522,12 @@ def build_parser() -> argparse.ArgumentParser:
         ("--mission", {"help": "Path to a mission directory or mission.toml"}),
         ("--design", {"help": "Path to a design.toml file"}),
         ("--team", {"help": "Quick team spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "team", "help": "Kit preset when using --team (default: team)"}),
+        ("--kit", {"default": "team", "help": "Kit preset(s) when using --team, comma-separated (e.g. team, chat, eval,blind; default: team)"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped; omits clobbering design.toml)"}),
         ("--seconds", {"type": int, "default": 300, "help": "Wall-clock run timeout in seconds (default: 300)"}),
         ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Seat execution backend (default: local)"}),
         ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 seats)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
-        ("--blind", {"action": "store_true", "help": "Enable blind proxy policy preset for controlled evals"}),
         ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
         ("--keep-agent-docs", {"action": "store_true", "help": "Keep target repo AGENTS.md/CLAUDE.md/GEMINI.md in staged seed copy"}),
         ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
