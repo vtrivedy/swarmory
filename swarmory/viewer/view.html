@@ -481,6 +481,7 @@ button.drow:hover { background: var(--hover); }
     playTimer: null,
     pollTimer: null,
     drawerOpen: false,
+    lastRenderSig: "",
   };
 
   /* ---------- auth & theme ---------- */
@@ -596,8 +597,11 @@ button.drow:hover { background: var(--hover); }
     const denom = (inTok || 0) + (cachedTok || 0);
     return denom > 0 ? Math.min(100, Math.round(((cachedTok || 0) / denom) * 100)) : 0;
   }
-  function fmtText(text) {
+  function fmtText(text, M = null) {
     if (!text) return "";
+    const model = M || lastModel;
+    const knownIss = model && model.issueIds ? model.issueIds : null;
+    const knownShas = model && model.knownShas ? model.knownShas : null;
     // Preserve fenced code blocks safely
     const parts = String(text).split(/(```[\s\S]*?```)/g);
     return parts.map(part => {
@@ -610,9 +614,16 @@ button.drow:hover { background: var(--hover); }
       h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
       h = h.replace(/(?<![A-Za-z0-9_.-])@(all|channel|here)\b/gi, '<span class="mn all">@$1</span>');
       h = h.replace(/(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/g, '<span class="mn">@$1</span>');
-      h = h.replace(/\b(i\d+)\b/g, '<button class="iref" data-open-issue="$1">$1</button>');
+      h = h.replace(/\b(i\d+)\b/g, (m, iid) => {
+        if (/^i(?:8|16|32|64|128)$/.test(iid) && (!knownIss || !knownIss.has(iid))) return m;
+        if (knownIss && !knownIss.has(iid)) return m;
+        return `<button class="iref" data-open-issue="${iid}">${iid}</button>`;
+      });
       h = h.replace(/\b([0-9a-f]{7,40})\b/g, (m, sha) => {
         if (/^\d+$/.test(sha)) return m;
+        const hasDigit = /\d/.test(sha);
+        const hasAlpha = /[a-f]/.test(sha);
+        if (!(hasDigit && hasAlpha) && !(knownShas && knownShas.has(sha.slice(0, 8)))) return m;
         return `<button class="sha csha" data-open-commit="${sha}">${sha.slice(0, 8)}</button>`;
       });
       return h;
@@ -622,12 +633,7 @@ button.drow:hover { background: var(--hover); }
   /* ---------- model projection at cursorTs + groupFilter ---------- */
   function isPrivateMsg(ev, seatSet) {
     if (ev.kind !== "a.channels.send") return false;
-    if (ev.to && ev.to !== "all" && ev.to !== ev.group && seatSet.has(ev.to)) return true;
-    if (Array.isArray(ev.topics) && ev.topics.length > 0) {
-      const onlySeats = ev.topics.every(t => t.startsWith("seat:"));
-      if (onlySeats && ev.topics.length <= 2) return true;
-    }
-    return false;
+    return !!(ev.to && ev.to !== "all" && ev.to !== ev.group && seatSet.has(ev.to));
   }
   function dmKey(a, b) { return [a, b].sort().join("\u2194"); }
 
@@ -714,7 +720,24 @@ button.drow:hover { background: var(--hover); }
     const threads = new Map(); // thread_id -> { id, channel, messages: [] }
     const allMessages = [];
     const issues = new Map();
-    let issueCounter = 0;
+    const issueCounters = new Map();
+    const issueIds = new Set();
+    const knownShas = new Set();
+    if (S.commitsData && Array.isArray(S.commitsData.commits)) {
+      for (const c of S.commitsData.commits) {
+        if (c.sha) knownShas.add(String(c.sha).slice(0, 8));
+      }
+    }
+    const issKey = (grp, iid) => (grp || "_global") + ":" + iid;
+    const findIssue = (grp, iid) => {
+      if (!iid) return null;
+      const direct = issues.get(issKey(grp, iid));
+      if (direct) return direct;
+      for (const iss of issues.values()) {
+        if (iss.id === iid && (!grp || iss.group === grp)) return iss;
+      }
+      return null;
+    };
     const issueHistory = []; // { ts, open, claimed, blocked, closed }
     const spendPoints = []; // { ts, totalUsd, bySeat: {...} }
     const lands = [];
@@ -724,7 +747,7 @@ button.drow:hover { background: var(--hover); }
     const feedEvents = []; // events <= cut matching groupFilter
     const commMatrix = { all: new Map(), public: new Map(), private: new Map() };
     const dmLatencies = [];
-    let totalUsd = 0, totalTokens = 0, totalIn = 0, totalCached = 0, totalOut = 0, totalCalls = 0, totalMs = 0;
+    let totalUsd = 0, totalTokens = 0, totalIn = 0, totalCached = 0, totalOut = 0, totalCalls = 0, totalMs = 0, totalUnpriced = 0;
     let totalPub = 0, totalPriv = 0;
 
     const bumpMatrix = (kind, a, b) => {
@@ -738,7 +761,7 @@ button.drow:hover { background: var(--hover); }
       let open = 0, claimed = 0, blocked = 0, closed = 0;
       for (const iss of issues.values()) {
         if (iss.status === "closed") closed++;
-        else if (iss.needs.some(d => issues.get(d) && issues.get(d).status !== "closed")) blocked++;
+        else if (iss.needs.some(d => { const dep = findIssue(iss.group, d); return dep && dep.status !== "closed"; })) blocked++;
         else if (iss.assignee) claimed++;
         else open++;
       }
@@ -777,9 +800,30 @@ button.drow:hover { background: var(--hover); }
         budgetUsd = Number(b.limits.usd);
       } else if (ev.kind === "op.remove" && b.seat && seatsMap.has(b.seat)) {
         seatsMap.get(b.seat).state = "removed";
+        for (const iss of issues.values()) {
+          if (iss.assignee === b.seat && iss.status === "open") {
+            if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+            iss.assignee = null;
+            iss.spans.push({ state: "open", by: "sys", start: ev.ts, end: null });
+          }
+        }
+      } else if (ev.kind === "op.steer") {
+        const text = b.text || "";
+        const tgt = b.to || ev.to || null;
+        const priv = !!(tgt && tgt !== "all" && allSeatSet.has(tgt));
+        const msg = {
+          seq: ev.seq, ts: ev.ts, tick: ev.tick, by: "operator", to: tgt, group: evGrp || "all",
+          channel: "general", text, thread_id: null, isPrivate: priv, isOperator: true, peer: priv ? tgt : null,
+          mentions: parseMentions(text).filter(m => visSeatSet.has(m)), topics: ev.topics || [],
+        };
+        allMessages.push(msg);
+        if (!priv) {
+          channels.get("general").messages.push(msg);
+        }
       } else if (ev.kind === "meter.charge" && !b.aborted) {
         const seat = b.seat;
-        const usd = Number(b.usd || 0);
+        const isUnpriced = !!(b.unpriced || b.usd == null);
+        const usd = b.usd == null ? 0 : Number(b.usd || 0);
         const toks = Number(b.tokens || 0);
         const u = b.usage || {};
         const inT = Number(u.input || 0);
@@ -794,10 +838,12 @@ button.drow:hover { background: var(--hover); }
           totalOut += outT;
           totalCalls += 1;
           totalMs += ms;
+          if (isUnpriced) totalUnpriced += 1;
           if (seat && seatsMap.has(seat)) {
             const st = seatsMap.get(seat);
             st.usd += usd;
             st.tokens += toks;
+            if (isUnpriced) st.unpriced = (st.unpriced || 0) + 1;
             st.inTok += inT;
             st.cachedTok += cT;
             st.outTok += outT;
@@ -880,61 +926,86 @@ button.drow:hover { background: var(--hover); }
           threads.get(tid).messages.push(msg);
         }
       } else if (ev.kind === "a.issues.open") {
-        issueCounter++;
-        const iid = "i" + issueCounter;
+        const gKey = evGrp || "_global";
+        const nextNum = (issueCounters.get(gKey) || 0) + 1;
+        issueCounters.set(gKey, nextNum);
+        const iid = "i" + nextNum;
+        const key = issKey(evGrp, iid);
+        issueIds.add(iid);
         const iss = {
-          id: iid, seq: ev.seq, ts: ev.ts, title: b.title || "(untitled)", body: b.body || "",
+          key, id: iid, group: evGrp || "all", seq: ev.seq, ts: ev.ts, title: b.title || "(untitled)", body: b.body || "",
           tags: b.tags || [], needs: b.needs || [], priority: Number(b.priority || 0),
           status: "open", resolution: null, author: ev.by, assignee: null, comments: [],
           spans: [{ state: "open", by: ev.by, start: ev.ts, end: null }],
         };
-        issues.set(iid, iss);
+        issues.set(key, iss);
         if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesOpened++; touchActive(ev.by, ev.ts, 2); }
         snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.claim" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-        iss.assignee = ev.by;
-        iss.spans.push({ state: "doing", by: ev.by, start: ev.ts, end: null });
-        if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClaimed++; touchActive(ev.by, ev.ts, 2); }
-        snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "issues.claimed" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-        iss.assignee = b.assignee || ev.to;
-        iss.spans.push({ state: "doing", by: iss.assignee, start: ev.ts, end: null });
-        if (iss.assignee && seatsMap.has(iss.assignee)) { seatsMap.get(iss.assignee).issuesClaimed++; touchActive(iss.assignee, ev.ts, 2); }
-        snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.release" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-        iss.assignee = null;
-        iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
-        if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[release] ${b.note}` });
-        snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.comment" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: b.text || "" });
-        if (iss.assignee && iss.assignee !== ev.by) bumpMatrix("public", ev.by, iss.assignee);
-        else if (iss.author && iss.author !== ev.by) bumpMatrix("public", ev.by, iss.author);
-      } else if (ev.kind === "a.issues.close" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-        iss.status = "closed";
-        iss.resolution = b.resolution || "done";
-        iss.assignee = null;
-        iss.spans.push({ state: "done", by: ev.by, start: ev.ts, end: ev.ts });
-        if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[close] ${b.note}` });
-        if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClosed++; touchActive(ev.by, ev.ts, 2); }
-        snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.reopen" && b.id && issues.has(b.id)) {
-        const iss = issues.get(b.id);
-        iss.status = "open";
-        iss.resolution = null;
-        iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
-        snapshotBoardCounts(ev.ts);
+      } else if (ev.kind === "a.issues.claim" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+          iss.assignee = ev.by;
+          iss.spans.push({ state: "doing", by: ev.by, start: ev.ts, end: null });
+          if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClaimed++; touchActive(ev.by, ev.ts, 2); }
+          snapshotBoardCounts(ev.ts);
+        }
+      } else if (ev.kind === "issues.claimed" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+          iss.assignee = b.assignee || ev.to;
+          iss.spans.push({ state: "doing", by: iss.assignee, start: ev.ts, end: null });
+          if (iss.assignee && seatsMap.has(iss.assignee)) { seatsMap.get(iss.assignee).issuesClaimed++; touchActive(iss.assignee, ev.ts, 2); }
+          snapshotBoardCounts(ev.ts);
+        }
+      } else if (ev.kind === "issues.lease_expired" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+          iss.assignee = null;
+          iss.spans.push({ state: "open", by: "sys", start: ev.ts, end: null });
+          snapshotBoardCounts(ev.ts);
+        }
+      } else if (ev.kind === "a.issues.release" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+          iss.assignee = null;
+          iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
+          if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[release] ${b.note}` });
+          snapshotBoardCounts(ev.ts);
+        }
+      } else if (ev.kind === "a.issues.comment" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: b.text || "" });
+          if (iss.assignee && iss.assignee !== ev.by) bumpMatrix("public", ev.by, iss.assignee);
+          else if (iss.author && iss.author !== ev.by) bumpMatrix("public", ev.by, iss.author);
+        }
+      } else if (ev.kind === "a.issues.close" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
+          iss.status = "closed";
+          iss.resolution = b.resolution || "done";
+          iss.assignee = null;
+          iss.spans.push({ state: "done", by: ev.by, start: ev.ts, end: ev.ts });
+          if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[close] ${b.note}` });
+          if (seatsMap.has(ev.by)) { seatsMap.get(ev.by).issuesClosed++; touchActive(ev.by, ev.ts, 2); }
+          snapshotBoardCounts(ev.ts);
+        }
+      } else if (ev.kind === "a.issues.reopen" && b.id) {
+        const iss = findIssue(evGrp, b.id);
+        if (iss) {
+          iss.status = "open";
+          iss.resolution = null;
+          iss.spans.push({ state: "open", by: ev.by, start: ev.ts, end: null });
+          snapshotBoardCounts(ev.ts);
+        }
       } else if (ev.kind === "git.push") {
         const seat = b.seat || ev.by;
+        if (b.sha) knownShas.add(String(b.sha).slice(0, 8));
         pushes.push({ seq: ev.seq, ts: ev.ts, seat, sha: b.sha || "", bytes: b.bytes || 0, ref: b.ref || "" });
         if (seat && seatsMap.has(seat)) {
           seatsMap.get(seat).pushes++;
@@ -943,6 +1014,8 @@ button.drow:hover { background: var(--hover); }
         }
       } else if (ev.kind === "git.landed") {
         const seat = b.by || ev.by;
+        if (b.tip) knownShas.add(String(b.tip).slice(0, 8));
+        if (b.commit) knownShas.add(String(b.commit).slice(0, 8));
         lands.push({ seq: ev.seq, ts: ev.ts, by: seat, branch: b.branch || "main", commit: b.commit || "", tip: b.tip || "", old_tip: b.old_tip || "" });
         if (seat && seatsMap.has(seat)) {
           seatsMap.get(seat).lands++;
@@ -951,6 +1024,7 @@ button.drow:hover { background: var(--hover); }
         }
       } else if (ev.kind === "git.conflict") {
         const seat = b.by || ev.by;
+        if (b.commit) knownShas.add(String(b.commit).slice(0, 8));
         conflicts.push({ seq: ev.seq, ts: ev.ts, by: seat, branch: b.branch || "main", commit: b.commit || "", reason: b.reason || "conflict", conflicts: b.conflicts || [] });
         if (seat && seatsMap.has(seat)) {
           seatsMap.get(seat).conflicts++;
@@ -963,10 +1037,11 @@ button.drow:hover { background: var(--hover); }
     const effT = Math.min(cut, S.tMax || S.t0);
     // Discover extra/custom extensions from summary.sections + event namespaces
     const CORE_NS = new Set(["sys", "op", "meter", "channels", "issues", "git", "git_repo"]);
+    const HOUSEKEEPING_EXTS = new Set(["wake", "stagger", "stall", "winddown", "review", "jobs"]);
     const extEvents = new Map();
     const sections = (S.summary && S.summary.sections) || {};
     for (const k of Object.keys(sections)) {
-      if (!CORE_NS.has(k)) extEvents.set(k, []);
+      if (!CORE_NS.has(k) && !HOUSEKEEPING_EXTS.has(k)) extEvents.set(k, []);
     }
     for (const ev of feedEvents) {
       const ns = ev.kind.startsWith("a.") && ev.kind.indexOf(".", 2) > 0
@@ -992,6 +1067,9 @@ button.drow:hover { background: var(--hover); }
       threads,
       allMessages,
       issues,
+      issueIds,
+      knownShas,
+      findIssue,
       issueHistory,
       spendPoints,
       lands,
@@ -1003,7 +1081,7 @@ button.drow:hover { background: var(--hover); }
       sections,
       commMatrix,
       dmLatencies,
-      totals: { usd: totalUsd, tokens: totalTokens, inTok: totalIn, cachedTok: totalCached, outTok: totalOut, calls: totalCalls, ms: totalMs, pub: totalPub, priv: totalPriv },
+      totals: { usd: totalUsd, tokens: totalTokens, inTok: totalIn, cachedTok: totalCached, outTok: totalOut, calls: totalCalls, ms: totalMs, pub: totalPub, priv: totalPriv, unpriced: totalUnpriced },
     };
   }
 
@@ -1011,7 +1089,7 @@ button.drow:hover { background: var(--hover); }
   function go(route) {
     S.route = route;
     document.body.classList.remove("nav-open");
-    renderAll();
+    renderAll({ resetScroll: true });
   }
 
   function openDrawer(title, html) {
@@ -1077,9 +1155,9 @@ button.drow:hover { background: var(--hover); }
   }
 
   function openIssueDrawer(iid, M) {
-    const iss = M.issues.get(iid);
+    const iss = M.issues.get(iid) || M.findIssue(S.groupFilter === "ALL" ? null : S.groupFilter, iid);
     if (!iss) return;
-    const unmet = iss.needs.filter(d => M.issues.get(d) && M.issues.get(d).status !== "closed");
+    const unmet = iss.needs.filter(d => { const dep = M.findIssue(iss.group, d); return dep && dep.status !== "closed"; });
     const statusBadge = iss.status === "closed" ? `<span class="badge ok">Closed (${esc(iss.resolution || "done")})</span>`
       : unmet.length ? `<span class="badge bad">Blocked by ${esc(unmet.join(", "))}</span>`
       : iss.assignee ? `<span class="badge warn">Claimed by ${esc(iss.assignee)}</span>`
@@ -1112,7 +1190,7 @@ button.drow:hover { background: var(--hover); }
     const atEnd = !isFinite(S.cursorTs) || S.cursorTs >= S.tMax - 0.05;
     const statusDot = !atEnd ? `<span class="dot" style="background:var(--accent)"></span>` : (ended ? `<span class="dot"></span>` : `<span class="dot on"></span>`);
     const statusLbl = !atEnd ? `Replay ${fmtRel(M.effT)}` : (ended ? "Finished" : "Live");
-    $("#wsSt").innerHTML = `${statusDot}<span>${statusLbl}</span><span>·</span><span>${M.visibleSeats.length} agents</span><span>·</span><span>${fmtUsd(M.totals.usd)}</span>${S.meta && S.meta.embargo ? `<span class="badge priv">Embargo</span>` : ""}`;
+    $("#wsSt").innerHTML = `${statusDot}<span>${statusLbl}</span><span>·</span><span>${M.visibleSeats.length} agents</span><span>·</span><span>${fmtUsd(M.totals.usd)}</span>${M.totals.unpriced ? `<span class="badge warn">⚠ ${M.totals.unpriced} unpriced</span>` : ""}${S.meta && S.meta.embargo ? `<span class="badge priv">Embargo</span>` : ""}`;
 
     // Group selector
     const grpWrap = $("#grpWrap"), grpSel = $("#grpSel");
@@ -1129,12 +1207,14 @@ button.drow:hover { background: var(--hover); }
     const match = s => !q || String(s).toLowerCase().includes(q);
     const isSel = (type, id) => S.route.type === type && (id === undefined || S.route.id === id);
 
+    const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
+    const showBoard = M.issues.size > 0 || (hasGit && M.sections && "issues" in M.sections);
     const navViews = [
       { type: "patterns", ic: "◈", lb: "Patterns & Comms Map", cnt: M.totals.pub + M.totals.priv },
       { type: "comms", ic: "⇄", lb: "All Communication", cnt: M.allMessages.length },
-      { type: "board", ic: "☰", lb: "Issues Board", cnt: M.issues.size },
+      ...(showBoard ? [{ type: "board", ic: "☰", lb: "Issues Board", cnt: M.issues.size }] : []),
       { type: "cost", ic: "$", lb: "Cost & Tokens", cnt: fmtUsd(M.totals.usd) },
-      { type: "commits", ic: "⎇", lb: "Commits & Git", cnt: M.lands.length + (M.conflicts.length ? ` / ${M.conflicts.length}!` : "") },
+      ...(hasGit ? [{ type: "commits", ic: "⎇", lb: "Commits & Git", cnt: M.lands.length + (M.conflicts.length ? ` / ${M.conflicts.length}!` : "") }] : []),
       { type: "search", ic: "⌕", lb: "Trace Search (FTS5)", cnt: "" },
     ];
 
@@ -1207,7 +1287,8 @@ button.drow:hover { background: var(--hover); }
       html += `<div class="sec"><div class="sec-h"><span>Issues</span><span>${issList.length}</span></div>`;
       for (const iss of issList.slice(0, iShow)) {
         const ic = iss.status === "closed" ? "✓" : iss.assignee ? "◐" : "○";
-        html += `<button class="row" data-open-issue="${esc(iss.id)}"><span class="ic">${ic}</span><span class="iid">${esc(iss.id)}</span><span class="lb">${esc(iss.title)}</span></button>`;
+        const lblId = (M.groups.length > 1 && S.groupFilter === "ALL") ? `${iss.group}/${iss.id}` : iss.id;
+        html += `<button class="row" data-open-issue="${esc(iss.key)}"><span class="ic">${ic}</span><span class="iid">${esc(lblId)}</span><span class="lb">${esc(iss.title)}</span></button>`;
       }
       if (issList.length > iShow) html += `<button class="tog" id="moreIssues">+ ${issList.length - iShow} more issues</button>`;
       html += `</div>`;
@@ -1243,7 +1324,7 @@ button.drow:hover { background: var(--hover); }
         <h2>Run Spend</h2>
         <div class="big"><b>${fmtUsd(M.totals.usd)}</b>${M.budgetUsd ? `<span>/ ${fmtUsd(M.budgetUsd)}</span>` : ""}</div>
         ${M.budgetUsd ? `<div class="meter"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}
-        <div class="cap tnum">${fmtTok(M.totals.tokens)} tokens · ${M.totals.calls} LLM calls · ${cacheRate(M.totals.inTok, M.totals.cachedTok)}% cached</div>
+        <div class="cap tnum">${fmtTok(M.totals.tokens)} tokens · ${M.totals.calls} LLM calls · ${cacheRate(M.totals.inTok, M.totals.cachedTok)}% cached${M.totals.unpriced ? ` · <span class="badge warn">⚠ ${M.totals.unpriced} unpriced</span>` : ""}</div>
       </section>
 
       <section>
@@ -1292,12 +1373,18 @@ button.drow:hover { background: var(--hover); }
 
   /* ---------- shared message row renderer ---------- */
   function renderMessageHtml(m, M, opts = {}) {
-    const badge = m.isPrivate
-      ? `<span class="badge priv">🔒 Private · ${esc(m.by)} ↔ ${esc(m.peer)}</span>`
-      : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}">🌐 #${esc(m.channel)}</button>`;
-    const reach = m.isPrivate
-      ? `<span class="pill reach priv">Visible only to ${esc(m.by)} & ${esc(m.peer)}${m.replyDelta != null ? ` · reply in ${fmtDur(m.replyDelta)}` : ""}</span>`
-      : `<span class="pill reach">Public in #${esc(m.channel)}${M.embargo ? ` (group ${esc(m.group)} only)` : ` (${M.visibleSeats.length} seats)`}</span>`;
+    const chObj = M.channels.get(m.channel);
+    const chCount = chObj && chObj.members ? chObj.members.size : M.visibleSeats.length;
+    const badge = m.isOperator
+      ? `<span class="badge warn">📢 Operator${m.peer ? ` → ${esc(m.peer)}` : ""}</span>`
+      : m.isPrivate
+        ? `<span class="badge priv">🔒 Private · ${esc(m.by)} ↔ ${esc(m.peer)}</span>`
+        : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}">🌐 #${esc(m.channel)}</button>`;
+    const reach = m.isOperator
+      ? `<span class="pill reach">Operator steer${m.peer ? ` to ${esc(m.peer)}` : " (broadcast)"}</span>`
+      : m.isPrivate
+        ? `<span class="pill reach priv">Visible only to ${esc(m.by)} & ${esc(m.peer)}${m.replyDelta != null ? ` · reply in ${fmtDur(m.replyDelta)}` : ""}</span>`
+        : `<span class="pill reach">Public in #${esc(m.channel)}${M.embargo ? ` (group ${esc(m.group)} only)` : ` (${chCount} member${chCount === 1 ? "" : "s"})`}</span>`;
     const tr = m.thread_id && !opts.inDrawer ? M.threads.get(m.thread_id) : null;
     const thrBtn = tr ? `<button class="thr" data-open-thread="${esc(m.thread_id)}">💬 ${tr.messages.length} in thread</button>` : "";
     return `
@@ -1305,11 +1392,11 @@ button.drow:hover { background: var(--hover); }
         <div>${av(m.by, "", M.allSeatNames)}</div>
         <div style="min-width:0">
           <div class="mh">
-            <button class="nm" data-open-agent="${esc(m.by)}">${esc(m.by)}</button>
-            ${opts.showCtx ? badge : ""}
+            ${m.isOperator ? `<span class="nm">operator</span>` : `<button class="nm" data-open-agent="${esc(m.by)}">${esc(m.by)}</button>`}
+            ${opts.showCtx || m.isOperator ? badge : ""}
             <time title="seq #${m.seq} · tick ${m.tick}">${fmtRel(m.ts)}</time>
           </div>
-          <div class="tx">${fmtText(m.text)}</div>
+          <div class="tx">${fmtText(m.text, M)}</div>
           <div>${reach}${thrBtn}</div>
         </div>
       </div>`;
@@ -1621,14 +1708,17 @@ button.drow:hover { background: var(--hover); }
       const rows = seenEvs.map(ev => {
         const b = ev.body || {};
         const isSelf = ev.by === name;
-        const priv = isPrivateMsg(ev, M.allSeatSet) || (Array.isArray(ev.topics) && ev.topics.length > 0 && ev.topics.every(t => t.startsWith("seat:")));
+        const priv = ev.kind === "a.channels.send"
+          ? isPrivateMsg(ev, M.allSeatSet)
+          : !!(ev.to && ev.to !== "all" && ev.to !== ev.group && M.allSeatSet.has(ev.to));
         const visBadge = isSelf
           ? `<span class="badge neu">Sent by ${esc(name)}</span>`
           : priv
             ? `<span class="badge priv">🔒 Private to ${esc(name)}</span>`
             : `<span class="badge pub">🌐 Public${M.embargo ? ` (${esc(st.group)})` : ""}</span>`;
         let summary = "";
-        if (ev.kind === "a.channels.send") summary = `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "")}`;
+        if (ev.kind === "a.channels.send") summary = `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "", M)}`;
+        else if (ev.kind === "op.steer") summary = `<b>Operator steer:</b> ${fmtText(b.text || "", M)}`;
         else if (ev.kind === "a.git.land") summary = `<b>${esc(ev.by)}</b> requested land of <button class="sha csha" data-open-commit="${esc(b.commit || "")}">${esc((b.commit || "HEAD").slice(0, 8))}</button> → <code>${esc(b.branch || "main")}</code>`;
         else if (ev.kind === "git.landed") summary = `<b>${esc(b.by)}</b> landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> on <code>${esc(b.branch || "main")}</code>`;
         else if (ev.kind === "git.conflict") summary = `<b>${esc(b.by)}</b> merge conflict (${esc(b.reason || "")})`;
@@ -1703,7 +1793,7 @@ button.drow:hover { background: var(--hover); }
 
           <section class="card">
             <h2>Touched Issues (${agentIssues.length})</h2>
-            ${agentIssues.length ? agentIssues.map(i => `<button class="row" style="height:28px;padding:0 4px" data-open-issue="${esc(i.id)}"><span class="iid">${esc(i.id)}</span><span class="lb">${esc(i.title)}</span></button>`).join("") : `<div class="none">No issues touched.</div>`}
+            ${agentIssues.length ? agentIssues.map(i => `<button class="row" style="height:28px;padding:0 4px" data-open-issue="${esc(i.key)}"><span class="iid">${esc(i.id)}</span><span class="lb">${esc(i.title)}</span></button>`).join("") : `<div class="none">No issues touched.</div>`}
           </section>
         </div>
       </div>
@@ -1796,7 +1886,7 @@ button.drow:hover { background: var(--hover); }
     const doing = [], ready = [], blocked = [], closed = [];
     for (const iss of all) {
       if (iss.status === "closed") closed.push(iss);
-      else if (iss.needs.some(d => M.issues.get(d) && M.issues.get(d).status !== "closed")) blocked.push(iss);
+      else if (iss.needs.some(d => { const dep = M.findIssue(iss.group, d); return dep && dep.status !== "closed"; })) blocked.push(iss);
       else if (iss.assignee) doing.push(iss);
       else ready.push(iss);
     }
@@ -1808,9 +1898,9 @@ button.drow:hover { background: var(--hover); }
       return `<section>
         <div class="gh"><span class="sw" style="background:${color}"></span><span>${label}</span><span class="n">${list.length}</span></div>
         ${list.map(i => `
-          <button class="irow" data-open-issue="${esc(i.id)}">
+          <button class="irow" data-open-issue="${esc(i.key)}">
             <span class="sw" style="background:${color};border-radius:50%"></span>
-            <span class="iid">${esc(i.id)}</span>
+            <span class="iid">${esc((M.groups.length > 1 && S.groupFilter === "ALL") ? `${i.group}/${i.id}` : i.id)}</span>
             <span class="ttl"><span class="ttl-tx">${esc(i.title)}</span>${i.tags.length ? `<span class="tags">${i.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</span>` : ""}</span>
             <span class="who">${i.assignee ? `${av(i.assignee, "s20", M.allSeatNames)}<span>${esc(i.assignee)}</span>` : `<span class="cap">${esc(i.author)}</span>`}</span>
             <span class="when">${fmtRel(i.ts)}</span>
@@ -1850,7 +1940,7 @@ button.drow:hover { background: var(--hover); }
         const col = sp.state === "doing" && sp.by ? seatColor(sp.by, M.allSeatNames) : "";
         return `<i class="${sp.state}" style="left:${l}%;width:${r - l}%${col ? `;background:${col}` : ""}" title="${esc(iss.id)} · ${sp.state}${sp.by ? " (" + sp.by + ")" : ""}"></i>`;
       }).join("");
-      return `<button class="life" data-open-issue="${esc(iss.id)}"><span class="iid">${esc(iss.id)}</span><span>${bars}</span></button>`;
+      return `<button class="life" data-open-issue="${esc(iss.key)}"><span class="iid">${esc(iss.id)}</span><span>${bars}</span></button>`;
     }).join("");
 
     $("#pane").innerHTML = `<div class="board">
@@ -1885,7 +1975,7 @@ button.drow:hover { background: var(--hover); }
     const seats = M.visibleSeats.map(n => M.seatsMap.get(n)).sort((a, b) => b.usd - a.usd);
     const cachePct = cacheRate(M.totals.inTok, M.totals.cachedTok);
     $("#headMain").innerHTML = `<h1>Cost &amp; Tokens</h1><span class="hsub">${fmtUsd(M.totals.usd)} across ${M.totals.calls} metered LLM calls</span>`;
-    $("#headRight").innerHTML = M.budgetUsd ? `<span class="badge neu">Cap ${fmtUsd(M.budgetUsd)}</span>` : "";
+    $("#headRight").innerHTML = `${M.totals.unpriced ? `<span class="badge warn">⚠ ${M.totals.unpriced} unpriced call${M.totals.unpriced === 1 ? "" : "s"}</span>` : ""}${M.budgetUsd ? `<span class="badge neu">Cap ${fmtUsd(M.budgetUsd)}</span>` : ""}`;
 
     // Spend curve SVG
     const W = 860, H = 190, pad = { l: 52, r: 16, t: 16, b: 26 };
@@ -2092,7 +2182,7 @@ button.drow:hover { background: var(--hover); }
     }).join("");
 
     const evRows = evs.slice().reverse().slice(0, 200).map(ev => {
-      const priv = Array.isArray(ev.topics) && ev.topics.length > 0 && ev.topics.every(t => t.startsWith("seat:"));
+      const priv = !!(ev.to && ev.to !== "all" && ev.to !== ev.group && M.allSeatSet.has(ev.to));
       const badge = priv ? `<span class="badge priv">🔒 Private</span>` : `<span class="badge pub">🌐 Public</span>`;
       return `<div class="drow ${priv ? "priv-row" : ""}" style="grid-template-columns:46px 140px 84px minmax(0,1fr)">
         <time>${fmtRel(ev.ts)}</time>
@@ -2155,14 +2245,46 @@ button.drow:hover { background: var(--hover); }
 
   /* ---------- master render & delegation ---------- */
   let lastModel = null;
-  function renderAll() {
+  function captureDetailsState(root) {
+    const map = new Map();
+    if (!root) return map;
+    root.querySelectorAll("details").forEach((el, idx) => {
+      const sum = el.querySelector("summary");
+      const key = `${idx}:${sum ? sum.textContent.trim().slice(0, 60) : ""}`;
+      map.set(key, el.open);
+    });
+    return map;
+  }
+  function restoreDetailsState(root, map) {
+    if (!root || !map || !map.size) return;
+    root.querySelectorAll("details").forEach((el, idx) => {
+      const sum = el.querySelector("summary");
+      const key = `${idx}:${sum ? sum.textContent.trim().slice(0, 60) : ""}`;
+      if (map.has(key)) el.open = map.get(key);
+    });
+  }
+
+  function renderAll(opts = {}) {
     const M = buildModel();
     lastModel = M;
+    const navEl = $("#nav");
+    const paneEl = $("#pane");
+    const navScroll = navEl ? navEl.scrollTop : 0;
+    const paneScroll = paneEl ? paneEl.scrollTop : 0;
+    const openDetails = opts.fromPoll ? captureDetailsState(paneEl) : null;
+
     renderSidebar(M);
+    if (navEl) navEl.scrollTop = navScroll;
     renderRail(M);
     renderTimeline(M);
 
     const r = S.route;
+    // Never wipe search form while user is typing/interacting with FTS5 controls during a live poll
+    if (opts.fromPoll && r.type === "search") {
+      const ae = document.activeElement;
+      if (ae && (ae.id === "ftsQ" || ae.id === "ftsSeat" || ae.id === "ftsKind")) return;
+    }
+
     if (r.type === "patterns") renderPatterns(M);
     else if (r.type === "comms") renderComms(M);
     else if (r.type === "channel") renderChannel(M, r.id || "general");
@@ -2173,6 +2295,11 @@ button.drow:hover { background: var(--hover); }
     else if (r.type === "search") renderSearch(M);
     else if (r.type === "agent") renderAgent(M, r.id);
     else if (r.type === "ext") renderExtension(M, r.id);
+
+    if (paneEl) {
+      if (openDetails) restoreDetailsState(paneEl, openDetails);
+      paneEl.scrollTop = opts.resetScroll ? 0 : paneScroll;
+    }
   }
 
   // Global delegated click handler
@@ -2265,7 +2392,7 @@ button.drow:hover { background: var(--hover); }
     return pulled;
   }
 
-  async function refresh(initial = false) {
+  async function refresh(initial = false, isManualAuth = false) {
     try {
       const [meta, summary] = await Promise.all([api("/api/meta"), api("/api/summary")]);
       S.meta = meta;
@@ -2280,15 +2407,29 @@ button.drow:hover { background: var(--hover); }
       } else if (meta.has_git) {
         S.commitsData = await api("/api/commits?limit=500").catch(() => S.commitsData);
       }
-      await pullAllEvents();
+      const pulled = await pullAllEvents();
       $("#authBox").classList.remove("on");
-      renderAll();
+      const sig = JSON.stringify([
+        S.lastSeq, meta.ended, meta.tick, summary.last_seq, summary.spent,
+        (summary.seats || []).map(x => [x.name, x.state, x.turn, x.usd]),
+        (S.commitsData && S.commitsData.commits ? S.commitsData.commits.length : 0),
+      ]);
+      const changed = initial || pulled > 0 || sig !== S.lastRenderSig;
+      if (changed) {
+        S.lastRenderSig = sig;
+        if (!initial && !meta.ended) {
+          S.traceCache.clear();
+        }
+        renderAll({ fromPoll: !initial });
+      }
       if (!meta.ended) {
         clearTimeout(S.pollTimer);
         S.pollTimer = setTimeout(() => refresh(false), 2500);
       }
     } catch (err) {
-      if (err.message !== "auth_required") {
+      if (err.message === "auth_required") {
+        if (isManualAuth) $("#tokErr").textContent = "Invalid token";
+      } else {
         $("#wsSt").innerHTML = `<span class="dot err"></span><span>${esc(err.message)}</span>`;
       }
     }
@@ -2298,7 +2439,7 @@ button.drow:hover { background: var(--hover); }
     S.token = $("#tokIn").value.trim();
     $("#tokErr").textContent = "";
     try { sessionStorage.setItem("sw_v4_tok", S.token); } catch {}
-    refresh(true).catch(() => { $("#tokErr").textContent = "Invalid token"; });
+    refresh(true, true);
   };
   $("#tokIn").addEventListener("keydown", e => { if (e.key === "Enter") $("#tokGo").click(); });
 

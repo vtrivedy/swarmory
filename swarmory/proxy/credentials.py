@@ -18,10 +18,18 @@ import httpx
 MAX_OAUTH_SEATS = 10
 DEFAULT_REFRESH_MARGIN_S = 300.0
 OAUTH_DEFAULTS = {
-    "anthropic": ("SWARMORY_CLAUDE_OAUTH_REFRESH_URL", "https://console.anthropic.com/v1/oauth/token",
-                  "SWARMORY_CLAUDE_OAUTH_CLIENT_ID", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
-    "openai": ("SWARMORY_CODEX_OAUTH_REFRESH_URL", "https://auth.openai.com/oauth/token",
-               "SWARMORY_CODEX_OAUTH_CLIENT_ID", "app_EMoamEEZ73f0CkXaXp7hrann"),
+    "anthropic": (
+        "SWARMORY_CLAUDE_OAUTH_REFRESH_URL",
+        "https://console.anthropic.com/v1/oauth/token",
+        "SWARMORY_CLAUDE_OAUTH_CLIENT_ID",
+        "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+    ),
+    "openai": (
+        "SWARMORY_CODEX_OAUTH_REFRESH_URL",
+        "https://auth.openai.com/oauth/token",
+        "SWARMORY_CODEX_OAUTH_CLIENT_ID",
+        "app_EMoamEEZ73f0CkXaXp7hrann",
+    ),
 }
 GEMINI_MODEL_RE = re.compile(
     r"^(v1(?:beta)?/models/)([^/:]+)(:(?:generateContent|streamGenerateContent|countTokens))\Z"
@@ -34,6 +42,10 @@ class OAuthError(RuntimeError):
 
 class OAuthRefreshError(OAuthError):
     """Raised when an OAuth token is expired or fails single-flight refresh."""
+
+
+class OAuthNonRefreshableError(OAuthRefreshError):
+    """Raised when a non-refreshable OAuth token (e.g. raw `claude setup-token`) is expired or rejected."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,23 @@ def _atomic_write_0600(path: Path, data: bytes) -> None:
         raise
 
 
+def _safe_oauth_err_detail(resp: httpx.Response) -> str:
+    """Extract only non-sensitive OAuth error code/description (never log or return token payloads)."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            desc = data.get("error_description")
+            if isinstance(err, dict):
+                err = err.get("code") or err.get("type") or err.get("message")
+            parts = [str(p)[:120] for p in (err, desc) if isinstance(p, str) and p.strip()]
+            if parts:
+                return ": ".join(parts)
+    except ValueError:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
 class OAuthManager:
     """Single-flight OAuth token holder & refresher (strictly <= 10 seats, Volume-free)."""
 
@@ -147,7 +176,19 @@ class OAuthManager:
         if provider in self.local_auth_files:
             return self.local_auth_files[provider]
         val = self.env.get(f"SWARMORY_{provider.upper()}_AUTH_FILE")
-        return Path(val) if val else None
+        return Path(val).expanduser() if val else None
+
+    def _default_codex_auth_path(self) -> Path | None:
+        if self.modal:
+            return None
+        if codex_home := (self.env.get("CODEX_HOME") or "").strip():
+            return Path(codex_home).expanduser() / "auth.json"
+        if home := (self.env.get("HOME") or "").strip():
+            return Path(home).expanduser() / ".codex" / "auth.json"
+        return None
+
+    def has_login(self, provider: str) -> bool:
+        return self._load_state(provider) is not None
 
     def _load_state(self, provider: str) -> _OAuthState | None:
         if provider in self._states:
@@ -160,7 +201,17 @@ class OAuthManager:
             except OSError:
                 raw = ""
         env_var = "CLAUDE_CODE_OAUTH_TOKEN" if provider == "anthropic" else ("CODEX_AUTH_JSON" if provider == "openai" else "")
-        raw = raw or (self.env.get(env_var) or "").strip() if env_var else ""
+        if not raw and env_var:
+            raw = (self.env.get(env_var) or "").strip()
+        if not raw and provider == "openai":
+            default_codex = self._default_codex_auth_path()
+            if default_codex and default_codex.is_file():
+                try:
+                    raw = default_codex.read_text(encoding="utf-8").strip()
+                    if raw and persist is None:
+                        persist = default_codex
+                except OSError:
+                    raw = ""
         if not raw:
             return None
         state = self._parse_claude(raw, persist) if provider == "anthropic" else self._parse_codex(raw, persist)
@@ -247,7 +298,10 @@ class OAuthManager:
                 return state
             if not state.refresh_token:
                 if self._is_expired(state) or force:
-                    raise OAuthRefreshError(f"{provider} OAuth token expired with no refresh_token")
+                    hint = "re-run `claude setup-token`" if provider == "anthropic" else "re-authenticate `codex login`"
+                    raise OAuthNonRefreshableError(
+                        f"{provider} OAuth token rejected/expired and has no refresh_token; {hint} and restart"
+                    )
                 return state
             new_state = await self._do_refresh_http(state)
             self._states[provider] = new_state
@@ -264,12 +318,12 @@ class OAuthManager:
         try:
             resp = await client.post(url, json={"grant_type": "refresh_token", "refresh_token": state.refresh_token, "client_id": client_id})
         except httpx.HTTPError as exc:
-            raise OAuthRefreshError(f"{state.provider} OAuth refresh network error: {exc}") from exc
+            raise OAuthRefreshError(f"{state.provider} OAuth refresh network error: {type(exc).__name__}") from exc
         finally:
             if own:
                 await client.aclose()
         if resp.status_code != 200:
-            raise OAuthRefreshError(f"{state.provider} OAuth refresh failed ({resp.status_code}): {resp.text[:200]}")
+            raise OAuthRefreshError(f"{state.provider} OAuth refresh failed ({resp.status_code}): {_safe_oauth_err_detail(resp)}")
         try:
             data = resp.json()
         except ValueError as exc:
@@ -318,7 +372,12 @@ class OAuthManager:
         acct = state.account_id or ""
         return SignedRequest(
             lambda hdrs, p: ({**hdrs, "authorization": f"Bearer {tok}", "chatgpt-account-id": acct}, p.removeprefix("v1/")),
-            base, state.expires_at, is_oauth=True, is_codex_oauth=True, oauth_provider="openai", token_snapshot=tok,
+            base,
+            state.expires_at,
+            is_oauth=True,
+            is_codex_oauth=True,
+            oauth_provider="openai",
+            token_snapshot=tok,
         )
 
 
@@ -351,6 +410,7 @@ class GeminiRoute:
     name, protocol = "google", "gemini"
     prefixes = ("gemini/", "google/")
     env_key, login_var = "GEMINI_API_KEY", None
+    env_keys: tuple[str, ...] = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
     upstream_env, default_upstream = "SWARMORY_PROXY_GEMINI", "https://generativelanguage.googleapis.com"
     self_hosted = False
 
@@ -362,7 +422,7 @@ class GeminiRoute:
         return None
 
     def sign_api_key(self, env: dict[str, str], upstream_override: str | None = None, **_kw: Any) -> SignedRequest | None:
-        key = (env.get(self.env_key) or "").strip()
+        key = next(((env.get(k) or "").strip() for k in self.env_keys if (env.get(k) or "").strip()), "")
         if not key:
             return None
         base = (upstream_override or env.get(self.upstream_env) or self.default_upstream).rstrip("/").removesuffix("/v1beta")
@@ -376,7 +436,7 @@ class GeminiRoute:
 
 
 class OpenAICompatRoute:
-    """Parameterized OpenAI / OpenAI-compatible route (OpenAI, DeepSeek, OpenRouter, HF, keyless vLLM/compat)."""
+    """OpenAI route with optional `--upstream-proxy` override for self-hosted vLLM/LiteLLM servers."""
 
     protocol = "openai"
     _routes = {
@@ -417,8 +477,9 @@ class OpenAICompatRoute:
     ) -> SignedRequest | None:
         key = (env.get(self.env_key) or "").strip()
         up_key = (env.get("SWARMORY_UPSTREAM_PROXY_KEY") or "").strip()
-        use_up = bool(upstream_proxy) and (self.self_hosted or not key)
-        eff_key = key or (up_key if (use_up or self.self_hosted) else "")
+        use_up = bool(upstream_proxy)
+        # Never leak OPENAI_API_KEY to a custom --upstream-proxy; use SWARMORY_UPSTREAM_PROXY_KEY or keyless.
+        eff_key = up_key if use_up else key
         if self.require_key and not eff_key and not use_up:
             return None
         raw_base = (upstream_override or (upstream_proxy if use_up else None) or env.get(self.upstream_env) or self.default_upstream).rstrip("/")
@@ -446,11 +507,6 @@ class OpenAICompatRoute:
 ROUTES: tuple[Any, ...] = (
     OpenAICompatRoute("openai", ("openai/",), "OPENAI_API_KEY", "SWARMORY_PROXY_OPENAI", "https://api.openai.com", login_var="CODEX_AUTH_JSON"),
     GeminiRoute(),
-    OpenAICompatRoute("deepseek", ("deepseek/",), "DEEPSEEK_API_KEY", "SWARMORY_PROXY_DEEPSEEK", "https://api.deepseek.com"),
-    OpenAICompatRoute("openrouter", ("openrouter/",), "OPENROUTER_API_KEY", "SWARMORY_PROXY_OPENROUTER", "https://openrouter.ai/api"),
-    OpenAICompatRoute("hf", ("hf/",), "HF_TOKEN", "SWARMORY_PROXY_HF", "https://router.huggingface.co"),
-    OpenAICompatRoute("vllm", ("vllm/",), "VLLM_API_KEY", "SWARMORY_PROXY_VLLM", "http://127.0.0.1:8000", require_key=False, self_hosted=True),
-    OpenAICompatRoute("compat", ("compat/",), "OPENAI_COMPAT_API_KEY", "SWARMORY_PROXY_COMPAT", "http://127.0.0.1:8000", require_key=False, self_hosted=True),
     AnthropicRoute(),
 )
 

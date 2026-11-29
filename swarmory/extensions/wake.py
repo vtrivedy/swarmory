@@ -48,6 +48,10 @@ class WakeExtension(BaseExtension):
                 return RouteDirective(wake_topics=(f"group:{grp}",))
             return RouteDirective(wake_topics=("all",))
 
+        if kind in ("git.push", "a.git.land", "a.judge.submit", "a.jobs.run", "a.jobs.cancel",
+                    "a.issues.claim", "a.issues.claim_next", "a.issues.close", "a.issues.release", "a.issues.reopen"):
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+
         if kind == "a.issues.comment":
             if view.has_ext("issues"):
                 iss_ext = view.ext("issues")
@@ -60,14 +64,14 @@ class WakeExtension(BaseExtension):
                             if s and s != ev.by and s in seats_in_grp
                         ]
                         if targets:
-                            return RouteDirective(wake_seats=tuple(sorted(set(targets))))
-            return None
+                            return RouteDirective(wake_topics=(), wake_seats=tuple(sorted(set(targets))))
+            return RouteDirective(wake_topics=(), suppress_wake=True)
 
         if kind == "a.review.ask":
             peers = tuple(s for s in seats_in_grp if s != ev.by)
             if peers:
-                return RouteDirective(wake_seats=peers)
-            return None
+                return RouteDirective(wake_topics=(), wake_seats=peers)
+            return RouteDirective(wake_topics=(), suppress_wake=True)
 
         if kind == "a.review.approve":
             if view.has_ext("review"):
@@ -75,18 +79,18 @@ class WakeExtension(BaseExtension):
                 if rev_ext is not None and hasattr(rev_ext, "commit_author"):
                     author = rev_ext.commit_author(ev.body.get("commit", ""), grp)
                     if author and author != ev.by and author in seats_in_grp:
-                        return RouteDirective(wake_seats=(author,))
-            return None
+                        return RouteDirective(wake_topics=(), wake_seats=(author,))
+            return RouteDirective(wake_topics=(), suppress_wake=True)
 
-        if kind in ("git.landed", "git.conflict", "git.verify_failed"):
+        if kind in ("git.landed", "git.conflict", "judge.score"):
             author = ev.body.get("by")
             if author and author in seats_in_grp:
-                return RouteDirective(wake_seats=(author,))
-            return None
+                return RouteDirective(wake_topics=(), wake_seats=(author,))
+            return RouteDirective(wake_topics=(), suppress_wake=True)
 
         # Configured channel topics that always wake members
         if kind == "a.channels.send" and self.wake_topics:
-            cname = ev.body.get("channel")
+            cname = ev.body.get("channel") or "general"
             if cname in self.wake_topics:
                 if view.has_ext("channels"):
                     ch_ext = view.ext("channels")
@@ -95,7 +99,7 @@ class WakeExtension(BaseExtension):
                         members = ch_ext._members_of(st, cname, seats_in_grp)
                         targets = tuple(sorted(s for s in members if s != ev.by))
                         if targets:
-                            return RouteDirective(wake_seats=targets, suppress_wake=False)
+                            return RouteDirective(wake_topics=(), wake_seats=targets, suppress_wake=False)
         return None
 
     def wake(self, seat: str, pending_count: int, view: RunView) -> int | None:

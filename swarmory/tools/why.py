@@ -2,12 +2,13 @@
 from pathlib import Path
 from typing import Any
 
-from swarmory.reader import iter_sqlite_events, read_event_topics
+from swarmory.reader import iter_sqlite_events, load_run_config, read_event_topics
 
 
 def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any]:
     """Explain why `seat` saw, missed, or was refused on event `seq` (or all routed events if `seq` is None)."""
     run = Path(run_dir).resolve()
+    cfg = load_run_config(run)
     events, _ = iter_sqlite_events(run)
     topics_by_seq = read_event_topics(run)
     seat_group: dict[str, str] = {}
@@ -32,8 +33,14 @@ def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any
                 pass
 
     grp = seat_group.get(seat, "all")
+    all_groups = sorted(set(seat_group.values()) or {"all"})
     all_topics = {t for ts in topics_by_seq.values() for t, _ in ts}
-    embargoed = bool(all_topics) and "all" not in all_topics and any(t.startswith("group:") for t in all_topics)
+    ext_uses = {e.get("use") for e in (cfg.get("extension") or []) if isinstance(e, dict)}
+    if cfg:
+        embargoed = bool(cfg.get("embargo")) or ("embargo" in ext_uses)
+    else:
+        group_topics = {t for t in all_topics if t.startswith("group:")}
+        embargoed = len(group_topics) > 1 and "all" not in all_topics
     my_topics = {f"group:{grp}", f"seat:{seat}"} | (set() if embargoed else {"all"})
     max_seen = max((c for _, c, _ in cursors), default=0)
 
@@ -66,6 +73,6 @@ def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any
         })
 
     return {
-        "run": run.name, "seat": seat, "group": grp, "max_seen_cursor": max_seen,
-        "watermarks": len(cursors), "refusals": refusals, "events": out,
+        "run": run.name, "seat": seat, "group": grp, "groups": all_groups, "embargo": embargoed,
+        "max_seen_cursor": max_seen, "watermarks": len(cursors), "refusals": refusals, "events": out,
     }

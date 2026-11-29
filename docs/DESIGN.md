@@ -1,18 +1,18 @@
-# Swarmory v4 — Canonical Architecture & Contracts
+# Swarmory v4 (`0.5.0`) — Canonical Architecture & Contracts
 
-This document specifies the implemented Swarmory v4 architecture (`swarmory-v4`).
+This document specifies the implemented Swarmory v4 architecture (`swarmory-v4`, package version `0.5.0`).
 
 ## 1. Design Principles
 
 1. **One uniform path from 2 to 250+ agents:** No dual-mode credit leases, no group-commit writer threads, no speculative merge-bisect state machines, and no split Modal apps.
-2. **Pure synchronous 5-file core + async Starlette shell:** `swarmory/core/` (`597` LOC, `0` semicolons, `0` imports of `git`, `judge`, `starlette`, `uvicorn`, `httpx`, `launcher`, or `pricing`) guarantees deterministic replay and eliminates async TOCTOU bugs; `swarmory/server.py` serves hundreds of concurrent `/deliver` long-polls via an `asyncio.Event` hub without thread explosion.
-3. **Two extension protocols + external loading:** All coordination, git hosting, grading, and isolation live outside core behind `Extension` and optional `ServiceExtension`, with AST-hashed external `./my_ext.py:Ext` loading.
-4. **Minimal-mutation pass-through LLM proxy:** Zero field whitelists and zero default tool stripping. Declarative `proxy_policy` mutates requests only when explicitly configured.
-5. **Strict secret & SUTVA isolation:** Separate VM boundaries on Modal (`proxy` vs `server` vs ephemeral seats vs network-blocked candidates) and structural per-group isolation under `embargo`.
+2. **Pure synchronous 5-file core + async Starlette shell:** `swarmory/core/` (`<= 600` LOC, `0` semicolons, `0` imports of `git`, `judge`, `starlette`, `uvicorn`, `httpx`, `launcher`, or `pricing`) guarantees deterministic replay and eliminates async TOCTOU bugs; `swarmory/server.py` serves hundreds of concurrent `/deliver` long-polls via an `asyncio.Event` hub without thread explosion.
+3. **Two extension protocols + external loading:** All coordination, git hosting, grading, and isolation live outside core behind `Extension` and optional `ServiceExtension`, with AST-hashed external `./my_ext.py:Ext` loading resolved relative to `design.toml`.
+4. **Minimal-mutation pass-through LLM proxy:** Zero field whitelists and zero default tool stripping. Declarative `proxy_policy` mutates requests only when explicitly configured. Single-source async LiteLLM pricing with explicit `unpriced` call tracking (never fabricating dollars).
+5. **Strict secret & SUTVA isolation:** Separate VM boundaries on Modal (`proxy` vs `server` vs ephemeral seats vs network-blocked candidates), S10 seed repo stripping (`.env*`, `*.pem`, `*.key`, out-of-tree symlinks, target `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`), and structural per-group isolation under `embargo`.
 
 ---
 
-## 2. Core Modules (`swarmory/core/`, 597 LOC)
+## 2. Core Modules (`swarmory/core/`, `<= 600` LOC)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
@@ -69,15 +69,15 @@ All 11 built-ins maintain `O(1)` incremental state in `on_event()` (zero full-lo
 
 ---
 
-## 4. Async Server, Traces & Lean Viewer
+## 4. Async Server, Traces & Read-Only Web Viewer
 
-- **`swarmory/server.py`:** Starlette shell wrapping `Runtime` with `WakeupHub` (`loop.call_soon_threadsafe` bridging sync commits to per-topic/per-seat `asyncio.Event`s), periodic + async `op.stop` + shutdown `backup_to()`, `op_callback` (`AsyncLauncher.reconcile_op`), and routes:
-  - Agent (`seat` token): `POST /act`, `GET /deliver?after=&limit=50&wait=25` (blocks cleanly on `budget_spent` until `op.budget`), `POST /heartbeat`, `POST /turn-end`, `POST /traces/append`, `GET /guide`, `GET /brief.md`, `GET /view/brief`, `GET /view/{ext}`, `GET /status` (group-scoped under `embargo`), plus `ServiceExtension.routes()`.
+- **`swarmory/server.py`:** Starlette shell wrapping `Runtime` with `WakeupHub` (`loop.call_soon_threadsafe` bridging sync commits to per-topic/per-seat `asyncio.Event`s), wall-clock `step_tick()` loop (working identically locally and on Modal), periodic + async `op.stop` + shutdown `backup_to()`, `op_callback` (`AsyncLauncher.reconcile_op`), and routes:
+  - Agent (`seat` token): `POST /act`, `GET /deliver?after=&limit=50&wait=25` (blocks cleanly on `budget_spent` until `op.budget`; skips waking on quiet `#general` posts), `POST /heartbeat`, `POST /turn-end`, `POST /traces/append`, `GET /guide`, `GET /brief.md`, `GET /view/brief`, `GET /view/{ext}`, `GET /status` (group-scoped under `embargo`), plus `ServiceExtension.routes()`.
   - Operator (`op` token): `POST /op`.
-  - Viewer (`view` or `op` token, strictly read-only — writes return `403`): `GET /`, `GET /api/meta`, `GET /api/summary`, `GET /api/status`, `GET /api/events`, `GET /api/traces`, `GET /api/view/brief`, `GET /api/view/{ext}`.
+  - Viewer (`view` or `op` token, strictly read-only — writes return `403`, blocking git/SQLite calls offloaded via `asyncio.to_thread`): `GET /`, `GET /api/meta`, `GET /api/brief`, `GET /api/summary`, `GET /api/status`, `GET /api/events`, `GET /api/commits`, `GET /api/commit?sha=`, `GET /api/traces`, `GET /api/agent/{seat}/trace`, `GET /api/view/brief`, `GET /api/view/{ext}`.
   - Internal (`gw_auth` only): `GET|POST /internal/boot`, `POST /internal/hold`, `POST /internal/charge`, `POST /internal/pause`.
-- **`swarmory/traces.py`:** Local NVMe JSONL + SQLite FTS5 (`traces.sqlite`) with `O(1)` in-memory `(count, bytes)` per-seat quota cache, strict `ERR_FILE_RE` + `is_relative_to()` path-traversal guard, cross-seat `search(q, seat, kind, limit)`, and `export_trajectories()`.
-- **`swarmory/reader.py` & `swarmory/viewer/`:** Single unified read-only SQLite event reader & offline state folder shared by `cli.py`, `viewer/server.py`, `tools/why.py`, and `tools/compare.py`; 2.5 s TTL cached `ViewerState` (live or offline run directory) and a 261-LOC zero-build single-file `view.html`.
+- **`swarmory/traces.py`:** Local NVMe JSONL + SQLite FTS5 (`traces.sqlite`) with `O(1)` in-memory `(count, bytes)` per-seat quota cache, true `read_only=True` mode for offline viewers (zero disk mutation on read-only directories), strict `ERR_FILE_RE` + `is_relative_to()` path-traversal guard, cross-seat `search(q, seat, kind, limit)`, chronological `seat_trace()`, and `export_trajectories()`.
+- **`swarmory/reader.py` & `swarmory/viewer/`:** Single unified read-only SQLite event reader & offline state folder shared by `cli.py`, `viewer/server.py`, `tools/why.py`, and `tools/compare.py` (folding `judge` lands, `unpriced` counts, and lease expirations); 2.5 s TTL cached `ViewerState` (live or offline run directory, with `--ui <html_path>` override) and a zero-build single-file `view.html` featuring patterns & communication heatmaps, public vs. private DM separation, time-travel replay, per-agent Did/Saw/Session Trace views, commit diff drawer, FTS5 search, and auto-rendered custom extension panels.
 
 ---
 
@@ -86,13 +86,13 @@ All 11 built-ins maintain `O(1)` incremental state in `on_event()` (zero full-lo
 - **Zero field whitelists & zero default tool-stripping.** Only minimal protocol fixes run unconditionally: `stream_options.include_usage=True` on streaming `chat/completions`, `store=False` on Codex OAuth backend, stripping client auth headers and Gemini `?key=`, and stripping `content-encoding`/`content-length` on `aiter_bytes()` relay.
 - **Canonical 8-key `proxy_policy`** (shared between `config.py:load_proxy_policy()` and `proxy/server.py`): `strip_tool_prefixes`, `strip_gemini_tool_keys`, `allowed_anthropic_betas`, `strip_betas`, `strip_fields`, `strip_headers`, `force_store_false`, `blind` (preset expansion).
 - **Auth before signing:** `POST /internal/hold` verifies the client's `proxy` token *before* any OAuth refresh or upstream signing; post-hold errors cleanly release the hold.
-- **Streaming accounting:** Incremental `UsageExtractor` (O(single-event) RAM) parses Anthropic split `message_start`+`message_delta` (5m/1h cache + `web_search`), OpenAI/DeepSeek/OpenRouter (`prompt_cache_hit_tokens`, `reasoning_tokens`, `usage.cost`), and Gemini (`?alt=sse` + JSON array streams), committing via `asyncio.shield(post_charge)` before downstream EOF.
-- **Routes & OAuth:** Native Anthropic, OpenAI, Gemini + parameterized `OpenAICompatRoute` (`deepseek`, `openrouter`, `hf`, keyless `$0.00` `vllm`/`compat` & `--upstream-proxy`). Single-flight `asyncio.Lock` OAuth refresh strictly scoped to `<= 10` seats with `0600` local/container-`/tmp` persistence (Volume-free).
+- **Single-source async LiteLLM pricing & streaming accounting:** Non-blocking async LiteLLM pricing refresh (`usage.py` via `httpx.AsyncClient` + `SWARMORY_PROXY_PRICES` override + compact `FALLBACK_PRICES`), tracking `usd: None, unpriced: True` for unknown models without fabricating spend. Incremental `UsageExtractor` (O(single-event) RAM) parses Anthropic split `message_start`+`message_delta` (5m/1h cache + `web_search`), OpenAI/compat, and Gemini (`?alt=sse` + JSON streams), committing via `asyncio.shield(post_charge)` before downstream EOF.
+- **Routes & OAuth:** Native `anthropic`, `openai` (with keyless or `SWARMORY_UPSTREAM_PROXY_KEY` `--upstream-proxy` override for vLLM/LiteLLM/OpenRouter), and `gemini` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`). Single-flight `asyncio.Lock` OAuth refresh strictly scoped to `<= 10` seats with `0600` local/container-`/tmp` persistence (Volume-free) and `~/.codex/auth.json` fallback.
 
 ---
 
-## 6. Harnesses, Sandboxes, Launcher & Offline Tools
+## 6. Harnesses, Sandboxes, Launcher, CLI & MCP
 
-- **`swarmory/harnesses/` & `worker.py` & `client.py`:** `claude-code`, `codex`, `agy`, `mock`; stdlib-only `SeatClient` (`fcntl.flock` + atomic `os.replace` cursor) and stdlib-only agent CLI (`act`, `git-credential`, `inbox --hook`); `SeatWorker` runs git-free unless `SWARMORY_HAS_GIT=1`, streams normalized `harness.parse()` JSONL traces live every 2 s, uploads `.err` tails on failure, and preserves sessions across transient `429`/`5xx` outages.
-- **`swarmory/sandboxes/` & `launcher.py` & `selftest.py`:** `LocalSandbox` + 1-App/2-Function `ModalSandbox` + `run_modal_swarm()` (`proxy` Volume-free w/ LLM keys only; `server` `max_containers=1` w/ NVMe SQLite WAL + Volume backup & zero LLM keys; ephemeral NVMe seats; `block_network=True` + `setpriv --reuid=65534` candidates). `preflight(..., verify_keys=True)` validates sandbox, seats, harnesses, routes, credentials, and OAuth `<= 10` seat / `max_containers=1` limits in < 2 s; `AsyncLauncher` supervises wave startup, heartbeats, live `reconcile_op()`, and 0-leak teardown; `selftest.py` powers zero-credential `swarmory try`.
-- **`swarmory/tools/`:** `why.py` (watermark causality), `fork.py` (SQLite truncation + bare git ref rewind across `git.landed`, `git.push`, and `judge.score`), `compare.py` (equal-budget outcomes & communication metrics).
+- **`swarmory/config.py`, `swarmory/harnesses/`, `worker.py`, `client.py`:** Memorable shuffled seat names (`NAMES` 96-name pool, reserved-name enforcement); `claude-code`, `codex`, `agy`, `mock` harnesses; stdlib-only `SeatClient` (`fcntl.flock` + atomic `os.replace` cursor) and stdlib-only agent CLI (`act`, `read <ext|brief>`, `git-credential`, `inbox --hook`); `SeatWorker` runs git-free unless `SWARMORY_HAS_GIT=1`, sleeps at `$0` on self-authored or non-waking events, streams normalized `harness.parse()` JSONL traces live every 2 s, uploads `.err` tails on failure, and preserves sessions across transient `429`/`5xx`/quota outages.
+- **`swarmory/sandboxes/`, `launcher.py`, `selftest.py`:** `LocalSandbox` + 1-App/2-Function `ModalSandbox` + `run_modal_swarm()` (`proxy` Volume-free w/ LLM keys only; `server` `max_containers=1` w/ NVMe SQLite WAL + Volume backup & zero LLM keys; ephemeral NVMe seats; `block_network=True` + `setpriv --reuid=65534` candidates). `preflight(..., verify_keys=True)` validates sandbox, seats, harnesses, routes, credentials, and OAuth `<= 10` seat / `max_containers=1` limits in < 2 s; `AsyncLauncher` supervises wave startup, heartbeats, live `reconcile_op()`, and 0-leak teardown; `selftest.py` powers zero-credential `swarmory try`.
+- **`swarmory/cli.py`, `swarmory/mcp.py`, `swarmory/tools/`:** Quiet CLI (`run`, `status`, `view [--ui]`, `mcp`, `steer`, `stop`, `seat`, `budget`, `diff`, `apply`, `export`, `why`, `fork`, `compare`, `try`, plus stdlib agent `act`, `read`, `git-credential`, `inbox`), stdlib JSON-RPC 2.0 MCP server (`version 0.5.0`) with deterministic child subprocess reaping on EOF/exit/signals, and offline research tools (`why.py`, `fork.py`, `compare.py`).

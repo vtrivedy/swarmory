@@ -216,6 +216,23 @@ async def test_agent_cli_stdlib_only_act_credential_and_inbox(tmp_path: Path):
         iss_out = json.loads(p_iss.stdout)
         assert iss_out["kind"] == "a.issues.open" and iss_out["body"]["tags"] == ["bug"]
 
+        # 1b. `swarmory read <ext>` & `swarmory read brief` (100% stdlib-only GET /view/<ext>)
+        p_read_iss = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "read", "issues"],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        read_iss = json.loads(p_read_iss.stdout)
+        assert read_iss["counts"]["total"] == 1 and read_iss["issues"][0]["title"] == "Fix bug"
+
+        p_read_brief = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", stdlib_blocker, "read", "brief"],
+            env=base_env, capture_output=True, text=True, check=True,
+        )
+        read_brief = json.loads(p_read_brief.stdout)
+        assert "alice" in read_brief["seats"] and "issues" in read_brief["sections"]
+
         # 2. `swarmory git-credential get` (matching host returns token; foreign host returns empty)
         p_gc = await asyncio.to_thread(
             subprocess.run,
@@ -393,11 +410,11 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
     seed_dir.mkdir()
     (seed_dir / "README.md").write_text("# scale seed\n", encoding="utf-8")
 
-    seats = [{"name": f"seat-{i:03d}", "group": "all", "model": "deepseek/deepseek-chat"} for i in range(n_seats)]
+    seats = [{"name": f"seat-{i:03d}", "group": "all", "model": "openai/gpt-5.4-mini"} for i in range(n_seats)]
     design = load_design({
         "kit": "team",
         "group": [{"name": "all", "branch": "main"}],
-        "seat": [{"name": "seat", "group": "all", "model": "deepseek/deepseek-chat"}],
+        "seat": [{"name": "seat", "group": "all", "model": "openai/gpt-5.4-mini"}],
     }, kits_dir=KITS_DIR)
     design["seats"] = seats
     exts, hashes = load_extensions([
@@ -416,11 +433,11 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
     )
     server_app = create_app(rt)
 
-    # Mock upstream OpenAI-compat SSE responder for ProxyServer
+    # Mock upstream OpenAI SSE responder for ProxyServer
     sse_payload = (
-        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
-        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"deepseek-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
-        b'"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_cache_hit_tokens":800,"prompt_cache_miss_tokens":200}}\n\n'
+        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"gpt-5.4-mini","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
+        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"gpt-5.4-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+        b'"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":800}}}\n\n'
         b"data: [DONE]\n\n"
     )
 
@@ -432,7 +449,7 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
         async with server_app.router.lifespan_context(server_app):
             server_transport = httpx.ASGITransport(app=server_app)
             proxy = ProxyServer(
-                env={"DEEPSEEK_API_KEY": "test-key"},
+                env={"OPENAI_API_KEY": "test-key"},
                 runs={"scale-250": ("http://server", rt.gw_auth)},
                 default_run="scale-250",
                 upstream_transport=httpx.MockTransport(_mock_upstream),
@@ -488,9 +505,9 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
 
                         # 3. Streaming LLM call through ProxyServer
                         pr = await pc.post(
-                            "/model/deepseek/v1/chat/completions",
+                            "/model/openai/v1/chat/completions",
                             headers={"Authorization": f"Bearer {rt.proxy_token(name)}", "X-Swarmory-Run": "scale-250"},
-                            json={"model": "deepseek-chat", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                            json={"model": "gpt-5.4-mini", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
                         )
                         assert pr.status_code == 200 and b"[DONE]" in pr.content
 
@@ -982,10 +999,10 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_idle_sleep_teammates_guide_live_pricing_and_harbor_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Regression suite for real-run feedback: idle spin fix, teammates/sandbox guide, models.dev+LiteLLM pricing, and Harbor jobs (env/config/stderr/max_model_jobs)."""
-    from swarmory.extensions.jobs import JobsExtension, _build_job_env, default_job_runner
+    """Regression suite for real-run feedback: idle spin fix, teammates/sandbox guide, LiteLLM async pricing, and Harbor jobs (env/config/stderr/max_model_jobs)."""
+    from swarmory.extensions.jobs import JobsExtension, _build_clean_env, _build_harbor_env, default_job_runner
     from swarmory.guide import generate_guide
-    from swarmory.proxy.usage import parse_litellm, parse_models_dev, price_usage, refresh_pricing_cache
+    from swarmory.proxy.usage import parse_litellm, price_usage, refresh_pricing_cache
     from swarmory.worker import SeatWorker
 
     # 1. Idle spin loop fix: default idle_nudge_seconds=0 sleeps on empty /deliver after turn 1; wakes on real event
@@ -1057,44 +1074,54 @@ async def test_idle_sleep_teammates_guide_live_pricing_and_harbor_jobs(tmp_path:
     )
     assert "`bob`" in guide and "secret-blue" not in guide and "Your Sandbox & Coordination" in guide
 
-    # 3. Live pricing parsers (models.dev + LiteLLM) + 24h disk cache
-    md_parsed = parse_models_dev({
-        "anthropic": {"models": {"claude-opus-5-5": {"cost": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5}}}},
-        "openai": {"models": {"gpt-6.1-sol": {"cost": {"input": 2, "output": 10, "cache_read": 0.1, "context_over_200k": {"input": 4, "output": 15}}}}},
+    # 3. Single-source async LiteLLM pricing + 24h disk cache
+    ll_parsed = parse_litellm({
+        "claude-opus-5-5": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5, "cache_read_input_token_cost": 2e-7,
+        },
+        "gpt-6.1-sol": {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5,
+            "input_cost_per_token_above_200k_tokens": 4e-6, "output_cost_per_token_above_200k_tokens": 1.5e-5,
+        },
     })
-    assert abs(price_usage(md_parsed, "claude-opus-5-5", {"input": 100000, "output": 10000, "cached": 50000}) - (0.4 + 0.2 + 0.01)) < 1e-6
-    assert abs(price_usage(md_parsed, "gpt-6.1-sol", {"input": 250000, "output": 10000}) - (1.0 + 0.15)) < 1e-6
-    ll_parsed = parse_litellm({"gpt-6.2-sol": {"input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5}})
-    assert ll_parsed["gpt-6.2-sol"]["input_cost_per_token"] == 2e-6
+    assert abs(price_usage(ll_parsed, "claude-opus-5-5", {"input": 100000, "output": 10000, "cached": 50000}) - (0.4 + 0.2 + 0.01)) < 1e-6
+    assert abs(price_usage(ll_parsed, "gpt-6.1-sol", {"input": 250000, "output": 10000}) - (1.0 + 0.15)) < 1e-6
 
     cache_file = tmp_path / "pricing_cache.json"
-    cache_file.write_text(json.dumps({"fetched_at": time.time(), "models": md_parsed}), encoding="utf-8")
-    loaded_cache = refresh_pricing_cache(cache_path=cache_file, ttl_seconds=3600)
+    cache_file.write_text(json.dumps({"fetched_at": time.time(), "models": ll_parsed}), encoding="utf-8")
+    loaded_cache = await refresh_pricing_cache(cache_path=cache_file, ttl_seconds=3600)
     assert "gpt-6.1-sol" in loaded_cache and "claude-opus-5-5" in loaded_cache
 
-    # 4. Harbor jobs: preserves Modal creds (no LLM keys), passes --env + -c config, captures stderr, enforces max_model_jobs (S8/S9)
+    # 4. Harbor jobs: clean env strips Modal+LLM creds, harbor env preserves Modal (no LLM keys), sealed task.toml, --env + -c config, stderr, max_model_jobs (S8/S9)
     monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test-modal")
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-test-modal")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
-    jenv = _build_job_env(tmp_path)
+    cenv = _build_clean_env(tmp_path)
+    assert "MODAL_TOKEN_ID" not in cenv and "ANTHROPIC_API_KEY" not in cenv
+    jenv = _build_harbor_env(tmp_path)
     assert jenv.get("MODAL_TOKEN_ID") == "ak-test-modal" and "ANTHROPIC_API_KEY" not in jenv
 
+    invoked_log = tmp_path / "harbor_invoked.txt"
     fake_harbor = tmp_path / "fake_harbor.sh"
-    fake_harbor.write_text("#!/bin/sh\necho ARGS:$*\necho MODAL:$MODAL_TOKEN_ID\necho boom-on-stderr >&2\nexit 1\n", encoding="utf-8")
+    fake_harbor.write_text(
+        f"#!/bin/sh\necho \"ARGS:$*\" > {invoked_log}\necho \"MODAL:$MODAL_TOKEN_ID\" >> {invoked_log}\necho boom-on-stderr >&2\nexit 1\n",
+        encoding="utf-8",
+    )
     fake_harbor.chmod(0o755)
     monkeypatch.setenv("HARBOR", str(fake_harbor))
     repo = tmp_path / "harbor_repo"
     (repo / "tasks" / "t1").mkdir(parents=True)
-    (repo / "tasks" / "t1" / "task.toml").write_text("[task]\nname='t1'\n", encoding="utf-8")
+    (repo / "tasks" / "t1" / "task.toml").write_text('[task]\nname = "t1"\n[environment]\nnetwork_mode = "no-network"\n', encoding="utf-8")
     (repo / "cfg.yaml").write_text("agent: oracle\n", encoding="utf-8")
     jres = default_job_runner({"path": "tasks/t1", "agent": "oracle", "attempts": 1, "env": "modal", "config": "cfg.yaml"}, repo, 10.0)
     assert jres["ok"] is False and jres["env"] == "modal"
-    assert "--env modal" in jres["trials"][0]["out"] and "-c " in jres["trials"][0]["out"]
-    assert "MODAL:ak-test-modal" in jres["trials"][0]["out"]
-    assert "boom-on-stderr" in jres["trials"][0]["err"] and "boom-on-stderr" in jres["error"]
+    logged = invoked_log.read_text(encoding="utf-8")
+    assert "--env modal" in logged and "-c " in logged and "MODAL:ak-test-modal" in logged
+    assert "boom-on-stderr" in jres["error"]
 
     # max_model_jobs (S9): cap model jobs at 1 while allowing oracle/nop concurrently
-    gate = asyncio.Event()
     def _slow_runner(job, workdir, timeout):
         time.sleep(0.05)
         return {"ok": True, "passed": 1, "total": 1, "trials": []}
@@ -1112,3 +1139,203 @@ async def test_idle_sleep_teammates_guide_live_pricing_and_harbor_jobs(tmp_path:
         rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "or1", "body": {"path": "tasks/t1", "agent": "oracle"}}).encode())
     finally:
         rt_j.close()
+
+
+def test_cli_budget_design_preservation_none_and_s10_seed_stripping(tmp_path: Path):
+    """Verify --budget defaults to None (never clobbers design.toml or --subscription), --budget none uncaps, and S10 seed stripping works."""
+    import shutil
+    from swarmory.cli import build_parser, prepare_run_config
+
+    design_file = tmp_path / "design.toml"
+    design_file.write_text(
+        'kit = "chat"\n[budget]\nusd = 12.5\n[[seat]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n',
+        encoding="utf-8",
+    )
+    # 1. Omitting --budget preserves design.toml [budget] usd
+    ns1 = build_parser().parse_args(["run", "--design", str(design_file), "--out", str(tmp_path / "r1")])
+    cfg1, *_ = prepare_run_config(ns1)
+    assert cfg1["budget"]["usd"] == pytest.approx(12.5)
+
+    # 2. --budget none explicitly uncaps design.toml budget
+    ns2 = build_parser().parse_args(["run", "--design", str(design_file), "--budget", "none", "--out", str(tmp_path / "r2")])
+    cfg2, *_ = prepare_run_config(ns2)
+    assert "usd" not in (cfg2.get("budget") or {})
+
+    # 3. --subscription without --budget does NOT impose a $5 cap
+    ns3 = build_parser().parse_args(["run", "--team", "mock:mock=1", "--kit", "chat", "--subscription", "--out", str(tmp_path / "r3")])
+    cfg3, *_ = prepare_run_config(ns3)
+    assert (cfg3.get("budget") or {}).get("usd") is None
+
+    # 4. S10 seed stripping: strips .env*, *.pem, *.key, out-of-tree symlinks, and AGENTS/CLAUDE/GEMINI.md (unless --keep-agent-docs)
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    seed = tmp_path / "seed_repo"
+    (seed / "sub").mkdir(parents=True)
+    (seed / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (seed / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (seed / ".env.local").write_text("TOKEN=secret\n", encoding="utf-8")
+    (seed / "cert.pem").write_text("PEM", encoding="utf-8")
+    (seed / "priv.key").write_text("KEY", encoding="utf-8")
+    (seed / "AGENTS.md").write_text("target agent doc", encoding="utf-8")
+    (seed / "CLAUDE.md").write_text("target claude doc", encoding="utf-8")
+    (seed / "GEMINI.md").write_text("target gemini doc", encoding="utf-8")
+    (seed / "sub" / "CLAUDE.md").write_text("nested claude doc", encoding="utf-8")
+    os.symlink(str(outside), seed / "escape_link.txt")
+    os.symlink("app.py", seed / "ok_link.py")
+
+    ns_strip = build_parser().parse_args(["run", str(seed), "--team", "mock:mock=1", "--kit", "team", "--out", str(tmp_path / "r4")])
+    _, _, eff_seed, _, _, staged = prepare_run_config(ns_strip)
+    try:
+        assert eff_seed is not None
+        assert (eff_seed / "app.py").is_file()
+        assert (eff_seed / "ok_link.py").is_symlink()
+        for stripped in (".env", ".env.local", "cert.pem", "priv.key", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/CLAUDE.md", "escape_link.txt"):
+            assert not (eff_seed / stripped).exists() and not (eff_seed / stripped).is_symlink(), f"{stripped} should be stripped"
+    finally:
+        if staged:
+            shutil.rmtree(staged, ignore_errors=True)
+
+    ns_keep = build_parser().parse_args(["run", str(seed), "--team", "mock:mock=1", "--kit", "team", "--keep-agent-docs", "--out", str(tmp_path / "r5")])
+    _, _, eff_keep, _, _, staged_keep = prepare_run_config(ns_keep)
+    try:
+        assert eff_keep is not None
+        assert (eff_keep / "AGENTS.md").is_file() and (eff_keep / "CLAUDE.md").is_file() and (eff_keep / "GEMINI.md").is_file()
+        assert not (eff_keep / ".env").exists() and not (eff_keep / "priv.key").exists() and not (eff_keep / "escape_link.txt").is_symlink()
+    finally:
+        if staged_keep:
+            shutil.rmtree(staged_keep, ignore_errors=True)
+
+
+def test_builtin_verb_schemas_exact_parity():
+    """Verify CLI BUILTIN_VERB_SCHEMAS stays 100% identical to all built-in extension verb schemas."""
+    from swarmory.cli import BUILTIN_VERB_SCHEMAS
+
+    reg = get_extensions_registry()
+    actual: dict[str, dict] = {}
+    for cls in reg.values():
+        actual.update(cls().verbs)
+    assert BUILTIN_VERB_SCHEMAS == actual
+
+
+def test_readonly_tracestore_offline_embargo_and_reader_folding(tmp_path: Path):
+    """Verify read_only TraceStore never writes to disk (even on 0o555 dir), offline embargo detects use='embargo', and reader folds judge lands, unpriced calls, and clears stale errors."""
+    run_dir = tmp_path / "ro_run"
+    sec = _make_secrets()
+    design = load_design({
+        "kit": "eval",
+        "group": [{"name": "red", "branch": "red"}, {"name": "blue", "branch": "blue"}],
+        "seat": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}],
+    }, kits_dir=KITS_DIR)
+    rt = Runtime(run_dir, {**design, "run_id": "ro-embargo"}, sec)
+    try:
+        # Simulate refusal -> subsequent successful turn (must clear stale last_error), unpriced charge, and judge land
+        rt.append("sys", "sys.refusal", {"seat": "r1", "verb": "issues.claim_next", "kind": "no_ready_issue", "text": "none"}, key="ref1", to="r1", group="red")
+        rt.append("sys", "sys.turn.end", {"seat": "r1", "turn": 1, "status": "ok"}, key="te1", group="red")
+        rt.append("meter", "meter.charge", {"call": "u1", "seat": "r1", "usd": None, "unpriced": True, "tokens": 200}, key="u1", group="red")
+        rt.append("judge", "judge.score", {"target": "t1", "line": "red", "score": 0.95, "by": "r1", "landed": True, "tip": "a1b2c3d4" * 5}, key="js1", group="red")
+    finally:
+        rt.close()
+    (run_dir / "config.json").write_text(json.dumps({**design, "run_id": "ro-embargo"}), encoding="utf-8")
+
+    # Lock run_dir read-only (0o555) with NO traces/ directory!
+    assert not (run_dir / "traces").exists()
+    os.chmod(run_dir, 0o555)
+    try:
+        vs = ViewerState(run_dir=run_dir)
+        try:
+            assert vs.traces.read_only is True
+            assert not (run_dir / "traces").exists(), "read-only ViewerState must never create traces/"
+            assert vs.traces.search(q="anything")["items"] == []
+            assert vs.traces.seat_trace("r1")["items"] == []
+            sm = vs.summary(force=True)
+            assert sm["embargo"] is True
+            assert sm["main_pulse"]["lands"] == 1
+            assert sm["main_pulse"]["tips"]["red"] == "a1b2c3d4" * 5
+            assert sm["spent"]["unpriced"] == 1
+        finally:
+            vs.close()
+
+        st = build_status_report(run_dir)
+        assert st["health"] == "healthy", f"stale refusal should clear after turn.end, got {st}"
+        assert st["seats"]["r1"]["last_error"] is None
+        assert st["seats"]["r1"]["unpriced"] == 1
+        assert st["main_pulse"]["lands"] == 1
+
+        w = why_event(run_dir, "r1")
+        assert w["embargo"] is True
+    finally:
+        os.chmod(run_dir, 0o755)
+
+
+def test_viewer_js_private_dm_fmt_text_and_mcp_child_cleanup(tmp_path: Path):
+    """Verify view.html isPrivateMsg/fmtText correctness and MCP server version/notifications/schema/child reaping on EOF."""
+    import shutil
+    import sys
+    from swarmory.mcp import SERVER_INFO, TOOLS, SwarmoryMCPServer
+
+    # 1. Verify view.html isPrivateMsg & fmtText via Node.js if installed
+    if shutil.which("node"):
+        html_path = REPO_ROOT / "swarmory" / "viewer" / "view.html"
+        js_check = (
+            "const fs = require('fs');\n"
+            f"const html = fs.readFileSync({json.dumps(str(html_path))}, 'utf8');\n"
+            "const src = html.match(/<script>([\\s\\S]*?)<\\/script>/)[1];\n"
+            "const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\n"
+            "const fnPriv = new Function('return (' + src.match(/function isPrivateMsg\\([\\s\\S]*?\\n  \\}/)[0] + ')')();\n"
+            "const seats = new Set(['alice', 'bob']);\n"
+            "// 2-member topic channel (to=null, topics=['seat:alice','seat:bob']) MUST NOT be a private DM!\n"
+            "if (fnPriv({kind:'a.channels.send', to:null, group:'all', topics:['seat:alice','seat:bob']}, seats) !== false) throw new Error('2-member channel misclassified as DM');\n"
+            "// Explicit DM to specific seat IS private\n"
+            "if (fnPriv({kind:'a.channels.send', to:'bob', group:'all', topics:['seat:alice','seat:bob']}, seats) !== true) throw new Error('real DM missed');\n"
+            "// Broadcast to all or group is NOT private\n"
+            "if (fnPriv({kind:'a.channels.send', to:'all', group:'all', topics:['all']}, seats) !== false) throw new Error('broadcast misclassified');\n"
+            "const fnFmt = new Function('esc', 'lastModel', 'return (' + src.match(/function fmtText\\([\\s\\S]*?\\n  \\}/)[0] + ')')(esc, {issueIds: new Set(['i1']), knownShas: new Set()});\n"
+            "const out = fnFmt('Check i32 and i64 and defaced and 12345678 vs i1 and a1b2c3d4');\n"
+            "if (out.includes('data-open-issue=\"i32\"') || out.includes('data-open-issue=\"i64\"')) throw new Error('i32/i64 turned into fake issue button: ' + out);\n"
+            "if (out.includes('data-open-commit=\"defaced\"') || out.includes('data-open-commit=\"12345678\"')) throw new Error('defaced/digits turned into fake commit button: ' + out);\n"
+            "if (!out.includes('data-open-issue=\"i1\"') || !out.includes('data-open-commit=\"a1b2c3d4\"')) throw new Error('real refs not linked: ' + out);\n"
+        )
+        subprocess.run(["node", "-e", js_check], check=True, capture_output=True, text=True)
+
+    # 2. Verify MCP metadata, schemas, notification silence, and child cleanup on stdin EOF
+    assert SERVER_INFO["version"] == "0.5.0"
+    by_name = {t["name"]: t["inputSchema"]["properties"] for t in TOOLS}
+    assert "seq" in by_name["swarmory_why"]
+    assert {"reset_to", "fresh_session"} <= set(by_name["swarmory_seat"])
+
+    srv = SwarmoryMCPServer()
+    assert srv.handle_request({"jsonrpc": "2.0", "method": "ping"}) is None
+    assert srv.handle_request({"jsonrpc": "2.0", "id": None, "method": "notifications/initialized"}) is None
+
+    # Spawn a real sleep child through MCP server and prove stdin EOF reaps/terminates it!
+    child_pid_file = tmp_path / "child.pid"
+    mcp_driver = (
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "import swarmory.mcp as m\n"
+        "orig_init = m.SwarmoryMCPServer.__init__\n"
+        "def patched_init(self):\n"
+        "    orig_init(self)\n"
+        "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "    self._procs.append(p)\n"
+        f"    Path({json.dumps(str(child_pid_file))}).write_text(str(p.pid))\n"
+        "m.SwarmoryMCPServer.__init__ = patched_init\n"
+        "raise SystemExit(m.serve_stdio())\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", mcp_driver],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+    proc.stdin.flush()
+    assert json.loads(proc.stdout.readline().decode())["id"] == 1
+    child_pid = int(child_pid_file.read_text().strip())
+    # Close stdin -> EOF must trigger srv.shutdown() and kill child_pid!
+    proc.stdin.close()
+    proc.wait(timeout=10)
+    assert proc.returncode == 0
+    # Confirm child_pid is dead (os.kill(pid, 0) raises ProcessLookupError)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)

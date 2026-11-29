@@ -34,7 +34,6 @@ class _GroupJudgeState:
         self.verdicts: dict[str, dict[str, Any]] = {}
         self.standing: dict[tuple[str, str], dict[str, Any]] = {}
         self.sealed: dict[tuple[str, str], dict[str, Any]] = {}
-        self.dedup: dict[tuple[str, str, str], str] = {}
 
 
 class JudgeExtension(BaseExtension):
@@ -71,6 +70,7 @@ class JudgeExtension(BaseExtension):
         self.targets: dict[str, dict[str, Any]] = {t["id"]: dict(t) for t in (self.mission.get("target") or ())}
 
         self._groups: dict[str, _GroupJudgeState] = {}
+        self._group_branches: dict[str, str] = {}
         self._seed_cache: tuple[str, dict[str, tuple[str, str, int]]] | None = None
         self._line_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._buf_lock = threading.Lock()
@@ -285,16 +285,22 @@ class JudgeExtension(BaseExtension):
                 ))
         return emitted
 
+    def _resolve_line(self, group: str | None) -> str:
+        if self._git_ext is not None:
+            return self._git_ext.group_branch(group)
+        if group and group in self._group_branches:
+            return self._group_branches[group]
+        return "main" if group in (None, "all") else group
+
     def on_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._grp(ev.group), ev.body
         if kind == "a.judge.submit":
             tid = body.get("target") or next(iter(self.targets), "default")
-            line = self._git_ext.group_branch(ev.group) if self._git_ext is not None else (ev.group or "main")
+            line = self._resolve_line(ev.group)
             st.counter += 1
             aid = f"a{st.counter}"
             st.seq_to_aid[ev.seq] = aid
             st.attempts[aid] = {"id": aid, "n": st.counter, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "group": ev.group, "line": line, "target": tid, "commit": body["commit"], "expect": body.get("expect"), "note": body.get("note")}
-            st.dedup.setdefault((ev.by, tid, body["commit"]), aid)
             item = (ev.group or "_global", aid)
             if self._queue is not None and self._loop is not None and not self._loop.is_closed():
                 try:
@@ -306,6 +312,8 @@ class JudgeExtension(BaseExtension):
                 self._pending_aids.append(item)
         elif kind == "judge.score":
             aid = body.get("attempt", "")
+            if ev.group and body.get("line"):
+                self._group_branches[ev.group] = body["line"]
             st.verdicts[aid] = dict(body)
             if body.get("landed"):
                 st.standing[(body["line"], body["target"])] = {"attempt": aid, "tip": body.get("tip"), "score": body.get("score"), "by": body.get("by"), "tick": ev.tick}
@@ -341,6 +349,11 @@ class JudgeExtension(BaseExtension):
             self.sandbox_kind = str(config["sandbox_kind"])
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self._git_ext = self._sync_rt.exts.by_name.get("git_repo")
+        if self._git_ext is not None:
+            for st in self._groups.values():
+                for aid, att in st.attempts.items():
+                    if aid not in st.verdicts:
+                        att["line"] = self._git_ext.group_branch(att["group"])
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()
         for grp_key, aid in self._pending_aids:

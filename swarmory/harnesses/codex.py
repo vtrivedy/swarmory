@@ -40,7 +40,6 @@ class CodexHarness:
         llm: Endpoint,
         *,
         model: str | None = None,
-        meta: dict[str, Any] | None = None,
         hooks_midturn: bool = False,
     ) -> None:
         config = Path.home() / self.home / "config.toml"

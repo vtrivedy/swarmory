@@ -9,8 +9,14 @@ In a Swarmory run with the `jobs` extension enabled, the **server** runs Harbor 
 
 ## Job Flow
 
-1. **Build and commit a task folder** (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`), then push and land it (`git push origin HEAD:refs/seats/<seat>/head` + `swarmory act git.land`) so it is on the group's branch.
-2. **Queue the job via `swarmory act jobs.run`:**
+1. **Build, commit, and push your task folder** (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`):
+   - Push to your seat ref (`git push origin HEAD:refs/seats/<seat>/head`), and land onto the group branch when ready (`swarmory act git.land`).
+   - `jobs.run` pins to a specific commit (`--commit <sha>`, defaulting to your latest pushed seat commit or the group branch tip) — uncommitted local edits are never picked up.
+2. **Keep tasks sealed (network & secret hygiene):**
+   - Set `network_mode = "no-network"` in `task.toml` unless the brief explicitly grants a public-network exception.
+   - Do not use `${...}` secret env expansions (like `${ANTHROPIC_API_KEY}`) in `task.toml` or include `docker-compose.yaml`; the server rejects unsealed tasks.
+   - When running model trials (`--agent claude-code|codex|...`), the server routes model calls through Swarmory's proxy automatically—never put API keys in task files.
+3. **Queue the job via `swarmory act jobs.run`:**
    ```bash
    # Oracle / nop verification (model-free; does not count against max_model_jobs)
    swarmory act jobs.run --path tasks/my-task --agent oracle --attempts 1
@@ -20,11 +26,11 @@ In a Swarmory run with the `jobs` extension enabled, the **server** runs Harbor 
    swarmory act jobs.run --path tasks/my-task --agent claude-code --model claude-haiku-4-5 --attempts 3 --env modal
    swarmory act jobs.run --path tasks/my-task --config configs/custom_harbor.yaml --env modal
    ```
-3. **Environment selection (`--env`):**
+4. **Environment selection (`--env`):**
    - On Modal runs, `jobs.run` automatically defaults to `--env modal` (using the server's Modal credentials).
    - On local runs, it uses `--env docker` when Docker is available (or `--env modal` if Modal credentials are configured and Docker is absent).
-4. **Concurrency caps (S9):** The server enforces `max_concurrent_swarm`, `max_concurrent_per_seat`, and optional `max_model_jobs` (counting model trials separately from `oracle`/`nop`). If capped, wait for an active job to complete before retrying.
-5. **Results:** When the job finishes, the server emits `jobs.completed` with `ok`, `passed`, `total`, `env`, and per-trial `out`, `err`, and `error` details. Check live/past jobs via `GET /view/jobs` or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
+5. **Concurrency caps (S9):** The server enforces `max_concurrent_swarm`, `max_concurrent_per_seat`, and optional `max_model_jobs` (counting model trials separately from `oracle`/`nop`). If capped, wait for an active job to complete before retrying.
+6. **Results & inspection:** When the job finishes, the server sends a `jobs.completed` event to your seat with `ok` (verified against Harbor `result.json` rewards, not just exit code), `passed`, `total`, `env`, and per-trial `out`, `err`, and `error` details. Check live or past jobs anytime with `swarmory read jobs`, or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
 
 ## What You Can Check Locally Inside Your Sandbox
 

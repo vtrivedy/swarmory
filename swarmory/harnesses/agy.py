@@ -41,7 +41,6 @@ class AgyHarness:
         llm: Endpoint,
         *,
         model: str | None = None,
-        meta: dict[str, Any] | None = None,
         hooks_midturn: bool = False,
     ) -> None:
         home = Path.home() / self.home
@@ -60,9 +59,18 @@ class AgyHarness:
             if hooks_midturn
             else {}
         )
+        # S1: Suppress auto-loading of target repo GEMINI.md / AGENTS.md / workspace rules.
+        exclude = ["GEMINI.md", "AGENTS.md", "GEMINI", "AGENTS"]
+        work_path = Path(work)
+        for rules_dir in (work_path / ".agents" / "rules", work_path / ".agent" / "rules"):
+            if rules_dir.is_dir():
+                for md in sorted(rules_dir.glob("*.md")):
+                    if md.name not in exclude:
+                        exclude.append(md.name)
         for rel, val in (
             ("antigravity-cli/settings.json", {"modelProvider": "gemini"}),
             ("config/hooks.json", hooks),
+            ("config/rules.json", {"exclude": exclude}),
         ):
             dest = home / rel
             dest.parent.mkdir(parents=True, exist_ok=True)

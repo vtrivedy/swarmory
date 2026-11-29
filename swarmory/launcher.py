@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ from swarmory.proxy.usage import SELF_HOSTED_PROVIDERS, model_provider
 from swarmory.sandboxes.base import check_seat_env
 
 SAFE_LOCAL_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
+logger = logging.getLogger(__name__)
 
 
 class PreflightError(ValueError):
@@ -54,8 +56,36 @@ def _ping_provider_key(prov: str, key: str, timeout: float = 2.0) -> None:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise PreflightError(f"provider {prov!r} rejected API key (HTTP {exc.code})") from None
-    except Exception:
+    except Exception as exc:
+        logger.warning("preflight key ping for %s failed (non-HTTP): %s", prov, exc)
         return
+
+
+def _validate_codex_auth(host_env: dict[str, str], *, allow_default_home: bool) -> str | None:
+    """Validate CODEX_AUTH_JSON env value or local ~/.codex/auth.json without logging secrets."""
+    raw = (host_env.get("CODEX_AUTH_JSON") or "").strip()
+    if raw:
+        cand = Path(raw).expanduser()
+        if not raw.startswith("{") and cand.is_file():
+            raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            obj = json.loads(raw)
+            if not isinstance(obj, dict) or not obj:
+                return "CODEX_AUTH_JSON must be a non-empty JSON object"
+            return None
+        except ValueError:
+            return "CODEX_AUTH_JSON is not valid JSON"
+    codex_home = (host_env.get("CODEX_HOME") or "").strip()
+    auth_path = (Path(codex_home).expanduser() / "auth.json") if codex_home else (Path.home() / ".codex" / "auth.json" if allow_default_home else None)
+    if auth_path is not None and auth_path.is_file():
+        try:
+            obj = json.loads(auth_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj:
+                return None
+            return f"{auth_path} must contain a non-empty JSON object"
+        except (OSError, ValueError):
+            return f"{auth_path} is not valid JSON"
+    return "OAuth subscription mode requires CODEX_AUTH_JSON or a valid ~/.codex/auth.json"
 
 
 def preflight(
@@ -120,10 +150,10 @@ def preflight(
             prov = "google"
         route = _route_for_provider(prov) if prov else None
         if prov:
-            if route is None and prov not in SELF_HOSTED_PROVIDERS:
+            if route is None and not upstream_proxy and prov not in SELF_HOSTED_PROVIDERS:
                 raise PreflightError(f"seat {sname!r}: unsupported model provider {prov!r} for model {model!r}")
             provs = frozenset(getattr(h, "providers", ()) or ())
-            if provs and prov not in provs and not (prov in SELF_HOSTED_PROVIDERS and "openai" in provs):
+            if provs and prov not in provs and not ((upstream_proxy or prov in SELF_HOSTED_PROVIDERS) and "openai" in provs):
                 raise PreflightError(f"seat {sname!r}: harness {hname!r} does not support provider {prov!r} (model {model!r})")
 
         if upstream_proxy or (prov in SELF_HOSTED_PROVIDERS) or route is None:
@@ -132,10 +162,13 @@ def preflight(
         login_var = getattr(route, "login_var", None)
         if subscription and login_var:
             oauth_seats += 1
-            if not (host_env.get(login_var) or "").strip():
+            if login_var == "CODEX_AUTH_JSON":
+                if err := _validate_codex_auth(host_env, allow_default_home=(env is None)):
+                    raise PreflightError(f"seat {sname!r}: {err}")
+            elif not (host_env.get(login_var) or "").strip():
                 raise PreflightError(f"seat {sname!r}: OAuth subscription mode requires {login_var} in proxy environment")
         elif getattr(route, "require_key", True):
-            env_keys = (route.env_key, "GOOGLE_API_KEY") if route.env_key == "GEMINI_API_KEY" else (route.env_key,)
+            env_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY") if (prov == "google" or route.env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY")) else (route.env_key,)
             found = next(((host_env.get(k) or "").strip() for k in env_keys if (host_env.get(k) or "").strip()), "")
             if not found:
                 raise PreflightError(f"seat {sname!r}: missing API key for provider {prov!r} (set {' or '.join(env_keys)})")
@@ -366,7 +399,7 @@ class AsyncLauncher:
         for name, sid in list(self.sandbox_ids.items()):
             if sid not in live_ids:
                 del self.sandbox_ids[name]
-                rc = self.sandbox.poll_exit(sid) if hasattr(self.sandbox, "poll_exit") else 0
+                rc = await asyncio.to_thread(self.sandbox.poll_exit, sid) if hasattr(self.sandbox, "poll_exit") else 0
                 if rc == 0:
                     self.exited_clean.add(name)
                     exited.append(name)
@@ -407,13 +440,18 @@ class AsyncLauncher:
         deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
         tick_period = float(self.rt.tick_cfg.get("period", 30))
         last_tick = time.monotonic()
+        last_seen_tick = self.rt.tick
         try:
             await self.start_waves()
             while not self.rt.ended and not self._stop_event.is_set():
                 await asyncio.sleep(self.reconcile_interval)
-                if self.rt.tick_driver == "wall" and not self.rt.ended and (time.monotonic() - last_tick) >= tick_period:
+                if self.rt.tick != last_seen_tick:
+                    last_seen_tick = self.rt.tick
+                    last_tick = time.monotonic()
+                elif self.rt.tick_driver == "wall" and not self.rt.ended and (time.monotonic() - last_tick) >= tick_period:
                     last_tick = time.monotonic()
                     self.rt.step_tick()
+                    last_seen_tick = self.rt.tick
                 await self.check_liveness()
                 active = [n for n, s in self.rt.seats.items() if self._is_runnable(s) and self.rt.seat_states.get(n) != "removed"]
                 if active and all(n not in self.sandbox_ids and (n in self.exited_clean or self.restart_counts.get(n, 0) > self.max_restarts) for n in active):

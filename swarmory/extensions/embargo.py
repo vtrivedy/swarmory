@@ -5,7 +5,7 @@ import heapq
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, EmittedEvent, Event, RouteDirective, RunView
+from swarmory.core.extensions import INTERNAL_KINDS, Act, BaseExtension, EmittedEvent, Event, RouteDirective, RunView
 from swarmory.extensions.view import scope_group
 
 
@@ -20,15 +20,14 @@ class EmbargoExtension(BaseExtension):
     def __init__(
         self,
         every: int = 0,
-        lagged: tuple[str, ...] | list[str] = (),
-        extra: int = 0,
         exempt_kinds: tuple[str, ...] | list[str] = (),
     ) -> None:
         self.every = max(0, int(every))
-        self.lagged = frozenset(lagged)
-        self.extra = max(0, int(extra))
         self.exempt_kinds = frozenset(exempt_kinds)
         self._visible_seq_by_group: dict[str, int] = {}
+        self._seq_to_vseq: dict[int, int] = {}
+        self._known_groups: set[str] = set()
+        self._released_keys: set[str] = set()
         self._delayed_heap: list[tuple[int, int, str, dict[str, Any]]] = []
 
     def next_visible_seq(self, group: str) -> int:
@@ -39,25 +38,25 @@ class EmbargoExtension(BaseExtension):
     def visible_count(self, group: str) -> int:
         return self._visible_seq_by_group.get(group, 0)
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
-        # Block any cross-group addressing under embargo (view.seats is strictly scoped to viewer_group)
-        to = act.to
-        if to is not None and to not in ("all", act.group) and to not in view.seats:
-            return Refusal("embargoed", "cross-group addressing is blocked under embargo", 403)
-        return None
-
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
-        if ev.group is None or ev.kind in self.exempt_kinds:
-            return None
-
+    def on_event(self, ev: Event) -> None:
+        if ev.kind == "sys.boot":
+            self._known_groups.update(ev.body.get("groups") or ())
+            return
+        if ev.kind == "op.add":
+            if grp := (ev.body.get("seat") or {}).get("group"):
+                self._known_groups.add(grp)
+            return
+        if ev.kind == "embargo.release":
+            self._released_keys.add(ev.key)
+        if ev.kind in INTERNAL_KINDS or ev.group is None or ev.kind in self.exempt_kinds:
+            return
         grp = ev.group
-        # Contiguous per-group visible_seq (1, 2, 3, ...) prevents cross-group sequence gap leakage
+        self._known_groups.add(grp)
         vseq = self.next_visible_seq(grp)
-
-        # If conference release is enabled (every > 0), queue cross-group summaries for next release tick
+        self._seq_to_vseq[ev.seq] = vseq
         if self.every > 0 and not ev.kind.startswith("sys.") and ev.kind != "embargo.release":
             release_tick = (ev.tick // self.every + 1) * self.every
-            for peer_grp in view.groups:
+            for peer_grp in sorted(self._known_groups):
                 if peer_grp == grp:
                     continue
                 heapq.heappush(
@@ -76,6 +75,22 @@ class EmbargoExtension(BaseExtension):
                     ),
                 )
 
+    def validate(self, act: Act, view: RunView) -> Refusal | None:
+        # Block any cross-group addressing under embargo (view.seats is strictly scoped to viewer_group)
+        to = act.to
+        if to is not None and to not in ("all", act.group) and to not in view.seats:
+            return Refusal("embargoed", "cross-group addressing is blocked under embargo", 403)
+        return None
+
+    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.group is None or ev.kind in self.exempt_kinds:
+            return None
+
+        grp = ev.group
+        vseq = self._seq_to_vseq.get(ev.seq)
+        if vseq is None:
+            vseq = self.next_visible_seq(grp)
+
         # Strictly confine immediate delivery to ev.group (preserve finer intra-group topics from channels)
         if ev.kind == "a.channels.send" and view.has_ext("channels"):
             return RouteDirective(visible_seq=vseq)
@@ -91,10 +106,13 @@ class EmbargoExtension(BaseExtension):
         out: list[EmittedEvent] = []
         while self._delayed_heap and self._delayed_heap[0][0] <= ev.tick:
             release_tick, src_seq, target_grp, payload = heapq.heappop(self._delayed_heap)
+            rkey = f"release:{target_grp}:{src_seq}"
+            if rkey in self._released_keys:
+                continue
             out.append(
                 EmittedEvent(
                     kind="embargo.release",
-                    key=f"release:{target_grp}:{src_seq}",
+                    key=rkey,
                     to=target_grp,
                     group=target_grp,
                     body=payload,

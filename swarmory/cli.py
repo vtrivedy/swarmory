@@ -15,21 +15,66 @@ BUILTIN_VERB_SCHEMAS: dict[str, dict[str, tuple]] = {
     "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
     "channels.join": {"channel": ("str", 40)},
     "channels.leave": {"channel": ("str", 40)},
-    "channels.send": {"channel": ("str", 40), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
+    "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
     "git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))},
     "issues.open": {"title": ("str", 200), "body": ("opt", ("str", 4096)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
     "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
     "issues.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
     "issues.release": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
     "issues.comment": {"id": ("str", 64), "text": ("str", 4096)},
-    "issues.close": {"id": ("str", 64), "resolution": ("opt", ("str", 32)), "note": ("opt", ("str", 1024))},
+    "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", ("done", "wontfix", "duplicate")))},
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256))},
+    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
     "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024))},
-    "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 4096))},
-    "review.approve": {"commit": ("str", 40), "verdict": ("str", 32), "text": ("str", 4096)},
+    "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
+    "review.approve": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
 }
+
+_SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
+_AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
+
+
+def _is_stripped_seed_file(name: str, *, keep_agent_docs: bool = False) -> bool:
+    low = name.lower()
+    if low == ".env" or low.startswith(".env.") or low.endswith(".pem") or low.endswith(".key"):
+        return True
+    return (not keep_agent_docs) and (name.upper() in _AGENT_DOC_NAMES)
+
+
+def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = False) -> None:
+    """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs (S10)."""
+    src_resolved = src_root.resolve()
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for cur_dir, dirs, files in os.walk(src_resolved, followlinks=False):
+        cur_path = Path(cur_dir)
+        rel = cur_path.relative_to(src_resolved)
+        target_dir = dst_root / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        keep_dirs: list[str] = []
+        for d in dirs:
+            if d in _SEED_SKIP_DIRS:
+                continue
+            dp = cur_path / d
+            if dp.is_symlink():
+                tgt = dp.resolve(strict=False)
+                if tgt.is_relative_to(src_resolved) and tgt.exists() and not _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
+                    os.symlink(os.readlink(dp), target_dir / d)
+                continue
+            keep_dirs.append(d)
+        dirs[:] = keep_dirs
+        for fname in files:
+            if _is_stripped_seed_file(fname, keep_agent_docs=keep_agent_docs):
+                continue
+            fp = cur_path / fname
+            dst_fp = target_dir / fname
+            if fp.is_symlink():
+                tgt = fp.resolve(strict=False)
+                if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
+                    continue
+                os.symlink(os.readlink(fp), dst_fp)
+            else:
+                shutil.copy2(fp, dst_fp)
 
 
 def _resolve_op_target(args: argparse.Namespace) -> tuple[str, str]:
@@ -66,7 +111,7 @@ def build_status_report(run_dir: Path) -> dict[str, Any]:
         "run_id": f["run_id"], "health": health, "reasons": reasons, "tick": f["tick"], "ended": f["ended"],
         "end_why": f["end_why"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"], "main_pulse": mp,
         "seats": {s: {"group": i["group"], "model": i["model"], "state": "paused" if (i["paused_until"] > now and i["state"] != "removed") else i["state"],
-                      "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"], "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1), "last_error": i["last_error"]}
+                      "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"], "unpriced": i.get("unpriced", 0), "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1), "last_error": i["last_error"]}
                   for s, i in sorted(seats.items())},
     }
 
@@ -114,7 +159,16 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     elif args.team: design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
     else: raise SystemExit("error: specify --design <path> or --team harness:model[=count]")
     if args.blind: design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "blind": True})
-    if args.budget is not None: design.setdefault("budget", {})["usd"] = float(args.budget)
+    if args.budget is not None:
+        raw_b = str(args.budget).strip().lower()
+        if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
+            if isinstance(design.get("budget"), dict):
+                design["budget"].pop("usd", None)
+        else:
+            try:
+                design.setdefault("budget", {})["usd"] = float(raw_b)
+            except ValueError:
+                raise SystemExit(f"error: invalid --budget value {args.budget!r} (expected float or 'none')") from None
     run_id = f"run-{secrets.token_hex(4)}"
     run_dir = Path(args.out).resolve() / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -152,7 +206,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     if any(e.get("use") == "git_repo" for e in design.get("extension") or ()) and (seed_src is not None or brief_text is not None):
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
         if seed_src is not None and seed_src.is_dir():
-            shutil.copytree(seed_src, staged_seed, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "runs", ".venv"))
+            _copy_seed_tree(seed_src, staged_seed, keep_agent_docs=bool(getattr(args, "keep_agent_docs", False)))
         if brief_text is not None:
             (staged_seed / "BRIEF.md").write_text(brief_text, encoding="utf-8")
         eff_seed = staged_seed
@@ -171,7 +225,11 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         try: preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy, verify_keys=not bool(args.upstream_proxy))
         except PreflightError as exc: raise SystemExit(f"preflight failed: {exc}") from None
 
-        exts, hashes = load_extensions([({**e, "seed_path": str(seed_path)} if e.get("use") == "git_repo" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]])
+        ext_base = Path(args.design).resolve().parent if args.design else None
+        exts, hashes = load_extensions(
+            [({**e, "seed_path": str(seed_path)} if e.get("use") == "git_repo" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
+            base_dir=ext_base,
+        )
         cfg["cid"] = compute_cid(cfg, hashes)
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
@@ -205,6 +263,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         px_task = asyncio.create_task(px_srv.serve())
         while not px_srv.started: await asyncio.sleep(0.02)
         proxy_url = f"http://127.0.0.1:{px_srv.servers[0].sockets[0].getsockname()[1]}"
+        rt.config["proxy_url"] = proxy_url
 
         (run_dir / "live.json").write_text(json.dumps({"run_id": cfg["run_id"], "url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2), encoding="utf-8")
         launcher = AsyncLauncher(rt, make_sandbox("local"), server_url=server_url, proxy_url=proxy_url, run_timeout_seconds=args.seconds)
@@ -214,6 +273,10 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             print(f"{cfg['run_id']} ended={res['ended']} tick={res['tick']} usd=${rt.budgets.spent_of('run', 'usd'):.4f}")
             return 0
         finally:
+            try:
+                (run_dir / "live.json").unlink(missing_ok=True)
+            except OSError:
+                pass
             px_srv.should_exit = srv.should_exit = True
             await asyncio.gather(px_task, srv_task, return_exceptions=True)
             await proxy.aclose()
@@ -228,11 +291,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(r, indent=2))
         return 0
     mp = r["main_pulse"]
-    print(f"{r['run_id']}  health={r['health']}  tick={r['tick']}  usd=${r['spent']['usd']:.4f}  tokens={r['spent']['tokens']}")
+    unp = int(r["spent"].get("unpriced") or 0)
+    unp_s = f"  unpriced={unp}" if unp else ""
+    print(f"{r['run_id']}  health={r['health']}  tick={r['tick']}  usd=${r['spent']['usd']:.4f}  tokens={r['spent']['tokens']}{unp_s}")
     print(f"  why: {'; '.join(r['reasons'])}")
     print(f"  main: {mp['lands']} lands, {mp['pushes']} pushes, {mp['conflicts']} conflicts ({' '.join(f'{b}:{s[:8]}' for b, s in mp['tips'].items()) or 'none'})")
+    groups = {info["group"] for info in r["seats"].values()}
+    show_group = len(groups) > 1 or any(g != "all" for g in groups)
     for seat, info in r["seats"].items():
-        print(f"  {seat:16s} {info['group']:8s} {info['state']:8s} turn={info['turn']:<3d} ${info['usd']:.4f}" + (f"  err={info['last_error']}" if info["last_error"] else ""))
+        grp_col = f"{info['group']:8s} " if show_group else ""
+        print(f"  {seat:16s} {grp_col}{info['state']:8s} turn={info['turn']:<3d} ${info['usd']:.4f}" + (f"  err={info['last_error']}" if info["last_error"] else ""))
     return 0
 
 
@@ -286,7 +354,10 @@ def _cmd_why(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2))
     else:
-        print(f"why run={res['run']} seat={res['seat']} group={res['group']} max_seen_cursor={res['max_seen_cursor']}")
+        groups = res.get("groups") or [res.get("group", "all")]
+        show_group = len(groups) > 1 or res.get("group") != "all"
+        grp_part = f" group={res['group']}" if show_group else ""
+        print(f"why run={res['run']} seat={res['seat']}{grp_part} max_seen_cursor={res['max_seen_cursor']}")
         for e in res["events"]:
             print(f"  #{e['seq']} {e['kind']} -> {e['verdict']} ({e['reason']})")
     return 0
@@ -376,6 +447,34 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
     return 0
 
 
+def _cmd_read(args: argparse.Namespace, extra: list[str]) -> int:
+    from swarmory.client import Refused, SeatClient
+    ext = (args.ext or "").strip()
+    if not ext or "/" in ext or "\\" in ext or ".." in ext:
+        raise SystemExit(f"error: invalid extension name {ext!r}")
+    params: dict[str, str] = {}
+    i = 0
+    while i < len(extra):
+        if not (tok := extra[i]).startswith("--"):
+            raise SystemExit(f"unexpected argument {tok!r} for swarmory read")
+        kp = tok[2:]
+        if "=" in kp:
+            fn, fv, i = *kp.split("=", 1), i + 1
+        elif i + 1 < len(extra) and not extra[i + 1].startswith("--"):
+            fn, fv, i = kp, extra[i + 1], i + 2
+        else:
+            fn, fv, i = kp, "true", i + 1
+        params[fn.replace("-", "_")] = fv
+    try:
+        client = SeatClient.from_env()
+        data = client.view_brief() if ext == "brief" else client.view(ext, params or None)
+        print(json.dumps(data, indent=2))
+    except Refused as exc:
+        print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_git_credential(args: argparse.Namespace) -> int:
     from swarmory.client import read_seat_token
     if (args.op or "get").strip().lower() != "get": return 0
@@ -412,28 +511,42 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="swarmory", description="Swarmory v4 CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
     def _op_flags(p: argparse.ArgumentParser) -> None:
-        for f in ("--run", "--url", "--token"): p.add_argument(f)
-        p.add_argument("--json", action="store_true")
+        p.add_argument("--run", help="Path to active run directory containing live.json")
+        p.add_argument("--url", help="Override live server URL (or SWARMORY_URL)")
+        p.add_argument("--token", help="Override operator bearer token (or SWARMORY_OP_TOKEN)")
+        p.add_argument("--json", action="store_true", help="Output raw JSON")
 
     pr = sub.add_parser("run", help="Launch a swarm run")
     pr.add_argument("path", nargs="?", help="Optional project folder or mission directory")
-    for f, kw in (("--goal", {}), ("--mission", {}), ("--design", {}), ("--team", {}), ("--kit", {"default": "team"}),
-                  ("--budget", {"type": float, "default": 5.0}), ("--seconds", {"type": int, "default": 300}),
-                  ("--sandbox", {"choices": ("local", "modal"), "default": "local"}), ("--subscription", {"action": "store_true"}),
-                  ("--upstream-proxy", {}), ("--blind", {"action": "store_true"}), ("--record-llm", {"action": "store_true"}), ("--out", {"default": "runs"})):
+    for f, kw in (
+        ("--goal", {"help": "Inline mission goal text or path to a BRIEF.md file"}),
+        ("--mission", {"help": "Path to a mission directory or mission.toml"}),
+        ("--design", {"help": "Path to a design.toml file"}),
+        ("--team", {"help": "Quick team spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
+        ("--kit", {"default": "team", "help": "Kit preset when using --team (default: team)"}),
+        ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped; omits clobbering design.toml)"}),
+        ("--seconds", {"type": int, "default": 300, "help": "Wall-clock run timeout in seconds (default: 300)"}),
+        ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Seat execution backend (default: local)"}),
+        ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 seats)"}),
+        ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
+        ("--blind", {"action": "store_true", "help": "Enable blind proxy policy preset for controlled evals"}),
+        ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
+        ("--keep-agent-docs", {"action": "store_true", "help": "Keep target repo AGENTS.md/CLAUDE.md/GEMINI.md in staged seed copy"}),
+        ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
+    ):
         pr.add_argument(f, **kw)
     pr.set_defaults(fn=lambda a: asyncio.run(_run_swarm_async(a)))
 
     ps = sub.add_parser("status", help="Show self-explaining run status")
-    ps.add_argument("run")
-    ps.add_argument("--json", action="store_true")
+    ps.add_argument("run", help="Path to run directory")
+    ps.add_argument("--json", action="store_true", help="Output raw JSON")
     ps.set_defaults(fn=_cmd_status)
 
     pv = sub.add_parser("view", help="Serve read-only web viewer")
-    pv.add_argument("run")
-    pv.add_argument("--host", default="127.0.0.1")
-    pv.add_argument("--port", type=int, default=8787)
-    pv.add_argument("--token", default="")
+    pv.add_argument("run", help="Path to run directory")
+    pv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    pv.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
+    pv.add_argument("--token", default="", help="Optional bearer token required to access viewer")
     pv.add_argument("--ui", default=None, help="Path to custom HTML viewer file to serve instead of built-in UI")
     pv.set_defaults(fn=_cmd_view)
 
@@ -441,89 +554,107 @@ def build_parser() -> argparse.ArgumentParser:
     pmcp.set_defaults(fn=_cmd_mcp)
 
     pst = sub.add_parser("steer", help="Send operator steer")
-    pst.add_argument("text")
-    pst.add_argument("--to", default=None)
+    pst.add_argument("text", help="Steer message text")
+    pst.add_argument("--to", default=None, help="Target seat or group name (default: broadcast)")
     _op_flags(pst)
     pst.set_defaults(fn=_cmd_op_simple)
 
     psp = sub.add_parser("stop", help="Stop live run")
-    psp.add_argument("--why", default="operator")
+    psp.add_argument("--why", default="operator", help="Stop reason recorded in sys.end")
     _op_flags(psp)
     psp.set_defaults(fn=_cmd_op_simple)
 
     pseat = sub.add_parser("seat", help="Manage live seats")
     ssub = pseat.add_subparsers(dest="seat_cmd", required=True)
-    for sc in ("add", "remove", "restart"):
-        p = ssub.add_parser(sc)
-        p.add_argument("name")
+    for sc, shelp in (("add", "Add a seat to a live run"), ("remove", "Remove a seat from a live run"), ("restart", "Restart a seat in a live run")):
+        p = ssub.add_parser(sc, help=shelp)
+        p.add_argument("name", help="Seat name")
         _op_flags(p)
         if sc == "add":
-            p.add_argument("--group", default="all")
-            p.add_argument("--harness")
-            p.add_argument("--model")
+            p.add_argument("--group", default="all", help="Seat group name (default: all)")
+            p.add_argument("--harness", help="Harness name (claude-code, codex, agy, mock)")
+            p.add_argument("--model", help="Model identifier")
         elif sc == "restart":
-            p.add_argument("--reset-to", default=None)
-            p.add_argument("--fresh-session", action="store_true")
+            p.add_argument("--reset-to", default=None, help="Git ref or SHA to reset workspace to")
+            p.add_argument("--fresh-session", action="store_true", help="Start a fresh harness session")
         p.set_defaults(fn=_cmd_op_simple)
 
     pb = sub.add_parser("budget", help="Update live budget limits")
-    pb.add_argument("node")
-    pb.add_argument("--usd", type=float)
-    pb.add_argument("--tokens", type=int)
+    pb.add_argument("node", help="Budget node: 'run', 'group/<g>', or 'seat/<s>'")
+    pb.add_argument("--usd", type=float, help="New USD budget cap")
+    pb.add_argument("--tokens", type=int, help="New token budget cap")
     _op_flags(pb)
     pb.set_defaults(fn=_cmd_op_simple)
 
-    for nm in ("diff", "apply"):
-        p = sub.add_parser(nm)
-        p.add_argument("run")
-        p.add_argument("--branch", default="main")
-        if nm == "diff": p.add_argument("--stat", action="store_true")
+    for nm, nhelp in (("diff", "Show landed git diff from seed"), ("apply", "Apply landed git diff onto a target repository")):
+        p = sub.add_parser(nm, help=nhelp)
+        p.add_argument("run", help="Path to run directory")
+        p.add_argument("--branch", default="main", help="Branch to diff/apply (default: main)")
+        if nm == "diff": p.add_argument("--stat", action="store_true", help="Show diffstat summary only")
         else:
-            p.add_argument("--to", default=".")
-            p.add_argument("--check", action="store_true")
+            p.add_argument("--to", default=".", help="Target git repository path (default: .)")
+            p.add_argument("--check", action="store_true", help="Dry-run check whether patch applies cleanly")
         p.set_defaults(fn=_cmd_diff_or_apply)
 
     pe = sub.add_parser("export", help="Export run bundle or RL trajectories")
-    pe.add_argument("run")
-    pe.add_argument("--out", required=True)
-    pe.add_argument("--format", choices=("bundle", "trajectories"), default="bundle")
+    pe.add_argument("run", help="Path to run directory")
+    pe.add_argument("--out", required=True, help="Output directory (bundle) or JSONL file (trajectories)")
+    pe.add_argument("--format", choices=("bundle", "trajectories"), default="bundle", help="Export format (default: bundle)")
     pe.set_defaults(fn=lambda a: (print(json.dumps(export_run_bundle(Path(a.run), Path(a.out), fmt=a.format), indent=2)), 0)[1])
 
     pw = sub.add_parser("why", help="Explain event visibility and refusals")
-    pw.add_argument("run")
-    pw.add_argument("seat")
-    pw.add_argument("--seq", type=int, default=None)
-    pw.add_argument("--json", action="store_true")
+    pw.add_argument("run", help="Path to run directory")
+    pw.add_argument("seat", help="Seat name to inspect")
+    pw.add_argument("--seq", type=int, default=None, help="Specific event sequence number to explain")
+    pw.add_argument("--json", action="store_true", help="Output raw JSON")
     pw.set_defaults(fn=_cmd_why)
 
     pf = sub.add_parser("fork", help="Fork a run at sequence number")
-    pf.add_argument("run")
-    pf.add_argument("at_seq", type=int)
-    pf.add_argument("--out", required=True)
+    pf.add_argument("run", help="Path to source run directory")
+    pf.add_argument("at_seq", type=int, help="Event sequence number to truncate at")
+    pf.add_argument("--out", required=True, help="Parent directory for forked run folder")
     pf.set_defaults(fn=lambda a: (print(str(fork_run(Path(a.run), a.at_seq, Path(a.out)))), 0)[1])
 
     pc = sub.add_parser("compare", help="Equal-budget comparison across runs")
-    pc.add_argument("runs", nargs="+")
-    pc.add_argument("--budget-usd", type=float, default=None)
-    pc.add_argument("--no-equal-budget", action="store_true")
-    pc.add_argument("--json", action="store_true")
+    pc.add_argument("runs", nargs="+", help="Paths to run directories to compare")
+    pc.add_argument("--budget-usd", type=float, default=None, help="Explicit USD cutoff for comparison")
+    pc.add_argument("--no-equal-budget", action="store_true", help="Disable auto-capping to smallest run spend")
+    pc.add_argument("--json", action="store_true", help="Output raw JSON")
     pc.set_defaults(fn=_cmd_compare)
 
     pt = sub.add_parser("try", help="Run zero-credential offline smoke verification")
-    pt.add_argument("--json", action="store_true")
+    pt.add_argument("--json", action="store_true", help="Output raw JSON")
     pt.set_defaults(fn=_cmd_try)
 
     pa = sub.add_parser("act", help="Agent CLI: submit a coordination act")
-    pa.add_argument("verb")
-    for f, kw in (("--to", {}), ("--on", {"type": int}), ("--key", {}), ("--body", {}), ("--json", {"action": "store_true"})): pa.add_argument(f, **kw)
+    pa.add_argument("verb", help="Verb name, e.g. channels.send, issues.claim_next, git.land")
+    for f, kw in (
+        ("--to", {"help": "Optional target seat or group"}),
+        ("--on", {"type": int, "help": "Optional referenced event sequence number"}),
+        ("--key", {"help": "Optional idempotency key"}),
+        ("--body", {"help": "Optional JSON object body (merged with extra --field flags)"}),
+        ("--json", {"action": "store_true", "help": "Output raw JSON"}),
+    ):
+        pa.add_argument(f, **kw)
     pa.set_defaults(fn=_cmd_act, accept_extra=True)
 
+    prd = sub.add_parser("read", help="Agent CLI: read extension snapshot (GET /view/<ext> or /view/brief)")
+    prd.add_argument("ext", help="Extension name (issues, channels, jobs, git_repo, brief, or custom)")
+    prd.set_defaults(fn=_cmd_read, accept_extra=True)
+
     pgc = sub.add_parser("git-credential", help="Agent CLI: git credential helper")
-    pgc.add_argument("op", nargs="?", default="get")
+    pgc.add_argument("op", nargs="?", default="get", help="Git credential operation (default: get)")
     pgc.set_defaults(fn=_cmd_git_credential)
 
     pi = sub.add_parser("inbox", help="Agent CLI: fetch unread events")
-    for f, kw in (("--hook", {"action": "store_true"}), ("--after", {"type": int}), ("--limit", {"type": int, "default": 50}), ("--wait", {"type": float, "default": 0.0}), ("--json", {"action": "store_true"})): pi.add_argument(f, **kw)
+    for f, kw in (
+        ("--hook", {"action": "store_true", "help": "Emit harness hook JSON when unread events exist"}),
+        ("--after", {"type": int, "help": "Fetch events after this cursor"}),
+        ("--limit", {"type": int, "default": 50, "help": "Max events to return (default: 50)"}),
+        ("--wait", {"type": float, "default": 0.0, "help": "Long-poll wait seconds (default: 0)"}),
+        ("--json", {"action": "store_true", "help": "Output raw JSON"}),
+    ):
+        pi.add_argument(f, **kw)
     pi.set_defaults(fn=_cmd_inbox)
     return ap
 

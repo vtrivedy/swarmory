@@ -1,4 +1,4 @@
-# Coding Swarm Kit (2 to 1,000+ seats): channels + issues + git_repo + jobs + review + wake + stagger + winddown + stall.
+# Coding Swarm Kit (2 to 250+ seats): channels + issues + git_repo + jobs + review + wake + stagger + winddown + stall.
 # No judge required; commits land onto main via git.land merge queue.
 
 [[extension]]

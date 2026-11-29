@@ -50,7 +50,6 @@ class Harness(Protocol):
         llm: Endpoint,
         *,
         model: str | None = None,
-        meta: dict[str, Any] | None = None,
         hooks_midturn: bool = False,
     ) -> None: ...
 

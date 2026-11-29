@@ -154,9 +154,23 @@ def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
         tf.extractall(dest, filter="data")
 
 
-def _sandbox_verify_tree(repo: Path, tree_sha: str, cmd: list[str], timeout: float) -> tuple[bool, str]:
-    from swarmory.sandboxes.local import LocalSandbox, verify_tree_cmd
-    return verify_tree_cmd(LocalSandbox(), repo, tree_sha, cmd, timeout=timeout)
+def _sandbox_verify_tree(
+    repo: Path,
+    tree_sha: str,
+    cmd: list[str],
+    timeout: float,
+    *,
+    sandbox_kind: str = "local",
+    modal_app: str | None = None,
+) -> tuple[bool, str]:
+    from swarmory.sandboxes import make_sandbox
+    from swarmory.sandboxes.local import verify_tree_cmd
+
+    kw: dict[str, Any] = {}
+    if sandbox_kind == "modal" and modal_app:
+        kw["app_name"] = modal_app
+    sb = make_sandbox("modal" if sandbox_kind == "modal" else "local", **kw)
+    return verify_tree_cmd(sb, repo, tree_sha, cmd, timeout=timeout)
 
 
 class _GroupGitState:
@@ -222,6 +236,9 @@ class GitRepoExtension(BaseExtension):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending_lands: deque[Event] = deque()
         self._settled_land_seqs: set[int] = set()
+        self._pinned_land_commits: dict[int, str] = {}
+        self._sandbox_kind: str = "local"
+        self._modal_app: str | None = None
 
     @property
     def store_path(self) -> Path:
@@ -342,6 +359,13 @@ class GitRepoExtension(BaseExtension):
             else:
                 tree = str(run_git(self._store_path, "hash-object", "-t", "tree", "/dev/null"))
             run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
+        else:
+            for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
+                run_git(self._store_path, "config", k, v)
+            hook = self._store_path / "hooks" / "pre-receive"
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            hook.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(HOOK_SCRIPT)}\n", encoding="utf-8")
+            hook.chmod(0o755)
 
         seed_commit = str(run_git(self._store_path, "rev-parse", "refs/seed"))
         for br in branches:
@@ -420,14 +444,16 @@ class GitRepoExtension(BaseExtension):
         if p.returncode == 0 and lines:
             return lines[0].split()[0], []
         conflicts = [ln for ln in lines[1:] if not ln.startswith("CONFLICT")]
-        if not conflicts:
-            conflicts = [ln.rsplit(" in ", 1)[-1].strip() for ln in lines[1:] if " in " in ln]
         return None, sorted(set(conflicts))
 
     def land_commit_sync(self, rt: Any, ev: Event) -> Event:
         raw_commit = ev.body.get("commit")
-        resolved, _err = self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)
-        commit = resolved or str(raw_commit or "")
+        pinned = self._pinned_land_commits.pop(ev.seq, None)
+        if pinned is not None:
+            commit = pinned
+        else:
+            resolved, _err = self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)
+            commit = resolved or str(raw_commit or "")
         branch = ev.body.get("branch") or self.group_branch(ev.group)
         message = ev.body.get("message") or f"land {commit[:12]} by {ev.by}"
         if not SHA_RE.match(commit):
@@ -452,7 +478,13 @@ class GitRepoExtension(BaseExtension):
                     return self._emit_conflict(rt, ev, branch, commit, old_tip, f"{ref.kind}: {ref.text}")
 
             if self.verify_cmd:
-                ok, verify_out = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
+                if self.verify_fn is _sandbox_verify_tree:
+                    ok, verify_out = _sandbox_verify_tree(
+                        self.store_path, tree_sha, self.verify_cmd, self.verify_timeout,
+                        sandbox_kind=self._sandbox_kind, modal_app=self._modal_app,
+                    )
+                else:
+                    ok, verify_out = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
                 if not ok:
                     return self._emit_conflict(rt, ev, branch, commit, old_tip, "verify_failed", verify_output=verify_out)
 
@@ -493,6 +525,9 @@ class GitRepoExtension(BaseExtension):
                 self._settled_land_seqs.add(ev.on)
             st.conflicts.append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "branch": body.get("branch"), "commit": body.get("commit"), "by": body.get("by"), "conflicts": list(body.get("conflicts") or ()), "reason": body.get("reason")})
         elif kind == "a.git.land":
+            pinned, _err = self.resolve_seat_commit(ev.by, body.get("commit"), group=ev.group)
+            if pinned is not None:
+                self._pinned_land_commits[ev.seq] = pinned
             if self._land_queue is not None and self._loop is not None and not self._loop.is_closed():
                 try:
                     running = asyncio.get_running_loop()
@@ -531,6 +566,8 @@ class GitRepoExtension(BaseExtension):
         seed = self.seed_path or (Path(config["seed_path"]) if config.get("seed_path") else None)
         embargo = bool(getattr(sync_rt, "embargoed", False)) or "embargo" in sync_rt.exts.by_name
         groups_cfg = config.get("groups") or [{"name": g} for g in sorted(sync_rt.groups)]
+        self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
+        self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self.init_store(folder, seed_path=seed, groups=groups_cfg, embargo_active=embargo)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
@@ -684,7 +721,7 @@ class GitRepoExtension(BaseExtension):
 
         proc = await asyncio.create_subprocess_exec("git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
         assert proc.stdin is not None and proc.stdout is not None
-        too_large, streamed = False, 0
+        too_large, stream_err, streamed = False, None, 0
         try:
             if buffered_body is not None:
                 streamed = len(buffered_body)
@@ -702,11 +739,21 @@ class GitRepoExtension(BaseExtension):
                         break
                     proc.stdin.write(chunk)
                     await proc.stdin.drain()
-        except Exception:
+        except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:
+            stream_err = exc
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
         finally:
             with contextlib.suppress(Exception):
                 proc.stdin.close()
+
+        if stream_err is not None:
+            await proc.wait()
+            if push_out_path:
+                Path(push_out_path).unlink(missing_ok=True)
+            return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
 
         if too_large:
             await proc.wait()

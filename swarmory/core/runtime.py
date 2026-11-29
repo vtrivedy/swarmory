@@ -9,11 +9,14 @@ from .event_log import Event, EventLog, KeyMismatch, payload_hash
 from .extensions import Act, ExtensionHost, RunView
 
 NO_EMIT = frozenset({"sys.boot", "sys.session", "sys.end", "sys.fault", "sys.deliver", "sys.heartbeat", "sys.gap", "meter.hold", "meter.charge", "meter.pause"})
-_model_ok = lambda cfg, asked: cfg == asked or cfg.split("/", 1)[-1] == asked.split("/", 1)[-1]
+def _mprov(m: str) -> str:
+    s = m.lower().strip()
+    p = s.split("/", 1)[0] if "/" in s else ""
+    return ("google" if p == "gemini" else p) if p in ("anthropic", "openai", "google", "gemini") else ("anthropic" if s.startswith("claude") else "openai" if s.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex")) else "google" if s.startswith("gemini") else "")
+_model_ok = lambda cfg, asked: cfg == asked or cfg.split("/", 1)[-1] in (asked, asked.split("/", 1)[-1]) or (bool(_mprov(cfg)) and _mprov(cfg) == _mprov(asked))
 
 class Runtime:
-    def __init__(self, folder: Path, config: dict[str, Any], secrets: dict[str, str], extensions: list[Any] | None = None, *,
-                 on_commit: Callable[[list[Event], set[str], set[str]], None] | None = None, view_factory: Callable[..., Any] | None = None):
+    def __init__(self, folder: Path, config: dict[str, Any], secrets: dict[str, str], extensions: list[Any] | None = None, *, on_commit: Callable[[list[Event], set[str], set[str]], None] | None = None, view_factory: Callable[..., Any] | None = None):
         self.folder, self.config, self.lock = Path(folder), dict(config), threading.RLock()
         self.secret, self.op_token, self.view_token, self.gw_auth = secrets["secret"].encode(), secrets["op"], secrets["view"], secrets["gateway"]
         self._on_commit, self._view_factory, self.exts = on_commit, (view_factory or RunView), ExtensionHost(extensions or [])
@@ -21,8 +24,8 @@ class Runtime:
         self.tick_cfg, lim = dict(self.config.get("tick") or {"driver": "wall", "period": 30}), (self.config.get("limits") or {})
         self.tick_driver, self.max_act_bytes, self.max_str_bytes, self.max_emit = self.tick_cfg.get("driver", "wall"), int(lim.get("max_act_bytes", 16384)), int(lim.get("max_str_bytes", 4096)), int(lim.get("max_emit_per_fact", 16))
         self.tick, self.ended, self.started_at = 0, False, time.time()
-        self.seats, self.groups, self.sessions, self.seat_states, self.heartbeats, self._woke = {}, {g["name"] for g in (self.config.get("groups") or ())}, {}, {}, {}, {}
-        self.turns, self.last_turn_tick, self.last_deliver_seq = defaultdict(int), {}, defaultdict(int)
+        self.seats, self.groups, self.sessions, self.seat_states, self.heartbeats, self._woke, self._wake_targets = {}, {g["name"] for g in (self.config.get("groups") or ())}, {}, {}, {}, {}, {}
+        self.turns, self.last_turn_tick, self._turn_ans = defaultdict(int), {}, defaultdict(int)
         init_lim = {"run": dict(self.config.get("budget") or {}), **{f"group/{g['name']}": dict(g["budget"]) for g in (self.config.get("groups") or ()) if g.get("budget")}}
         self.budgets = Budgets(init_lim, hold_ttl=float(lim.get("hold_ttl", 60.0)), max_inflight=int(lim.get("max_inflight", 8)))
         self.log = EventLog(self.folder / "events.sqlite")
@@ -60,7 +63,7 @@ class Runtime:
         elif kind == "sys.tick": self.tick = int(b["n"])
         elif kind == "sys.turn.end":
             seat = b["seat"]
-            self.turns[seat], self.last_turn_tick[seat] = max(self.turns[seat] + 1, int(b.get("turn", self.turns[seat] + 1))), ev.tick
+            self.turns[seat], self.last_turn_tick[seat], self._turn_ans[seat] = max(self.turns[seat] + 1, int(b.get("turn", self.turns[seat] + 1))), ev.tick, max(self._turn_ans[seat], self.budgets.answered_seq.get(seat, 0))
             if b.get("status") != "paused" and self.seat_states.get(seat) != "removed": self.seat_states[seat] = "waiting"
         elif kind == "sys.end": self.ended = True
         elif kind == "op.add": self._reg_seat(b["seat"])
@@ -71,13 +74,12 @@ class Runtime:
     def _route_and_record(self, ev: Event) -> tuple[set[str], set[str]]:
         topics, vseq, wt, ws = self.exts.route(ev, self.view(now=ev.ts), self.seats, self.groups)
         if topics: self.log.add_topics([(t, vseq, ev.seq) for t in topics])
-        active = {s for s in self.seats if self.seat_states.get(s) != "removed" and s != ev.by}
+        self._wake_targets[ev.seq], active = (set(wt), set(ws)), {s for s in self.seats if self.seat_states.get(s) != "removed" and s != ev.by}
         self._woke[ev.seq] = len(active if "all" in wt else ({s for s in active if f"group:{self.seats[s]['group']}" in wt or f"seat:{s}" in wt} | (ws & active)))
         if ev.kind in ("sys.end", "sys.tick", "op.stop", "op.budget"): wt.add("all")
         elif ev.kind in ("op.remove", "op.restart", "meter.pause"): (ws.add(ev.body["seat"]) if ev.body.get("seat") else wt.add("all"))
         return wt, ws
-    def append(self, by: str, kind: str, body: dict[str, Any], *, key: str | None = None, on: int | None = None,
-               to: str | None = None, group: str | None = None, meta: dict[str, Any] | None = None, _depth: int = 0) -> Event:
+    def append(self, by: str, kind: str, body: dict[str, Any], *, key: str | None = None, on: int | None = None, to: str | None = None, group: str | None = None, meta: dict[str, Any] | None = None, _depth: int = 0) -> Event:
         committed, w_topics, w_seats, stop_why = [], set(), set(), None
         def _commit(e: Event) -> None:
             self._apply(e)
@@ -111,7 +113,7 @@ class Runtime:
                 self.append("core", "sys.refusal", {"seat": seat, "verb": p["verb"], "kind": ref.kind, "text": ref.text}, key=f"#refusal:{seat}:{p['key']}", to=seat, group=grp)
                 raise ref
             return self.append(seat, p["kind"], p["body"], key=p["key"], on=p["on"], to=p["to"], group=grp, meta=p["meta"])
-    def deliver(self, seat: str, after: int = 0, limit: int = 50) -> dict[str, Any]:
+    def deliver(self, seat: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
         reply = lambda st, cur=after, evs=(), more=False, **kw: {"status": st, "tick": self.tick, "cursor": cur, "events": list(evs), "has_more": more, **kw}
         with self.lock:
             if self.ended: return reply("ended")
@@ -120,17 +122,18 @@ class Runtime:
             grp = self.seats[seat]["group"]
             if self.budgets.is_over(seat, grp): return reply("budget_spent")
             evs, cursor, more = self.log.query_topics((f"group:{grp}", f"seat:{seat}") if self.embargoed else ("all", f"group:{grp}", f"seat:{seat}"), after=after, limit=limit)
-            if (wt := self.exts.wake(seat, len(evs), self.view(viewer_seat=seat))) is None or wt > self.tick: return reply("wait")
+            if (wt := self.exts.wake(seat, len(evs), self.view(viewer_seat=seat))) is None or wt > self.tick: return reply("wait", wake=False)
+            wake = any(e.by != seat and ((t := self._wake_targets.get(e.seq)) is None or "all" in t[0] or f"group:{grp}" in t[0] or f"seat:{seat}" in t[0] or seat in t[1]) for e in evs)
+            if wake_only and evs and not wake and not more: return reply("ok", after, (), False, wake=False)
             if self.record_deliveries and evs: self.append("core", "sys.deliver", {"seat": seat, "after": after, "cursor": cursor, "seqs": [e.seq for e in evs]}, key=f"#deliver:{seat}:{after}:{cursor}", group=grp)
-            self.last_deliver_seq[seat] = max(self.last_deliver_seq[seat], cursor)
-            return reply("ok", cursor, [e.to_dict(include_meta=False) for e in evs], more)
+            return reply("ok", cursor, [e.to_dict(include_meta=False) for e in evs], more, wake=wake)
     def heartbeat(self, seat: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         self.heartbeats[seat] = time.time()
         return {"ok": True, "tick": self.tick, "ended": self.ended, "wait_s": round(self.budgets.paused_wait(seat), 3)}
     def turn_end(self, seat: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         req, grp = body or {}, self.seats[seat]["group"]
         if req.get("status") == "paused" or self.budgets.paused_wait(seat) > 0: return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(seat)), 3)}
-        if req.get("check_model") and self.budgets.answered_seq.get(seat, 0) <= self.last_deliver_seq.get(seat, 0): return {"status": "budget_spent" if self.budgets.is_over(seat, grp) else "no_model_answer", "wait_s": 0}
+        if req.get("check_model") and self.budgets.answered_seq.get(seat, 0) <= self._turn_ans.get(seat, 0): return {"status": "budget_spent" if self.budgets.is_over(seat, grp) else "no_model_answer", "wait_s": 0}
         tn = int(req.get("turn", self.turns[seat] + 1))
         self.append("core", "sys.turn.end", {"seat": seat, "turn": tn, "status": req.get("status", "ok")}, group=grp, meta={**dict(req.get("meta") or {}), **{k: req[k] for k in ("seen_cursor", "call_id") if k in req}})
         self.maybe_advance()
@@ -176,9 +179,10 @@ class Runtime:
         if not cid or seat not in self.seats: raise Refusal("bad_schema", "charge requires call_id and valid seat")
         grp, usage = self.seats[seat]["group"], {**dict(req.get("usage") or {}), **{k: req[k] for k in ("input", "cached", "written", "written_1h", "output", "reasoning", "web_searches") if k in req}}
         toks = int(req["tokens"]) if req.get("tokens") is not None else sum(int(usage.get(k, 0)) for k in ("input", "cached", "written", "written_1h", "output"))
-        usd = float(req["usd"]) if req.get("usd") is not None else float(req.get("held_usd") or 0.0)
-        ev = self.append("proxy", "meter.charge", {"call_id": cid, "seat": seat, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""), "usd": usd, "tokens": toks, "usage": usage, "nodes": list(nodes_for(seat, grp)), "aborted": bool(req.get("aborted", False)), "incomplete": bool(req.get("incomplete", False)), "ms": req.get("ms", 0), "axes": dict(req.get("axes") or {})}, key=f"#charge:{cid}", group=grp)
-        return {"ok": True, "seq": ev.seq, "call_id": cid, "usd": usd, "tokens": toks}
+        unp = bool(req.get("unpriced") or ("usd" in req and req["usd"] is None))
+        usd = None if unp else (float(req["usd"]) if req.get("usd") is not None else float(req.get("held_usd") or 0.0))
+        ev = self.append("proxy", "meter.charge", {"call_id": cid, "seat": seat, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""), "usd": usd, "unpriced": unp, **({"subscription": bool(req["subscription"])} if "subscription" in req else {}), "tokens": toks, "usage": usage, "nodes": list(nodes_for(seat, grp)), "aborted": bool(req.get("aborted", False)), "incomplete": bool(req.get("incomplete", False)), "ms": req.get("ms", 0), "axes": dict(req.get("axes") or {})}, key=f"#charge:{cid}", group=grp)
+        return {"ok": True, "seq": ev.seq, "call_id": cid, "usd": usd, "unpriced": unp, "tokens": toks}
     def internal_pause(self, req: dict[str, Any]) -> dict[str, Any]:
         seat, until = req.get("seat"), (float(req["until_wall"]) if req.get("until_wall") is not None else time.time() + float(req.get("seconds", 30.0)))
         ev = self.append("proxy", "meter.pause", {"seat": seat, "until_wall": until, "reason": str(req.get("reason") or req.get("why") or "upstream_pause"), "release_call_id": req.get("release_call_id") or req.get("release_call")}, key=req.get("key"), group=self.seats[seat]["group"] if seat in self.seats else None)
@@ -190,9 +194,9 @@ class Runtime:
             return self.append("core", "meter.charge", {"seat": seat, "usd": 0.0, "tokens": 0, "axes": {axis: float(amount)}, "nodes": list(nodes_for(seat, grp)), **(detail or {})}, key=key, group=grp)
     def step_tick(self) -> Event: return self.append("core", "sys.tick", {"n": self.tick + 1, "wall": round(time.time(), 3)}, key=f"#tick:{self.tick + 1}")
     def maybe_advance(self) -> bool:
-        if self.tick_driver != "lockstep" or self.ended: return False
+        if self.tick_driver != "lockstep" or self.ended or any((bt := getattr(e, "before_tick", None)) and not bt(self) for e in self.exts.list): return False
         with self.lock:
-            if any((bt := getattr(e, "before_tick", None)) and not bt(self) for e in self.exts.list): return False
+            if self.ended: return False
             if (mt := self.config.get("budget", {}).get("ticks")) is not None and self.tick >= mt: return bool(self.end("ticks") and False)
             return bool(self.step_tick())
     def end(self, why: str = "completed") -> Event | None:
@@ -200,4 +204,4 @@ class Runtime:
     def backup_to(self, dest_path: Path) -> Path: return self.log.backup_to(dest_path)
     def close(self) -> None: self.log.close()
     def status(self) -> dict[str, Any]:
-        return {"run_id": self.config.get("run_id") or self.folder.name, "tick": self.tick, "ended": self.ended, "last_seq": self.log.last_seq(), "spent": self.budgets.totals(), "seats": {s: {"group": i["group"], "state": self.seat_states.get(s, "waiting"), "turn": self.turns[s], "heartbeat": self.heartbeats.get(s)} for s, i in self.seats.items()}}
+        return {"run_id": self.config.get("run_id") or self.folder.name, "tick": self.tick, "ended": self.ended, "last_seq": self.log.last_seq(), "spent": self.budgets.totals(), "unpriced": self.budgets.unpriced["run"], "seats": {s: {"group": i["group"], "state": self.seat_states.get(s, "waiting"), "turn": self.turns[s], "heartbeat": self.heartbeats.get(s)} for s, i in self.seats.items()}}

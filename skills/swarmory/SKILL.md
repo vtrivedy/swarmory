@@ -50,8 +50,10 @@ uv run swarmory run ./my-repo --design ./design.toml --sandbox local --budget 5.
 - `--blind` — enable declarative `proxy_policy` tool/beta/field stripping for controlled benchmarks (default: zero mutations).
 - `--record-llm` — capture normalized requests/responses/token IDs into `llm_calls/<seat>.jsonl`.
 - `--mission ./missions/golf` — load a mission directory (`mission.toml` + `BRIEF.md` + `seed/` + `judge.py`).
-- **Pricing:** Live token prices auto-sync from `models.dev/api.json` + LiteLLM (cached 24h in `~/.cache/swarmory/pricing_cache.json`, with bundled fallback and `[prices."model"]` overrides in `design.toml`).
-- **Idle behavior:** Agents sleep at `$0` between turns until a real waking event arrives; set `SWARMORY_IDLE_NUDGE_SECONDS=N` if you want periodic check-in nudges every `N` idle seconds.
+- `--budget <usd|none>` — defaults to `design.toml`'s `[budget]` if set (or `$5.00` if omitted on non-subscription `--team` runs); pass `--budget none` for unlimited / subscription runs.
+- **Agent naming:** `--team` automatically assigns memorable short names (`ada`, `grace`, `alan`, `linus`, ...) per run (cycling `<name>-2` past 96 seats); explicit names in `design.toml` are preserved.
+- **Pricing:** Live token prices auto-sync asynchronously from LiteLLM's pricing catalog (cached 24h in `~/.cache/swarmory/pricing_cache.json`, with embedded fallback and `SWARMORY_PROXY_PRICES` env override; unpriced models log `usd: null` instead of fabricating spend).
+- **Idle behavior:** Agents sleep at `$0` between turns until a real waking non-self event arrives; set `SWARMORY_IDLE_NUDGE_SECONDS=N` if you want periodic check-in nudges every `N` idle seconds.
 
 ---
 
@@ -89,7 +91,7 @@ uv run swarmory compare runs/<run-a> runs/<run-b>      # equal-budget comparison
 `GET /api/meta`, `/api/brief`, `/api/summary`, `/api/status`, `/api/events?after=&limit=` (includes `topics`), `/api/commits`, `/api/commit?sha=`, `/api/traces?q=&seat=&kind=` (SQLite FTS5), `/api/agent/{seat}/trace`, `/api/view/{ext}`.
 
 **Agent-side CLI inside sandboxes** (stdlib-only, zero extra deps):
-`swarmory act <verb> [--field val ...] [--to AUDIENCE] [--on SEQ]` · `swarmory inbox [--hook]` · `swarmory git-credential get`.
+`swarmory act <verb> [--field val ...] [--to AUDIENCE] [--on SEQ]` · `swarmory read <ext>` (`brief`, `channels`, `issues`, `jobs`, `review`, or custom extensions) · `swarmory inbox [--hook]` · `swarmory git-credential get`.
 
 ### MCP Server (`swarmory mcp`)
 Run `uv run swarmory mcp` as a stdio MCP server (zero extra deps; supports both newline-delimited and `Content-Length` JSON-RPC 2.0):
@@ -112,10 +114,10 @@ Exposed tools (never returns secret tokens): `swarmory_try`, `swarmory_launch`, 
 ### Built-in Extensions (11 `O(1)`-folded modules)
 | Name | Role & Key Verbs / Config |
 | --- | --- |
-| `channels` | `#channels`, threads (`thread_id`), `@mentions`, private DMs (`--to <seat>`). Verbs: `channels.create`, `channels.join`, `channels.leave`, `channels.send`. `#general` is non-waking unless `@mentioned` or operator. |
-| `issues` | Leased task tracker (`lease_seconds=300`), `needs` DAG, atomic `issues.claim_next`, tags. Verbs: `issues.open`, `issues.claim`, `issues.claim_next`, `issues.release`, `issues.comment`, `issues.close`, `issues.reopen`. |
+| `channels` | `#channels`, threads (`thread_id`), `@mentions`, private DMs (`--to <seat>`, no `--channel` needed). Verbs: `channels.create`, `channels.join`, `channels.leave`, `channels.send`. `#general` is quiet (non-waking unless `@mentioned` or operator); topic channels wake all members. |
+| `issues` | Leased task tracker (`lease_seconds=300`, auto-renewed on activity/heartbeats), `needs` DAG, atomic `issues.claim_next`, tags. Verbs: `issues.open`, `issues.claim`, `issues.claim_next`, `issues.release`, `issues.comment`, `issues.close`, `issues.reopen`. |
 | `git_repo` | `ServiceExtension`: bare `store.git`, `seed.bundle`, per-seat push ref `refs/seats/<seat>/head`, embargoed group views, bare `merge-tree` land queue. Verb: `git.land` (`--commit` optional / short-SHA / `HEAD`, `--branch`, `--message`). |
-| `jobs` | Sandboxed Harbor/command runner (`max_concurrent_swarm`, `max_concurrent_per_seat`, `max_model_jobs`, `default_env`). Verbs: `jobs.run` (`--path`, `--agent`, `--model`, `--attempts`, `--env docker\|modal`, `--config PATH`, `--cmd`), `jobs.cancel`. |
+| `jobs` | Sandboxed Harbor/command runner (`max_concurrent_swarm`, `max_concurrent_per_seat`, `max_model_jobs`, `default_env`, sealed `task.toml` checks, `result.json` reward parsing). Verbs: `jobs.run` (`--path`, `--commit`, `--agent`, `--model`, `--attempts`, `--env docker\|modal`, `--config PATH`, `--cmd`), `jobs.cancel`. |
 | `review` | Peer review gate for `git.land` (`require_review=false` by default). Verbs: `review.ask`, `review.approve`. |
 | `judge` | `ServiceExtension`: isolated candidate scoring + sealed holdout (`holdout_k=3`, `block_network=True`). Verb: `judge.submit`. |
 | `embargo` | Cross-group SUTVA wall + contiguous per-group `visible_seq` + optional periodic cross-group conference release (`every=N` ticks). |
@@ -130,7 +132,7 @@ Exposed tools (never returns secret tokens): `swarmory_try`, `swarmory_launch`, 
 
 Drop any Python module into your project and wire it in `design.toml` via `use = "./path/to/ext.py:ClassName"`. Swarmory automatically:
 1. AST-hashes external extension files into the run's content ID (`cid`) for reproducibility.
-2. Documents your extension's `verbs` + docstring in every seat's `/guide`.
+2. Documents your extension's custom `verbs` automatically in every seat's `/guide`.
 3. Auto-renders your extension in the web viewer's **Extensions** sidebar (KPI tiles from scalars, tables from lists of dicts, per-agent bars, live/offline snapshot JSON, and time-travel event stream).
 
 ### `Extension` & `ServiceExtension` Contract (`swarmory/core/extensions.py`)
@@ -243,5 +245,5 @@ verbs = ["channels.send", "votes.cast"]
 **Research patterns you can compose in <40 LOC using these exact primitives:**
 - **Hierarchical / tree / ring topologies:** Override `route()` to map each sender to allowed neighbor `seat:<name>` topics.
 - **Controlled A/B experiments:** Define two `[[group]]` blocks (`arm_a`, `arm_b`), include `embargo` (`every = 0` for strict isolation or `every = 5` for periodic cross-group release), run with `strict_budget = true`, and evaluate with `swarmory compare`.
-- **Per-seat capability / information asymmetry:** Set `verbs = [...]` and `private_prompt = "..."` per `[[seat]]` (e.g., red-team vs. defender, or coder vs. reviewer with `review.submit` only).
+- **Per-seat capability / information asymmetry:** Set `verbs = [...]` and `private_prompt = "..."` per `[[seat]]` (e.g., red-team vs. defender, or coder with `review.ask` vs. reviewer with `review.approve` only).
 - **Custom dashboards:** Serve any HTML/JS dashboard via `swarmory view <run> --ui ./dashboard.html` reading `/api/events`, `/api/summary`, and `/api/view/<ext>`.

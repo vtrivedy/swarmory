@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -19,6 +20,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .base import SandboxError, check_seat_env, validate_net
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_APP_NAME = "swarmory-v4"
 DEFAULT_VOLUME_NAME = "swarmory-v4-data"
@@ -164,16 +167,22 @@ def server_asgi_app() -> Any:
 
     vol_obj = None
     if vol_name := os.environ.get("SWARMORY_VOL_NAME", "").strip():
-        with contextlib.suppress(Exception):
+        try:
             import modal as _m
 
             vol_obj = _m.Volume.from_name(vol_name, create_if_missing=False)
             vol_obj.reload()
+        except Exception as exc:
+            logger.warning("Modal Volume reload failed for %s: %s", vol_name, exc)
 
     if not (nvme_run / "events.sqlite").exists() and (backup_run / "events.sqlite").is_file():
         shutil.copy2(backup_run / "events.sqlite", nvme_run / "events.sqlite")
     if not (nvme_run / "BRIEF.md").exists() and (backup_run / "BRIEF.md").is_file():
         shutil.copy2(backup_run / "BRIEF.md", nvme_run / "BRIEF.md")
+    if not (nvme_run / "store.git").exists() and (backup_run / "store.git").is_dir():
+        shutil.copytree(backup_run / "store.git", nvme_run / "store.git")
+    if not (nvme_run / "traces").exists() and (backup_run / "traces").is_dir():
+        shutil.copytree(backup_run / "traces", nvme_run / "traces")
 
     kits_dir = Path(CODE_DIR) / "kits" if (Path(CODE_DIR) / "kits").is_dir() else None
     config: dict[str, Any] = {"run_id": run_id}
@@ -198,6 +207,8 @@ def server_asgi_app() -> Any:
             config["mission"] = load_mission(backup_run / "mission")
     if modal_app := os.environ.get("SWARMORY_MODAL_APP"):
         config["modal_app"] = modal_app
+    if proxy_url := os.environ.get("SWARMORY_PROXY_URL"):
+        config["proxy_url"] = proxy_url
     config.setdefault("sandbox_kind", "modal")
 
     exts, _ = load_extensions(config.get("extension") or [], base_dir=base_dir)
@@ -218,8 +229,10 @@ def server_asgi_app() -> Any:
 
         def _backup_and_commit() -> Path | None:
             res = orig_backup()
-            with contextlib.suppress(Exception):
+            try:
                 vol_obj.commit()
+            except Exception as exc:
+                logger.warning("Modal Volume commit failed: %s", exc)
             return res
 
         app_inst.state.server_runtime.backup_now = _backup_and_commit
@@ -555,10 +568,21 @@ class ModalSandbox:
             with contextlib.suppress(Exception):
                 stdin.close()
             code = proc.wait()
+            if spec.get("merge_stderr") and getattr(proc, "stderr", None) is not None:
+                with contextlib.suppress(Exception):
+                    err_bytes = _ModalStdout(proc.stderr).read(max_bytes)
+                    if err_bytes:
+                        if isinstance(result, str):
+                            result = (result + "\n" + err_bytes.decode("utf-8", errors="replace")).strip()
+                        elif isinstance(result, (bytes, bytearray)):
+                            result = bytes(result) + err_bytes
+                        elif result is None:
+                            result = err_bytes.decode("utf-8", errors="replace")
             return (None if timed_out.is_set() else code), result
         except SandboxError:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning("ModalSandbox.run failed: %s", exc)
             _kill()
             return None, None
         finally:
@@ -722,6 +746,7 @@ async def run_modal_swarm(
 
     vol = m.Volume.from_name(vol_nm, create_if_missing=True, version=2)
     deployed = False
+    export_ok = False
     modal_sb: ModalSandbox | None = None
     try:
         await asyncio.to_thread(_upload_volume_inputs, vol, run_id, run_cfg, seed_path, mission_dir, brief_text)
@@ -737,10 +762,11 @@ async def run_modal_swarm(
         server_url = (await built["server"].get_web_url.aio()).rstrip("/")
         proxy_url = (await built["proxy"].get_web_url.aio()).rstrip("/")
 
-        # Update proxy SWARMORY_SERVER_URL to the resolved regional URL (never 127.0.0.1!)
+        # Update proxy SWARMORY_SERVER_URL & server SWARMORY_PROXY_URL to resolved regional URLs (never 127.0.0.1!)
         p_sec_live = m.Secret.from_dict({**base_proxy_env, "SWARMORY_SERVER_URL": server_url})
+        s_sec_live = m.Secret.from_dict({**server_env, "SWARMORY_PROXY_URL": proxy_url})
         built2 = create_modal_app(
-            app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec_live, server_secret=s_sec,
+            app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec_live, server_secret=s_sec_live,
             oauth_mode=subscription, modal_mod=m,
         )
         await built2["app"].deploy.aio()
@@ -803,6 +829,7 @@ async def run_modal_swarm(
             sb_ids: dict[str, str] = {}
             restarts: dict[str, int] = {}
             exited_clean: set[str] = set()
+            crashed_out: set[str] = set()
             seen_op_seq = 0
 
             runnable = [s for s in seat_map.values() if s.get("harness") or s.get("cmd")]
@@ -814,7 +841,11 @@ async def run_modal_swarm(
             deadline = time.monotonic() + float(seconds)
             while time.monotonic() < deadline:
                 await asyncio.sleep(poll_interval)
-                st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
+                try:
+                    st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
+                except Exception as exc:
+                    logger.warning("Modal status poll transient error: %s", exc)
+                    continue
                 if st_r.status_code != 200:
                     continue
                 st = st_r.json()
@@ -824,8 +855,12 @@ async def run_modal_swarm(
                     break
 
                 # Reconcile live op.add / op.remove / op.restart events
-                ev_r = await client.get(f"{server_url}/api/events?after={seen_op_seq}&limit=200", headers=view_hdr)
-                if ev_r.status_code == 200:
+                try:
+                    ev_r = await client.get(f"{server_url}/api/events?after={seen_op_seq}&limit=200", headers=view_hdr)
+                except Exception as exc:
+                    logger.warning("Modal events poll transient error: %s", exc)
+                    ev_r = None
+                if ev_r is not None and ev_r.status_code == 200:
                     for ev in ev_r.json().get("events") or ():
                         seen_op_seq = max(seen_op_seq, int(ev["seq"]))
                         ek, eb = ev["kind"], ev["body"]
@@ -833,10 +868,15 @@ async def run_modal_swarm(
                             s_info = dict(eb["seat"])
                             seat_map[s_info["name"]] = s_info
                             seat_gens[s_info["name"]] = 1
+                            exited_clean.discard(s_info["name"])
+                            crashed_out.discard(s_info["name"])
                             if s_info.get("harness") or s_info.get("cmd"):
                                 sb_ids[s_info["name"]] = await modal_sb.start(_seat_spec(s_info, 1))
                         elif ek == "op.remove":
                             sname = eb["seat"]
+                            seat_map.pop(sname, None)
+                            exited_clean.discard(sname)
+                            crashed_out.discard(sname)
                             if old := sb_ids.pop(sname, None):
                                 await modal_sb.stop(old)
                         elif ek == "op.restart":
@@ -845,26 +885,35 @@ async def run_modal_swarm(
                                 await modal_sb.stop(old)
                             seat_gens[sname] = seat_gens.get(sname, 1) + 1
                             exited_clean.discard(sname)
+                            crashed_out.discard(sname)
+                            restarts[sname] = 0
                             if sname in seat_map:
                                 sb_ids[sname] = await modal_sb.start(
                                     _seat_spec(seat_map[sname], seat_gens[sname], fresh=bool(eb.get("fresh_session")), reset_to=eb.get("reset_to"))
                                 )
 
                 # Check live exits via poll_exit()
-                live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
+                try:
+                    live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
+                except Exception as exc:
+                    logger.warning("Modal list_live transient error: %s", exc)
+                    continue
                 for sname, sid in list(sb_ids.items()):
                     if sid not in live_ids:
                         del sb_ids[sname]
                         rc = await asyncio.to_thread(modal_sb.poll_exit, sid)
                         if rc == 0:
                             exited_clean.add(sname)
-                        elif restarts.get(sname, 0) < 5:
+                        elif restarts.get(sname, 0) < 5 and sname in seat_map:
                             restarts[sname] = restarts.get(sname, 0) + 1
                             sb_ids[sname] = await modal_sb.start(_seat_spec(seat_map[sname], seat_gens.get(sname, 1)))
-                if seat_map and not sb_ids and len(exited_clean) >= len(seat_map):
+                        else:
+                            crashed_out.add(sname)
+                runnable_names = {n for n, s in seat_map.items() if s.get("harness") or s.get("cmd")}
+                if not sb_ids and (not runnable_names or runnable_names.issubset(exited_clean | crashed_out)):
                     break
 
-            with contextlib.suppress(Exception):
+            try:
                 await client.post(f"{server_url}/op", headers=op_hdr, json={"verb": "stop", "key": f"modal-stop-{tag}", "why": "completed"})
                 # Poll /healthz until async stop_extensions() (incl. sealed holdout + backup_now + vol.commit) completes
                 end_wait = time.monotonic() + (180.0 if modal_mod is None else 2.0)
@@ -874,9 +923,12 @@ async def run_modal_swarm(
                     if hr.status_code == 200 and hr.json().get("stop_done") is True:
                         break
                     await asyncio.sleep(step)
+            except Exception as exc:
+                logger.warning("Modal graceful stop/healthz wait failed: %s", exc)
 
         await modal_sb.stop_all_for_run(run_id)
         exp = await asyncio.to_thread(export_run, run_id, run_dir, volume_name=vol_nm, modal_mod=m)
+        export_ok = True
         return {"run_id": run_id, "app_name": app_nm, "volume_name": vol_nm, "server_url": server_url, "proxy_url": proxy_url, "export": exp}
     finally:
         if modal_sb is not None:
@@ -885,4 +937,7 @@ async def run_modal_swarm(
         if not keep_remote and modal_mod is None:
             if deployed:
                 subprocess.run([sys.executable, "-m", "modal", "app", "stop", "-y", app_nm], stdin=subprocess.DEVNULL, capture_output=True)
-            subprocess.run([sys.executable, "-m", "modal", "volume", "delete", "--allow-missing", "-y", vol_nm], stdin=subprocess.DEVNULL, capture_output=True)
+            if export_ok:
+                subprocess.run([sys.executable, "-m", "modal", "volume", "delete", "--allow-missing", "-y", vol_nm], stdin=subprocess.DEVNULL, capture_output=True)
+            else:
+                logger.warning("Preserving Modal Volume %r because export did not complete; recover with `swarmory export` or `modal volume get`.", vol_nm)

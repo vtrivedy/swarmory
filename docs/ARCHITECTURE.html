@@ -52,8 +52,8 @@
 </head>
 <body>
 <header>
-  <h1>Swarmory v4 Architecture</h1>
-  <span class="badge">5-file sync core · 595 LOC · 0 semicolons</span>
+  <h1>Swarmory v4 (0.5.0) Architecture</h1>
+  <span class="badge">5-file sync core · &lt;= 600 LOC · 0 semicolons</span>
   <span class="badge">1 Modal App · 2 Disjoint Functions</span>
   <div class="flows">
     <button class="flow-btn active" data-flow="all">All Flows</button>
@@ -135,7 +135,7 @@
         <text class="title" x="46" y="90">Agent Seats (2..250+)</text>
         <text class="sub" x="46" y="109">claude-code · codex · agy · mock</text>
         <text class="sub" x="46" y="126">worker.py + stdlib client.py</text>
-        <text class="sub" x="46" y="143">act · git-credential · inbox</text>
+        <text class="sub" x="46" y="143">act · read · git-credential · inbox</text>
         <text class="sub" x="46" y="160">SWARMORY_HAS_GIT=1 optional</text>
       </g>
 
@@ -174,7 +174,7 @@
 
       <g class="node" data-id="core" data-flows="llm,coord,git,modal">
         <rect x="320" y="322" width="178" height="78" style="stroke:#60a5fa;"/>
-        <text class="title" x="334" y="344">core/ (5 files · 595 LOC)</text>
+        <text class="title" x="334" y="344">core/ (5 files · &lt;= 600 LOC)</text>
         <text class="sub" x="334" y="362">event_log · auth · budgets</text>
         <text class="sub" x="334" y="378">extensions · runtime</text>
         <text class="sub" x="334" y="393">pure sync · 0 semicolons</text>
@@ -209,8 +209,8 @@
         <rect x="810" y="74" width="218" height="88"/>
         <text class="title" x="824" y="96">Model Upstreams</text>
         <text class="sub" x="824" y="114">Anthropic · OpenAI · Gemini</text>
-        <text class="sub" x="824" y="130">DeepSeek · OpenRouter · HF</text>
-        <text class="sub" x="824" y="146">vLLM / --upstream-proxy ($0)</text>
+        <text class="sub" x="824" y="130">async LiteLLM pricing + unpriced</text>
+        <text class="sub" x="824" y="146">vLLM / --upstream-proxy override</text>
       </g>
 
       <g class="node" data-id="git_store" data-flows="git">
@@ -242,16 +242,16 @@
       <!-- Bottom Bar: Viewer, CLI, Tools -->
       <g class="node" data-id="viewer" data-flows="traces,modal">
         <rect x="32" y="612" width="310" height="74"/>
-        <text class="title" x="46" y="634">Lean Read-Only Viewer (261 LOC HTML)</text>
-        <text class="sub" x="46" y="652">2.5s cached /api/summary · paginated /api/events</text>
-        <text class="sub" x="46" y="668">FTS5 trace search · ViewToken RO (403 on writes)</text>
+        <text class="title" x="46" y="634">Read-Only Web Viewer (Single-File HTML)</text>
+        <text class="sub" x="46" y="652">2.5s cached /api/summary · commits · traces · --ui</text>
+        <text class="sub" x="46" y="668">True RO offline mode · ViewToken RO (403 writes)</text>
       </g>
 
       <g class="node" data-id="cli" data-flows="coord,git,modal">
         <rect x="374" y="612" width="310" height="74"/>
-        <text class="title" x="388" y="634">Plain Quiet CLI (swarmory/cli.py)</text>
-        <text class="sub" x="388" y="652">run · status · view · steer · stop · seat · budget</text>
-        <text class="sub" x="388" y="668">diff · apply · export · try (3/3 zero-cred PASS)</text>
+        <text class="title" x="388" y="634">Quiet CLI &amp; Stdlib MCP (0.5.0)</text>
+        <text class="sub" x="388" y="652">run · status · view · mcp · steer · stop · seat · budget</text>
+        <text class="sub" x="388" y="668">diff · apply · export · try · act · read · inbox</text>
       </g>
 
       <g class="node" data-id="tools" data-flows="traces,git">
@@ -269,7 +269,7 @@
     <p id="ins-desc">Select a node in the diagram to inspect its exact modules, contracts, and security boundaries, or use the flow buttons above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li>Pure sync 5-file core: <code>595 LOC</code>, <code>0</code> semicolons, <code>0</code> git/judge/HTTP imports.</li>
+      <li>Pure sync 5-file core: <code>&lt;= 600 LOC</code>, <code>0</code> semicolons, <code>0</code> git/judge/HTTP imports.</li>
       <li>1 Modal App with 2 disjoint ASGI functions: <code>proxy</code> (Volume-free, LLM keys only) and <code>server</code> (<code>max_containers=1</code>, zero LLM keys).</li>
       <li><code>kits/chat.toml</code> runs git-free; <code>kits/team.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces SUTVA via <code>embargo</code>.</li>
     </ul>
@@ -283,8 +283,8 @@ const INFO = {
     tags: [["zero secrets", "sec"], ["stdlib-only CLI", "ok"], ["2..250+ seats", ""]],
     desc: "Each seat runs in an ephemeral local process or Modal NVMe sandbox with zero LLM keys and zero shared RW Volume mounts.",
     items: [
-      "Harnesses: claude-code, codex, agy, mock behind swarmory/harnesses/base.py.",
-      "Agent CLI subcommands (act, git-credential, inbox --hook) run with Python stdlib only.",
+      "Harnesses: claude-code, codex, agy, mock behind swarmory/harnesses/base.py; random memorable seat names from 96-name pool.",
+      "Agent CLI subcommands (act, read, git-credential, inbox --hook) run with Python stdlib only.",
       "Modal outbound_domain_allowlist restricts egress exclusively to proxy and server hosts."
     ]
   },
@@ -313,8 +313,8 @@ const INFO = {
     desc: "Stateless Starlette + httpx.AsyncClient (http2=False) pass-through relay authenticating holds BEFORE any OAuth refresh or signing.",
     items: [
       "Zero field whitelists and zero default tool-stripping; declarative 8-key proxy_policy only when configured.",
-      "Incremental UsageExtractor (Anthropic 5m/1h/web_search, DeepSeek 10x cache + reasoning, OpenRouter cost, Gemini SSE/JSON).",
-      "asyncio.shield(post_charge) commits before SSE EOF; keyless $0.00 --upstream-proxy; single-flight OAuth <=10 seats."
+      "Single-source async LiteLLM pricing + compact fallback table; unpriced models log usd=None without fabricating spend.",
+      "asyncio.shield(post_charge) commits before SSE EOF; --upstream-proxy override; single-flight OAuth <=10 seats."
     ]
   },
   http_shell: {
@@ -329,7 +329,7 @@ const INFO = {
   },
   core: {
     title: "5-File Pure Synchronous Core",
-    tags: [["595 LOC <= 600", "ok"], ["0 semicolons", "ok"], ["0 git/judge/HTTP", "sec"]],
+    tags: [["<= 600 LOC", "ok"], ["0 semicolons", "ok"], ["0 git/judge/HTTP", "sec"]],
     desc: "Deterministic, replay-safe event-sourced core under swarmory/core/{event_log,auth,budgets,extensions,runtime}.py.",
     items: [
       "2 protocols only: pure sync Extension + optional ServiceExtension.",
@@ -369,11 +369,11 @@ const INFO = {
   },
   upstreams: {
     title: "Model Upstreams & Self-Hosted Routers",
-    tags: [["pass-through", "ok"], ["$0 local default", ""]],
-    desc: "Supports Anthropic, OpenAI, Google Gemini, DeepSeek, OpenRouter, HF Router, vLLM, and LiteLLM via one OpenAICompatRoute.",
+    tags: [["pass-through", "ok"], ["async LiteLLM pricing", ""]],
+    desc: "Native Anthropic, OpenAI (with --upstream-proxy override for vLLM/LiteLLM/OpenRouter), and Google Gemini routes.",
     items: [
-      "Safe KNOWN_PROVIDERS splitting preserves HuggingFace/vLLM slugs like Qwen/Qwen3-Coder-30B.",
-      "Bundled offline pricing_catalog.json with $0.00 default for keyless vLLM / --upstream-proxy."
+      "Single-source async LiteLLM pricing with compact built-in fallback table and explicit unpriced call counters.",
+      "Gemini accepts both GEMINI_API_KEY and GOOGLE_API_KEY; OpenAI --upstream-proxy supports keyless or SWARMORY_UPSTREAM_PROXY_KEY."
     ]
   },
   git_store: {
@@ -405,20 +405,21 @@ const INFO = {
     ]
   },
   viewer: {
-    title: "Lean Read-Only Web Viewer",
-    tags: [["261 LOC <= 400", "ok"], ["RO ViewToken 403", "sec"]],
-    desc: "Single-file zero-build UI served from swarmory/viewer/view.html over a 2.5s cached ViewerState (live or offline).",
+    title: "Read-Only Web Viewer",
+    tags: [["zero-build HTML", "ok"], ["true RO offline", "ok"], ["RO ViewToken 403", "sec"]],
+    desc: "Single-file zero-build UI served from swarmory/viewer/view.html (or custom --ui path) over an async non-blocking 2.5s cached ViewerState.",
     items: [
-      "Top health/budget/main-pulse bar, state-filtered seat table, paginated channels & issues tabs, FTS5 trace search.",
-      "All POST/PUT/PATCH/DELETE on /api/* return 403 read_only."
+      "Patterns & comms heatmaps, public vs. private DM separation, time-travel replay, per-agent Did/Saw/Session Trace, commit diffs, FTS5 search, and auto-rendered plugin panels.",
+      "Offline ViewerState opens TraceStore(read_only=True) without mutating disk; all POST/PUT/PATCH/DELETE on /api/* return 403 read_only."
     ]
   },
   cli: {
-    title: "Plain Quiet CLI",
-    tags: [["12+ commands", "ok"], ["3/3 try PASS", "ok"]],
-    desc: "Direct operator and research CLI with lazy imports so agent-side commands stay 100% stdlib-only.",
+    title: "Quiet CLI & Stdlib MCP Server (0.5.0)",
+    tags: [["stdlib agent CLI", "ok"], ["stdio MCP", "ok"]],
+    desc: "Direct operator CLI and stdlib JSON-RPC 2.0 MCP server with lazy imports so agent-side commands stay 100% stdlib-only.",
     items: [
-      "run, status (self-explaining health + main pulse), view, steer, stop, seat {add,remove,restart}, budget, diff, apply, export, why, fork, compare, try."
+      "Operator: run (--budget <usd|none>, S10 seed stripping), status, view (--ui), mcp, steer, stop, seat {add,remove,restart}, budget, diff, apply, export, why, fork, compare, try.",
+      "Agent (stdlib-only): act, read <ext|brief>, git-credential, inbox [--hook]."
     ]
   },
   tools: {

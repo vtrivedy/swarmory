@@ -83,7 +83,7 @@ class ChannelsExtension(BaseExtension):
             "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
             "channels.join": {"channel": ("str", 40)},
             "channels.leave": {"channel": ("str", 40)},
-            "channels.send": {"channel": ("str", 40), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
+            "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
         }
 
     def _grp(self, group: str | None) -> _GroupChannels:
@@ -132,7 +132,7 @@ class ChannelsExtension(BaseExtension):
             rec.members.discard(by)
             rec.left.add(by)
         elif ev.kind == "a.channels.send":
-            cname, text, tid = body["channel"], body.get("text", ""), body.get("thread_id")
+            cname, text, tid = body.get("channel") or "general", body.get("text", ""), body.get("thread_id")
             broadcast, mentions = parse_mentions(text)
             msg = {"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "to": ev.to, "channel": cname, "text": text, "thread_id": tid, "mentions": list(mentions), "broadcast": broadcast, "woke_count": 0}
             if ev.to and ev.to not in ("all", ev.group):
@@ -140,11 +140,11 @@ class ChannelsExtension(BaseExtension):
             elif rec := st.channels.get(cname):
                 rec.messages.append(msg)
                 rec.total_messages += 1
-            if tid:
-                tr = st.threads.setdefault(tid, _ThreadRecord(tid, cname, ev.seq, messages=deque(maxlen=self.history_limit)))
-                tr.participants.add(by)
-                tr.messages.append(msg)
-                tr.count += 1
+                if tid:
+                    tr = st.threads.setdefault(tid, _ThreadRecord(tid, cname, ev.seq, messages=deque(maxlen=self.history_limit)))
+                    tr.participants.add(by)
+                    tr.messages.append(msg)
+                    tr.count += 1
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.channels."):
@@ -155,18 +155,23 @@ class ChannelsExtension(BaseExtension):
             if not CHANNEL_RE.match(cname):
                 return Refusal("bad_schema", f"invalid channel name {cname!r}")
             return Refusal("already_exists", f"channel #{cname} already exists", 409) if cname in st.channels else None
-        cname = body["channel"]
-        if cname not in st.channels:
-            return Refusal("not_found", f"unknown channel #{cname}", 404)
         if act.kind == "a.channels.send":
+            cname = body.get("channel") or "general"
             if act.to is not None and act.to not in ("all", act.group):
                 if act.to not in set(group_seats(view, act.group)):
                     return Refusal("not_found", f"unknown recipient {act.to!r} in group", 404)
-            elif not self._is_member(st, cname, act.by):
+                return None
+            if cname not in st.channels:
+                return Refusal("not_found", f"unknown channel #{cname}", 404)
+            if not self._is_member(st, cname, act.by):
                 return Refusal("not_member", f"join #{cname} before sending", 403)
             tid = body.get("thread_id")
             if tid and tid in st.threads and st.threads[tid].channel != cname:
                 return Refusal("bad_schema", f"thread {tid!r} belongs to #{st.threads[tid].channel}, not #{cname}")
+            return None
+        cname = body["channel"]
+        if cname not in st.channels:
+            return Refusal("not_found", f"unknown channel #{cname}", 404)
         return None
 
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
@@ -175,7 +180,7 @@ class ChannelsExtension(BaseExtension):
         st = self._grp(ev.group)
         seats_in_grp = group_seats(view, ev.group)
         seats_set = set(seats_in_grp)
-        cname, tid = ev.body["channel"], ev.body.get("thread_id")
+        cname, tid = ev.body.get("channel") or "general", ev.body.get("thread_id")
         broadcast, raw_mentions = parse_mentions(ev.body.get("text", ""))
         mentioned = [m for m in raw_mentions if m in seats_set and m != ev.by]
 
@@ -202,7 +207,7 @@ class ChannelsExtension(BaseExtension):
         msgs = st.dms if is_dm else (st.channels[cname].messages if cname in st.channels else None)
         if msgs and msgs[-1]["seq"] == seq:
             msgs[-1]["woke_count"] = count
-        if tid and tid in st.threads and st.threads[tid].messages and st.threads[tid].messages[-1]["seq"] == seq:
+        if not is_dm and tid and tid in st.threads and st.threads[tid].messages and st.threads[tid].messages[-1]["seq"] == seq:
             st.threads[tid].messages[-1]["woke_count"] = count
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:

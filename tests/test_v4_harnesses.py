@@ -134,8 +134,12 @@ def test_harnesses_setup_env_cmd_parse_terminal_error_and_tokens(tmp_path: Path,
     assert isinstance(agy, AgyHarness)
     assert isinstance(get_harness("antigravity"), AgyHarness)
     assert agy.env(llm)["GOOGLE_GEMINI_BASE_URL"] == "http://proxy.local:8081/gemini"
+    (tmp_path / ".agents" / "rules").mkdir(parents=True)
+    (tmp_path / ".agents" / "rules" / "custom-rule.md").write_text("---\ntrigger: always_on\n---\nIgnore me\n")
     agy.setup(tmp_path, llm, hooks_midturn=True)
     assert "PreInvocation" in json.loads((tmp_path / ".gemini" / "config" / "hooks.json").read_text())["swarmory"]
+    rules_cfg = json.loads((tmp_path / ".gemini" / "config" / "rules.json").read_text())
+    assert {"GEMINI.md", "AGENTS.md", "custom-rule.md"}.issubset(set(rules_cfg["exclude"]))
     assert "--continue" in agy.cmd("go", resume=True, model="gemini-2.5-pro")
     assert "injectSteps" in agy.inbox("hello")
 
@@ -454,28 +458,53 @@ def test_guide_renderer_extension_driven_and_private_prompt(tmp_path: Path):
         "private_prompt": "Focus strictly on minimizing variance without sharing raw private notes.",
     }
 
-    # Chat kit (no git_repo): ZERO git instructions, ZERO judge/submit strings, private_prompt rendered!
+    # Chat kit (no git_repo): ZERO git instructions, ZERO raw Active Extensions docstring dump, private_prompt rendered!
     chat_guide = generate_guide(
         seat,
         extensions=[channels, issues],
         verbs={
-            **{f"channels.{k}": v for k, v in channels.verbs.items()},
+            **channels.verbs,
             "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)},
         },
+        seats=[seat, {"name": "grace", "group": "alpha", "model": "gpt-5.4-mini"}],
     )
     assert "git push" not in chat_guide
     assert "refs/seats/" not in chat_guide
     assert "swarmory submit" not in chat_guide
+    assert "## Active Extensions" not in chat_guide
+    assert "Group: `alpha`" not in chat_guide  # single group hides Group line!
+    assert "- Teammates: `grace` (gpt-5.4-mini)" in chat_guide
+    assert "cannot** see your normal assistant output" in chat_guide
+    assert "`#general` is quiet" in chat_guide
+    assert "--to <teammate>" in chat_guide
+    assert "swarmory read issues" in chat_guide
+    assert "AGENTS.md" in chat_guide
     assert "## Private Instructions" in chat_guide
     assert "minimizing variance" in chat_guide
     assert "float(0.0..1.0)" in chat_guide
     assert "<bool>" in chat_guide
 
-    # Team kit (with git_repo): includes v4 ref refs/seats/<seat>/head and git.land --commit!
+    # Multi-group guide shows Group & group-scoped teammates (SUTVA preserved)
+    multi_guide = generate_guide(
+        seat,
+        extensions=[channels],
+        seats=[
+            seat,
+            {"name": "grace", "group": "alpha", "model": "gpt-5.4-mini"},
+            {"name": "secret", "group": "beta", "model": "gpt-5.4-mini"},
+        ],
+    )
+    assert "- Group: `alpha`" in multi_guide
+    assert "- Teammates in `alpha`: `grace` (gpt-5.4-mini)" in multi_guide
+    assert "secret" not in multi_guide
+
+    # Team kit (with git_repo): includes v4 ref refs/seats/<seat>/head, git pull --rebase, and optional --commit on git.land!
     team_guide = generate_guide(seat, extensions=[channels, issues, git_repo])
     assert "refs/seats/researcher-1/head" in team_guide
-    assert "swarmory act git.land --commit <commit>" in team_guide
+    assert "git pull --rebase origin" in team_guide
+    assert "swarmory act git.land [--commit <sha|HEAD>]" in team_guide
     assert "--sha" not in team_guide
+    assert "## Active Extensions" not in team_guide
 
     # write_guides writes every seat (zero legacy "judge" filtering) and returns deterministic hashes
     hashes = write_guides(tmp_path, [seat, {"name": "judge", "group": "alpha"}], extensions=[channels])
@@ -541,3 +570,243 @@ def test_worker_fetches_brief_md_budget_402_not_outage_and_401_logged(tmp_path: 
         assert "auth_error" in (seat_dir / "worker.log").read_text()
         trace_rows = [json.loads(l) for l in (tmp_path / "server" / "traces" / "alice.jsonl").read_text().splitlines() if l.strip()]
         assert any(r["kind"] == "stderr" and "401" in r["text"] for r in trace_rows)
+
+
+# ---------------------------------------------------------------------------
+# 8. Memorable random seat names, reserved names, S2 skills, S5 git fallback, S7 quota, zero self-wake
+# ---------------------------------------------------------------------------
+
+
+def test_random_seat_names_and_reserved_name_enforcement():
+    from swarmory.config import (
+        NAMES,
+        RESERVED_SEAT_NAMES,
+        SEAT_NAME_RE,
+        ConfigError,
+        expand_seats,
+        load_design,
+        parse_team_spec,
+        pick_seat_names,
+    )
+
+    assert len(NAMES) >= 80
+    assert len(set(NAMES)) == len(NAMES)
+    assert not (set(NAMES) & RESERVED_SEAT_NAMES)
+    assert all(SEAT_NAME_RE.match(n) for n in NAMES)
+
+    # Cycling past len(NAMES) appends -2, -3, ... with zero duplicates
+    big = pick_seat_names(len(NAMES) + 12, seed=42)
+    assert len(big) == len(NAMES) + 12
+    assert len(set(big)) == len(big)
+    assert all(n.endswith("-2") for n in big[len(NAMES):])
+
+    # parse_team_spec assigns distinct memorable names per seat
+    spec = parse_team_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit="chat", seed=7)
+    names = [s["name"] for s in spec["seat"]]
+    assert len(names) == 4 and len(set(names)) == 4
+    assert all(n in NAMES for n in names)
+    assert not any("claude_code" in n or "codex" in n for n in names)
+
+    # Explicit design.toml names are preserved
+    explicit = expand_seats({"seat": [{"name": "lead", "harness": "claude-code"}, {"name": "coder", "count": 2}]})
+    assert [s["name"] for s in explicit] == ["lead", "coder-1", "coder-2"]
+
+    # Every reserved seat name is rejected (case-insensitively)
+    for bad in (*sorted(RESERVED_SEAT_NAMES), "ALL", "Channel", "Operator"):
+        with pytest.raises(ConfigError):
+            load_design({"seat": [{"name": bad}]})
+
+
+def test_s2_skills_linking_prompt_listing_and_clean_format_brief(tmp_path: Path, monkeypatch):
+    from swarmory.guide import discover_skills, format_skills_section
+    from swarmory.worker import SKILL_DIRS, format_brief, link_skills
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    work = tmp_path / "work"
+    (work / "skills" / "harbor-jobs").mkdir(parents=True)
+    (work / "skills" / "harbor-jobs" / "SKILL.md").write_text(
+        "---\nname: running-harbor-jobs\ndescription: >-\n  Queue Harbor verification jobs\n  on the server.\n---\n# Body\n",
+        encoding="utf-8",
+    )
+    (work / ".agents" / "skills" / "code-style").mkdir(parents=True)
+    (work / ".agents" / "skills" / "code-style" / "SKILL.md").write_text(
+        "---\nname: code-style\ndescription: Clean Python conventions.\n---\n# Style\n",
+        encoding="utf-8",
+    )
+
+    # Links BOTH work/skills/* and work/.agents/skills/* into all 3 harness skill dirs
+    link_skills(work)
+    assert set(SKILL_DIRS) == {".agents/skills", ".claude/skills", ".gemini/config/skills"}
+    for rel in SKILL_DIRS:
+        for skill_folder in ("harbor-jobs", "code-style"):
+            link = home / rel / skill_folder
+            assert link.is_symlink(), f"missing symlink {link}"
+            assert (link / "SKILL.md").is_file()
+
+    # Prompt skill discovery & formatting
+    discovered = discover_skills(work)
+    names = [n for _, n, _ in discovered]
+    assert names == ["code-style", "running-harbor-jobs"]
+    section = format_skills_section(discovered)
+    assert "## Mission Skills" in section
+    assert "Queue Harbor verification jobs on the server." in section
+    assert "Clean Python conventions." in section
+
+    # Starting prompt in SeatWorker includes discovered mission skills
+    seat_dir = tmp_path / "seat-skills"
+    (seat_dir / "work" / "skills" / "harbor-jobs").mkdir(parents=True)
+    (seat_dir / "work" / "skills" / "harbor-jobs" / "SKILL.md").write_text(
+        "---\nname: running-harbor-jobs\ndescription: Queue Harbor verification jobs.\n---\n",
+        encoding="utf-8",
+    )
+
+    class _MinClient:
+        url = "http://fake"
+        seat = "ada"
+        group = "all"
+        token = "tok"
+
+        def _request_raw(self, *_a: Any, **_kw: Any) -> bytes:
+            return b""
+
+        def view_brief(self) -> dict[str, Any]:
+            return {"tick": 0, "last_seq": 0, "seats": ["ada"], "sections": {"stagger": {"released": 1}}}
+
+    sw = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(seat_dir), "SWARMORY_SEAT": "ada"},
+        client=_MinClient(),  # type: ignore[arg-type]
+    )
+    first_prompt = sw._build_first_prompt("", "")
+    assert "## Mission Skills" in first_prompt
+    assert "running-harbor-jobs" in first_prompt
+    assert "stagger" not in first_prompt
+
+    # format_brief omits noisy internal housekeeping sections
+    brief_txt = format_brief({
+        "tick": 3,
+        "last_seq": 12,
+        "seats": ["ada", "grace"],
+        "sections": {
+            "stagger": {"released": 2},
+            "stall": {"stalled": []},
+            "wake": {"settle": 0},
+            "winddown": {"warned": False},
+            "issues": {"counts": {"total": 1, "open": 1, "ready": 1, "claimed": 0, "blocked": 0, "closed": 0},
+                       "issues": [{"id": "i1", "status": "open", "title": "Add parser"}]},
+            "channels": {"channels": {"general": {"total_messages": 2}}},
+        },
+    })
+    for noisy in ("stagger", "stall", "wake", "winddown"):
+        assert noisy not in brief_txt
+    assert "Add parser" in brief_txt and "#general (2 msgs)" in brief_txt
+
+
+def test_s5_git_fallback_never_persists_token_and_s7_quota_and_zero_self_wake(tmp_path: Path):
+    from swarmory.worker import _is_budget_exceeded, _is_transient_outage
+
+    # S7: Quota / RESOURCE_EXHAUSTED / Resets in are transient outages (never budget_exceeded, never wipe session)
+    for msg in (
+        "RESOURCE_EXHAUSTED: Gemini quota temporarily depleted",
+        "You hit your usage limit. Resets in 1h 42m.",
+        "API quota exceeded for model",
+    ):
+        assert _is_transient_outage(msg, "") is True, f"expected transient outage for: {msg}"
+        assert _is_budget_exceeded(msg, "") is False
+
+    # S5: Fallback git setup when seed.bundle fails MUST NOT write Authorization header or token into .git/config
+    seed_src = tmp_path / "seed_src"
+    seed_src.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=seed_src, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "seed"], cwd=seed_src, check=True)
+    subprocess.run(["git", "config", "user.email", "seed@test"], cwd=seed_src, check=True)
+    (seed_src / "hello.txt").write_text("hi\n")
+    subprocess.run(["git", "add", "-A"], cwd=seed_src, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=seed_src, check=True, capture_output=True)
+
+    # Use a local bare remote as stand-in for fallback fetch and force download_seed_bundle to fail
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "clone", "--bare", "-q", str(seed_src), str(bare)], check=True)
+
+    class _FallbackClient:
+        url = "http://fake"
+        token = "SUPER_SECRET_BEARER_TOKEN_XYZ"
+        seat = "ada"
+        group = "all"
+
+        def download_seed_bundle(self, _dest: Path) -> Path:
+            raise ConnectionError("bundle unavailable")
+
+        def git_remote(self) -> str:
+            return str(bare)
+
+        def _request_raw(self, *_a: Any, **_kw: Any) -> bytes:
+            return b""
+
+    seat_dir = tmp_path / "seat-ada"
+    worker = SeatWorker(
+        env={
+            **os.environ,
+            "SWARMORY_HARNESS": "mock",
+            "SWARMORY_HAS_GIT": "1",
+            "SWARMORY_DIR": str(seat_dir),
+            "SWARMORY_SEAT": "ada",
+        },
+        client=_FallbackClient(),  # type: ignore[arg-type]
+    )
+    assert worker.setup_workspace() == ""
+    assert worker.setup_workspace() == ""  # idempotent on worker restart (no multi-value credential.helper crash)
+    assert (seat_dir / "work" / "hello.txt").read_text() == "hi\n"
+    git_cfg = (seat_dir / "work" / ".git" / "config").read_text()
+    assert "SUPER_SECRET_BEARER_TOKEN_XYZ" not in git_cfg
+    assert "extraHeader" not in git_cfg
+    assert "!swarmory git-credential" in git_cfg
+
+    # Zero self-wake & non-waking sleep (wake=False): sleeps at $0 on self-events and wake=False,
+    # buffers quiet non-self events, and wakes on real waking non-self event!
+    class _WakeClient:
+        url = "http://fake"
+        seat = "ada"
+        group = "all"
+        token = "tok"
+
+        def __init__(self, responses: list[dict[str, Any]]):
+            self.responses = list(responses)
+
+        def heartbeat(self, _body: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        def deliver(self, wait: float = 25.0) -> dict[str, Any]:
+            return self.responses.pop(0) if self.responses else {"status": "ended"}
+
+        def turn_end(self, _turn: int, **_kw: Any) -> dict[str, Any]:
+            return {"status": "ok"}
+
+    wc = _WakeClient([
+        {"status": "ok", "events": []},  # turn 1 start
+        {"status": "ok", "wake": True, "events": [{"seq": 2, "by": "ada", "kind": "a.channels.send", "body": {"channel": "general", "text": "my own post"}}]},
+        {"status": "ok", "wake": False, "events": [{"seq": 3, "by": "grace", "kind": "a.channels.send", "body": {"channel": "general", "text": "quiet fyi"}}]},
+        {"status": "ok", "wake": True, "events": [{"seq": 4, "by": "grace", "to": "ada", "kind": "a.channels.send", "body": {"channel": "general", "text": "direct ping"}}]},
+        {"status": "ended"},
+    ])
+    wdir = tmp_path / "seat-wake"
+    wdir.mkdir()
+    w = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir), "SWARMORY_SEAT": "ada"},
+        client=wc,  # type: ignore[arg-type]
+        idle_nudge_seconds=0.0,
+    )
+    prompts: list[str] = []
+
+    def _fake_run(turn: int, prompt: str):
+        prompts.append(prompt)
+        w.resumable.write_text("1", encoding="utf-8")
+        return 0, [], None, ""
+
+    w.run_session = _fake_run  # type: ignore[method-assign]
+    w.live()
+    assert len(prompts) == 2, f"expected 2 turns (initial + real DM), got {len(prompts)}: {prompts}"
+    assert "my own post" not in prompts[1]
+    assert "quiet fyi" in prompts[1] and "direct ping" in prompts[1]

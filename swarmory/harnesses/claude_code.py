@@ -50,7 +50,6 @@ class ClaudeCodeHarness:
         llm: Endpoint,
         *,
         model: str | None = None,
-        meta: dict[str, Any] | None = None,
         hooks_midturn: bool = False,
     ) -> None:
         settings = Path.home() / self.home / "settings.json"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -17,6 +18,7 @@ from typing import Any, Callable
 from .base import SandboxError, check_seat_env, validate_net
 
 PIPELINE_CHUNK_BYTES = 16384
+logger = logging.getLogger(__name__)
 
 
 def extract_tree(store_path: Path, tree: str) -> Path:
@@ -231,7 +233,7 @@ def verify_tree_cmd(
     """Run an off-lock `git_repo` verification command against an extracted tree inside `sandbox`."""
     folder = extract_tree(store_path, tree_sha)
     try:
-        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "env": {"SWARMORY_BLOCK_NETWORK": "1"}}
+        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "env": {"SWARMORY_BLOCK_NETWORK": "1"}, "merge_stderr": True}
 
         def _capture(stdin: Any, stdout: Any) -> str:
             try:
@@ -254,7 +256,7 @@ class LocalSandbox:
     sealed = False
 
     def __init__(self) -> None:
-        self._procs: dict[str, tuple[subprocess.Popen[Any], dict[str, str], Any]] = {}
+        self._procs: dict[str, tuple[subprocess.Popen[Any], dict[str, str]]] = {}
         self._lock = threading.Lock()
 
     async def start(self, spec: dict[str, Any]) -> str:
@@ -276,12 +278,13 @@ class LocalSandbox:
                 stdout=stdout_t, stderr=stderr_t, stdin=subprocess.DEVNULL, start_new_session=True,
             )
         except OSError as exc:
+            raise SandboxError(str(exc)) from exc
+        finally:
             if log_handle is not None:
                 log_handle.close()
-            raise SandboxError(str(exc)) from exc
         tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
         with self._lock:
-            self._procs[sid] = (proc, tags, log_handle)
+            self._procs[sid] = (proc, tags)
         return sid
 
     def poll_exit(self, sandbox_id: str) -> int | None:
@@ -295,7 +298,7 @@ class LocalSandbox:
             items = list(self._procs.items())
         return [
             {"id": sid, "pid": proc.pid, "tags": dict(stags)}
-            for sid, (proc, stags, _) in items
+            for sid, (proc, stags) in items
             if proc.poll() is None and all(stags.get(k) == v for k, v in want.items())
         ]
 
@@ -304,15 +307,13 @@ class LocalSandbox:
             item = self._procs.pop(sandbox_id, None)
         if item is None:
             return
-        proc, _, log_handle = item
+        proc, _ = item
         try:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         await asyncio.to_thread(proc.wait)
-        if log_handle is not None:
-            log_handle.close()
 
     def run(
         self,
@@ -333,9 +334,11 @@ class LocalSandbox:
             "HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0",
             **extra_env,
         }
+        merge_stderr = bool(spec.get("merge_stderr"))
         kw: dict[str, Any] = {
             "cwd": str(spec["cwd"]), "env": env, "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "start_new_session": True,
+            "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            "start_new_session": True,
         }
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             kw["user"] = 65534
@@ -345,6 +348,17 @@ class LocalSandbox:
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             raise SandboxError(str(exc)) from exc
+
+        stderr_buf: list[bytes] = []
+        stderr_thread: threading.Thread | None = None
+        if not merge_stderr and proc.stderr is not None:
+            def _drain_stderr() -> None:
+                try:
+                    stderr_buf.append(proc.stderr.read(max_bytes))
+                except Exception:
+                    pass
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
 
         timed_out = threading.Event()
 
@@ -365,8 +379,11 @@ class LocalSandbox:
             except OSError:
                 pass
             code = proc.wait(timeout=max(1.0, timeout))
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
             return (None if timed_out.is_set() else code), result
-        except Exception:
+        except Exception as exc:
+            logger.warning("LocalSandbox.run failed: %s", exc)
             _kill_all()
             return None, None
         finally:

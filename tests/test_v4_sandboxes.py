@@ -621,16 +621,34 @@ def test_preflight_validation_and_oauth_guardrails():
     )
     assert ok["ok"] is True and ok["seat_count"] == 1
 
-    # Self-hosted vllm & --upstream-proxy need zero cloud keys
+    # Self-hosted vllm via --upstream-proxy needs zero cloud keys
     assert preflight(
         {"seats": [{"name": "v1", "harness": "codex", "model": "vllm/Qwen/Qwen3-Coder-30B", "provider": "vllm"}]},
         env={},
+        upstream_proxy="http://127.0.0.1:8000",
     )["ok"] is True
     assert preflight(
         {"seats": [{"name": "u1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]},
         env={},
         upstream_proxy="http://127.0.0.1:9999",
     )["ok"] is True
+    # GOOGLE_API_KEY accepted alongside GEMINI_API_KEY
+    assert preflight(
+        {"seats": [{"name": "g1", "harness": "agy", "model": "gemini-2.5-pro"}]},
+        env={"GOOGLE_API_KEY": "goog-test-key"},
+    )["ok"] is True
+    # Codex OAuth validates CODEX_AUTH_JSON JSON structure
+    assert preflight(
+        {"seats": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]},
+        env={"CODEX_AUTH_JSON": '{"tokens":{"access_token":"x"}}'},
+        subscription=True,
+    )["ok"] is True
+    with pytest.raises(PreflightError, match="not valid JSON"):
+        preflight(
+            {"seats": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]},
+            env={"CODEX_AUTH_JSON": "not-json"},
+            subscription=True,
+        )
 
     # Missing API key fails fast
     with pytest.raises(PreflightError, match="ANTHROPIC_API_KEY"):
@@ -998,8 +1016,108 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
     srv_sec = app_obj.functions["server_asgi_app"]["kwargs"]["secrets"][0]
     prx_sec = app_obj.functions["proxy_asgi_app"]["kwargs"]["secrets"][0]
     assert srv_sec.values["SWARMORY_MODAL_APP"] == "swarmory-off-ephem"
+    assert srv_sec.values["SWARMORY_PROXY_URL"] == result["proxy_url"]
     assert prx_sec.values["SWARMORY_SERVER_URL"] == result["server_url"]
     assert "127.0.0.1" not in prx_sec.values["SWARMORY_SERVER_URL"]
     assert http_c.stopped is True
     assert http_c.stop_health_checks >= 2
     assert await sb.list_live({"run": "modal-e2e-off"}) == []
+
+
+@pytest.mark.asyncio
+async def test_sandbox_stderr_capture_modal_restore_and_transient_poll_resilience(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. LocalSandbox verify_tree_cmd captures stderr output on failure
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "a.txt").write_text("ok\n", encoding="utf-8")
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    seed_sha = git_ext.init_store(tmp_path / "run-stderr", groups=[{"name": "all", "branch": "main"}])
+    ok, out = verify_tree_cmd(
+        LocalSandbox(), git_ext.store_path, f"{seed_sha}^{{tree}}",
+        [sys.executable, "-c", "import sys; sys.stderr.write('boom_stderr_msg\\n'); sys.exit(1)"],
+    )
+    assert ok is False and "boom_stderr_msg" in out
+
+    # 2. Modal server_asgi_app restores store.git & traces/ from Volume on container restart
+    fake_modal = _FakeModalModule()
+    nvme_dir = tmp_path / "nvme-res"
+    data_dir = tmp_path / "vol-res"
+    run_id = "modal-restore-test"
+    bkp = data_dir / "runs" / run_id
+    (bkp / "store.git").mkdir(parents=True)
+    (bkp / "store.git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (bkp / "traces").mkdir(parents=True)
+    (bkp / "traces" / "alice.jsonl").write_text('{"k":1}\n', encoding="utf-8")
+    (bkp / "design.toml").write_text('kit = "chat"\n[[seat]]\nname = "alice"\n', encoding="utf-8")
+
+    monkeypatch.setenv("SWARMORY_RUN_ID", run_id)
+    monkeypatch.setenv("SWARMORY_GW_AUTH", SECRETS["gateway"])
+    monkeypatch.setenv("SWARMORY_SECRET", SECRETS["secret"])
+    monkeypatch.setenv("SWARMORY_OP_TOKEN", SECRETS["op"])
+    monkeypatch.setenv("SWARMORY_VIEW_TOKEN", SECRETS["view"])
+    monkeypatch.setenv("SWARMORY_NVME_DIR", str(nvme_dir))
+    monkeypatch.setenv("SWARMORY_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("SWARMORY_PROXY_URL", "https://proxy.modal.run")
+
+    built = create_modal_app(app_name="swarmory-test-restore", modal_mod=fake_modal)
+    srv_app = built["server"]["fn"]()
+    srt = srv_app.state.server_runtime
+    try:
+        assert (nvme_dir / "runs" / run_id / "store.git" / "HEAD").is_file()
+        assert (nvme_dir / "runs" / run_id / "traces" / "alice.jsonl").is_file()
+        assert srt.config["proxy_url"] == "https://proxy.modal.run"
+    finally:
+        srt.rt.close()
+
+    # 3. run_modal_swarm survives transient HTTP errors and exits cleanly after op.remove
+    vol_store: dict[str, _FakeVolume] = {}
+
+    def _vol_from_name(name: str, **kw: Any) -> _FakeVolume:
+        if name not in vol_store:
+            vol_store[name] = _FakeVolume(name, {"runs/modal-resil/events.sqlite": b"SQLITE"})
+        return vol_store[name]
+
+    fake_modal2 = _FakeModalModule()
+    fake_modal2.Volume = type("V", (), {"from_name": staticmethod(_vol_from_name)})  # type: ignore[assignment]
+
+    class _Resp:
+        def __init__(self, data: dict[str, Any], status_code: int = 200) -> None:
+            self._data, self.status_code, self.text = data, status_code, json.dumps(data)
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    class _FlakyHttp:
+        def __init__(self) -> None:
+            self.status_calls = 0
+
+        async def get(self, url: str, **kw: Any) -> _Resp:
+            if url.endswith("/healthz"):
+                return _Resp({"ok": True, "stop_done": True})
+            if "/api/status" in url:
+                self.status_calls += 1
+                if self.status_calls == 1:
+                    raise RuntimeError("transient network blip")
+                return _Resp({"ended": False})
+            if "/api/events" in url:
+                if self.status_calls == 2:
+                    return _Resp({"events": [{"seq": 1, "kind": "op.remove", "body": {"seat": "a1"}}]})
+                return _Resp({"events": []})
+            return _Resp({}, 404)
+
+        async def post(self, url: str, **kw: Any) -> _Resp:
+            return _Resp({"ok": True})
+
+    res = await run_modal_swarm(
+        {"run_id": "modal-resil", "kit": "chat", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}]},
+        run_dir=tmp_path / "resil-out",
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+        seconds=5.0,
+        poll_interval=0.01,
+        app_name="swarmory-resil",
+        volume_name="swarmory-resil-vol",
+        modal_mod=fake_modal2,
+        http_client=_FlakyHttp(),
+    )
+    assert res["export"]["files"] >= 2
+    assert (tmp_path / "resil-out" / "events.sqlite").read_bytes() == b"SQLITE"

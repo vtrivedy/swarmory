@@ -44,7 +44,6 @@ class MockHarness:
         llm: Endpoint,
         *,
         model: str | None = None,
-        meta: dict[str, Any] | None = None,
         hooks_midturn: bool = False,
     ) -> None:
         return None

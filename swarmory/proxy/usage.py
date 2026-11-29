@@ -1,8 +1,8 @@
-"""Incremental streaming usage extraction, safe provider splitting, and offline pricing."""
+"""Incremental streaming usage extraction, safe provider splitting, and async LiteLLM pricing."""
 
 from __future__ import annotations
 
-import functools
+import asyncio
 import json
 import os
 import re
@@ -10,20 +10,94 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.request import Request as UrlRequest, urlopen
 
-KNOWN_PROVIDERS: frozenset[str] = frozenset({
-    "anthropic", "openai", "google", "gemini", "deepseek", "openrouter", "hf", "vllm", "compat",
-})
-SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset({"vllm", "compat"})
-TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
+import httpx
+
+KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini"})
+SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset()
+PRIMARY_LITELLM_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "gemini")
+ALLOWED_LITELLM_PROVIDERS: frozenset[str] = frozenset((*PRIMARY_LITELLM_PROVIDERS, "vertex_ai-language-models"))
+
+TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens\Z")
+PRICE_KEY_RE = re.compile(
+    r"^(?:input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
+    r"|cache_creation_input_token_cost|cache_creation_input_token_cost_above_1hr)"
+    r"(?:_above_\d+k_tokens)?\Z"
+)
 SNAPSHOT_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{3})\Z")
-CATALOG_PATH = Path(__file__).with_name("pricing_catalog.json")
-MODELS_DEV_URL = "https://models.dev/api.json"
+_JSON_STRUCT_RE = re.compile(rb'["{}\[\]]')
+_JSON_STR_RE = re.compile(rb'["\\]')
+
 LITELLM_PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 DEFAULT_CACHE_TTL_S = 86400.0
 MAX_EVENT_BYTES = 4 << 20
 MAX_RECORD_TEXT_CHARS = 256_000
+
+
+def _anthropic_entry(
+    inp: float,
+    out: float,
+    *,
+    over_200k: tuple[float, float] | None = None,
+) -> dict[str, float]:
+    e: dict[str, float] = {
+        "input_cost_per_token": inp / 1e6,
+        "output_cost_per_token": out / 1e6,
+        "cache_read_input_token_cost": (inp * 0.1) / 1e6,
+        "cache_creation_input_token_cost": (inp * 1.25) / 1e6,
+        "cache_creation_input_token_cost_above_1hr": (inp * 2.0) / 1e6,
+        "web_search_cost_per_request": 0.01,
+    }
+    if over_200k is not None:
+        oi, oo = over_200k
+        e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
+        e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
+        e["cache_read_input_token_cost_above_200k_tokens"] = (oi * 0.1) / 1e6
+        e["cache_creation_input_token_cost_above_200k_tokens"] = (oi * 1.25) / 1e6
+        e["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] = (oi * 2.0) / 1e6
+    return e
+
+
+def _token_entry(
+    inp: float,
+    out: float,
+    cache_read: float,
+    *,
+    over_200k: tuple[float, float, float] | None = None,
+) -> dict[str, float]:
+    e: dict[str, float] = {
+        "input_cost_per_token": inp / 1e6,
+        "output_cost_per_token": out / 1e6,
+        "cache_read_input_token_cost": cache_read / 1e6,
+    }
+    if over_200k is not None:
+        oi, oo, ocr = over_200k
+        e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
+        e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
+        e["cache_read_input_token_cost_above_200k_tokens"] = ocr / 1e6
+    return e
+
+
+# Compact embedded offline fallback (~16 active models across Anthropic, OpenAI, Gemini).
+# Live pricing is refreshed asynchronously from LiteLLM's model_prices_and_context_window.json.
+FALLBACK_PRICES: dict[str, dict[str, float]] = {
+    "claude-opus-4-6": _anthropic_entry(5.0, 25.0),
+    "claude-opus-4-5": _anthropic_entry(5.0, 25.0),
+    "claude-opus-5-5": _anthropic_entry(4.0, 20.0),
+    "claude-sonnet-4-6": _anthropic_entry(3.0, 15.0, over_200k=(6.0, 22.5)),
+    "claude-sonnet-4-5": _anthropic_entry(3.0, 15.0, over_200k=(6.0, 22.5)),
+    "claude-haiku-4-5": _anthropic_entry(1.0, 5.0),
+    "claude-3-5-sonnet": _anthropic_entry(3.0, 15.0),
+    "gpt-5.4": _token_entry(2.5, 15.0, 0.25),
+    "gpt-5.4-mini": _token_entry(0.75, 4.5, 0.075),
+    "gpt-6.1-sol": _token_entry(2.0, 10.0, 0.2),
+    "gpt-4.1": _token_entry(2.0, 8.0, 0.5),
+    "o3": _token_entry(2.0, 8.0, 0.5),
+    "o4-mini": _token_entry(1.1, 4.4, 0.275),
+    "gemini-2.5-pro": _token_entry(1.25, 10.0, 0.125, over_200k=(2.5, 15.0, 0.25)),
+    "gemini-2.5-flash": _token_entry(0.3, 2.5, 0.03),
+    "gemini-3-pro": _token_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
+}
 
 
 def split_model(model: str | None) -> tuple[str | None, str]:
@@ -42,8 +116,6 @@ def split_model(model: str | None) -> tuple[str | None, str]:
         return "openai", raw
     if low.startswith("gemini"):
         return "google", raw
-    if low.startswith("deepseek"):
-        return "deepseek", raw
     return None, raw
 
 
@@ -61,11 +133,6 @@ def is_model_snapshot(observed: str, configured: str) -> bool:
     return bool(cb) and (ob == cb or (ob.startswith(cb + "-") and bool(SNAPSHOT_RE.fullmatch(ob[len(cb):]))))
 
 
-@functools.lru_cache(maxsize=1)
-def _raw_catalog() -> dict[str, Any]:
-    return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-
-
 def _default_pricing_cache_path() -> Path:
     if p := os.environ.get("SWARMORY_PRICING_CACHE"):
         return Path(p).expanduser()
@@ -78,151 +145,181 @@ def _num(val: Any) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
 
-def parse_models_dev(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Normalize https://models.dev/api.json ($/1M tokens) into Swarmory per-token pricing entries."""
-    out: dict[str, dict[str, Any]] = {}
-    if not isinstance(data, dict):
-        return out
-    preferred = ("anthropic", "openai", "google", "deepseek", "xai", "mistral", "moonshotai", "zhipuai")
-    order = [p for p in preferred if p in data] + [p for p in sorted(data) if p not in preferred]
-
-    def _entry_from_cost(cost: dict[str, Any]) -> dict[str, Any] | None:
-        cin, cout = _num(cost.get("input")), _num(cost.get("output"))
-        if cin is None or cout is None:
-            return None
-        e: dict[str, Any] = {"input_cost_per_token": cin / 1e6, "output_cost_per_token": cout / 1e6}
-        if (cr := _num(cost.get("cache_read"))) is not None:
-            e["cache_read_input_token_cost"] = cr / 1e6
-        if (cw := _num(cost.get("cache_write"))) is not None:
-            e["cache_creation_input_token_cost"] = cw / 1e6
-        over = cost.get("context_over_200k")
-        if isinstance(over, dict):
-            if (oi := _num(over.get("input"))) is not None:
-                e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
-            if (oo := _num(over.get("output"))) is not None:
-                e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
-            if (ocr := _num(over.get("cache_read"))) is not None:
-                e["cache_read_input_token_cost_above_200k_tokens"] = ocr / 1e6
-            if (ocw := _num(over.get("cache_write"))) is not None:
-                e["cache_creation_input_token_cost_above_200k_tokens"] = ocw / 1e6
-        return e
-
-    for prov in order:
-        pobj = data.get(prov)
-        models = pobj.get("models") if isinstance(pobj, dict) else None
-        if not isinstance(models, dict):
-            continue
-        for mid, mobj in models.items():
-            if not isinstance(mobj, dict) or not isinstance(mobj.get("cost"), dict):
-                continue
-            entry = _entry_from_cost(mobj["cost"])
-            if entry is None:
-                continue
-            bare = mid.split("/", 1)[1] if "/" in mid else mid
-            out.setdefault(bare, entry)
-            if "/" in mid:
-                out.setdefault(mid, entry)
-            elif prov in KNOWN_PROVIDERS:
-                out.setdefault(f"{prov}/{mid}", entry)
-    return out
-
-
-def parse_litellm(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Normalize LiteLLM model_prices_and_context_window.json into Swarmory per-token pricing entries."""
-    out: dict[str, dict[str, Any]] = {}
-    if not isinstance(data, dict):
-        return out
-    keep = (
-        "input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost",
-        "cache_creation_input_token_cost", "cache_creation_input_token_cost_above_1hr",
-        "input_cost_per_token_above_200k_tokens", "output_cost_per_token_above_200k_tokens",
-        "cache_read_input_token_cost_above_200k_tokens", "cache_creation_input_token_cost_above_200k_tokens",
-        "cache_creation_input_token_cost_above_1hr_above_200k_tokens", "web_search_cost_per_request",
-    )
-    for mid, mobj in data.items():
-        if not isinstance(mobj, dict) or _num(mobj.get("input_cost_per_token")) is None or _num(mobj.get("output_cost_per_token")) is None:
-            continue
-        entry = {k: float(mobj[k]) for k in keep if _num(mobj.get(k)) is not None}
-        bare = strip_provider(mid)
-        if bare and "." not in bare.split("/", 1)[0]:
-            out.setdefault(bare, entry)
-        out.setdefault(mid, entry)
-    return out
-
-
-def _fetch_json(url: str, timeout: float) -> dict[str, Any] | None:
-    try:
-        req = UrlRequest(url, headers={"User-Agent": "swarmory/0.4"})
-        with urlopen(req, timeout=timeout) as resp:
-            obj = json.loads(resp.read().decode("utf-8"))
-            return obj if isinstance(obj, dict) else None
-    except Exception:
+def _extract_litellm_entry(mobj: dict[str, Any]) -> dict[str, float] | None:
+    if _num(mobj.get("input_cost_per_token")) is None or _num(mobj.get("output_cost_per_token")) is None:
         return None
+    entry: dict[str, float] = {}
+    for k, v in mobj.items():
+        if k == "web_search_cost_per_request" or PRICE_KEY_RE.match(k):
+            if (num := _num(v)) is not None:
+                entry[k] = num
+    return entry if "input_cost_per_token" in entry and "output_cost_per_token" in entry else None
 
 
-def refresh_pricing_cache(
-    *,
-    cache_path: Path | None = None,
-    ttl_seconds: float = DEFAULT_CACHE_TTL_S,
-    timeout: float = 5.0,
-    force: bool = False,
-) -> dict[str, dict[str, Any]]:
-    """Load/refresh merged models.dev + LiteLLM pricing from local disk cache (24h TTL, graceful offline fallback)."""
+def _bare_litellm_key(mid: str, provider: str) -> str:
+    if mid.startswith(f"{provider}/"):
+        return mid[len(provider) + 1 :]
+    if provider == "vertex_ai-language-models" and mid.startswith("vertex_ai/"):
+        return mid[len("vertex_ai/") :]
+    return strip_provider(mid)
+
+
+def parse_litellm(data: dict[str, Any]) -> dict[str, dict[str, float]]:
+    """Filter & normalize LiteLLM model_prices_and_context_window.json to native providers only.
+
+    Strictly filters to `litellm_provider in ("anthropic", "openai", "gemini", "vertex_ai-language-models")`,
+    preferring exact native provider rows (`anthropic`/`openai`/`gemini`) before `vertex_ai-language-models`
+    so bare model names never collide across providers.
+    """
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(data, dict):
+        return out
+
+    primary: list[tuple[int, str, str, dict[str, float]]] = []
+    vertex: list[tuple[str, dict[str, float]]] = []
+
+    for mid, mobj in data.items():
+        if mid == "sample_spec" or not isinstance(mobj, dict):
+            continue
+        prov = mobj.get("litellm_provider")
+        if prov not in ALLOWED_LITELLM_PROVIDERS:
+            continue
+        bare = _bare_litellm_key(mid, prov)
+        if not bare or "/" in bare or bare.startswith("ft:") or ":" in bare:
+            continue
+        entry = _extract_litellm_entry(mobj)
+        if entry is None:
+            continue
+        if prov in PRIMARY_LITELLM_PROVIDERS:
+            # Prefer exact bare key or exact `<provider>/<bare>` over other variants.
+            rank = 0 if mid == bare else (1 if mid == f"{prov}/{bare}" else 2)
+            primary.append((rank, bare, mid, entry))
+        else:
+            vertex.append((bare, entry))
+
+    primary.sort(key=lambda item: (item[0], item[2]))
+    for _rank, bare, _mid, entry in primary:
+        out.setdefault(bare, entry)
+    for bare, entry in vertex:
+        out.setdefault(bare, entry)
+    return out
+
+
+def load_cached_pricing(cache_path: Path | None = None) -> tuple[dict[str, dict[str, float]], float]:
+    """Read local pricing cache from disk without any network I/O."""
     cpath = cache_path or _default_pricing_cache_path()
-    stale: dict[str, dict[str, Any]] = {}
-    if cpath.is_file():
+    if not cpath.is_file():
+        return {}, 0.0
+    try:
+        cached = json.loads(cpath.read_text(encoding="utf-8"))
+        if isinstance(cached, dict) and isinstance(cached.get("models"), dict):
+            models = {k: dict(v) for k, v in cached["models"].items() if isinstance(v, dict)}
+            return models, float(cached.get("fetched_at", 0.0))
+    except Exception:
+        pass
+    return {}, 0.0
+
+
+def merge_pricing_tables(
+    base: dict[str, dict[str, Any]],
+    updates: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Replace per-model pricing entries atomically (never partial-merging stale token/cache rates)."""
+    out = {k: dict(v) for k, v in base.items() if isinstance(v, dict)}
+    if not updates:
+        return out
+    for k, v in updates.items():
+        if not isinstance(v, dict):
+            continue
+        entry = dict(v)
+        if "web_search_cost_per_request" not in entry and isinstance(prev := out.get(k), dict):
+            if (ws := _num(prev.get("web_search_cost_per_request"))) is not None:
+                entry["web_search_cost_per_request"] = ws
+        out[k] = entry
+    return out
+
+
+async def refresh_pricing_cache(
+    *,
+    client: httpx.AsyncClient | None = None,
+    cache_path: Path | None = None,
+    url: str | None = None,
+    ttl_seconds: float = DEFAULT_CACHE_TTL_S,
+    timeout: float = 10.0,
+    force: bool = False,
+) -> dict[str, dict[str, float]]:
+    """Asynchronously fetch LiteLLM pricing via httpx (or local file via SWARMORY_PROXY_PRICES) & cache on disk."""
+    cpath = cache_path or _default_pricing_cache_path()
+    env_override = (os.environ.get("SWARMORY_PROXY_PRICES") or "").strip()
+    src = (url or env_override or LITELLM_PRICES_URL).strip()
+    stale, fetched_at = load_cached_pricing(cpath)
+
+    if not force and not url and not env_override and stale and (time.time() - fetched_at) < ttl_seconds:
+        return stale
+
+    raw_data: dict[str, Any] | None = None
+    if src.startswith(("http://", "https://")):
+        own = client is None
+        http = client or httpx.AsyncClient(http2=False, timeout=timeout, follow_redirects=True)
         try:
-            cached = json.loads(cpath.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and isinstance(cached.get("models"), dict):
-                stale = cached["models"]
-                if not force and (time.time() - float(cached.get("fetched_at", 0.0))) < ttl_seconds:
-                    return stale
+            resp = await http.get(src, headers={"User-Agent": "swarmory/0.5"})
+            if resp.status_code == 200:
+                obj = resp.json()
+                if isinstance(obj, dict):
+                    raw_data = obj
         except Exception:
-            pass
-
-    merged: dict[str, dict[str, Any]] = {}
-    if md := _fetch_json(MODELS_DEV_URL, timeout=timeout):
-        merged.update(parse_models_dev(md))
-    if ll := _fetch_json(LITELLM_PRICES_URL, timeout=timeout):
-        for k, v in parse_litellm(ll).items():
-            merged.setdefault(k, v)
-    if merged:
+            raw_data = None
+        finally:
+            if own:
+                await http.aclose()
+    else:
+        path = Path(src[len("file://") :] if src.startswith("file://") else src).expanduser()
         try:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cpath.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"fetched_at": time.time(), "sources": [MODELS_DEV_URL, LITELLM_PRICES_URL], "models": merged}, separators=(",", ":")), encoding="utf-8")
-            tmp.replace(cpath)
-        except OSError:
-            pass
-        return merged
+            text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                raw_data = obj
+        except Exception:
+            raw_data = None
+
+    if raw_data is not None:
+        parsed = parse_litellm(raw_data)
+        if parsed:
+            payload = json.dumps({"fetched_at": time.time(), "source": src, "models": parsed}, separators=(",", ":"))
+
+            def _write_cache() -> None:
+                cpath.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cpath.with_suffix(".tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.replace(cpath)
+
+            try:
+                await asyncio.to_thread(_write_cache)
+            except OSError:
+                pass
+            return parsed
     return stale
-
-
-_remote_cache_mem: dict[str, dict[str, Any]] | None = None
 
 
 def load_pricing_catalog(
     overrides: dict[str, dict[str, Any]] | None = None,
     *,
-    allow_remote: bool | None = None,
+    cache_path: Path | None = None,
+    include_disk_cache: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
-    global _remote_cache_mem
-    base = {k: dict(v) for k, v in _raw_catalog().get("models", {}).items() if isinstance(v, dict)}
-    use_remote = (
-        bool(allow_remote)
-        if allow_remote is not None
+    """Load embedded fallback prices merged with local disk cache (strictly zero network I/O)."""
+    base: dict[str, dict[str, Any]] = {k: dict(v) for k, v in FALLBACK_PRICES.items()}
+    use_disk = (
+        bool(include_disk_cache)
+        if include_disk_cache is not None
         else (os.environ.get("SWARMORY_PRICING_OFFLINE", "").lower() not in ("1", "true") and "PYTEST_CURRENT_TEST" not in os.environ)
     )
-    if use_remote:
-        if _remote_cache_mem is None:
-            _remote_cache_mem = refresh_pricing_cache()
-        for k, v in _remote_cache_mem.items():
-            if isinstance(v, dict):
-                base[k] = {**base.get(k, {}), **v}
+    if use_disk:
+        cached, _ = load_cached_pricing(cache_path)
+        if cached:
+            base = merge_pricing_tables(base, cached)
     if overrides:
-        for k, v in overrides.items():
-            if isinstance(v, dict):
-                base[k] = {**base.get(k, {}), **v}
+        base = merge_pricing_tables(base, overrides)
     return base
 
 
@@ -250,46 +347,33 @@ def price_usage(
     *,
     self_hosted: bool = False,
 ) -> float | None:
-    """Compute exact USD cost; respects OpenRouter cost, 5m/1h cache, tiers, web_search, $0 self-hosted."""
-    pcost = used.get("provider_cost")
-    if isinstance(pcost, (int, float)) and not isinstance(pcost, bool) and pcost >= 0:
-        return round(float(pcost), 8)
+    """Compute exact USD cost (5m/1h cache, long-context tiers, web_search, $0 self-hosted, None if unpriced)."""
+    if self_hosted:
+        return 0.0
+    entry = lookup_price(prices, model, asked_model)
+    if entry is None or "input_cost_per_token" not in entry:
+        return None
 
-    prov, _ = split_model(asked_model or model)
-    is_self = self_hosted or prov in SELF_HOSTED_PROVIDERS
-    if is_self:
-        entry = prices.get(asked_model) if (asked_model and split_model(asked_model)[0] in SELF_HOSTED_PROVIDERS) else None
-        if not isinstance(entry, dict):
-            return 0.0
-    else:
-        entry = lookup_price(prices, model, asked_model)
-        if entry is None:
-            return None
+    prompt = sum(_as_int(used.get(k)) for k in ("input", "cached", "written", "written_1h"))
+    tier = max((int(m[1]) for k in entry if (m := TIER_RE.match(k)) and prompt > int(m[1]) * 1000), default=None)
 
-    if "input_cost_per_token" in entry:
-        prompt = sum(_as_int(used.get(k)) for k in ("input", "cached", "written", "written_1h"))
-        tier = max((int(m[1]) for k in entry if (m := TIER_RE.match(k)) and prompt > int(m[1]) * 1000), default=None)
+    def rate(name: str, fallback: float = 0.0) -> float:
+        for key in (([f"{name}_above_{tier}k_tokens"] if tier else []) + [name]):
+            if entry.get(key) is not None:
+                return float(entry[key])
+        return fallback
 
-        def rate(name: str, fallback: float = 0.0) -> float:
-            for key in (([f"{name}_above_{tier}k_tokens"] if tier else []) + [name]):
-                if entry.get(key) is not None:
-                    return float(entry[key])
-            return fallback
-
-        fresh = rate("input_cost_per_token")
-        w5m = rate("cache_creation_input_token_cost", fresh)
-        usd = (
-            _as_int(used.get("input")) * fresh
-            + _as_int(used.get("cached")) * rate("cache_read_input_token_cost", fresh)
-            + _as_int(used.get("written")) * w5m
-            + _as_int(used.get("written_1h")) * rate("cache_creation_input_token_cost_above_1hr", w5m)
-            + _as_int(used.get("output")) * rate("output_cost_per_token")
-            + _as_int(used.get("web_searches")) * float(entry.get("web_search_cost_per_request") or 0.0)
-        )
-        return round(usd, 8)
-    if "in" in entry and "out" in entry:
-        return round(_as_int(used.get("input")) * float(entry["in"]) + _as_int(used.get("output")) * float(entry["out"]), 8)
-    return 0.0 if is_self else None
+    fresh = rate("input_cost_per_token")
+    w5m = rate("cache_creation_input_token_cost", fresh)
+    usd = (
+        _as_int(used.get("input")) * fresh
+        + _as_int(used.get("cached")) * rate("cache_read_input_token_cost", fresh)
+        + _as_int(used.get("written")) * w5m
+        + _as_int(used.get("written_1h")) * rate("cache_creation_input_token_cost_above_1hr", w5m)
+        + _as_int(used.get("output")) * rate("output_cost_per_token")
+        + _as_int(used.get("web_searches")) * float(entry.get("web_search_cost_per_request") or 0.0)
+    )
+    return round(usd, 8)
 
 
 def estimate_usd(
@@ -300,12 +384,13 @@ def estimate_usd(
     *,
     self_hosted: bool = False,
 ) -> float:
-    if self_hosted or split_model(model)[0] in SELF_HOSTED_PROVIDERS:
+    """Pre-call hold estimate (returns 0.0 for self-hosted or unpriced models; never fabricates $0.01)."""
+    if self_hosted:
         return 0.0
     entry = lookup_price(prices, model)
     if entry is None:
-        return round(max(avg_usd, float(_raw_catalog().get("defaults", {}).get("unknown_cloud_estimate_usd", 0.01))), 8)
-    rate = float(entry.get("input_cost_per_token") or entry.get("in") or 0.0)
+        return 0.0
+    rate = float(entry.get("input_cost_per_token") or 0.0)
     est = max(avg_usd, (body_len / 4.0) * rate)
     return round(max(est, 1e-4) if rate > 0 else est, 8)
 
@@ -320,7 +405,6 @@ class UsageSummary:
     output: int = 0
     reasoning: int = 0
     web_searches: int = 0
-    provider_cost: float | None = None
     finish_reason: str | None = None
     completed: bool = False
 
@@ -329,14 +413,15 @@ class UsageSummary:
         return self.input + self.cached + self.written + self.written_1h + self.output
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "input": self.input, "cached": self.cached, "written": self.written,
-            "written_1h": self.written_1h, "output": self.output,
-            "reasoning": self.reasoning, "web_searches": self.web_searches,
+        return {
+            "input": self.input,
+            "cached": self.cached,
+            "written": self.written,
+            "written_1h": self.written_1h,
+            "output": self.output,
+            "reasoning": self.reasoning,
+            "web_searches": self.web_searches,
         }
-        if self.provider_cost is not None:
-            out["provider_cost"] = self.provider_cost
-        return out
 
 
 @dataclass
@@ -348,8 +433,6 @@ class _ResponseRecorder:
     reasoning_parts: list[str] = field(default_factory=list)
     reasoning_len: int = 0
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    token_ids: list[int] = field(default_factory=list)
-    logprobs: list[Any] = field(default_factory=list)
     raw_non_stream: dict[str, Any] | None = None
 
     def add_text(self, s: str, *, reasoning: bool = False) -> None:
@@ -376,10 +459,6 @@ class _ResponseRecorder:
             out["reasoning"] = "".join(self.reasoning_parts)
         if self.tool_calls:
             out["tool_calls"] = self.tool_calls
-        if self.token_ids:
-            out["token_ids"] = self.token_ids
-        if self.logprobs:
-            out["logprobs"] = self.logprobs
         return out
 
 
@@ -393,6 +472,7 @@ class UsageExtractor:
         self._sse_buf, self._sse_discard = bytearray(), False
         self._json_buf, self._json_depth = bytearray(), 0
         self._json_in_str = self._json_escape = self._json_discard = False
+        self._json_in_array = self._json_root_seen = False
         self._ant = [0, 0, 0, 0, 0, 0, 0]  # in, cached, cc, 5m, 1h, out, web_searches
         self.summary = UsageSummary()
         self._rec = _ResponseRecorder() if record else None
@@ -416,7 +496,7 @@ class UsageExtractor:
             self._process_sse_line(bytes(self._sse_buf))
             self._sse_buf.clear()
         elif not self._is_sse and self._json_buf and not self._json_discard:
-            self._parse_obj(bytes(self._json_buf))
+            self._parse_obj(bytes(self._json_buf), non_stream=not self._json_in_array)
             self._json_buf.clear()
         if self.protocol == "anthropic":
             a = self._ant
@@ -461,38 +541,77 @@ class UsageExtractor:
         if payload:
             self._parse_obj(payload)
 
+    def _append_json(self, seg: bytes) -> None:
+        if self._json_discard or not seg:
+            return
+        if len(self._json_buf) + len(seg) <= MAX_EVENT_BYTES:
+            self._json_buf.extend(seg)
+        else:
+            self._json_buf.clear()
+            self._json_discard = True
+
     def _feed_json(self, chunk: bytes) -> None:
-        for b in chunk:
+        """C-accelerated incremental JSON object/array scanner (avoids byte-by-byte Python loops)."""
+        pos, n = 0, len(chunk)
+        while pos < n:
             if self._json_depth == 0:
-                if b == 0x7B:
+                m = _JSON_STRUCT_RE.search(chunk, pos)
+                if m is None:
+                    return
+                b = chunk[m.start()]
+                pos = m.start() + 1
+                if b == 0x5B and not self._json_root_seen:  # '['
+                    self._json_root_seen = True
+                    self._json_in_array = True
+                elif b == 0x5D and self._json_in_array:  # ']'
+                    self._json_in_array = False
+                    self.summary.completed = True
+                elif b == 0x7B:  # '{'
+                    self._json_root_seen = True
                     self._json_depth = 1
                     self._json_in_str = self._json_escape = self._json_discard = False
                     self._json_buf = bytearray(b"{")
                 continue
-            if not self._json_discard:
-                if len(self._json_buf) < MAX_EVENT_BYTES:
-                    self._json_buf.append(b)
-                else:
-                    self._json_buf.clear()
-                    self._json_discard = True
+
+            obj_start = pos
             if self._json_in_str:
                 if self._json_escape:
                     self._json_escape = False
-                elif b == 0x5C:
+                    pos += 1
+                    self._append_json(chunk[obj_start:pos])
+                    continue
+                m = _JSON_STR_RE.search(chunk, pos)
+                if m is None:
+                    self._append_json(chunk[obj_start:])
+                    return
+                end = m.start() + 1
+                self._append_json(chunk[obj_start:end])
+                b = chunk[m.start()]
+                pos = end
+                if b == 0x5C:  # '\'
                     self._json_escape = True
-                elif b == 0x22:
+                else:  # '"'
                     self._json_in_str = False
-            elif b == 0x22:
-                self._json_in_str = True
-            elif b == 0x7B:
-                self._json_depth += 1
-            elif b == 0x7D:
-                self._json_depth -= 1
-                if self._json_depth == 0:
-                    if not self._json_discard:
-                        self._parse_obj(bytes(self._json_buf), non_stream=True)
-                    self._json_buf.clear()
-                    self._json_discard = False
+            else:
+                m = _JSON_STRUCT_RE.search(chunk, pos)
+                if m is None:
+                    self._append_json(chunk[obj_start:])
+                    return
+                end = m.start() + 1
+                self._append_json(chunk[obj_start:end])
+                b = chunk[m.start()]
+                pos = end
+                if b == 0x22:  # '"'
+                    self._json_in_str = True
+                elif b == 0x7B:  # '{'
+                    self._json_depth += 1
+                elif b == 0x7D:  # '}'
+                    self._json_depth -= 1
+                    if self._json_depth == 0:
+                        if not self._json_discard:
+                            self._parse_obj(bytes(self._json_buf), non_stream=not self._json_in_array)
+                        self._json_buf.clear()
+                        self._json_discard = False
 
     def _parse_obj(self, raw: bytes, *, non_stream: bool = False) -> None:
         try:
@@ -508,7 +627,7 @@ class UsageExtractor:
         elif self.protocol == "openai":
             self._consume_openai(obj, non_stream=non_stream)
         elif self.protocol == "gemini":
-            self._consume_gemini(obj)
+            self._consume_gemini(obj, non_stream=non_stream)
 
     def _consume_anthropic(self, ev: dict[str, Any], *, non_stream: bool) -> None:
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
@@ -565,20 +684,15 @@ class UsageExtractor:
         if isinstance(u, dict) and u:
             pdet = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
             pdet = pdet if isinstance(pdet, dict) else {}
-            cached = _first_int(pdet.get("cached_tokens"), u.get("prompt_cache_hit_tokens"), u.get("cached_tokens"))
+            cached = _first_int(pdet.get("cached_tokens"), u.get("cached_tokens"))
             written = _first_int(u.get("cache_write_tokens"), pdet.get("cache_write_tokens"), u.get("cache_creation_input_tokens"))
-            fresh = (
-                _as_int(u["prompt_cache_miss_tokens"])
-                if u.get("prompt_cache_miss_tokens") is not None
-                else max(0, _first_int(u.get("input_tokens"), u.get("prompt_tokens")) - cached)
-            )
+            total_prompt = _first_int(u.get("input_tokens"), u.get("prompt_tokens"))
+            fresh = max(0, total_prompt - cached - written)
             odet = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
             odet = odet if isinstance(odet, dict) else {}
             self.summary.input, self.summary.cached, self.summary.written = fresh, cached, written
             self.summary.output = _first_int(u.get("output_tokens"), u.get("completion_tokens"))
             self.summary.reasoning = _first_int(odet.get("reasoning_tokens"), u.get("reasoning_tokens"))
-            if isinstance(cost := u.get("cost"), (int, float)) and not isinstance(cost, bool) and cost >= 0:
-                self.summary.provider_cost = float(cost)
 
         if self._rec is not None and self._rec.raw_non_stream is None:
             if first:
@@ -589,16 +703,12 @@ class UsageExtractor:
                         self._rec.add_text(rc, reasoning=True)
                     if isinstance(delta.get("tool_calls"), list):
                         self._rec.tool_calls.extend(tc for tc in delta["tool_calls"] if isinstance(tc, dict))
-                if isinstance(first.get("token_ids"), list):
-                    self._rec.token_ids.extend(int(t) for t in first["token_ids"] if isinstance(t, int))
-                if first.get("logprobs") is not None:
-                    self._rec.logprobs.append(first["logprobs"])
-            if isinstance(ev.get("token_ids"), list):
-                self._rec.token_ids.extend(int(t) for t in ev["token_ids"] if isinstance(t, int))
             if ev.get("type") == "response.output_text.delta" and isinstance(ev.get("delta"), str):
                 self._rec.add_text(ev["delta"])
 
-    def _consume_gemini(self, ev: dict[str, Any]) -> None:
+    def _consume_gemini(self, ev: dict[str, Any], *, non_stream: bool = False) -> None:
+        if non_stream:
+            self.summary.completed = True
         if isinstance(ev.get("modelVersion"), str) and ev["modelVersion"]:
             self.summary.model = ev["modelVersion"]
         cands = ev.get("candidates") if isinstance(ev.get("candidates"), list) else []

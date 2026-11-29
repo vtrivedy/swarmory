@@ -15,10 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from swarmory.client import Refused, SeatClient
+from swarmory.guide import SKILL_SEARCH_ROOTS, discover_skills, format_skills_section
 from swarmory.harnesses import Endpoint, get_harness
 
 RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
-SKILL_DIRS = (".agents/skills", ".claude/skills")
+SKILL_DIRS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
+INTERNAL_BRIEF_SECTIONS = frozenset({"stagger", "stall", "wake", "winddown"})
 REBASE_WARNING = (
     "Your clone is in the middle of a rebase or merge. Run `git status`, then finish it "
     "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`)."
@@ -31,6 +33,7 @@ AUTH_ERROR_RE = re.compile(
 )
 TRANSIENT_OUTAGE_RE = re.compile(
     r"(?:\b429\b|\b500\b|\b502\b|\b503\b|\b504\b|rate[ _-]?limit|overloaded|"
+    r"resource_exhausted|resets in|\bquota\b|"
     r"temporarily unavailable|service unavailable|upstream unreachable|connection reset)",
     re.IGNORECASE,
 )
@@ -68,14 +71,21 @@ def _is_transient_outage(term_err: str | None, stderr_tail: str) -> bool:
 
 
 def link_skills(work: Path) -> None:
-    mine = work / ".agents" / "skills"
-    if not mine.is_dir():
-        return
-    wanted = {p.parent.name: str(p.parent) for p in mine.glob("*/SKILL.md")}
+    """Symlink mission skills from `work/skills/*` and `work/.agents/skills/*` into all 3 harness skill dirs."""
+    roots = [work / rel for rel in SKILL_SEARCH_ROOTS]
+    wanted: dict[str, str] = {}
+    for root in roots:
+        if root.is_dir():
+            for p in sorted(root.glob("*/SKILL.md")):
+                if p.is_file():
+                    wanted[p.parent.name] = str(p.parent)
+    root_set = set(roots)
     for folder in (Path.home() / d for d in SKILL_DIRS):
+        if not wanted and not folder.is_dir():
+            continue
         folder.mkdir(parents=True, exist_ok=True)
         for link in folder.iterdir():
-            if link.is_symlink() and Path(os.readlink(link)).parent == mine and link.name not in wanted:
+            if link.is_symlink() and Path(os.readlink(link)).parent in root_set and link.name not in wanted:
                 link.unlink()
         for name, target in wanted.items():
             link = folder / name
@@ -86,22 +96,77 @@ def link_skills(work: Path) -> None:
 
 
 def format_events(events: list[dict[str, Any]]) -> str:
-    return "\n".join(
-        f"[#{ev.get('seq')} t={ev.get('tick', 0)} {ev.get('by')} {ev.get('kind')}"
-        f"{(' (on #' + str(ev['on']) + ')') if ev.get('on') else ''}] {json.dumps(ev.get('body') or {}, ensure_ascii=False)}"
-        for ev in events
-    )
+    lines: list[str] = []
+    for ev in events:
+        seq, by, kind = ev.get("seq"), ev.get("by"), ev.get("kind") or ""
+        body = ev.get("body") or {}
+        if kind == "a.channels.send" and isinstance(body, dict):
+            ch = body.get("channel") or "general"
+            tid = f" thread={body['thread_id']}" if body.get("thread_id") else ""
+            to = ev.get("to")
+            if to and to not in ("all", ev.get("group")):
+                lines.append(f"[#{seq} DM from {by} -> {to}{tid}] {body.get('text', '')}")
+            else:
+                lines.append(f"[#{seq} #{ch} from {by}{tid}] {body.get('text', '')}")
+        elif kind == "op.steer" and isinstance(body, dict) and body.get("text"):
+            lines.append(f"[#{seq} operator] {body['text']}")
+        else:
+            on_s = f" (on #{ev['on']})" if ev.get("on") else ""
+            lines.append(f"[#{seq} {by} {kind}{on_s}] {json.dumps(body, ensure_ascii=False)}")
+    return "\n".join(lines)
 
 
 def format_brief(brief: dict[str, Any]) -> str:
     if not brief:
         return ""
+    sections = {
+        k: v for k, v in sorted((brief.get("sections") or {}).items())
+        if k not in INTERNAL_BRIEF_SECTIONS and v
+    }
+    seats = brief.get("seats") or ()
     lines = [
-        "## Current Swarm Brief",
-        f"- tick={brief.get('tick', 0)} last_seq={brief.get('last_seq', 0)} seats={len(brief.get('seats') or ())}",
+        "## Current Swarm State",
+        f"- Active seats: {len(seats)} | Tick: {brief.get('tick', 0)} | Events: {brief.get('last_seq', 0)}",
     ]
-    for name, snap in sorted((brief.get("sections") or {}).items()):
-        lines.append(f"- **{name}**: {json.dumps(snap, ensure_ascii=False)}")
+    for name, snap in sections.items():
+        if name == "issues" and isinstance(snap, dict):
+            counts = snap.get("counts") or {}
+            if not counts.get("total"):
+                continue
+            lines.append(
+                f"- **issues**: {counts.get('open', 0)} open "
+                f"({counts.get('ready', 0)} ready, {counts.get('claimed', 0)} claimed, "
+                f"{counts.get('blocked', 0)} blocked), {counts.get('closed', 0)} closed"
+            )
+            for iss in (snap.get("issues") or [])[:10]:
+                who = f" @{iss['assignee']}" if iss.get("assignee") else ""
+                lines.append(f"  - `{iss.get('id')}` [{iss.get('status')}{who}]: {iss.get('title')}")
+        elif name == "channels" and isinstance(snap, dict):
+            chans = snap.get("channels") or {}
+            active = [
+                f"#{c} ({info.get('total_messages', 0)} msgs)"
+                for c, info in sorted(chans.items())
+                if isinstance(info, dict)
+            ]
+            if active:
+                lines.append(f"- **channels**: {', '.join(active)}")
+        elif name == "git_repo" and isinstance(snap, dict):
+            branches = snap.get("branches") or snap.get("tips") or {}
+            if branches:
+                btxt = ", ".join(f"`{b}`@{str(sha)[:8]}" for b, sha in sorted(branches.items()))
+                lines.append(f"- **git**: {btxt}")
+        elif name == "jobs" and isinstance(snap, dict):
+            jobs = snap.get("jobs") or []
+            if not jobs:
+                continue
+            lines.append(f"- **jobs**: {len(jobs)} total")
+        elif name == "review" and isinstance(snap, dict):
+            items = snap.get("items") or []
+            if not items and not snap.get("require_review"):
+                continue
+            lines.append(f"- **review**: require_review={snap.get('require_review', False)}, {len(items)} item(s)")
+        else:
+            lines.append(f"- **{name}**: {json.dumps(snap, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
@@ -121,13 +186,13 @@ class SeatWorker:
     ):
         self.env = dict(os.environ if env is None else env)
         self.client = client or SeatClient.from_env(self.env)
+        self.seat = getattr(self.client, "seat", "") or self.env.get("SWARMORY_SEAT") or self.env.get("SWARMORY_NAME") or ""
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
         self.has_git = self.env.get("SWARMORY_HAS_GIT", "0") in ("1", "true", "True")
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
         self.work, self.sessions, self.resumable = self.dir / "work", self.dir / "sessions", self.dir / "resumable"
         self.conversations = (Path.home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
-        self.model_meta = json.loads(self.env["SWARMORY_MODEL_META"]) if self.env.get("SWARMORY_MODEL_META") else {}
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
         self.hooks_midturn = self.env.get("SWARMORY_HOOKS_MIDTURN", "0") in ("1", "true", "True")
         self.deadline = float(self.env.get("SWARMORY_DEADLINE") or (time.time() + 3600))
@@ -178,6 +243,13 @@ class SeatWorker:
 
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
         env = {**self.env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        if getattr(self.client, "token", ""):
+            env.setdefault("SWARMORY_TOKEN", self.client.token)
+            env.setdefault("SWARMORY_SEAT_TOKEN", self.client.token)
+        if getattr(self.client, "url", ""):
+            env.setdefault("SWARMORY_URL", self.client.url)
+        if self.seat:
+            env.setdefault("SWARMORY_SEAT", self.seat)
         proc = subprocess.run(["git", *args], cwd=str(cwd or self.work), env=env, capture_output=True, text=True)
         if check and proc.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
@@ -220,15 +292,27 @@ class SeatWorker:
             except (Refused, ConnectionError, RuntimeError):
                 cloned = False
             if not cloned:
+                # S5: Configure credential.helper BEFORE fetching so bearer token is never written into .git/config.
                 shutil.rmtree(self.work, ignore_errors=True)
-                self._git("clone", "-q", "-c", f"http.extraHeader=Authorization: Bearer {self.client.token}", self.client.git_remote(), str(self.work), cwd=self.dir)
+                self.work.mkdir(parents=True, exist_ok=True)
+                self._git("init", "-q", "-b", branch)
+                self._git("config", "--local", "credential.helper", "")
+                self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
+                self._git("remote", "add", "origin", self.client.git_remote())
+                self._git("fetch", "-q", "origin")
+                try:
+                    self._git("checkout", "-q", "-B", branch, f"origin/{branch}")
+                except RuntimeError:
+                    self._git("checkout", "-q", "-B", branch, "FETCH_HEAD")
 
         (self.work / ".git" / "index.lock").unlink(missing_ok=True)
         for k, v in (
             ("user.name", self.client.seat), ("user.email", f"{self.client.seat}@swarmory.local"),
-            ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"), ("credential.helper", ""),
+            ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"),
         ):
             self._git("config", "--local", k, v)
+        self._git("config", "--local", "--unset-all", "credential.helper", check=False)
+        self._git("config", "--local", "credential.helper", "")
         self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
         if self.reset_to:
             self._git("fetch", "-q", "origin")
@@ -270,7 +354,13 @@ class SeatWorker:
                     self.guide_path.parent.mkdir(parents=True, exist_ok=True)
                     self.guide_path.write_bytes(raw)
         if self.guide_path.is_file():
-            parts.append(self.guide_path.read_text(encoding="utf-8").rstrip("\n"))
+            guide_text = self.guide_path.read_text(encoding="utf-8").rstrip("\n")
+            parts.append(guide_text)
+        else:
+            guide_text = ""
+        if "## Mission Skills" not in guide_text:
+            if skills_md := format_skills_section(discover_skills(self.work)):
+                parts.append(skills_md)
         with contextlib.suppress(Exception):
             if btxt := format_brief(self.client.view_brief()):
                 parts.append(btxt)
@@ -287,7 +377,7 @@ class SeatWorker:
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
-        self.harness.setup(self.work, llm, model=self.model, meta=self.model_meta, hooks_midturn=self.hooks_midturn)
+        self.harness.setup(self.work, llm, model=self.model, hooks_midturn=self.hooks_midturn)
         cmd = self.harness.cmd(prompt, resume=was_resumed, model=self.model, args=self.args)
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
         out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"
@@ -396,12 +486,15 @@ class SeatWorker:
         hb_t = threading.Thread(target=lambda: [self.client.heartbeat({"turn": self._turn_counter}) for _ in iter(lambda: stop_hb.wait(self.heartbeat_interval), True)], daemon=True)
         hb_t.start()
         last_turn_at = time.monotonic()
+        deferred_events: list[dict[str, Any]] = []
+        stagger_wait = False
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
             while self.left() > 0:
                 if pending_turn is None:
-                    res = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
+                    poll_wait = 0.0 if (not self.started() and not stagger_wait) else min(25.0, max(0.1, self.left()))
+                    res = self.client.deliver(wait=poll_wait)
                     st = res.get("status")
                     if st in ("ended", "removed"):
                         break
@@ -413,18 +506,34 @@ class SeatWorker:
                         pauses += 1
                         continue
                     if st != "ok":
+                        stagger_wait = (st == "wait")
                         continue
+                    stagger_wait = False
                     evs = res.get("events") or []
-                    if self.started() and not evs and not extra:
-                        if self.idle_nudge_seconds <= 0.0 or (time.monotonic() - last_turn_at) < self.idle_nudge_seconds:
-                            continue
-                        nudge = f"No new team events for {int(self.idle_nudge_seconds)}s. Check open issues or git status if anything remains, otherwise wait."
+                    wake_flag = res.get("wake", True)
+                    if self.started():
+                        non_self = [ev for ev in evs if ev.get("by") != self.seat]
+                        has_waking = bool(wake_flag) and bool(non_self)
+                        if not has_waking and not extra:
+                            if non_self:
+                                deferred_events = (deferred_events + non_self)[-50:]
+                            if self.idle_nudge_seconds <= 0.0 or (time.monotonic() - last_turn_at) < self.idle_nudge_seconds:
+                                continue
+                            deliver_evs = deferred_events
+                            deferred_events = []
+                            nudge = f"No new team events for {int(self.idle_nudge_seconds)}s. Check open issues or git status if anything remains, otherwise wait."
+                            ev_text = format_events(deliver_evs)
+                            pending_prompt = f"{ev_text}\n\n{nudge}".strip() if ev_text else nudge
+                        else:
+                            deliver_evs = deferred_events + non_self
+                            deferred_events = []
+                            ev_text = format_events(deliver_evs)
+                            pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
                     else:
-                        nudge = "Continue your work."
+                        ev_text = format_events(evs)
+                        pending_prompt = self._build_first_prompt(ev_text, extra)
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
-                    ev_text = format_events(evs)
-                    pending_prompt = self._build_first_prompt(ev_text, extra) if not self.started() else (f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or nudge))
                     extra = ""
                     last_turn_at = time.monotonic()
 

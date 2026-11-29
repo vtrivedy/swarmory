@@ -1162,3 +1162,294 @@ async def test_judge_reads_modal_app_from_config_or_env(tmp_path: Path, monkeypa
     finally:
         await j_cfg.on_stop(rt, "done")
         rt.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. P0/P1 Runtime & Extension Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_channels_optional_channel_and_dm_thread_privacy(tmp_path: Path):
+    ch_ext = ChannelsExtension()
+    rt = Runtime(
+        tmp_path / "ch-dm-priv",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}]},
+        SECRETS,
+        extensions=[ch_ext],
+    )
+    try:
+        # channels.send without `channel` defaults to "general" (works for both #general and DMs!)
+        e_gen = rt.act("alice", _act_bytes("channels.send", "g1", {"text": "default general"}))
+        assert rt.woke_count(e_gen.seq) == 0
+        e_dm = rt.act("alice", _act_bytes("channels.send", "dm1", {"text": "top secret dm", "thread_id": "secret-th"}, to="bob"))
+        assert rt.woke_count(e_dm.seq) == 1
+
+        # Private DM with thread_id MUST NOT leak into shared st.threads or /view/channels!
+        snap_carol = ch_ext.snapshot({"thread_id": "secret-th"}, rt.view(viewer_seat="carol"))
+        assert snap_carol["found"] is False and snap_carol["messages"] == []
+        snap_all = ch_ext.snapshot({}, rt.view(viewer_seat="carol"))
+        assert "secret-th" not in snap_all["threads"]
+        assert "top secret dm" not in json.dumps(snap_all)
+    finally:
+        rt.close()
+
+
+def test_wake_targeted_routing_issues_heartbeat_and_embargo_restart(tmp_path: Path):
+    # 1. WakeExtension targeted routing: never wakes whole swarm on git.conflict / issues.comment / git.push
+    issues_ext = IssuesExtension(lease_seconds=60.0)
+    wake_ext = WakeExtension()
+    wind_ext = WinddownExtension(wall_seconds_left=30.0, ticks_left=2, budget_frac=0.9)
+    rt = Runtime(
+        tmp_path / "wake-hb",
+        {
+            "groups": [{"name": "all", "branch": "main"}],
+            "seats": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}],
+            "seconds": 20.0,
+            "budget": {"usd": 10.0},
+        },
+        SECRETS,
+        extensions=[issues_ext, wake_ext, wind_ext],
+    )
+    try:
+        rt.act("alice", _act_bytes("issues.open", "o1", {"title": "Build"}))
+        e_claim = rt.act("bob", _act_bytes("issues.claim", "c1", {"id": "i1"}))
+        assert rt.woke_count(e_claim.seq) == 0  # claiming doesn't wake everyone
+        # Comment by bob on alice's issue wakes ONLY alice (NOT carol!)
+        e_cmt = rt.act("bob", _act_bytes("issues.comment", "cm1", {"id": "i1", "text": "update"}))
+        assert rt.woke_count(e_cmt.seq) == 1
+        assert rt.deliver("alice", after=e_cmt.seq - 1)["wake"] is True
+        assert rt.deliver("carol", after=e_cmt.seq - 1)["wake"] is False
+
+        # git.conflict (including verify_failed) wakes ONLY author
+        e_conf = rt.append("git_repo", "git.conflict", {"branch": "main", "commit": "a" * 40, "by": "alice", "reason": "verify_failed"}, key="cf1", group="all")
+        assert rt.woke_count(e_conf.seq) == 1
+        assert rt.deliver("alice", after=e_conf.seq - 1)["wake"] is True
+        assert rt.deliver("bob", after=e_conf.seq - 1)["wake"] is False
+
+        # Heartbeat renewal keeps bob's lease alive past original lease_until!
+        import heapq
+
+        iss1 = issues_ext.state_for("all").issues["i1"]
+        iss1["lease_until"] = time.time() - 5.0
+        heapq.heappush(issues_ext.state_for("all").lease_heap, (iss1["lease_until"], "i1", iss1["lease_gen"]))
+        rt.heartbeat("bob")
+        rt.step_tick()
+        assert iss1["assignee"] == "bob"
+        assert not any(e.kind == "issues.lease_expired" for e in rt.log.iter_events())
+        # carol cannot steal bob's heartbeated lease
+        with pytest.raises(Refusal) as ref_cl:
+            rt.act("carol", _act_bytes("issues.claim", "steal", {"id": "i1"}))
+        assert ref_cl.value.kind == "already_claimed"
+
+        # Winddown fires wall-clock notice from config["seconds"] too!
+        assert any(e.kind == "winddown.notice" and e.body["reason"] == "wall" for e in rt.log.iter_events())
+    finally:
+        rt.close()
+
+    # 2. Embargo restart preserves contiguous visible_seq (no delivery blackout!) + winddown embargo fanout
+    emb_dir = tmp_path / "emb-restart"
+    emb_cfg = {
+        "embargo": True,
+        "groups": [{"name": "ga"}, {"name": "gb"}],
+        "seats": [{"name": "a1", "group": "ga"}, {"name": "b1", "group": "gb"}],
+        "budget": {"usd": 10.0, "ticks": 3},
+    }
+    emb1 = EmbargoExtension()
+    rt1 = Runtime(emb_dir, emb_cfg, SECRETS, extensions=[ChannelsExtension(), WinddownExtension(ticks_left=2), emb1])
+    try:
+        rt1.act("a1", _act_bytes("channels.send", "m1", {"text": "msg 1"}))
+        rt1.act("a1", _act_bytes("channels.send", "m2", {"text": "msg 2"}))
+        d1 = rt1.deliver("a1", after=0)
+        cur_before = d1["cursor"]
+        assert cur_before == 2
+        # Step tick triggers winddown.notice fanned out to both embargoed groups!
+        rt1.step_tick()
+        d_wd_a = rt1.deliver("a1", after=cur_before)
+        d_wd_b = rt1.deliver("b1", after=0)
+        assert any(e["kind"] == "winddown.notice" for e in d_wd_a["events"])
+        assert any(e["kind"] == "winddown.notice" for e in d_wd_b["events"])
+        cur_after_wd = d_wd_a["cursor"]
+    finally:
+        rt1.close()
+
+    # Restart Runtime from existing SQLite (has_topics() == True): new events MUST have visible_seq > cur_after_wd!
+    emb2 = EmbargoExtension()
+    rt2 = Runtime(emb_dir, emb_cfg, SECRETS, extensions=[ChannelsExtension(), WinddownExtension(ticks_left=2), emb2])
+    try:
+        assert emb2.visible_count("ga") == cur_after_wd
+        rt2.act("a1", _act_bytes("channels.send", "m3", {"text": "after restart"}))
+        d2 = rt2.deliver("a1", after=cur_after_wd)
+        assert any(e["body"].get("text") == "after restart" for e in d2["events"])
+    finally:
+        rt2.close()
+
+
+@pytest.mark.asyncio
+async def test_review_optional_commit_git_toctou_and_judge_replay(tmp_path: Path):
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "f.txt").write_text("v0\n", encoding="utf-8")
+
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    rev_ext = ReviewExtension(require_review=True)
+    rt = Runtime(
+        tmp_path / "rev-toctou",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}, {"name": "bob"}]},
+        SECRETS,
+        extensions=[git_ext, rev_ext],
+    )
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            tip = git_ext.branch_tip("main")
+            assert tip
+            sha1 = _make_commit_in_bare(git_ext.store_path, tip, {"f.txt": b"v1\n"}, author="alice")
+            _push_commit_as_seat(rt, git_ext, "alice", sha1)
+
+            # Omitted commit under require_review=True returns clean 403 review_required (NEVER HTTP 500 KeyError!)
+            with pytest.raises(Refusal) as ref1:
+                rt.act("alice", _act_bytes("git.land", "l1", {}))
+            assert ref1.value.kind == "review_required" and ref1.value.status == 403
+
+            # Bob approves sha1; Alice lands using HEAD / short SHA -> succeeds!
+            rt.act("bob", _act_bytes("review.approve", "ap1", {"commit": sha1, "verdict": "approve", "text": "lgtm"}))
+            # Pause queue consumption to verify TOCTOU pinning: push sha2 BEFORE worker dequeues a.git.land!
+            sha2 = _make_commit_in_bare(git_ext.store_path, tip, {"f.txt": b"v2-unreviewed\n"}, author="alice")
+            rt.act("alice", _act_bytes("git.land", "l2", {"commit": "HEAD"}))
+            _push_commit_as_seat(rt, git_ext, "alice", sha2)
+            await git_ext.drain()
+            # MUST have landed pinned sha1, NOT unreviewed sha2!
+            assert git_ext.branch_tip("main") == sha1
+    finally:
+        rt.close()
+
+    # Non-embargoed Judge replay resolves group="all" -> line="main" (not "all") and has no st.dedup
+    j_dir = tmp_path / "judge-replay"
+    j1 = JudgeExtension(mission={"target": [{"id": "t1"}]}, holdout_k=0)
+    g1 = GitRepoExtension(seed_path=seed_dir)
+    rt_j1 = Runtime(j_dir, {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}]}, SECRETS, extensions=[g1, j1])
+    try:
+        g1.init_store(j_dir, seed_path=seed_dir, groups=[{"name": "all", "branch": "main"}])
+        tip = g1.branch_tip("main")
+        assert tip
+        _push_commit_as_seat(rt_j1, g1, "alice", tip)
+        rt_j1.act("alice", _act_bytes("judge.submit", "js1", {"target": "t1", "commit": tip}))
+        assert not hasattr(j1.state_for("all"), "dedup")
+    finally:
+        rt_j1.close()
+
+    j2 = JudgeExtension(mission={"target": [{"id": "t1"}]}, holdout_k=0)
+    g2 = GitRepoExtension(seed_path=seed_dir)
+    rt_j2 = Runtime(j_dir, {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}]}, SECRETS, extensions=[g2, j2])
+    try:
+        assert j2.state_for("all").attempts["a1"]["line"] == "main"
+    finally:
+        rt_j2.close()
+
+
+@pytest.mark.asyncio
+async def test_jobs_security_sealing_commit_pinning_rewards_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from swarmory.extensions.jobs import default_job_runner, parse_harbor_results, validate_harbor_task_dir
+
+    # 1. Sealed-task validator catches unsealed network, ${...} env expansion, docker-compose.yaml
+    tdir = tmp_path / "task"
+    tdir.mkdir()
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "bridge"\n', encoding="utf-8")
+    assert "no-network" in (validate_harbor_task_dir(tdir) or "")
+
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n[environment.env]\nLEAK = "${MODAL_TOKEN_ID}"\n', encoding="utf-8")
+    assert "${" in (validate_harbor_task_dir(tdir) or "")
+
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n', encoding="utf-8")
+    (tdir / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    assert "docker-compose" in (validate_harbor_task_dir(tdir) or "")
+    (tdir / "docker-compose.yaml").unlink()
+    assert validate_harbor_task_dir(tdir) is None
+
+    # 2. Harbor result.json reward parsing (rc=0 with reward=0 is FAIL, reward=1 is PASS)
+    hout = tmp_path / "hout"
+    (hout / "t1").mkdir(parents=True)
+    (hout / "t1" / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}}), encoding="utf-8")
+    parsed0 = parse_harbor_results(hout)
+    assert len(parsed0) == 1 and parsed0[0]["ok"] is False and parsed0[0]["reward"] == 0.0
+    (hout / "t1" / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}}), encoding="utf-8")
+    parsed1 = parse_harbor_results(hout)
+    assert len(parsed1) == 1 and parsed1[0]["ok"] is True
+
+    # 3. Clean env: check.sh & raw cmd NEVER receive MODAL_TOKEN_ID / MODAL_TOKEN_SECRET!
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-super-secret")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-super-secret")
+    wdir = tmp_path / "wdir"
+    (wdir / "t").mkdir(parents=True)
+    (wdir / "t" / "check.sh").write_text('env\n', encoding="utf-8")
+    chk = default_job_runner({"id": "j1", "path": "t", "attempts": 1}, wdir, timeout=10.0)
+    assert chk["ok"] is True
+    assert "ak-super-secret" not in json.dumps(chk)
+    assert "MODAL_TOKEN_ID" not in json.dumps(chk)
+
+    # 4. JobsExtension rejects raw cmd by default, pins seat's pushed commit, targets to=seat, and kills subprocess on cancel
+    seed_dir = tmp_path / "jseed"
+    seed_dir.mkdir()
+    (seed_dir / "t").mkdir()
+    (seed_dir / "t" / "ver.txt").write_text("main\n", encoding="utf-8")
+
+    seen_versions: list[str] = []
+
+    def inspect_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
+        seen_versions.append((workdir / "t" / "ver.txt").read_text(encoding="utf-8").strip())
+        return {"ok": True, "passed": 1, "total": 1}
+
+    git_ext = GitRepoExtension(seed_path=seed_dir)
+    jobs_ext = JobsExtension(runner_fn=inspect_runner)
+    rt = Runtime(
+        tmp_path / "jobs-pin",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}, {"name": "bob"}]},
+        SECRETS,
+        extensions=[git_ext, jobs_ext],
+    )
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            # Raw cmd rejected by default (403)
+            with pytest.raises(Refusal) as ref_cmd:
+                rt.act("alice", _act_bytes("jobs.run", "bad-cmd", {"path": "t", "cmd": ["env"]}))
+            assert ref_cmd.value.status == 403
+
+            # Push unlanded commit as alice; jobs.run defaults to alice's pushed commit (NOT main)!
+            tip = git_ext.branch_tip("main")
+            assert tip
+            sha_a = _make_commit_in_bare(git_ext.store_path, tip, {"t/ver.txt": b"alice-unlanded\n"}, author="alice")
+            _push_commit_as_seat(rt, git_ext, "alice", sha_a)
+
+            rt.act("alice", _act_bytes("jobs.run", "run-a", {"path": "t", "agent": "oracle"}))
+            await jobs_ext.drain()
+            assert seen_versions == ["alice-unlanded"]
+            # jobs.started & jobs.completed target to=alice (do NOT wake bob!)
+            for kind in ("jobs.started", "jobs.completed"):
+                ev = [e for e in rt.log.iter_events() if e.kind == kind][-1]
+                assert ev.to == "alice"
+                assert rt.deliver("bob", after=ev.seq - 1)["wake"] is False
+    finally:
+        rt.close()
+
+    # 5. Canceling a running subprocess kills it promptly via Popen
+    git_c = GitRepoExtension(seed_path=seed_dir)
+    jobs_c = JobsExtension(allow_cmd=True)
+    rt_c = Runtime(
+        tmp_path / "jobs-cancel",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}]},
+        SECRETS,
+        extensions=[git_c, jobs_c],
+    )
+    app_c = create_app(rt_c)
+    try:
+        async with app_c.router.lifespan_context(app_c):
+            t0 = time.monotonic()
+            rt_c.act("alice", _act_bytes("jobs.run", "slow-1", {"path": "t", "cmd": ["python3", "-c", "import time; time.sleep(30)"]}))
+            await asyncio.sleep(0.15)
+            rt_c.act("alice", _act_bytes("jobs.cancel", "can-1", {"job_id": "j1"}))
+            await asyncio.wait_for(jobs_c.drain(), timeout=3.0)
+            assert (time.monotonic() - t0) < 3.0
+            assert jobs_c.state_for("all").jobs["j1"]["status"] == "canceled"
+    finally:
+        rt_c.close()

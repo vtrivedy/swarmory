@@ -48,15 +48,21 @@ class TraceStore:
         *,
         max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
         max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT,
+        read_only: bool = False,
     ):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.read_only = bool(read_only)
         self.max_bytes_per_seat = int(max_bytes_per_seat)
         self.max_entries_per_seat = int(max_entries_per_seat)
         self._lock = threading.RLock()
         self._closed = False
         self._quotas: dict[str, list[int]] = {}  # seat -> [entry_count, total_bytes]
         self.db_path = self.root / "traces.sqlite"
+        self.conn: sqlite3.Connection | None = None
+        if self.read_only:
+            self._try_open_ro()
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"):
             self.conn.execute(f"PRAGMA {p}")
@@ -75,7 +81,28 @@ class TraceStore:
         self.conn.commit()
         self._load_quotas()
 
+    def _try_open_ro(self) -> None:
+        if self.conn is not None or self._closed or not self.db_path.is_file():
+            return
+        for uri in (f"file:{self.db_path}?mode=ro", f"file:{self.db_path}?mode=ro&immutable=1"):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+                self.conn = conn
+                self._load_quotas()
+                return
+            except sqlite3.OperationalError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                self.conn = None
+                self._quotas = {}
+
     def _load_quotas(self) -> None:
+        if self.conn is None:
+            return
         rows = self.conn.execute(
             "SELECT seat, COUNT(*), COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0) FROM trace_entries GROUP BY seat"
         ).fetchall()
@@ -88,6 +115,8 @@ class TraceStore:
             return (q[0], q[1]) if q else (0, 0)
 
     def append_jsonl(self, seat: str, raw: bytes | str, *, turn: int | None = None, file: str | None = None) -> dict[str, Any]:
+        if self.read_only:
+            raise PermissionError("trace store is read-only")
         if not valid_seat_name(seat):
             raise Refusal("bad_schema", f"invalid seat name {seat!r}")
         safe_file = _validate_err_file(file)
@@ -142,6 +171,8 @@ class TraceStore:
 
     def list_seats(self) -> list[str]:
         with self._lock:
+            if self.read_only and self.conn is None:
+                self._try_open_ro()
             return sorted(self._quotas)
 
     def search(
@@ -178,7 +209,14 @@ class TraceStore:
             )
         params.append(lim + 1)
         with self._lock:
-            rows = self.conn.execute(sql, params).fetchall()
+            if self.read_only and self.conn is None:
+                self._try_open_ro()
+            if self.conn is None:
+                return {"items": [], "has_more": False, "seats": []}
+            try:
+                rows = self.conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return {"items": [], "has_more": False, "seats": self.list_seats()}
         has_more = len(rows) > lim
         items = [
             {
@@ -197,11 +235,18 @@ class TraceStore:
     def seat_trace(self, seat: str, *, after: int = 0, limit: int = 1000) -> dict[str, Any]:
         lim = min(2000, max(1, int(limit)))
         with self._lock:
-            total = int(self.conn.execute("SELECT COUNT(*) FROM trace_entries WHERE seat = ?", (seat,)).fetchone()[0])
-            rows = self.conn.execute(
-                "SELECT id, seat, turn, ts, kind, text, raw_json FROM trace_entries WHERE seat = ? AND id > ? ORDER BY id ASC LIMIT ?",
-                (seat, int(after), lim + 1),
-            ).fetchall()
+            if self.read_only and self.conn is None:
+                self._try_open_ro()
+            if self.conn is None:
+                return {"seat": seat, "items": [], "has_more": False, "total": 0}
+            try:
+                total = int(self.conn.execute("SELECT COUNT(*) FROM trace_entries WHERE seat = ?", (seat,)).fetchone()[0])
+                rows = self.conn.execute(
+                    "SELECT id, seat, turn, ts, kind, text, raw_json FROM trace_entries WHERE seat = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (seat, int(after), lim + 1),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return {"seat": seat, "items": [], "has_more": False, "total": 0}
         has_more = len(rows) > lim
         items = [
             {"id": r[0], "seat": r[1], "turn": r[2], "ts": r[3], "kind": r[4], "text": r[5], "data": json.loads(r[6])}
@@ -214,7 +259,9 @@ class TraceStore:
             if self._closed:
                 return
             self._closed = True
-            self.conn.close()
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
 
 
 def export_trajectories(run_dir: Path, dest_path: Path) -> int:

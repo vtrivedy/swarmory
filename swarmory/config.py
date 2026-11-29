@@ -1,6 +1,7 @@
 """Strict TOML loaders for design, kits, limits, proxy_policy, private_prompt, and optional mission."""
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import random
 import re
 import tomllib
 from typing import Any
@@ -13,6 +14,23 @@ KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
 RESERVED_EXTS = frozenset({"core", "sys", "meter", "op"})
 RESERVED_FIELDS = frozenset({"to", "on"})
+RESERVED_SEAT_NAMES = frozenset({
+    "all", "channel", "here", "general", "me", "operator", "sys", "judge", "core", "proxy",
+})
+NAMES: tuple[str, ...] = (
+    "ada", "grace", "alan", "linus", "maya", "omar", "priya", "soren",
+    "clara", "diego", "elena", "farid", "hana", "ivan", "juno", "kai",
+    "leila", "mateo", "nina", "oscar", "petra", "quinn", "ravi", "sara",
+    "tariq", "uma", "vera", "wren", "yael", "zara", "amir", "bea",
+    "cyrus", "dalia", "eli", "freya", "gael", "helen", "ines", "jules",
+    "kiran", "lara", "milo", "nadia", "owen", "pia", "remy", "selma",
+    "theo", "ursa", "vikram", "willa", "xena", "yuri", "zane", "anya",
+    "bram", "cora", "dev", "esme", "finn", "gita", "hugo", "iris",
+    "joel", "kaia", "leo", "mira", "noah", "orla", "pavel", "rosa",
+    "sami", "tessa", "uri", "viva", "walt", "yara", "zoe", "arjun",
+    "bryn", "cleo", "dante", "evie", "felix", "greta", "hadi", "isla",
+    "jasmin", "kenji", "lyra", "marco", "neve", "otto", "paloma", "ren",
+)
 SCALAR_TAGS = frozenset({"str", "int", "float", "bool", "enum", "seat"})
 MAX_LIST_LEN = 256
 KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
@@ -202,6 +220,21 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
     return expanded + exts, defaults
 
 
+def pick_seat_names(total: int, *, seed: int | None = None) -> list[str]:
+    """Return `total` memorable distinct seat names, cycling `<name>-2`, `<name>-3`, ... beyond `len(NAMES)`."""
+    if total <= 0:
+        return []
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    pool = list(NAMES)
+    rng.shuffle(pool)
+    out: list[str] = []
+    for idx in range(total):
+        base = pool[idx % len(pool)]
+        cycle = idx // len(pool) + 1
+        out.append(base if cycle == 1 else f"{base}-{cycle}")
+    return out
+
+
 def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
     groups = {g["name"]: g for g in (design.get("group") or [])}
     out: list[dict[str, Any]] = []
@@ -209,10 +242,11 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
         p = f"design.seat[{i}]"
         _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "verbs",
                     "budget", "args", "cmd", "resume", "setup", "private_prompt"}, {"name"}, p)
-        if s["name"] == "judge":
-            raise ConfigError(f"{p}.name: reserved legacy seat name 'judge' is not allowed")
-        if type(s["name"]) is not str or not SEAT_NAME_RE.match(s["name"]) or ".." in s["name"]:
-            raise ConfigError(f"{p}.name: invalid seat name {s['name']!r}")
+        raw_name = s["name"]
+        if type(raw_name) is not str or not SEAT_NAME_RE.match(raw_name) or ".." in raw_name:
+            raise ConfigError(f"{p}.name: invalid seat name {raw_name!r}")
+        if raw_name.lower() in RESERVED_SEAT_NAMES:
+            raise ConfigError(f"{p}.name: reserved seat name {raw_name!r} is not allowed")
         count = s.get("count", 1)
         if type(count) is not int or count <= 0:
             raise ConfigError(f"{p}.count: expected positive int")
@@ -221,7 +255,9 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
             raise ConfigError(f"{p}.group: unknown group {grp!r}")
         branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
         for idx in range(1, count + 1):
-            name = f"{s['name']}-{idx}" if count > 1 else s["name"]
+            name = f"{raw_name}-{idx}" if count > 1 else raw_name
+            if name.lower() in RESERVED_SEAT_NAMES:
+                raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
             seat = {"name": name, "group": grp, "branch": branch, "verbs": s.get("verbs"),
                     "budget": dict(s.get("budget") or {}), "args": dict(s.get("args") or {})}
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
@@ -267,8 +303,8 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     return out
 
 
-def parse_team_spec(team: str, kit: str = "team") -> dict[str, Any]:
-    entries = []
+def parse_team_spec(team: str, kit: str = "team", *, seed: int | None = None) -> dict[str, Any]:
+    entries: list[tuple[str, str, int]] = []
     for raw in (x.strip() for x in team.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
         if ":" not in spec:
@@ -282,14 +318,11 @@ def parse_team_spec(team: str, kit: str = "team") -> dict[str, Any]:
         entries.append((harness, model, count))
     if not entries:
         raise ConfigError("team spec requires at least one harness:model entry")
-    totals: dict[str, int] = {}
-    for h, _, _ in entries:
-        totals[h] = totals.get(h, 0) + 1
-    seen: dict[str, int] = {}
-    seats = []
-    for harness, model, count in entries:
-        seen[harness] = seen.get(harness, 0) + 1
-        base = harness.replace("-", "_")
-        name = f"{base}_{seen[harness]}" if totals[harness] > 1 else base
-        seats.append({"name": name, "group": "all", "harness": harness, "model": model, "count": count})
+    total = sum(count for _, _, count in entries)
+    names = iter(pick_seat_names(total, seed=seed))
+    seats = [
+        {"name": next(names), "group": "all", "harness": harness, "model": model}
+        for harness, model, count in entries
+        for _ in range(count)
+    ]
     return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "branch": "main"}], "kit": kit, "seat": seats}

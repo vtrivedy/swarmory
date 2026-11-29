@@ -134,7 +134,7 @@ class ExtensionHost:
         if "all" not in topics:
             ag, as_ = {t[6:] for t in topics if t.startswith("group:")}, {t[5:] for t in topics if t.startswith("seat:")}
             ws = {s for s in ws if s in as_ or (s in seats and seats[s]["group"] in ag)}
-        return list(dict.fromkeys(topics)), vseq, (set() if sup else (wt if wt is not None else set(topics))), ws
+        return list(dict.fromkeys(topics)), vseq, (set() if sup else (wt if wt is not None else (set() if ws else set(topics)))), ws
     def emit(self, ev: Event, view: RunView, max_emit: int) -> list[tuple[str, EmittedEvent]]:
         out = [(ext.name, it) for ext in self.list if (fn := getattr(ext, "emit", None)) for it in (fn(ev, view) or ())]
         if len(out) > max_emit or any(not isinstance(it, EmittedEvent) or it.kind.startswith(FORBIDDEN_EMIT) for _, it in out): raise ValueError("invalid or excessive emitted events")

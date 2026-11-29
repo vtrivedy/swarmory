@@ -1,4 +1,5 @@
 """Read-only Viewer server: cached summary, events with routing topics, git commits/diffs, traces & FTS5 search."""
+import asyncio
 import hmac
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from swarmory.reader import fold_run_state, iter_sqlite_events, load_run_config
+from swarmory.reader import connect_sqlite_ro, fold_run_state, iter_sqlite_events, load_run_config
 from swarmory.traces import TraceStore
 
 VIEW_HTML_PATH = Path(__file__).with_name("view.html")
@@ -77,7 +78,7 @@ class ViewerState:
         self.op_token = op_token if op_token is not None else (runtime.op_token if runtime else "")
         self.cache_ttl = float(cache_ttl)
         self._owns_traces = traces is None
-        self.traces = traces or TraceStore(self.run_dir / "traces")
+        self.traces = traces or TraceStore(self.run_dir / "traces", read_only=(runtime is None))
         self._cache_at = 0.0
         self._cache_val: dict[str, Any] | None = None
         self._commits_cache: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -123,9 +124,10 @@ class ViewerState:
         g_snaps = list((git_snap.get("groups") or {}).values()) if "groups" in git_snap else ([git_snap] if git_snap else [])
         tips = {g["branch"]: g["tip"] for g in g_snaps if g.get("branch") and g.get("tip")}
         groups = sorted(rt.groups) if getattr(rt, "groups", None) else sorted({s["group"] for s in seats_out} or {"all"})
+        spent = {**st["spent"], "unpriced": int(st.get("unpriced", 0))}
         return {
             "mode": "live", "run_id": st["run_id"], "cid": rt.config.get("cid", ""), "tick": st["tick"],
-            "ended": st["ended"], "last_seq": st["last_seq"], "spent": st["spent"],
+            "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "groups": groups, "embargo": bool(getattr(rt, "embargoed", False)),
             "has_git": (self.run_dir / "store.git").is_dir(),
@@ -152,11 +154,12 @@ class ViewerState:
             for name, i in sorted(f["seats"].items())
         ]
         groups = sorted({s["group"] for s in seats_out} or {"all"})
-        ext_names = {e.get("name") for e in (cfg.get("extension") or []) if isinstance(e, dict)}
+        ext_uses = {e.get("use") for e in (cfg.get("extension") or []) if isinstance(e, dict)}
+        embargo = bool(cfg.get("embargo")) or ("embargo" in ext_uses)
         return {
             "mode": "offline", "run_id": f["run_id"], "cid": f["cid"], "tick": f["tick"], "ended": f["ended"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
-            "groups": groups, "embargo": "embargo" in ext_names,
+            "groups": groups, "embargo": embargo,
             "has_git": (self.run_dir / "store.git").is_dir(),
             "main_pulse": f["main_pulse"], "seats": seats_out, "sections": f["sections"],
         }
@@ -196,11 +199,14 @@ class ViewerState:
             db = self.run_dir / "events.sqlite"
             if not db.is_file():
                 return out
-            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            conn = connect_sqlite_ro(db)
+            try:
                 rows = conn.execute(
                     "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic",
                     (int(min_seq), int(max_seq)),
                 ).fetchall()
+            finally:
+                conn.close()
         for eseq, topic in rows:
             out.setdefault(int(eseq), []).append(str(topic))
         return out
@@ -286,7 +292,8 @@ class ViewerState:
                     "author": author, "ts": int(ct_s) if ct_s.isdigit() else 0, "subject": subj,
                     "branch": br, "branches": [br], "files": files, "add": add, "del": dele,
                 }
-        res = {"commits": list(seen.values())[:lim], "branches": branches, "seat_heads": seat_heads, "seed": seed}
+        ordered = sorted(seen.values(), key=lambda c: c["ts"], reverse=True)[:lim]
+        res = {"commits": ordered, "branches": branches, "seat_heads": seat_heads, "seed": seed}
         self._commits_cache[cache_key] = (tip_sig, res)
         return res
 
@@ -328,37 +335,41 @@ class ViewerState:
 
 def viewer_routes(state: ViewerState) -> list[Route]:
     async def handle_index(_request: Request) -> Response:
-        return HTMLResponse(state.ui_path.read_text(encoding="utf-8"))
+        return HTMLResponse(await asyncio.to_thread(state.ui_path.read_text, encoding="utf-8"))
 
     async def handle_meta(request: Request) -> Response:
         state.check_auth(request)
-        return JSONResponse(state.meta())
+        return JSONResponse(await asyncio.to_thread(state.meta))
 
     async def handle_brief(request: Request) -> Response:
         state.check_auth(request)
-        return JSONResponse({"text": state.brief_text()})
+        return JSONResponse({"text": await asyncio.to_thread(state.brief_text)})
 
     async def handle_summary(request: Request) -> Response:
         state.check_auth(request)
-        return JSONResponse(state.summary())
+        return JSONResponse(await asyncio.to_thread(state.summary))
 
     async def handle_status(request: Request) -> Response:
         state.check_auth(request)
-        return JSONResponse(state.status_dict())
+        return JSONResponse(await asyncio.to_thread(state.status_dict))
 
     async def handle_events(request: Request) -> Response:
         state.check_auth(request)
-        return JSONResponse(state.events_page(after=max(0, int(request.query_params.get("after", "0"))), limit=min(2000, max(1, int(request.query_params.get("limit", "100"))))))
+        after = max(0, int(request.query_params.get("after", "0")))
+        limit = min(2000, max(1, int(request.query_params.get("limit", "100"))))
+        return JSONResponse(await asyncio.to_thread(state.events_page, after=after, limit=limit))
 
     async def handle_commits(request: Request) -> Response:
         state.check_auth(request)
         qp = request.query_params
-        return JSONResponse(state.commits(branch=qp.get("branch") or None, limit=min(1000, max(1, int(qp.get("limit", "500"))))))
+        branch = qp.get("branch") or None
+        limit = min(1000, max(1, int(qp.get("limit", "500"))))
+        return JSONResponse(await asyncio.to_thread(state.commits, branch=branch, limit=limit))
 
     async def handle_commit(request: Request) -> Response:
         state.check_auth(request)
         sha = (request.query_params.get("sha") or "").strip().lower()
-        detail = state.commit_detail(sha)
+        detail = await asyncio.to_thread(state.commit_detail, sha)
         if detail is None:
             return JSONResponse({"error": "not_found", "detail": f"commit {sha!r} not found"}, status_code=404)
         return JSONResponse(detail)
@@ -366,23 +377,37 @@ def viewer_routes(state: ViewerState) -> list[Route]:
     async def handle_traces(request: Request) -> Response:
         state.check_auth(request)
         qp = request.query_params
-        return JSONResponse(state.traces.search(q=qp.get("q") or None, seat=qp.get("seat") or None, kind=qp.get("kind") or None, after=max(0, int(qp.get("after", "0"))), limit=min(500, max(1, int(qp.get("limit", "50"))))))
+        res = await asyncio.to_thread(
+            state.traces.search,
+            q=qp.get("q") or None,
+            seat=qp.get("seat") or None,
+            kind=qp.get("kind") or None,
+            after=max(0, int(qp.get("after", "0"))),
+            limit=min(500, max(1, int(qp.get("limit", "50")))),
+        )
+        return JSONResponse(res)
 
     async def handle_agent_trace(request: Request) -> Response:
         state.check_auth(request)
         seat = request.path_params["seat"]
         qp = request.query_params
-        return JSONResponse(state.traces.seat_trace(seat, after=max(0, int(qp.get("after", "0"))), limit=min(2000, max(1, int(qp.get("limit", "1000"))))))
+        res = await asyncio.to_thread(
+            state.traces.seat_trace,
+            seat,
+            after=max(0, int(qp.get("after", "0"))),
+            limit=min(2000, max(1, int(qp.get("limit", "1000")))),
+        )
+        return JSONResponse(res)
 
     async def handle_view_brief(request: Request) -> Response:
         state.check_auth(request)
-        s = state.summary()
+        s = await asyncio.to_thread(state.summary)
         return JSONResponse({"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "seats": [x["name"] for x in s["seats"]], "groups": s.get("groups", ["all"]), "sections": s["sections"]})
 
     async def handle_view_ext(request: Request) -> Response:
         state.check_auth(request)
         name = request.path_params["ext"]
-        snap = state.view_ext(name, dict(request.query_params))
+        snap = await asyncio.to_thread(state.view_ext, name, dict(request.query_params))
         if snap is None:
             return JSONResponse({"error": "not_found", "detail": f"unknown extension {name!r}"}, status_code=404)
         return JSONResponse(snap)

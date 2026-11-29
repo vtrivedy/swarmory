@@ -463,7 +463,9 @@ def test_external_extension_loading_config_and_paths(tmp_path: Path):
     assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
     pol = load_proxy_policy({"force_store_false": True, "strip_fields": ["mcp_servers"]})
     assert pol == {"force_store_false": True, "strip_fields": ["mcp_servers"]}
-    assert parse_team_spec("pi:deepseek/deepseek-chat=3", kit="chat")["seat"][0]["count"] == 3
+    spec_3 = parse_team_spec("claude-code:claude-sonnet-4-6=3", kit="chat")
+    assert len(spec_3["seat"]) == 3
+    assert len({s["name"] for s in spec_3["seat"]}) == 3
 
     # Paths guards
     assert norm_rel_path("./src/a.py/") == "src/a.py"
@@ -661,3 +663,134 @@ def test_replay_record_deliveries_and_lockstep(tmp_path: Path):
         assert rt3.tick == 1 and rt3.ended is True
     finally:
         rt3.close()
+
+
+# 10. Targeted wake_seats routing, same-provider _model_ok, unpriced charges, non-waking sleep, check_model, wall tick, resilient stop
+@pytest.mark.asyncio
+async def test_core_routing_model_ok_unpriced_nonwaking_and_server_durability(tmp_path: Path):
+    class TargetedExt(BaseExtension):
+        name = "targ"
+        verbs = {"targ.ping": {"text": ("str", 200), "quiet": ("opt", ("bool",))}}
+
+        def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+            if ev.kind == "a.targ.ping":
+                if ev.body.get("quiet"):
+                    return RouteDirective(topics=("group:all",), wake_topics=(), wake_seats=(), suppress_wake=True)
+                # Explicitly set wake_seats ONLY (wake_topics=None) -> MUST NOT fall back to waking "all"!
+                return RouteDirective(wake_seats=("a2",))
+            return None
+
+    class FailingStopExt(BaseExtension):
+        name = "failstop"
+
+        async def on_stop(self, rt, why: str) -> None:
+            raise RuntimeError("boom on stop")
+
+    backup_dir = tmp_path / "bkp"
+    cfg = _base_config(
+        seats=[
+            {"name": "a1", "group": "all", "model": "claude-opus-4-6"},
+            {"name": "a2", "group": "all", "model": "gpt-5.4"},
+            {"name": "a3", "group": "all", "model": "gemini-2.5-pro"},
+        ],
+        tick={"driver": "wall", "period": 0.1},
+    )
+    rt = Runtime(tmp_path / "run", cfg, _make_secrets(), extensions=[TargetedExt(), FailingStopExt()])
+    try:
+        # 1. wake_seats with wake_topics=None wakes ONLY a2 (woke_count == 1, NOT 2!)
+        ev_t = rt.act("a1", json.dumps({"verb": "targ.ping", "key": "t1", "body": {"text": "only a2"}}).encode())
+        assert rt.woke_count(ev_t.seq) == 1
+        assert rt.deliver("a2", after=0)["wake"] is True
+        assert rt.deliver("a3", after=0)["wake"] is False
+
+        # 2. _model_ok allows same-provider auxiliary models (Haiku on Opus, mini on gpt-5.4, flash on gemini-pro)
+        h_haiku = rt.internal_hold({"token": rt.proxy_token("a1"), "call_id": "c-aux-1", "est_usd": 0.01, "model": "claude-haiku-4-5-20251001"})
+        assert h_haiku["ok"] is True
+        h_mini = rt.internal_hold({"token": rt.proxy_token("a2"), "call_id": "c-aux-2", "est_usd": 0.01, "model": "gpt-5.4-mini"})
+        assert h_mini["ok"] is True
+        h_flash = rt.internal_hold({"token": rt.proxy_token("a3"), "call_id": "c-aux-3", "est_usd": 0.01, "model": "gemini-2.5-flash"})
+        assert h_flash["ok"] is True
+        # Cross-provider still blocked with 403 model_mismatch
+        with pytest.raises(Refusal) as ref_mm:
+            rt.internal_hold({"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})
+        assert ref_mm.value.kind == "model_mismatch" and ref_mm.value.status == 403
+
+        # 3. Unpriced charge: logs usd=None, unpriced=True, adds 0.0 to budget totals, increments unpriced count
+        ch = rt.internal_charge({"call_id": "c-aux-1", "seat": "a1", "model": "claude-future-9", "usd": None, "unpriced": True, "tokens": 500, "subscription": True})
+        assert ch["usd"] is None and ch["unpriced"] is True
+        assert rt.budgets.spent_of("run", "usd") == 0.0
+        assert rt.budgets.unpriced["run"] == 1
+        assert rt.status()["unpriced"] == 1
+        charge_ev = rt.log.get(ch["seq"])
+        assert charge_ev is not None and charge_ev.body["usd"] is None and charge_ev.body["unpriced"] is True and charge_ev.body["subscription"] is True
+
+        # 4. check_model in turn_end succeeds even if mid-turn deliver() runs AFTER model answered!
+        rt.deliver("a1", after=0)
+        te_ok = rt.turn_end("a1", {"turn": 1, "check_model": True})
+        assert te_ok["status"] == "ok"
+        # Next turn without a new model answer still fails check_model
+        te_no = rt.turn_end("a1", {"turn": 2, "check_model": True})
+        assert te_no["status"] == "no_model_answer"
+
+        # 5. Non-waking poll + wall-clock tick loop + resilient backup on failing on_stop
+        app = create_app(rt, backup_dir=backup_dir, backup_interval=60.0)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                h_a1 = {"Authorization": f"Bearer {rt.seat_token('a1')}"}
+                h_a3 = {"Authorization": f"Bearer {rt.seat_token('a3')}"}
+                cur3 = rt.deliver("a3", after=0)["cursor"]
+                # Post a quiet (non-waking) event -> sleeping /deliver?wait=0.25 must NOT return it
+                await client.post("/act", headers=h_a1, json={"verb": "targ.ping", "key": "q1", "body": {"text": "quiet", "quiet": True}})
+                r_sleep = await client.get(f"/deliver?after={cur3}&wait=0.25", headers=h_a3)
+                assert r_sleep.status_code == 200
+                assert r_sleep.json()["events"] == []
+                assert r_sleep.json()["wake"] is False
+                # Synchronous wait=0 inbox still sees the quiet event with wake=False
+                r_inbox = await client.get(f"/deliver?after={cur3}&wait=0", headers=h_a3)
+                assert len(r_inbox.json()["events"]) == 1 and r_inbox.json()["wake"] is False
+                # Wall-clock tick loop advanced sys.tick automatically during lifespan!
+                assert rt.tick >= 1
+        # Even though FailingStopExt.on_stop raised, backup_now STILL ran!
+        assert (backup_dir / "events.sqlite").is_file()
+    finally:
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_deliver_pagination_past_50_quiet_events_and_instant_turn1(tmp_path: Path):
+    """Regression: >50 quiet #general posts before a DM must not starve the recipient, and Turn 1 starts without 25s wait."""
+    from swarmory.extensions.channels import ChannelsExtension
+
+    sec = _make_secrets()
+    cfg = _base_config(seats=[{"name": "ada", "group": "all"}, {"name": "grace", "group": "all"}], groups=[{"name": "all"}])
+    rt = Runtime(tmp_path / "run_page", cfg, sec, extensions=[ChannelsExtension()])
+    try:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                h_ada = {"Authorization": f"Bearer {rt.seat_token('ada')}"}
+                h_grace = {"Authorization": f"Bearer {rt.seat_token('grace')}"}
+
+                # Turn 1 (wait=0) returns immediately with 0 events (no 25s stall)
+                t0 = time.monotonic()
+                r0 = await client.get("/deliver?after=0&wait=0", headers=h_grace)
+                assert r0.status_code == 200 and (time.monotonic() - t0) < 0.5
+
+                # Post 55 quiet #general messages, then 1 waking DM to grace at #56
+                for i in range(55):
+                    rt.act("ada", json.dumps({"verb": "channels.send", "key": f"q{i}", "body": {"text": f"quiet {i}"}}).encode())
+                rt.act("ada", json.dumps({"verb": "channels.send", "key": "dm-wake", "to": "grace", "body": {"text": "wake up grace!"}}).encode())
+
+                # Long-poll page 1 advances cursor past the 50 quiet events (has_more=True, wake=False) immediately
+                t1 = time.monotonic()
+                p1 = (await client.get("/deliver?after=0&limit=50&wait=2", headers=h_grace)).json()
+                assert (time.monotonic() - t1) < 0.5
+                assert p1["has_more"] is True and p1["wake"] is False and p1["cursor"] > 0
+
+                # Next poll immediately receives the waking DM (wake=True)
+                p2 = (await client.get(f"/deliver?after={p1['cursor']}&limit=50&wait=2", headers=h_grace)).json()
+                assert p2["wake"] is True
+                assert any(e["body"].get("text") == "wake up grace!" for e in p2["events"])
+    finally:
+        rt.close()

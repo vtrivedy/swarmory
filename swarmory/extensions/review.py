@@ -136,7 +136,17 @@ class ReviewExtension(BaseExtension):
             return None
 
         if kind == "a.git.land" and self.require_review:
-            commit = act.body["commit"]
+            raw_commit = act.body.get("commit")
+            commit = raw_commit or ""
+            if view.has_ext("git_repo"):
+                git_ext = view.ext("git_repo")
+                if git_ext is not None and hasattr(git_ext, "resolve_seat_commit"):
+                    resolved, _err = git_ext.resolve_seat_commit(act.by, raw_commit, group=act.group)
+                    if resolved is None:
+                        return None
+                    commit = resolved
+            if not commit:
+                return Refusal("bad_schema", "commit is required for review gate")
             requesters = st.change_requesters.get(commit, set())
             if requesters:
                 return Refusal(

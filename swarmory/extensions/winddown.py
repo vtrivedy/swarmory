@@ -30,8 +30,16 @@ class WinddownExtension(BaseExtension):
             if reason:
                 self._emitted.add(str(reason))
 
+    def _fanout(self, view: RunView, reason: str, body: dict[str, Any]) -> list[EmittedEvent]:
+        if view.is_embargoed and view.groups:
+            return [
+                EmittedEvent(kind="winddown.notice", key=f"winddown:{reason}:{g}", to=g, group=g, body=dict(body))
+                for g in view.groups
+            ]
+        return [EmittedEvent(kind="winddown.notice", key=f"winddown:{reason}", to="all", group=None, body=body)]
+
     def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
-        if ev.kind not in ("sys.tick", "sys.turn.end", "meter.charge") and not ev.kind.startswith("a."):
+        if ev.kind not in ("sys.tick", "sys.turn.end") and not ev.kind.startswith("a."):
             return []
 
         out: list[EmittedEvent] = []
@@ -39,26 +47,21 @@ class WinddownExtension(BaseExtension):
         # 1. Wall-clock remaining check
         if self.wall_seconds_left > 0 and "wall" not in self._emitted:
             max_secs = view.limit("run", "seconds")
-            if max_secs is not None and max_secs > 0:
+            if max_secs is None and hasattr(view, "_rt"):
+                cfg = getattr(view._rt, "config", {}) or {}
+                max_secs = (cfg.get("budget") or {}).get("seconds") or cfg.get("seconds")
+            if max_secs is not None and float(max_secs) > 0:
                 elapsed = max(0.0, view.now - view.started_at)
-                rem = max_secs - elapsed
+                rem = float(max_secs) - elapsed
                 if 0 < rem <= self.wall_seconds_left:
-                    out.append(
-                        EmittedEvent(
-                            kind="winddown.notice",
-                            key="winddown:wall",
-                            to="all",
-                            group=None,
-                            body={
-                                "reason": "wall",
-                                "seconds_remaining": round(rem, 1),
-                                "text": (
-                                    f"Approaching time limit ({rem:.0f}s remaining). "
-                                    "Wrap up your current work and share a concise final summary."
-                                ),
-                            },
-                        )
-                    )
+                    out.extend(self._fanout(view, "wall", {
+                        "reason": "wall",
+                        "seconds_remaining": round(rem, 1),
+                        "text": (
+                            f"Approaching time limit ({rem:.0f}s remaining). "
+                            "Wrap up your current work and share a concise final summary."
+                        ),
+                    }))
 
         # 2. Tick limit remaining check
         if self.ticks_left > 0 and "ticks" not in self._emitted:
@@ -66,22 +69,14 @@ class WinddownExtension(BaseExtension):
             if max_ticks is not None and max_ticks > 0:
                 rem_ticks = int(max_ticks) - ev.tick
                 if 0 < rem_ticks <= self.ticks_left:
-                    out.append(
-                        EmittedEvent(
-                            kind="winddown.notice",
-                            key="winddown:ticks",
-                            to="all",
-                            group=None,
-                            body={
-                                "reason": "ticks",
-                                "ticks_remaining": rem_ticks,
-                                "text": (
-                                    f"Approaching step limit ({rem_ticks} tick(s) remaining). "
-                                    "Wrap up your current work and share a concise final summary."
-                                ),
-                            },
-                        )
-                    )
+                    out.extend(self._fanout(view, "ticks", {
+                        "reason": "ticks",
+                        "ticks_remaining": rem_ticks,
+                        "text": (
+                            f"Approaching step limit ({rem_ticks} tick(s) remaining). "
+                            "Wrap up your current work and share a concise final summary."
+                        ),
+                    }))
 
         # 3. 90% USD budget threshold check
         if self.budget_frac > 0 and "budget" not in self._emitted:
@@ -93,22 +88,14 @@ class WinddownExtension(BaseExtension):
                 else:
                     spent_frac = view.spent("run", "usd") / max_usd
                 if spent_frac >= self.budget_frac:
-                    out.append(
-                        EmittedEvent(
-                            kind="winddown.notice",
-                            key="winddown:budget",
-                            to="all",
-                            group=None,
-                            body={
-                                "reason": "budget",
-                                "spent_fraction": round(spent_frac, 4),
-                                "text": (
-                                    f"Run budget is {spent_frac:.0%} spent. "
-                                    "Wrap up your current work and share a concise final summary."
-                                ),
-                            },
-                        )
-                    )
+                    out.extend(self._fanout(view, "budget", {
+                        "reason": "budget",
+                        "spent_fraction": round(spent_frac, 4),
+                        "text": (
+                            f"Run budget is {spent_frac:.0%} spent. "
+                            "Wrap up your current work and share a concise final summary."
+                        ),
+                    }))
 
         return out
 

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import time
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
 
 from swarmory.cli import (
@@ -46,9 +48,12 @@ def _op_post(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"op refused ({exc.code}): {body}") from None
+    except (URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"op server unreachable ({url}): {reason}") from None
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "swarmory", "version": "0.4.0"}
+SERVER_INFO = {"name": "swarmory", "version": "0.5.0"}
 
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
@@ -97,11 +102,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {"name": "swarmory_steer", "description": "Send a live operator steer message to a running swarm.", "inputSchema": _schema({"run": {"type": "string"}, "text": {"type": "string"}, "to": {"type": "string"}}, ["run", "text"])},
     {"name": "swarmory_budget", "description": "Update live USD or token budget for run, group/<g>, or seat/<s>.", "inputSchema": _schema({"run": {"type": "string"}, "node": {"type": "string", "default": "run"}, "usd": {"type": "number"}, "tokens": {"type": "number"}}, ["run"])},
-    {"name": "swarmory_seat", "description": "Add, restart, or remove a seat in a live run.", "inputSchema": _schema({"run": {"type": "string"}, "action": {"type": "string", "enum": ["add", "restart", "remove"]}, "name": {"type": "string"}, "group": {"type": "string", "default": "all"}, "harness": {"type": "string"}, "model": {"type": "string"}}, ["run", "action", "name"])},
+    {"name": "swarmory_seat", "description": "Add, restart, or remove a seat in a live run.", "inputSchema": _schema({"run": {"type": "string"}, "action": {"type": "string", "enum": ["add", "restart", "remove"]}, "name": {"type": "string"}, "group": {"type": "string", "default": "all"}, "harness": {"type": "string"}, "model": {"type": "string"}, "reset_to": {"type": "string", "description": "Optional git ref/SHA to reset workspace to on restart."}, "fresh_session": {"type": "boolean", "default": False, "description": "Start a fresh harness session on restart."}}, ["run", "action", "name"])},
     {"name": "swarmory_stop", "description": "Gracefully stop a live run.", "inputSchema": _schema({"run": {"type": "string"}, "why": {"type": "string", "default": "mcp_operator"}}, ["run"])},
     {"name": "swarmory_diff", "description": "Inspect landed git diff for a run branch.", "inputSchema": _schema({"run": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "stat": {"type": "boolean", "default": True}}, ["run"])},
     {"name": "swarmory_apply", "description": "Apply (or dry-run check) a run's landed git diff onto a target repository.", "inputSchema": _schema({"run": {"type": "string"}, "to": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "check_only": {"type": "boolean", "default": False}}, ["run", "to"])},
-    {"name": "swarmory_why", "description": "Explain why a seat waited, stopped, or was refused.", "inputSchema": _schema({"run": {"type": "string"}, "seat": {"type": "string"}}, ["run", "seat"])},
+    {"name": "swarmory_why", "description": "Explain why a seat waited, stopped, or was refused.", "inputSchema": _schema({"run": {"type": "string"}, "seat": {"type": "string"}, "seq": {"type": "integer", "description": "Optional specific event sequence number to explain."}}, ["run", "seat"])},
     {"name": "swarmory_fork", "description": "Create a deterministic fork of a run at an event sequence number.", "inputSchema": _schema({"run": {"type": "string"}, "seq": {"type": "integer"}, "out": {"type": "string", "default": "./forks"}}, ["run", "seq"])},
     {"name": "swarmory_compare", "description": "Compare two runs at equal USD budget.", "inputSchema": _schema({"run_a": {"type": "string"}, "run_b": {"type": "string"}, "budget_usd": {"type": "number"}}, ["run_a", "run_b"])},
 ]
@@ -112,6 +117,40 @@ class SwarmoryMCPServer:
 
     def __init__(self) -> None:
         self._procs: list[subprocess.Popen[Any]] = []
+
+    def _reap_finished(self) -> None:
+        alive: list[subprocess.Popen[Any]] = []
+        for p in self._procs:
+            if p.poll() is None:
+                alive.append(p)
+        self._procs = alive
+
+    def shutdown(self, timeout: float = 2.5) -> None:
+        """Terminate and reap all child subprocesses launched by this MCP server."""
+        procs = list(self._procs)
+        self._procs.clear()
+        running: list[subprocess.Popen[Any]] = []
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+                running.append(p)
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        for p in running:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                p.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def _resolve_live_op(self, run: str) -> tuple[str, str]:
         live = _read_live(Path(run))
@@ -150,7 +189,10 @@ class SwarmoryMCPServer:
             elif act == "remove":
                 payload = {"verb": "remove", "key": f"rm-{sname}-{secrets.token_hex(3)}", "seat": sname}
             elif act == "restart":
-                payload = {"verb": "restart", "key": f"rs-{sname}-{secrets.token_hex(3)}", "seat": sname}
+                payload = {
+                    "verb": "restart", "key": f"rs-{sname}-{secrets.token_hex(3)}", "seat": sname,
+                    "reset_to": a.get("reset_to"), "fresh_session": bool(a.get("fresh_session", False)),
+                }
             else:
                 raise ValueError(f"unknown seat action: {act!r}")
             return _op_post(url, tok, payload)
@@ -193,10 +235,11 @@ class SwarmoryMCPServer:
             cmd += ["--mission", str(a["mission"])]
         if a.get("sandbox"):
             cmd += ["--sandbox", str(a["sandbox"])]
+        self._reap_finished()
         if a.get("budget") is not None:
             cmd += ["--budget", str(a["budget"])]
         if a.get("seconds") is not None:
-            cmd += ["--seconds", str(a["seconds"])]
+            cmd += ["--seconds", str(int(round(float(a["seconds"]))))]
         if a.get("blind"):
             cmd.append("--blind")
         if a.get("record_llm"):
@@ -208,8 +251,8 @@ class SwarmoryMCPServer:
         cmd += ["--out", str(out_dir)]
 
         log_path = out_dir / f"mcp-launch-{secrets.token_hex(4)}.log"
-        log_fh = log_path.open("w", encoding="utf-8")
-        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ))
+        with log_path.open("w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ))
         self._procs.append(proc)
 
         wait_s = max(0.2, min(30.0, float(a.get("wait_ready_seconds", 4.0))))
@@ -218,7 +261,10 @@ class SwarmoryMCPServer:
         live_url: str | None = None
         while time.monotonic() < deadline:
             if run_dir is None:
-                added = sorted(p for p in out_dir.iterdir() if p.is_dir() and p.name not in before and p.name.startswith("run-"))
+                added = sorted(
+                    (p for p in out_dir.iterdir() if p.is_dir() and p.name not in before and p.name.startswith("run-")),
+                    key=lambda p: p.stat().st_mtime,
+                )
                 if added:
                     run_dir = added[-1]
             if run_dir is not None and (run_dir / "live.json").is_file():
@@ -296,7 +342,7 @@ class SwarmoryMCPServer:
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         method = req.get("method")
         rid = req.get("id")
-        if rid is None and isinstance(method, str) and method.startswith("notifications/"):
+        if rid is None:
             return None
         try:
             if method == "initialize":
@@ -353,15 +399,38 @@ def _write_message(stream: Any, msg: dict[str, Any], mode: str) -> None:
 
 def serve_stdio() -> int:
     srv = SwarmoryMCPServer()
-    inp, out = sys.stdin.buffer, sys.stdout.buffer
-    while True:
+    atexit.register(srv.shutdown)
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        srv.shutdown()
+        raise SystemExit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            req, mode = _read_message(inp)
-        except Exception as exc:
-            _write_message(out, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, "jsonl")
-            continue
-        if req is None:
-            return 0
-        resp = srv.handle_request(req)
-        if resp is not None:
-            _write_message(out, resp, mode)
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    try:
+        while True:
+            try:
+                req, mode = _read_message(inp)
+            except Exception as exc:
+                _write_message(out, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, "jsonl")
+                continue
+            if req is None:
+                return 0
+            resp = srv.handle_request(req)
+            if resp is not None:
+                _write_message(out, resp, mode)
+    finally:
+        srv.shutdown()
+        atexit.unregister(srv.shutdown)
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass

@@ -27,17 +27,22 @@ from starlette.routing import Route as StarletteRoute
 from swarmory.proxy.credentials import (
     OAuthError,
     OAuthManager,
+    OAuthNonRefreshableError,
     OAuthRefreshError,
     OpenAICompatRoute,
     SignedRequest,
     resolve_route,
 )
 from swarmory.proxy.usage import (
+    FALLBACK_PRICES,
     UsageExtractor,
     estimate_usd,
     is_model_snapshot,
     load_pricing_catalog,
+    lookup_price,
+    merge_pricing_tables,
     price_usage,
+    refresh_pricing_cache,
     strip_provider,
 )
 
@@ -45,6 +50,7 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 SAFE_SEAT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 DAY_S, MAX_BODY_BYTES, ERROR_SNIPPET_BYTES = 24 * 3600, 32 << 20, 4096
 RATE_WINDOW_S, RATE_LIMIT = 60.0, 30
+DEFAULT_PRICING_REFRESH_S = 3600.0
 
 STRIP_REQ_HEADERS: frozenset[str] = frozenset({
     "authorization", "x-api-key", "x-goog-api-key", "cookie", "x-swarmory-run",
@@ -81,17 +87,30 @@ class _CallCtx:
     prices: dict[str, dict[str, Any]]
 
 
-def _retry_delay(headers: httpx.Headers | dict[str, str], body: bytes, default_s: float = 60.0) -> float:
+def _explicit_retry_delay(headers: httpx.Headers | dict[str, str], body: bytes) -> float | None:
+    """Parse explicit upstream Retry-After header or JSON retryDelay/resets_* hint, or None if absent."""
     after = (headers.get("retry-after") or "").strip()
-    try:
-        wait = float(after)
-    except ValueError:
+    wait: float | None = None
+    if after:
         try:
-            wait = parsedate_to_datetime(after).timestamp() - time.time()
-        except (TypeError, ValueError):
-            m = re.search(rb'"(retryDelay|resets_in_seconds|resets_at)"\s*:\s*"?(\d+(?:\.\d+)?)s?"?\s*[,}\]]', body)
-            wait = (float(m[2]) - (time.time() if m[1] == b"resets_at" else 0.0)) if m else default_s
-    return min(max(1.0, wait), DAY_S) if math.isfinite(wait) else default_s
+            wait = float(after)
+        except ValueError:
+            try:
+                wait = parsedate_to_datetime(after).timestamp() - time.time()
+            except (TypeError, ValueError):
+                wait = None
+    if wait is None:
+        m = re.search(rb'"(retryDelay|resets_in_seconds|resets_at)"\s*:\s*"?(\d+(?:\.\d+)?)s?"?\s*[,}\]]', body)
+        if m:
+            wait = float(m[2]) - (time.time() if m[1] == b"resets_at" else 0.0)
+    if wait is None or not math.isfinite(wait):
+        return None
+    return min(max(1.0, wait), DAY_S)
+
+
+def _retry_delay(headers: httpx.Headers | dict[str, str], body: bytes, default_s: float = 60.0) -> float:
+    explicit = _explicit_retry_delay(headers, body)
+    return explicit if explicit is not None else default_s
 
 
 def _extract_client_token(request: Request) -> str:
@@ -152,8 +171,9 @@ def _apply_proxy_policy(
     if proto == "anthropic" and isinstance(allow := policy.get("allowed_anthropic_betas"), (list, tuple)) and "anthropic-beta" in headers:
         allow_set = {str(b).strip() for b in allow if isinstance(b, str) and b.strip()}
         safe = [b.strip() for b in headers["anthropic-beta"].split(",") if b.strip() in allow_set]
-        headers["anthropic-beta"] = ",".join(safe) if safe else headers.pop("anthropic-beta", "")
-        if not safe:
+        if safe:
+            headers["anthropic-beta"] = ",".join(safe)
+        else:
             headers.pop("anthropic-beta", None)
 
     if isinstance(deny := policy.get("strip_betas"), (list, tuple)):
@@ -188,6 +208,14 @@ def _downstream_headers(headers: httpx.Headers) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in STRIP_RESP_HEADERS}
 
 
+def _missing_cred_label(route: Any, *, use_sub: bool) -> str:
+    if use_sub and route.login_var:
+        return str(route.login_var)
+    if keys := getattr(route, "env_keys", None):
+        return " or ".join(keys)
+    return str(route.env_key)
+
+
 class ProxyServer:
     """Stateless async minimal-mutation pass-through LLM proxy."""
 
@@ -203,8 +231,11 @@ class ProxyServer:
         upstream_timeout: float = 900.0,
         charge_retries: int = 8,
         outage_base_s: float = 60.0,
+        pricing_refresh_s: float = DEFAULT_PRICING_REFRESH_S,
+        pricing_cache_path: str | Path | None = None,
         upstream_transport: httpx.AsyncBaseTransport | None = None,
         internal_transport: httpx.AsyncBaseTransport | None = None,
+        pricing_transport: httpx.AsyncBaseTransport | None = None,
         oauth_manager: OAuthManager | None = None,
     ):
         self.env = dict(os.environ if env is None else env)
@@ -215,6 +246,9 @@ class ProxyServer:
         rec = record_llm_dir or self.env.get("SWARMORY_RECORD_LLM_DIR")
         self.record_llm_dir = Path(rec) if rec else None
         self.charge_retries, self.outage_base_s = charge_retries, outage_base_s
+        self.pricing_refresh_s = float(pricing_refresh_s)
+        self._pricing_cache_path = Path(pricing_cache_path) if pricing_cache_path else None
+        self._pricing_transport = pricing_transport
 
         self._upstream_client = httpx.AsyncClient(
             http2=False,
@@ -228,16 +262,69 @@ class ProxyServer:
             timeout=httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=15.0),
             transport=internal_transport,
         )
+        self._pricing_client = httpx.AsyncClient(
+            http2=False,
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=10.0),
+            follow_redirects=True,
+            transport=pricing_transport,
+        )
         self._uds_clients: dict[str, httpx.AsyncClient] = {}
         self.oauth = oauth_manager or OAuthManager(self.env, http_client=self._upstream_client)
+        self.base_prices: dict[str, dict[str, Any]] = load_pricing_catalog(cache_path=self._pricing_cache_path)
         self.boot_cache: dict[str, dict[str, Any]] = {}
         self.prices_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self.streak: dict[tuple[str, str], int] = {}
         self.rate_hist: dict[tuple[str, str, str], deque[float]] = {}
         self.avg_usd: dict[str, tuple[float, int]] = {}
         self._record_locks: dict[str, asyncio.Lock] = {}
+        self._pricing_task: asyncio.Task[None] | None = None
+
+    def _should_refresh_prices(self) -> bool:
+        if self.env.get("SWARMORY_PRICING_OFFLINE", "").lower() in ("1", "true"):
+            return False
+        if self._pricing_transport is not None or (self.env.get("SWARMORY_PROXY_PRICES") or "").strip():
+            return True
+        return "PYTEST_CURRENT_TEST" not in os.environ
+
+    def _prices_for_run(self, boot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        return merge_pricing_tables(self.base_prices, boot.get("prices"))
+
+    async def refresh_prices(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
+        """Asynchronously refresh LiteLLM pricing without blocking the event loop."""
+        if not force and not self._should_refresh_prices():
+            return self.base_prices
+        fetched = await refresh_pricing_cache(
+            client=self._pricing_client,
+            cache_path=self._pricing_cache_path,
+            url=(self.env.get("SWARMORY_PROXY_PRICES") or "").strip() or None,
+            ttl_seconds=self.pricing_refresh_s,
+            force=force,
+        )
+        if fetched:
+            self.base_prices = merge_pricing_tables(FALLBACK_PRICES, fetched)
+            for rid, boot in self.boot_cache.items():
+                self.prices_cache[rid] = self._prices_for_run(boot)
+        return self.base_prices
+
+    def start_pricing_refresh(self) -> None:
+        if self._pricing_task is not None or not self._should_refresh_prices():
+            return
+
+        async def _loop() -> None:
+            while True:
+                with contextlib.suppress(Exception):
+                    await self.refresh_prices()
+                await asyncio.sleep(max(1.0, self.pricing_refresh_s))
+
+        self._pricing_task = asyncio.create_task(_loop())
 
     async def aclose(self) -> None:
+        if self._pricing_task is not None:
+            self._pricing_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._pricing_task
+            self._pricing_task = None
+        await self._pricing_client.aclose()
         await self._upstream_client.aclose()
         await self._internal_client.aclose()
         for c in self._uds_clients.values():
@@ -272,7 +359,7 @@ class ProxyServer:
         if code != 200:
             raise RuntimeError(f"internal boot failed ({code}): {data}")
         self.boot_cache[run_id] = data
-        self.prices_cache[run_id] = load_pricing_catalog(data.get("prices"))
+        self.prices_cache[run_id] = self._prices_for_run(data)
         return data
 
     def _rate_ok(self, run_id: str, seat: str, route_key: str) -> bool:
@@ -301,13 +388,37 @@ class ProxyServer:
         return False
 
     async def _post_aborted(
-        self, server_url: str, auth: str, *, call_id: str, seat: str, model: str, status: int, run_id: str, ms: int = 0
+        self,
+        server_url: str,
+        auth: str,
+        *,
+        call_id: str,
+        seat: str,
+        model: str,
+        status: int,
+        run_id: str,
+        ms: int = 0,
+        use_sub: bool = False,
     ) -> None:
         await asyncio.shield(
             self._post_charge(
-                server_url, auth,
-                {"call_id": call_id, "seat": seat, "model": model, "asked_model": model, "usd": 0.0,
-                 "tokens": 0, "usage": {}, "aborted": True, "incomplete": False, "status": status, "ms": ms},
+                server_url,
+                auth,
+                {
+                    "call_id": call_id,
+                    "seat": seat,
+                    "model": model,
+                    "asked_model": model,
+                    "usd": 0.0,
+                    "unpriced": False,
+                    "subscription": use_sub,
+                    "tokens": 0,
+                    "usage": {},
+                    "aborted": True,
+                    "incomplete": False,
+                    "status": status,
+                    "ms": ms,
+                },
                 run_id=run_id,
             )
         )
@@ -315,9 +426,17 @@ class ProxyServer:
     async def _post_pause(self, server_url: str, auth: str, seat: str, reason: str, wait_s: float, call_id: str) -> None:
         with contextlib.suppress(httpx.HTTPError):
             await self._internal_json(
-                server_url, auth, "POST", "/internal/pause",
-                {"seat": seat, "reason": reason, "seconds": round(wait_s, 3),
-                 "until_wall": round(time.time() + wait_s, 3), "release_call_id": call_id},
+                server_url,
+                auth,
+                "POST",
+                "/internal/pause",
+                {
+                    "seat": seat,
+                    "reason": reason,
+                    "seconds": round(wait_s, 3),
+                    "until_wall": round(time.time() + wait_s, 3),
+                    "release_call_id": call_id,
+                },
             )
 
     def _canonical_model(self, boot: dict[str, Any], seat_hint: str, route_name: str, asked: str) -> str:
@@ -330,9 +449,7 @@ class ProxyServer:
     def _is_self_hosted(self, route: Any, *, use_sub: bool) -> bool:
         if use_sub and route.login_var:
             return False
-        if route.self_hosted:
-            return True
-        return isinstance(route, OpenAICompatRoute) and bool(self.upstream_proxy) and not (self.env.get(route.env_key) or "").strip()
+        return bool(route.self_hosted) or (isinstance(route, OpenAICompatRoute) and bool(self.upstream_proxy))
 
     async def _sign_route(
         self, route: Any, *, use_sub: bool, seat_count: int, force_refresh: bool = False, failed_token: str | None = None
@@ -341,14 +458,29 @@ class ProxyServer:
             return await self.oauth.get_signed(route.name, seat_count=seat_count, force_refresh=force_refresh, failed_token=failed_token)
         return route.sign_api_key(self.env, upstream_proxy=self.upstream_proxy)
 
-    async def _record_llm_call(self, ctx: _CallCtx, model: str, resp_body: dict[str, Any], usage: dict[str, Any], usd: float, finish_reason: str | None) -> None:
+    async def _record_llm_call(
+        self,
+        ctx: _CallCtx,
+        model: str,
+        resp_body: dict[str, Any],
+        usage: dict[str, Any],
+        usd: float | None,
+        finish_reason: str | None,
+    ) -> None:
         if self.record_llm_dir is None:
             return
         safe = SAFE_SEAT_RE.sub("_", ctx.seat).strip(".") or "unknown"
         line = json.dumps({
-            "call_id": ctx.call_id, "seat": ctx.seat, "group": ctx.group, "turn": ctx.turn,
-            "model": model, "request": ctx.req_dict, "response": resp_body,
-            "usage": usage, "usd": usd, "finish_reason": finish_reason,
+            "call_id": ctx.call_id,
+            "seat": ctx.seat,
+            "group": ctx.group,
+            "turn": ctx.turn,
+            "model": model,
+            "request": ctx.req_dict,
+            "response": resp_body,
+            "usage": usage,
+            "usd": usd,
+            "finish_reason": finish_reason,
         }, ensure_ascii=False) + "\n"
         async with self._record_locks.setdefault(safe, asyncio.Lock()):
             self.record_llm_dir.mkdir(parents=True, exist_ok=True)
@@ -378,7 +510,7 @@ class ProxyServer:
         except Exception as exc:
             return JSONResponse(route.error_body(503, f"server unavailable: {exc}"), status_code=503)
 
-        prices = self.prices_cache.setdefault(run_id, load_pricing_catalog(boot.get("prices")))
+        prices = self.prices_cache.setdefault(run_id, self._prices_for_run(boot))
         if not is_model_call:
             return await self._handle_aux(run_id, server_url, auth, route, route_key, token, body, prices)
 
@@ -428,15 +560,21 @@ class ProxyServer:
 
         try:
             signed = await self._sign_route(route, use_sub=use_sub, seat_count=seat_count)
+        except OAuthNonRefreshableError as exc:
+            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=401, run_id=run_id, use_sub=use_sub)
+            return JSONResponse(route.error_body(401, str(exc), error_type="authentication_error"), status_code=401)
         except OAuthRefreshError as exc:
             await asyncio.shield(self._post_pause(server_url, auth, seat, "auth_error", 300.0, call_id))
             return JSONResponse(route.error_body(503, str(exc)), status_code=503)
         except OAuthError as exc:
-            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=403, run_id=run_id)
+            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=403, run_id=run_id, use_sub=use_sub)
             return JSONResponse(route.error_body(403, str(exc)), status_code=403)
         if signed is None:
-            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=503, run_id=run_id)
-            return JSONResponse(route.error_body(503, f"proxy holds no {route.name} credential ({route.login_var if use_sub else route.env_key})"), status_code=503)
+            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=hold_model, status=503, run_id=run_id, use_sub=use_sub)
+            return JSONResponse(
+                route.error_body(503, f"proxy holds no {route.name} credential ({_missing_cred_label(route, use_sub=use_sub)})"),
+                status_code=503,
+            )
 
         mutated = False
         if route_key.endswith("chat/completions") and req.get("stream") is True:
@@ -452,12 +590,26 @@ class ProxyServer:
         out_body = json.dumps(req, ensure_ascii=False).encode("utf-8") if mutated else body
 
         ctx = _CallCtx(
-            run_id=run_id, server_url=server_url, auth=auth, route=route, signed=signed,
-            use_sub=use_sub, seat_count=seat_count, method=request.method, subpath=subpath,
+            run_id=run_id,
+            server_url=server_url,
+            auth=auth,
+            route=route,
+            signed=signed,
+            use_sub=use_sub,
+            seat_count=seat_count,
+            method=request.method,
+            subpath=subpath,
             clean_q=_clean_query(request.url.query, strip_key=(route.protocol == "gemini")),
-            base_headers=base_headers, out_body=out_body, req_dict=req, call_id=call_id,
-            seat=seat, group=hold.get("group") or seat_info.get("group"), turn=hold.get("turn"),
-            hold_model=hold_model, est=est, prices=prices,
+            base_headers=base_headers,
+            out_body=out_body,
+            req_dict=req,
+            call_id=call_id,
+            seat=seat,
+            group=hold.get("group") or seat_info.get("group"),
+            turn=hold.get("turn"),
+            hold_model=hold_model,
+            est=est,
+            prices=prices,
         )
         return await self._forward_upstream(ctx)
 
@@ -498,11 +650,24 @@ class ProxyServer:
             await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "outage", min(self.outage_base_s * (2 ** streak), 3600.0), ctx.call_id))
             return JSONResponse(ctx.route.error_body(502, f"upstream unreachable: {exc}"), status_code=502)
 
-        # Single-flight OAuth refresh + 1 retry on 401
+        # Single-flight OAuth refresh + 1 retry on 401 (non-refreshable tokens fail cleanly with 401!)
         if resp.status_code == 401 and ctx.signed.is_oauth and ctx.signed.oauth_provider:
             await resp.aclose()
             try:
                 refreshed = await self._sign_route(ctx.route, use_sub=ctx.use_sub, seat_count=ctx.seat_count, force_refresh=True, failed_token=ctx.signed.token_snapshot)
+            except OAuthNonRefreshableError as exc:
+                await self._post_aborted(
+                    ctx.server_url,
+                    ctx.auth,
+                    call_id=ctx.call_id,
+                    seat=ctx.seat,
+                    model=ctx.hold_model,
+                    status=401,
+                    run_id=ctx.run_id,
+                    ms=int((time.monotonic() - t0) * 1000),
+                    use_sub=ctx.use_sub,
+                )
+                return JSONResponse(ctx.route.error_body(401, str(exc), error_type="authentication_error"), status_code=401)
             except OAuthError as exc:
                 await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "auth_error", 300.0, ctx.call_id))
                 return JSONResponse(ctx.route.error_body(503, str(exc)), status_code=503)
@@ -527,7 +692,8 @@ class ProxyServer:
                 await resp.aclose()
             streak = self.streak.get(skey, 0)
             self.streak[skey] = streak + 1
-            wait_s = max(_retry_delay(resp.headers, bytes(err_body), self.outage_base_s), min(self.outage_base_s * (2 ** streak), 3600.0) if streak else 0.0)
+            explicit = _explicit_retry_delay(resp.headers, bytes(err_body))
+            wait_s = explicit if explicit is not None else min(self.outage_base_s * (2 ** streak), 3600.0)
             await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "rate_limit" if status == 429 else "outage", wait_s, ctx.call_id))
             return Response(content=bytes(err_body), status_code=status, headers=resp_headers)
 
@@ -540,8 +706,15 @@ class ProxyServer:
             finally:
                 await resp.aclose()
             await self._post_aborted(
-                ctx.server_url, ctx.auth, call_id=ctx.call_id, seat=ctx.seat,
-                model=ctx.hold_model, status=status, run_id=ctx.run_id, ms=int((time.monotonic() - t0) * 1000),
+                ctx.server_url,
+                ctx.auth,
+                call_id=ctx.call_id,
+                seat=ctx.seat,
+                model=ctx.hold_model,
+                status=status,
+                run_id=ctx.run_id,
+                ms=int((time.monotonic() - t0) * 1000),
+                use_sub=ctx.use_sub,
             )
             return Response(content=bytes(err_chunks), status_code=status, headers=resp_headers)
 
@@ -559,22 +732,43 @@ class ProxyServer:
                 used = summary.to_dict()
                 resp_model = summary.model or ctx.hold_model
                 toks = summary.total_tokens
-                has_usage = toks > 0 or summary.provider_cost is not None or summary.web_searches > 0
+                has_usage = toks > 0 or summary.web_searches > 0
                 # If terminal completion arrived (e.g. Codex closing socket right after response.completed),
                 # never mark incomplete and always price real usage!
                 incomplete = disconnected and not summary.completed
-                if has_usage:
-                    computed = price_usage(ctx.prices, resp_model, used, asked_model=ctx.hold_model, self_hosted=ctx.signed.self_hosted)
-                    usd = ctx.est if computed is None else computed
+                if ctx.signed.self_hosted:
+                    usd: float | None = 0.0
+                    unpriced = False
+                elif has_usage:
+                    computed = price_usage(ctx.prices, resp_model, used, asked_model=ctx.hold_model, self_hosted=False)
+                    if computed is None:
+                        usd = None
+                        unpriced = True
+                    else:
+                        usd = computed
+                        unpriced = False
                 else:
-                    usd = 0.0 if (ctx.signed.self_hosted and not incomplete) else ctx.est
+                    # Never fabricate fake $0.01 spend when usage is missing or model is unpriced.
+                    usd = None
+                    unpriced = (not incomplete) or (lookup_price(ctx.prices, resp_model, ctx.hold_model) is None)
 
                 if not incomplete:
                     self.streak[skey] = 0
                 payload = {
-                    "call_id": ctx.call_id, "seat": ctx.seat, "model": resp_model, "asked_model": ctx.hold_model,
-                    "usd": usd, "held_usd": ctx.est if incomplete else None, "tokens": toks, "usage": used,
-                    "aborted": False, "incomplete": incomplete, "status": status, "ms": int((time.monotonic() - t0) * 1000),
+                    "call_id": ctx.call_id,
+                    "seat": ctx.seat,
+                    "model": resp_model,
+                    "asked_model": ctx.hold_model,
+                    "usd": usd,
+                    "unpriced": unpriced,
+                    "subscription": ctx.use_sub,
+                    "held_usd": None,
+                    "tokens": toks,
+                    "usage": used,
+                    "aborted": False,
+                    "incomplete": incomplete,
+                    "status": status,
+                    "ms": int((time.monotonic() - t0) * 1000),
                 }
                 await asyncio.shield(self._post_charge(ctx.server_url, ctx.auth, payload, run_id=ctx.run_id))
                 if self.record_llm_dir is not None:
@@ -603,6 +797,7 @@ class ProxyServer:
 def create_app(proxy: ProxyServer) -> Starlette:
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
+        proxy.start_pricing_refresh()
         try:
             yield
         finally:

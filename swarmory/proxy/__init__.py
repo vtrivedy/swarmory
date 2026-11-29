@@ -4,6 +4,7 @@ from swarmory.proxy.credentials import (
     MAX_OAUTH_SEATS,
     OAuthError,
     OAuthManager,
+    OAuthNonRefreshableError,
     OAuthRefreshError,
     OpenAICompatRoute,
     Route,
@@ -12,7 +13,9 @@ from swarmory.proxy.credentials import (
 )
 from swarmory.proxy.server import ProxyServer, create_app
 from swarmory.proxy.usage import (
+    FALLBACK_PRICES,
     KNOWN_PROVIDERS,
+    LITELLM_PRICES_URL,
     UsageExtractor,
     UsageSummary,
     estimate_usd,
@@ -20,16 +23,21 @@ from swarmory.proxy.usage import (
     load_pricing_catalog,
     lookup_price,
     model_provider,
+    parse_litellm,
     price_usage,
+    refresh_pricing_cache,
     split_model,
     strip_provider,
 )
 
 __all__ = [
+    "FALLBACK_PRICES",
     "KNOWN_PROVIDERS",
+    "LITELLM_PRICES_URL",
     "MAX_OAUTH_SEATS",
     "OAuthError",
     "OAuthManager",
+    "OAuthNonRefreshableError",
     "OAuthRefreshError",
     "OpenAICompatRoute",
     "ProxyServer",
@@ -43,8 +51,9 @@ __all__ = [
     "load_pricing_catalog",
     "lookup_price",
     "model_provider",
+    "parse_litellm",
     "price_usage",
-    "resolve_route",
+    "refresh_pricing_cache",
     "split_model",
     "strip_provider",
 ]

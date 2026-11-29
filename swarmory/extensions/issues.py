@@ -160,12 +160,35 @@ class IssuesExtension(BaseExtension):
         if seat:
             st.renew_seat(seat, ev.ts)
 
+    def _sync_heartbeats(self, st: _GroupIssues, view: RunView) -> None:
+        for seat, iids in list(st.seat_claims.items()):
+            if not iids:
+                continue
+            try:
+                hb = view.last_heartbeat(seat)
+            except (KeyError, PermissionError):
+                continue
+            if hb is None:
+                continue
+            for iid in list(iids):
+                iss = st.issues.get(iid)
+                if iss is None or iss["assignee"] != seat or iss["status"] != "open":
+                    continue
+                new_until = hb + iss["lease_ttl"]
+                if new_until > (iss["lease_until"] or 0.0):
+                    iss["lease_until"] = new_until
+                    iss["lease_gen"] += 1
+                    heapq.heappush(st.lease_heap, (new_until, iid, iss["lease_gen"]))
+
     def on_event(self, ev: Event) -> None:
         kind, now = ev.kind, ev.ts
         if kind == "sys.tick":
-            for st in self._groups.values():
-                if exp := st.expire_leases(now):
-                    st.expired_by_seq[ev.seq] = exp
+            return
+        if kind == "issues.lease_expired":
+            st = self._grp(ev.group)
+            iid, prev = ev.body.get("id"), ev.body.get("previous_assignee")
+            if iid and (iss := st.issues.get(iid)) and (prev is None or iss["assignee"] == prev):
+                st._clear_assignee(iid)
             return
         if kind in ("sys.heartbeat", "sys.turn.end"):
             seat = ev.body.get("seat") or ev.by
@@ -252,6 +275,7 @@ class IssuesExtension(BaseExtension):
         if not kind.startswith("a.issues."):
             return None
         st, body = self._grp(act.group), act.body
+        self._sync_heartbeats(st, view)
         if kind == "a.issues.open":
             for dep in body.get("needs") or ():
                 if dep not in st.issues:
@@ -291,6 +315,14 @@ class IssuesExtension(BaseExtension):
         elif ev.kind == "a.issues.close":
             if unblocked := self._grp(ev.group).unblocked_by_seq.pop(ev.seq, None):
                 out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.group or "all", group=ev.group, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
+        if ev.kind == "sys.tick":
+            for grp_key, st in list(self._groups.items()):
+                self._sync_heartbeats(st, view)
+                if exp := st.expire_leases(ev.ts):
+                    gv = None if grp_key == "_global" else grp_key
+                    for iid, prev in exp:
+                        out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=gv or "all", group=gv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+            return out
         groups = [(ev.group or "_global", self._grp(ev.group))] if ev.group else list(self._groups.items())
         for grp_key, st in groups:
             if expired := st.expired_by_seq.pop(ev.seq, None):
@@ -307,8 +339,14 @@ class IssuesExtension(BaseExtension):
             if len(groups) == 1:
                 target_group = groups[0]
         if target_group is not None:
+            self._sync_heartbeats(self._grp(target_group), view)
             return self._snapshot_group(target_group, view.now, compact, params)
-        return {"groups": {g: self._snapshot_group(g, view.now, compact, params) for g in sorted(set(self._groups) | set(view.groups)) if g != "_global"}}
+        out_groups: dict[str, Any] = {}
+        for g in sorted(set(self._groups) | set(view.groups)):
+            if g != "_global":
+                self._sync_heartbeats(self._grp(g), view)
+                out_groups[g] = self._snapshot_group(g, view.now, compact, params)
+        return {"groups": out_groups}
 
     def _snapshot_group(self, grp: str, now: float, compact: bool, params: dict[str, Any]) -> dict[str, Any]:
         st = self._grp(grp)

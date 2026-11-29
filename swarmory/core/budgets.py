@@ -16,16 +16,13 @@ class Budgets:
     def __init__(self, limits: dict[str, dict[str, float]] | None = None, *, hold_ttl: float = 60.0, max_inflight: int = 8):
         self.limits, self.hold_ttl, self.max_inflight, self.axes = {k: dict(v) for k, v in (limits or {}).items()}, float(hold_ttl), int(max_inflight), {"usd", "tokens"}
         self.spent: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-        self.holds, self.held_by_node, self.inflight_by_seat, self.pauses, self.answered_seq, self.paused_seq = {}, defaultdict(float), defaultdict(int), {}, {}, {}
+        self.holds, self.held_by_node, self.inflight_by_seat, self.pauses, self.answered_seq, self.paused_seq, self.unpriced = {}, defaultdict(float), defaultdict(int), {}, {}, {}, defaultdict(int)
     def register_axis(self, axis: str) -> None: self.axes.add(axis)
     def update_limits(self, node: str, updates: dict[str, float]) -> None:
-        b = self.limits.setdefault(node, {})
-        for ax, val in updates.items():
-            self.axes.add(ax)
-            b[ax] = float(val)
+        self.axes.update(updates)
+        self.limits.setdefault(node, {}).update({k: float(v) for k, v in updates.items()})
     def sweep_holds(self, now: float | None = None) -> int:
-        t = time.monotonic() if now is None else now
-        exp = [cid for cid, h in self.holds.items() if h[3] <= t]
+        exp = [cid for cid, h in self.holds.items() if h[3] <= (time.monotonic() if now is None else now)]
         for cid in exp: self.release_hold(cid)
         return len(exp)
     def place_hold(self, call_id: str, seat: str, group: str, est_usd: float, *, now: float | None = None) -> None:
@@ -45,8 +42,7 @@ class Budgets:
         return est
     def check(self, seat: str, group: str, axis: str, amt: float = 0.0) -> None:
         for n in nodes_for(seat, group):
-            if (lim := self.limits.get(n, {}).get(axis)) is not None and self.spent[n][axis] + (self.held_by_node[n] if axis == "usd" else 0.0) + amt > lim:
-                raise OverBudget(n, axis, lim)
+            if (lim := self.limits.get(n, {}).get(axis)) is not None and self.spent[n][axis] + (self.held_by_node[n] if axis == "usd" else 0.0) + amt > lim: raise OverBudget(n, axis, lim)
     def charge(self, nodes: tuple[str, ...] | list[str], amounts: dict[str, float]) -> None:
         for ax, amt in amounts.items():
             if not amt: continue
@@ -58,7 +54,9 @@ class Budgets:
             self.release_hold(b.get("call_id") or b.get("call"))
             if b.get("aborted"): return
             nds = tuple(b.get("nodes") or (nodes_for(b["seat"], ev.group) if b.get("seat") and ev.group else ()))
-            amts = {"usd": float(b["usd"]) if b.get("usd") is not None else float(b.get("held_usd") or 0.0), "tokens": float(b.get("tokens") or 0.0)}
+            unp = bool(b.get("unpriced") or ("usd" in b and b["usd"] is None))
+            amts = {"usd": 0.0 if unp else float(b["usd"] if "usd" in b else (b.get("held_usd") or 0.0)), "tokens": float(b.get("tokens") or 0.0)}
+            if unp: self.unpriced.update({n: self.unpriced[n] + 1 for n in nds})
             for ax, val in (b.get("axes") or {}).items(): amts[ax] = amts.get(ax, 0.0) + float(val)
             self.charge(nds, amts)
             if not b.get("incomplete") and amts["tokens"] > 0 and b.get("seat"): self.answered_seq[b["seat"]] = ev.seq
