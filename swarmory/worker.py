@@ -117,6 +117,7 @@ class SeatWorker:
         trace_flush_interval: float = 2.0,
         retry_base_s: float = RETRY_BASE_S,
         check_model: bool | None = None,
+        idle_nudge_seconds: float | None = None,
     ):
         self.env = dict(os.environ if env is None else env)
         self.client = client or SeatClient.from_env(self.env)
@@ -138,6 +139,8 @@ class SeatWorker:
         self.reset_to = self.env.get("SWARMORY_RESET_TO") or None
         self.fresh_on_start = self.env.get("SWARMORY_FRESH_SESSION", "0") in ("1", "true", "True")
         self.heartbeat_interval, self.trace_flush_interval, self.retry_base_s = float(heartbeat_interval), float(trace_flush_interval), float(retry_base_s)
+        raw_nudge = self.env.get("SWARMORY_IDLE_NUDGE_SECONDS", "")
+        self.idle_nudge_seconds = max(0.0, float(raw_nudge or 0.0) if idle_nudge_seconds is None else float(idle_nudge_seconds))
         self.check_model = (self.harness.name != "mock") if check_model is None else bool(check_model)
         self.running: subprocess.Popen[Any] | None = None
         self._turn_counter = 0
@@ -392,6 +395,7 @@ class SeatWorker:
         stop_hb = threading.Event()
         hb_t = threading.Thread(target=lambda: [self.client.heartbeat({"turn": self._turn_counter}) for _ in iter(lambda: stop_hb.wait(self.heartbeat_interval), True)], daemon=True)
         hb_t.start()
+        last_turn_at = time.monotonic()
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
@@ -410,11 +414,19 @@ class SeatWorker:
                         continue
                     if st != "ok":
                         continue
+                    evs = res.get("events") or []
+                    if self.started() and not evs and not extra:
+                        if self.idle_nudge_seconds <= 0.0 or (time.monotonic() - last_turn_at) < self.idle_nudge_seconds:
+                            continue
+                        nudge = f"No new team events for {int(self.idle_nudge_seconds)}s. Check open issues or git status if anything remains, otherwise wait."
+                    else:
+                        nudge = "Continue your work."
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
-                    ev_text = format_events(res.get("events") or [])
-                    pending_prompt = self._build_first_prompt(ev_text, extra) if not self.started() else (f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work."))
+                    ev_text = format_events(evs)
+                    pending_prompt = self._build_first_prompt(ev_text, extra) if not self.started() else (f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or nudge))
                     extra = ""
+                    last_turn_at = time.monotonic()
 
                 code, _events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
                 if self.left() <= 0:

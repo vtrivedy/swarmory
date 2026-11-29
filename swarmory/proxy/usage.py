@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.request import Request as UrlRequest, urlopen
 
 KNOWN_PROVIDERS: frozenset[str] = frozenset({
     "anthropic", "openai", "google", "gemini", "deepseek", "openrouter", "hf", "vllm", "compat",
@@ -16,6 +19,9 @@ SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset({"vllm", "compat"})
 TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens$")
 SNAPSHOT_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{3})\Z")
 CATALOG_PATH = Path(__file__).with_name("pricing_catalog.json")
+MODELS_DEV_URL = "https://models.dev/api.json"
+LITELLM_PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+DEFAULT_CACHE_TTL_S = 86400.0
 MAX_EVENT_BYTES = 4 << 20
 MAX_RECORD_TEXT_CHARS = 256_000
 
@@ -60,8 +66,159 @@ def _raw_catalog() -> dict[str, Any]:
     return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
 
 
-def load_pricing_catalog(overrides: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+def _default_pricing_cache_path() -> Path:
+    if p := os.environ.get("SWARMORY_PRICING_CACHE"):
+        return Path(p).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "swarmory" / "pricing_cache.json"
+
+
+def _num(val: Any) -> float | None:
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def parse_models_dev(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Normalize https://models.dev/api.json ($/1M tokens) into Swarmory per-token pricing entries."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(data, dict):
+        return out
+    preferred = ("anthropic", "openai", "google", "deepseek", "xai", "mistral", "moonshotai", "zhipuai")
+    order = [p for p in preferred if p in data] + [p for p in sorted(data) if p not in preferred]
+
+    def _entry_from_cost(cost: dict[str, Any]) -> dict[str, Any] | None:
+        cin, cout = _num(cost.get("input")), _num(cost.get("output"))
+        if cin is None or cout is None:
+            return None
+        e: dict[str, Any] = {"input_cost_per_token": cin / 1e6, "output_cost_per_token": cout / 1e6}
+        if (cr := _num(cost.get("cache_read"))) is not None:
+            e["cache_read_input_token_cost"] = cr / 1e6
+        if (cw := _num(cost.get("cache_write"))) is not None:
+            e["cache_creation_input_token_cost"] = cw / 1e6
+        over = cost.get("context_over_200k")
+        if isinstance(over, dict):
+            if (oi := _num(over.get("input"))) is not None:
+                e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
+            if (oo := _num(over.get("output"))) is not None:
+                e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
+            if (ocr := _num(over.get("cache_read"))) is not None:
+                e["cache_read_input_token_cost_above_200k_tokens"] = ocr / 1e6
+            if (ocw := _num(over.get("cache_write"))) is not None:
+                e["cache_creation_input_token_cost_above_200k_tokens"] = ocw / 1e6
+        return e
+
+    for prov in order:
+        pobj = data.get(prov)
+        models = pobj.get("models") if isinstance(pobj, dict) else None
+        if not isinstance(models, dict):
+            continue
+        for mid, mobj in models.items():
+            if not isinstance(mobj, dict) or not isinstance(mobj.get("cost"), dict):
+                continue
+            entry = _entry_from_cost(mobj["cost"])
+            if entry is None:
+                continue
+            bare = mid.split("/", 1)[1] if "/" in mid else mid
+            out.setdefault(bare, entry)
+            if "/" in mid:
+                out.setdefault(mid, entry)
+            elif prov in KNOWN_PROVIDERS:
+                out.setdefault(f"{prov}/{mid}", entry)
+    return out
+
+
+def parse_litellm(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Normalize LiteLLM model_prices_and_context_window.json into Swarmory per-token pricing entries."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(data, dict):
+        return out
+    keep = (
+        "input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost",
+        "cache_creation_input_token_cost", "cache_creation_input_token_cost_above_1hr",
+        "input_cost_per_token_above_200k_tokens", "output_cost_per_token_above_200k_tokens",
+        "cache_read_input_token_cost_above_200k_tokens", "cache_creation_input_token_cost_above_200k_tokens",
+        "cache_creation_input_token_cost_above_1hr_above_200k_tokens", "web_search_cost_per_request",
+    )
+    for mid, mobj in data.items():
+        if not isinstance(mobj, dict) or _num(mobj.get("input_cost_per_token")) is None or _num(mobj.get("output_cost_per_token")) is None:
+            continue
+        entry = {k: float(mobj[k]) for k in keep if _num(mobj.get(k)) is not None}
+        bare = strip_provider(mid)
+        if bare and "." not in bare.split("/", 1)[0]:
+            out.setdefault(bare, entry)
+        out.setdefault(mid, entry)
+    return out
+
+
+def _fetch_json(url: str, timeout: float) -> dict[str, Any] | None:
+    try:
+        req = UrlRequest(url, headers={"User-Agent": "swarmory/0.4"})
+        with urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+            return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def refresh_pricing_cache(
+    *,
+    cache_path: Path | None = None,
+    ttl_seconds: float = DEFAULT_CACHE_TTL_S,
+    timeout: float = 5.0,
+    force: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Load/refresh merged models.dev + LiteLLM pricing from local disk cache (24h TTL, graceful offline fallback)."""
+    cpath = cache_path or _default_pricing_cache_path()
+    stale: dict[str, dict[str, Any]] = {}
+    if cpath.is_file():
+        try:
+            cached = json.loads(cpath.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and isinstance(cached.get("models"), dict):
+                stale = cached["models"]
+                if not force and (time.time() - float(cached.get("fetched_at", 0.0))) < ttl_seconds:
+                    return stale
+        except Exception:
+            pass
+
+    merged: dict[str, dict[str, Any]] = {}
+    if md := _fetch_json(MODELS_DEV_URL, timeout=timeout):
+        merged.update(parse_models_dev(md))
+    if ll := _fetch_json(LITELLM_PRICES_URL, timeout=timeout):
+        for k, v in parse_litellm(ll).items():
+            merged.setdefault(k, v)
+    if merged:
+        try:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cpath.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"fetched_at": time.time(), "sources": [MODELS_DEV_URL, LITELLM_PRICES_URL], "models": merged}, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(cpath)
+        except OSError:
+            pass
+        return merged
+    return stale
+
+
+_remote_cache_mem: dict[str, dict[str, Any]] | None = None
+
+
+def load_pricing_catalog(
+    overrides: dict[str, dict[str, Any]] | None = None,
+    *,
+    allow_remote: bool | None = None,
+) -> dict[str, dict[str, Any]]:
+    global _remote_cache_mem
     base = {k: dict(v) for k, v in _raw_catalog().get("models", {}).items() if isinstance(v, dict)}
+    use_remote = (
+        bool(allow_remote)
+        if allow_remote is not None
+        else (os.environ.get("SWARMORY_PRICING_OFFLINE", "").lower() not in ("1", "true") and "PYTEST_CURRENT_TEST" not in os.environ)
+    )
+    if use_remote:
+        if _remote_cache_mem is None:
+            _remote_cache_mem = refresh_pricing_cache()
+        for k, v in _remote_cache_mem.items():
+            if isinstance(v, dict):
+                base[k] = {**base.get(k, {}), **v}
     if overrides:
         for k, v in overrides.items():
             if isinstance(v, dict):

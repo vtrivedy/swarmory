@@ -24,7 +24,7 @@ BUILTIN_VERB_SCHEMAS: dict[str, dict[str, tuple]] = {
     "issues.comment": {"id": ("str", 64), "text": ("str", 4096)},
     "issues.close": {"id": ("str", 64), "resolution": ("opt", ("str", 32)), "note": ("opt", ("str", 1024))},
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10))},
+    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256))},
     "jobs.cancel": {"job_id": ("str", 64)},
     "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 4096))},

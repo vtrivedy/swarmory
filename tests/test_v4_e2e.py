@@ -978,3 +978,137 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
         proc.stdin.close()
         proc.wait(timeout=10)
         assert proc.returncode == 0, proc.stderr.read().decode("utf-8", errors="replace")
+
+
+@pytest.mark.asyncio
+async def test_idle_sleep_teammates_guide_live_pricing_and_harbor_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression suite for real-run feedback: idle spin fix, teammates/sandbox guide, models.dev+LiteLLM pricing, and Harbor jobs (env/config/stderr/max_model_jobs)."""
+    from swarmory.extensions.jobs import JobsExtension, _build_job_env, default_job_runner
+    from swarmory.guide import generate_guide
+    from swarmory.proxy.usage import parse_litellm, parse_models_dev, price_usage, refresh_pricing_cache
+    from swarmory.worker import SeatWorker
+
+    # 1. Idle spin loop fix: default idle_nudge_seconds=0 sleeps on empty /deliver after turn 1; wakes on real event
+    class _FakeClient:
+        url = "http://fake"
+        def __init__(self, responses: list[dict]):
+            self.responses = list(responses)
+            self.calls = 0
+            self.turn_ends: list[int] = []
+        def heartbeat(self, _body: dict) -> dict: return {"ok": True}
+        def deliver(self, wait: float = 25.0) -> dict:
+            self.calls += 1
+            return self.responses.pop(0) if self.responses else {"status": "ended"}
+        def turn_end(self, turn: int, **_kw) -> dict:
+            self.turn_ends.append(turn)
+            return {"status": "ok"}
+
+    fc = _FakeClient([
+        {"status": "ok", "events": []},  # turn 1: starts seat
+        {"status": "ok", "events": []},  # idle timeout 1 -> must NOT wake LLM
+        {"status": "ok", "events": []},  # idle timeout 2 -> must NOT wake LLM
+        {"status": "ok", "events": [{"seq": 5, "tick": 1, "by": "bob", "kind": "a.channels.send", "body": {"channel": "general", "text": "@alice ping"}}]},
+        {"status": "ended"},
+    ])
+    wdir = tmp_path / "seat_w"
+    wdir.mkdir()
+    worker = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir), "SWARMORY_SEAT": "alice", "SWARMORY_TOKEN": "t", "SWARMORY_URL": "http://fake"},
+        client=fc,
+        idle_nudge_seconds=0.0,
+    )
+    prompts_seen: list[str] = []
+    def _fake_session(turn: int, prompt: str):
+        prompts_seen.append(prompt)
+        worker.resumable.write_text("1", encoding="utf-8")
+        return 0, [], None, ""
+    worker.run_session = _fake_session  # type: ignore[method-assign]
+    worker.live()
+    assert len(prompts_seen) == 2, f"expected 2 turns (start + real event), got {len(prompts_seen)}: {prompts_seen}"
+    assert "@alice ping" in prompts_seen[1] and "Continue your work." not in prompts_seen[1]
+
+    # Configurable idle_nudge_seconds > 0 wakes after quiet interval
+    fc2 = _FakeClient([{"status": "ok", "events": []}, {"status": "ok", "events": []}, {"status": "ended"}])
+    wdir2 = tmp_path / "seat_w2"
+    wdir2.mkdir()
+    w2 = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir2), "SWARMORY_SEAT": "alice", "SWARMORY_TOKEN": "t", "SWARMORY_URL": "http://fake"},
+        client=fc2,
+        idle_nudge_seconds=0.01,
+    )
+    seen2: list[str] = []
+    def _fake_s2(turn: int, prompt: str):
+        seen2.append(prompt)
+        w2.resumable.write_text("1", encoding="utf-8")
+        time.sleep(0.02)
+        return 0, [], None, ""
+    w2.run_session = _fake_s2  # type: ignore[method-assign]
+    w2.live()
+    assert len(seen2) == 2 and "No new team events" in seen2[1]
+
+    # 2. Teammates & sandbox block in guide (strictly group-scoped!)
+    guide = generate_guide(
+        {"name": "alice", "group": "red", "model": "claude-opus-5-5"},
+        seats=[
+            {"name": "alice", "group": "red", "model": "claude-opus-5-5"},
+            {"name": "bob", "group": "red", "model": "gpt-6.1-sol"},
+            {"name": "secret-blue", "group": "blue", "model": "gpt-6.1-sol"},
+        ],
+    )
+    assert "`bob`" in guide and "secret-blue" not in guide and "Your Sandbox & Coordination" in guide
+
+    # 3. Live pricing parsers (models.dev + LiteLLM) + 24h disk cache
+    md_parsed = parse_models_dev({
+        "anthropic": {"models": {"claude-opus-5-5": {"cost": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5}}}},
+        "openai": {"models": {"gpt-6.1-sol": {"cost": {"input": 2, "output": 10, "cache_read": 0.1, "context_over_200k": {"input": 4, "output": 15}}}}},
+    })
+    assert abs(price_usage(md_parsed, "claude-opus-5-5", {"input": 100000, "output": 10000, "cached": 50000}) - (0.4 + 0.2 + 0.01)) < 1e-6
+    assert abs(price_usage(md_parsed, "gpt-6.1-sol", {"input": 250000, "output": 10000}) - (1.0 + 0.15)) < 1e-6
+    ll_parsed = parse_litellm({"gpt-6.2-sol": {"input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5}})
+    assert ll_parsed["gpt-6.2-sol"]["input_cost_per_token"] == 2e-6
+
+    cache_file = tmp_path / "pricing_cache.json"
+    cache_file.write_text(json.dumps({"fetched_at": time.time(), "models": md_parsed}), encoding="utf-8")
+    loaded_cache = refresh_pricing_cache(cache_path=cache_file, ttl_seconds=3600)
+    assert "gpt-6.1-sol" in loaded_cache and "claude-opus-5-5" in loaded_cache
+
+    # 4. Harbor jobs: preserves Modal creds (no LLM keys), passes --env + -c config, captures stderr, enforces max_model_jobs (S8/S9)
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test-modal")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-test-modal")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+    jenv = _build_job_env(tmp_path)
+    assert jenv.get("MODAL_TOKEN_ID") == "ak-test-modal" and "ANTHROPIC_API_KEY" not in jenv
+
+    fake_harbor = tmp_path / "fake_harbor.sh"
+    fake_harbor.write_text("#!/bin/sh\necho ARGS:$*\necho MODAL:$MODAL_TOKEN_ID\necho boom-on-stderr >&2\nexit 1\n", encoding="utf-8")
+    fake_harbor.chmod(0o755)
+    monkeypatch.setenv("HARBOR", str(fake_harbor))
+    repo = tmp_path / "harbor_repo"
+    (repo / "tasks" / "t1").mkdir(parents=True)
+    (repo / "tasks" / "t1" / "task.toml").write_text("[task]\nname='t1'\n", encoding="utf-8")
+    (repo / "cfg.yaml").write_text("agent: oracle\n", encoding="utf-8")
+    jres = default_job_runner({"path": "tasks/t1", "agent": "oracle", "attempts": 1, "env": "modal", "config": "cfg.yaml"}, repo, 10.0)
+    assert jres["ok"] is False and jres["env"] == "modal"
+    assert "--env modal" in jres["trials"][0]["out"] and "-c " in jres["trials"][0]["out"]
+    assert "MODAL:ak-test-modal" in jres["trials"][0]["out"]
+    assert "boom-on-stderr" in jres["trials"][0]["err"] and "boom-on-stderr" in jres["error"]
+
+    # max_model_jobs (S9): cap model jobs at 1 while allowing oracle/nop concurrently
+    gate = asyncio.Event()
+    def _slow_runner(job, workdir, timeout):
+        time.sleep(0.05)
+        return {"ok": True, "passed": 1, "total": 1, "trials": []}
+    jext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_seat=4, max_model_jobs=1, runner_fn=_slow_runner)
+    sec = _make_secrets()
+    rt_j = Runtime(tmp_path / "run_jobs", {"run_id": "jobs-s9", "groups": [{"name": "all"}], "seats": [{"name": "a1", "group": "all"}]}, sec, extensions=[jext])
+    try:
+        # 1st model job accepted
+        rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "mj1", "body": {"path": "tasks/t1", "agent": "claude-code", "model": "claude-opus-5-5"}}).encode())
+        # 2nd concurrent model job refused (S9)
+        with pytest.raises(Exception) as exc_mj:
+            rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "mj2", "body": {"path": "tasks/t1", "agent": "codex", "model": "gpt-6.1-sol"}}).encode())
+        assert getattr(exc_mj.value, "status", None) == 429
+        # oracle job (model-free) STILL accepted despite model cap!
+        rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "or1", "body": {"path": "tasks/t1", "agent": "oracle"}}).encode())
+    finally:
+        rt_j.close()

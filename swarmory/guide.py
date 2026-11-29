@@ -38,8 +38,9 @@ def generate_guide(
     verbs: dict[str, dict[str, Any]] | None = None,
     mission: dict[str, Any] | None = None,
     design: dict[str, Any] | None = None,
+    seats: Iterable[dict[str, Any] | str] | None = None,
 ) -> str:
-    """Render a seat's Markdown guide driven purely by active extensions and optional private_prompt."""
+    """Render a seat's Markdown guide driven purely by active extensions, group teammates, and optional private_prompt."""
     ext_list = list(extensions)
     ext_names = {getattr(e, "name", str(e)) for e in ext_list}
     if design and not ext_names:
@@ -52,6 +53,35 @@ def generate_guide(
         lines.append(f"- Model: `{seat['model']}`")
     if seat.get("role"):
         lines.append(f"- Role: {seat['role']}")
+
+    # List teammates in the same group (preserves SUTVA under embargo)
+    raw_seats = list(seats) if seats is not None else list((design or {}).get("seat") or (design or {}).get("seats") or ())
+    teammates: list[str] = []
+    for s in raw_seats:
+        if isinstance(s, str):
+            if s != name:
+                teammates.append(f"`{s}`")
+        elif isinstance(s, dict):
+            sname = str(s.get("name") or "")
+            sgrp = str(s.get("group") or "all")
+            if sname and sname != name and sgrp == group:
+                meta = [x for x in (s.get("model"), s.get("role")) if x]
+                teammates.append(f"`{sname}` ({', '.join(str(x) for x in meta)})" if meta else f"`{sname}`")
+    if teammates:
+        lines.append(f"- Teammates in `{group}` ({len(teammates)}): {', '.join(teammates)}")
+
+    lines += [
+        "",
+        "## Your Sandbox & Coordination",
+        "",
+        "- Coordinate with your teammates in `#general` (or DMs via `--to <teammate>`) and claim work before editing so you don't duplicate effort.",
+        "- Your sandbox holds **no** external API keys, GitHub credentials, Docker daemon, or Modal tokens. Do not run `docker`, `modal`, `harbor`, or `gh` directly, and do not inspect/print git remote URLs.",
+    ]
+    if "git_repo" in ext_names:
+        lines.append("- The only git remote is `origin` (managed by Swarmory's credential helper).")
+    if "jobs" in ext_names:
+        lines.append("- Queue Harbor or containerized verification jobs through `swarmory act jobs.run` instead of running containers locally.")
+
     if private_prompt := (seat.get("private_prompt") or "").strip():
         lines += ["", "## Private Instructions", "", private_prompt]
 
@@ -98,9 +128,10 @@ def write_guides(
     ext_list = list(extensions)
     gdir = Path(folder) / "guides"
     gdir.mkdir(parents=True, exist_ok=True)
+    seat_list = list(seats)
     hashes: dict[str, str] = {}
-    for seat in seats:
-        text = generate_guide(seat, extensions=ext_list, verbs=verbs, mission=mission, design=design)
+    for seat in seat_list:
+        text = generate_guide(seat, extensions=ext_list, verbs=verbs, mission=mission, design=design, seats=seat_list)
         (gdir / f"{seat['name']}.md").write_text(text, encoding="utf-8")
         hashes[str(seat["name"])] = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return hashes

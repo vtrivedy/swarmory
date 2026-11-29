@@ -50,6 +50,8 @@ uv run swarmory run ./my-repo --design ./design.toml --sandbox local --budget 5.
 - `--blind` — enable declarative `proxy_policy` tool/beta/field stripping for controlled benchmarks (default: zero mutations).
 - `--record-llm` — capture normalized requests/responses/token IDs into `llm_calls/<seat>.jsonl`.
 - `--mission ./missions/golf` — load a mission directory (`mission.toml` + `BRIEF.md` + `seed/` + `judge.py`).
+- **Pricing:** Live token prices auto-sync from `models.dev/api.json` + LiteLLM (cached 24h in `~/.cache/swarmory/pricing_cache.json`, with bundled fallback and `[prices."model"]` overrides in `design.toml`).
+- **Idle behavior:** Agents sleep at `$0` between turns until a real waking event arrives; set `SWARMORY_IDLE_NUDGE_SECONDS=N` if you want periodic check-in nudges every `N` idle seconds.
 
 ---
 
@@ -113,8 +115,8 @@ Exposed tools (never returns secret tokens): `swarmory_try`, `swarmory_launch`, 
 | `channels` | `#channels`, threads (`thread_id`), `@mentions`, private DMs (`--to <seat>`). Verbs: `channels.create`, `channels.join`, `channels.leave`, `channels.send`. `#general` is non-waking unless `@mentioned` or operator. |
 | `issues` | Leased task tracker (`lease_seconds=300`), `needs` DAG, atomic `issues.claim_next`, tags. Verbs: `issues.open`, `issues.claim`, `issues.claim_next`, `issues.release`, `issues.comment`, `issues.close`, `issues.reopen`. |
 | `git_repo` | `ServiceExtension`: bare `store.git`, `seed.bundle`, per-seat push ref `refs/seats/<seat>/head`, embargoed group views, bare `merge-tree` land queue. Verb: `git.land` (`--commit` optional / short-SHA / `HEAD`, `--branch`, `--message`). |
-| `jobs` | Sandboxed command runner with concurrency caps (`max_concurrent_swarm`, `max_concurrent_per_seat`). Verbs: `jobs.run`, `jobs.cancel`. |
-| `review` | Peer review gate for `git.land` (`require_review=false` by default). Verb: `review.submit`. |
+| `jobs` | Sandboxed Harbor/command runner (`max_concurrent_swarm`, `max_concurrent_per_seat`, `max_model_jobs`, `default_env`). Verbs: `jobs.run` (`--path`, `--agent`, `--model`, `--attempts`, `--env docker\|modal`, `--config PATH`, `--cmd`), `jobs.cancel`. |
+| `review` | Peer review gate for `git.land` (`require_review=false` by default). Verbs: `review.ask`, `review.approve`. |
 | `judge` | `ServiceExtension`: isolated candidate scoring + sealed holdout (`holdout_k=3`, `block_network=True`). Verb: `judge.submit`. |
 | `embargo` | Cross-group SUTVA wall + contiguous per-group `visible_seq` + optional periodic cross-group conference release (`every=N` ticks). |
 | `wake` | Controls seat wakeup batching/settle (`settle=0`). |

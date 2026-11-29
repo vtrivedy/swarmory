@@ -121,7 +121,7 @@ def server_image(package_dir: Path | None = None, modal_mod: Any = None) -> Any:
     base = (
         m.Image.debian_slim(python_version="3.12")
         .apt_install("git", "ca-certificates", "procps")
-        .pip_install("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0")
+        .pip_install("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
     )
     return _bake_swarmory(base, package_dir)
 
