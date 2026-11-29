@@ -794,3 +794,21 @@ async def test_deliver_pagination_past_50_quiet_events_and_instant_turn1(tmp_pat
                 assert any(e["body"].get("text") == "wake up grace!" for e in p2["events"])
     finally:
         rt.close()
+
+
+def test_design_toml_seat_without_name_picks_unique_random_names():
+    """Omitting `name` in design.toml [[seat]] auto-picks unique memorable names without colliding with explicit names."""
+    from swarmory.config import NAMES, expand_seats
+
+    seats = expand_seats({
+        "seat": [
+            {"name": "ada", "harness": "codex", "model": "gpt-6-luna"},
+            {"harness": "claude-code", "model": "claude-haiku-4-5", "count": 5},
+            {"harness": "codex", "model": "gpt-6-luna", "count": 5},
+        ]
+    })
+    names = [s["name"] for s in seats]
+    assert names[0] == "ada"
+    assert len(names) == 11 and len(set(names)) == 11
+    assert all(n in NAMES for n in names[1:])
+    assert "ada" not in names[1:]

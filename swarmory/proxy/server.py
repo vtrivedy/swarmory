@@ -749,8 +749,8 @@ class ProxyServer:
                         unpriced = False
                 else:
                     # Never fabricate fake $0.01 spend when usage is missing or model is unpriced.
-                    usd = None
                     unpriced = (not incomplete) or (lookup_price(ctx.prices, resp_model, ctx.hold_model) is None)
+                    usd = 0.0 if (incomplete and not unpriced) else None
 
                 if not incomplete:
                     self.streak[skey] = 0

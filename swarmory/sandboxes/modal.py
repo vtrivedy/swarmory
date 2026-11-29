@@ -199,6 +199,8 @@ def server_asgi_app() -> Any:
             base_dir = cand_dir
             break
 
+    if (backup_run / "ext").is_dir() and not (nvme_run / "ext").exists():
+        shutil.copytree(backup_run / "ext", nvme_run / "ext", dirs_exist_ok=True)
     if (backup_run / "seed").is_dir():
         config["seed_path"] = str(backup_run / "seed")
     if (backup_run / "mission").is_dir():
@@ -638,12 +640,32 @@ def _upload_volume_inputs(
     seed_path: Path | None,
     mission_dir: Path | None,
     brief_text: str | None,
+    ext_base_dir: Path | None = None,
 ) -> None:
     prefix = f"runs/{run_id}"
+    ext_uploads: list[tuple[Path, str]] = []
+    rewritten_exts: list[dict[str, Any]] = []
+    for idx, entry in enumerate(cfg.get("extension") or ()):
+        if isinstance(entry, dict) and ":" in str(entry.get("use", "")):
+            raw_path, cls_name = str(entry["use"]).rsplit(":", 1)
+            src = Path(raw_path).expanduser()
+            if not src.is_absolute() and ext_base_dir is not None:
+                src = (ext_base_dir / src).resolve()
+            else:
+                src = src.resolve()
+            if not src.is_file():
+                raise FileNotFoundError(f"external extension file not found: {src}")
+            rel_dst = f"ext/{idx}_{src.name}"
+            ext_uploads.append((src, rel_dst))
+            rewritten_exts.append({**entry, "use": f"./{rel_dst}:{cls_name}"})
+        else:
+            rewritten_exts.append(entry)
+    upload_cfg = {**cfg, "extension": rewritten_exts} if ext_uploads else cfg
+
     with tempfile.TemporaryDirectory(prefix="sw-vol-up-") as td:
         tmp = Path(td)
         cfg_file = tmp / "config.json"
-        cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        cfg_file.write_text(json.dumps(upload_cfg, indent=2), encoding="utf-8")
         brief_file = None
         if brief_text is not None:
             brief_file = tmp / "BRIEF.md"
@@ -652,6 +674,8 @@ def _upload_volume_inputs(
             batch.put_file(str(cfg_file), f"{prefix}/config.json")
             if brief_file is not None:
                 batch.put_file(str(brief_file), f"{prefix}/BRIEF.md")
+            for src, rel_dst in ext_uploads:
+                batch.put_file(str(src), f"{prefix}/{rel_dst}")
             if seed_path and Path(seed_path).is_dir():
                 sroot = Path(seed_path)
                 for p in sorted(sroot.rglob("*")):
@@ -686,6 +710,7 @@ async def run_modal_swarm(
     seed_path: Path | None = None,
     mission_dir: Path | None = None,
     brief_text: str | None = None,
+    ext_base_dir: Path | None = None,
     env: dict[str, str] | None = None,
     subscription: bool = False,
     upstream_proxy: str | None = None,
@@ -749,7 +774,7 @@ async def run_modal_swarm(
     export_ok = False
     modal_sb: ModalSandbox | None = None
     try:
-        await asyncio.to_thread(_upload_volume_inputs, vol, run_id, run_cfg, seed_path, mission_dir, brief_text)
+        await asyncio.to_thread(_upload_volume_inputs, vol, run_id, run_cfg, seed_path, mission_dir, brief_text, ext_base_dir)
 
         p_sec = m.Secret.from_dict({**base_proxy_env, "SWARMORY_SERVER_URL": f"https://pending--{app_nm}-server.modal.run"})
         s_sec = m.Secret.from_dict(server_env)

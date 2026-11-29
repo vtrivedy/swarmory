@@ -237,16 +237,22 @@ def pick_seat_names(total: int, *, seed: int | None = None) -> list[str]:
 
 def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
     groups = {g["name"]: g for g in (design.get("group") or [])}
+    raw_seats = list(design.get("seat") or [])
+    explicit_names = {str(s["name"]).lower() for s in raw_seats if isinstance(s, dict) and s.get("name")}
+    need_auto = sum(int(s.get("count", 1)) for s in raw_seats if isinstance(s, dict) and not s.get("name") and isinstance(s.get("count", 1), int) and s.get("count", 1) > 0)
+    auto_pool = [n for n in pick_seat_names(need_auto + len(explicit_names) + 8) if n.lower() not in explicit_names]
+    auto_iter = iter(auto_pool)
     out: list[dict[str, Any]] = []
-    for i, s in enumerate(design.get("seat") or []):
+    for i, s in enumerate(raw_seats):
         p = f"design.seat[{i}]"
         _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "verbs",
-                    "budget", "args", "cmd", "resume", "setup", "private_prompt"}, {"name"}, p)
-        raw_name = s["name"]
-        if type(raw_name) is not str or not SEAT_NAME_RE.match(raw_name) or ".." in raw_name:
-            raise ConfigError(f"{p}.name: invalid seat name {raw_name!r}")
-        if raw_name.lower() in RESERVED_SEAT_NAMES:
-            raise ConfigError(f"{p}.name: reserved seat name {raw_name!r} is not allowed")
+                    "budget", "args", "cmd", "resume", "setup", "private_prompt"}, set(), p)
+        raw_name = s.get("name")
+        if raw_name is not None:
+            if type(raw_name) is not str or not SEAT_NAME_RE.match(raw_name) or ".." in raw_name:
+                raise ConfigError(f"{p}.name: invalid seat name {raw_name!r}")
+            if raw_name.lower() in RESERVED_SEAT_NAMES:
+                raise ConfigError(f"{p}.name: reserved seat name {raw_name!r} is not allowed")
         count = s.get("count", 1)
         if type(count) is not int or count <= 0:
             raise ConfigError(f"{p}.count: expected positive int")
@@ -255,7 +261,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
             raise ConfigError(f"{p}.group: unknown group {grp!r}")
         branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
         for idx in range(1, count + 1):
-            name = f"{raw_name}-{idx}" if count > 1 else raw_name
+            name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
             if name.lower() in RESERVED_SEAT_NAMES:
                 raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
             seat = {"name": name, "group": grp, "branch": branch, "verbs": s.get("verbs"),

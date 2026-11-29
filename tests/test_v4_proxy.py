@@ -1707,3 +1707,58 @@ async def test_budget_exceeded_402_distinct_from_rate_limit_429():
         assert r_openai.json()["error"]["type"] == "budget_exceeded"
         assert len(internal.pauses) == 0
     await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_zero_token_priced_stream_not_marked_unpriced():
+    """A priced model's stream cut off before any tokens arrive (e.g. op.stop) records usd=0.0, unpriced=False, incomplete=True."""
+    started = asyncio.Event()
+
+    class HangingZeroTokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","model":"gpt-5.4"}}\n\n'
+            await asyncio.sleep(60)
+
+    async def upstream(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=HangingZeroTokenStream())
+
+    internal = FakeInternalServer()
+    proxy, _app = _make_proxy(internal, upstream)
+    req_body = json.dumps({"model": "gpt-5.4", "stream": True, "input": "hi"}).encode("utf-8")
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": "/openai/v1/responses", "raw_path": b"/openai/v1/responses", "query_string": b"",
+        "headers": [(b"authorization", b"Bearer a2.s1.sig"), (b"content-type", b"application/json")],
+        "path_params": {"path": "openai/v1/responses"},
+    }
+    sent_body = False
+
+    async def receive():
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": req_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    stream_resp = await proxy.handle(Request(scope, receive))
+
+    async def consume():
+        async for _chunk in stream_resp.body_iterator:
+            if started.is_set():
+                await asyncio.sleep(0)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(internal.charges) == 1
+    ch = internal.charges[0]
+    assert ch["incomplete"] is True
+    assert ch["tokens"] == 0
+    assert ch["unpriced"] is False
+    assert ch["usd"] == 0.0
+    await proxy.aclose()

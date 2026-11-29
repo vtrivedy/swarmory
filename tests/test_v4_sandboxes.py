@@ -1121,3 +1121,29 @@ async def test_sandbox_stderr_capture_modal_restore_and_transient_poll_resilienc
     )
     assert res["export"]["files"] >= 2
     assert (tmp_path / "resil-out" / "events.sqlite").read_bytes() == b"SQLITE"
+
+
+def test_modal_uploads_external_py_extension_and_rewrites_config(tmp_path: Path):
+    """External ./custom_ext.py:Ext entries in config are uploaded to the Modal volume and rewritten to ./ext/<idx>_<file>."""
+    from swarmory.sandboxes.modal import _upload_volume_inputs
+
+    ext_file = tmp_path / "decisions_ext.py"
+    ext_file.write_text("class DecisionsExtension:\n    name = 'decisions'\n", encoding="utf-8")
+    vol = _FakeVolume("swarmory-ext-vol")
+    cfg = {
+        "run_id": "modal-ext",
+        "kit": "code",
+        "seats": [{"name": "bram", "harness": "mock", "model": "mock"}],
+        "extension": [
+            {"use": "channels"},
+            {"use": "./decisions_ext.py:DecisionsExtension", "limit": 50},
+        ],
+    }
+    _upload_volume_inputs(vol, "modal-ext", cfg, None, None, None, ext_base_dir=tmp_path)
+    assert "runs/modal-ext/ext/1_decisions_ext.py" in vol.files
+    assert b"DecisionsExtension" in vol.files["runs/modal-ext/ext/1_decisions_ext.py"]
+    uploaded_cfg = json.loads(vol.files["runs/modal-ext/config.json"].decode("utf-8"))
+    assert uploaded_cfg["extension"][0] == {"use": "channels"}
+    assert uploaded_cfg["extension"][1] == {"use": "./ext/1_decisions_ext.py:DecisionsExtension", "limit": 50}
+    # Caller's original config dict is not mutated
+    assert cfg["extension"][1]["use"] == "./decisions_ext.py:DecisionsExtension"

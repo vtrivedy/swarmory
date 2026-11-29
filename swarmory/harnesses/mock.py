@@ -12,6 +12,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
+if __name__ == "__main__":
+    _pkg_root = str(Path(__file__).resolve().parents[2])
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+
 from swarmory.harnesses.base import (
     Endpoint,
     cut,
@@ -58,8 +63,7 @@ class MockHarness:
     ) -> list[str]:
         return [
             sys.executable,
-            "-m",
-            "swarmory.harnesses.mock",
+            str(Path(__file__).resolve()),
             *(["--resume"] if resume else []),
             *(["--model", model] if model else []),
             *(args or ()),

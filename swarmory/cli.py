@@ -236,7 +236,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         if args.sandbox == "modal":
             from swarmory.sandboxes import run_modal_swarm
             res = await run_modal_swarm(cfg, run_dir=run_dir, seed_path=seed_path, mission_dir=mission_dir, brief_text=brief_text,
-                                        subscription=args.subscription, upstream_proxy=args.upstream_proxy, seconds=args.seconds)
+                                        ext_base_dir=ext_base, subscription=args.subscription, upstream_proxy=args.upstream_proxy, seconds=args.seconds)
             st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
             return 0
