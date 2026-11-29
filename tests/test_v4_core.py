@@ -812,3 +812,33 @@ def test_design_toml_seat_without_name_picks_unique_random_names():
     assert len(names) == 11 and len(set(names)) == 11
     assert all(n in NAMES for n in names[1:])
     assert "ada" not in names[1:]
+
+
+def test_expand_kits_merges_extension_overrides_and_disables_and_export_copies_ext(tmp_path: Path):
+    """Kit extensions can be overridden by `use` (e.g. review require_review=true) or disabled (`enabled=false`), and `export` copies `ext/`."""
+    from swarmory.cli import export_run_bundle
+    from swarmory.config import load_design
+
+    cfg = load_design({
+        "kit": "team",
+        "seat": [{"harness": "mock", "model": "mock"}],
+        "extension": [
+            {"use": "review", "require_review": True},
+            {"use": "stagger", "enabled": False},
+        ],
+    })
+    uses = [e["use"] for e in cfg["extension"]]
+    assert uses.count("review") == 1
+    assert "stagger" not in uses
+    rev = next(e for e in cfg["extension"] if e["use"] == "review")
+    assert rev["require_review"] is True
+
+    # export_run_bundle preserves ext/ alongside events/config
+    src = tmp_path / "run-src"
+    (src / "ext").mkdir(parents=True)
+    (src / "ext" / "0_custom.py").write_text("x = 1\n", encoding="utf-8")
+    (src / "config.json").write_text("{}", encoding="utf-8")
+    out = tmp_path / "run-exported"
+    res = export_run_bundle(src, out)
+    assert "ext" in res["files"]
+    assert (out / "ext" / "0_custom.py").read_text(encoding="utf-8") == "x = 1\n"

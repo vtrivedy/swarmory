@@ -217,7 +217,26 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         for opt_k in ("proxy_policy", "strict_budget", "limits", "embargo"):
             if opt_k in kdata:
                 defaults[opt_k] = kdata[opt_k]
-    return expanded + exts, defaults
+    merged: list[dict[str, Any]] = []
+    idx_by_use: dict[str, int] = {}
+    for ex in expanded + exts:
+        if isinstance(ex, dict) and isinstance(ex.get("use"), str):
+            use = ex["use"]
+            if use in idx_by_use:
+                merged[idx_by_use[use]] = {**merged[idx_by_use[use]], **ex}
+            else:
+                idx_by_use[use] = len(merged)
+                merged.append(dict(ex))
+        else:
+            merged.append(ex)
+    final: list[dict[str, Any]] = []
+    for ex in merged:
+        if isinstance(ex, dict) and ex.get("enabled") is False:
+            continue
+        if isinstance(ex, dict) and "enabled" in ex:
+            ex = {k: v for k, v in ex.items() if k != "enabled"}
+        final.append(ex)
+    return final, defaults
 
 
 def pick_seat_names(total: int, *, seed: int | None = None) -> list[str]:

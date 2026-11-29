@@ -6,9 +6,11 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -70,7 +72,7 @@ def _is_transient_outage(term_err: str | None, stderr_tail: str) -> bool:
     return bool(blob.strip() and TRANSIENT_OUTAGE_RE.search(blob))
 
 
-def link_skills(work: Path) -> None:
+def link_skills(work: Path, *, home: Path | None = None) -> None:
     """Symlink mission skills from `work/skills/*` and `work/.agents/skills/*` into all 3 harness skill dirs."""
     roots = [work / rel for rel in SKILL_SEARCH_ROOTS]
     wanted: dict[str, str] = {}
@@ -80,7 +82,8 @@ def link_skills(work: Path) -> None:
                 if p.is_file():
                     wanted[p.parent.name] = str(p.parent)
     root_set = set(roots)
-    for folder in (Path.home() / d for d in SKILL_DIRS):
+    base_home = Path(home) if home is not None else Path.home()
+    for folder in (base_home / d for d in SKILL_DIRS):
         if not wanted and not folder.is_dir():
             continue
         folder.mkdir(parents=True, exist_ok=True)
@@ -241,8 +244,30 @@ class SeatWorker:
                 shutil.rmtree(self.conversations, ignore_errors=True)
             self.resumable.unlink(missing_ok=True)
 
+    def _ensure_cli_shim(self) -> Path:
+        """Ensure `swarmory` CLI (act/read/inbox/git-credential) resolves even in venvs or hidden worktree dirs."""
+        bdir = self.dir / "bin"
+        shim = bdir / "swarmory"
+        if not shim.is_file():
+            bdir.mkdir(parents=True, exist_ok=True)
+            pkg_root = str(Path(__file__).resolve().parents[1])
+            shim.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c "
+                f"{shlex.quote(f'import sys; sys.path.insert(0, {pkg_root!r}); from swarmory.cli import main; raise SystemExit(main())')} \"$@\"\n",
+                encoding="utf-8",
+            )
+            shim.chmod(0o755)
+        return bdir
+
+    def _with_cli_path(self, env: dict[str, str]) -> dict[str, str]:
+        bdir = str(self._ensure_cli_shim())
+        cur = env.get("PATH") or os.environ.get("PATH") or "/usr/bin:/bin"
+        if cur.split(os.pathsep)[0] != bdir:
+            env["PATH"] = f"{bdir}{os.pathsep}{cur}"
+        return env
+
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
-        env = {**self.env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        env = self._with_cli_path({**self.env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
         if getattr(self.client, "token", ""):
             env.setdefault("SWARMORY_TOKEN", self.client.token)
             env.setdefault("SWARMORY_SEAT_TOKEN", self.client.token)
@@ -266,12 +291,16 @@ class SeatWorker:
                 self.work.mkdir(parents=True, exist_ok=True)
                 brief_md.write_bytes(raw)
 
+    def _seat_home(self) -> Path:
+        raw = self.env.get("HOME")
+        return Path(raw) if raw else Path.home()
+
     def setup_workspace(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         if not self.has_git:
             self._fetch_brief_md()
-            link_skills(self.work)
+            link_skills(self.work, home=self._seat_home())
             return ""
 
         if not (self.work / ".git").is_dir():
@@ -286,7 +315,11 @@ class SeatWorker:
                 except RuntimeError:
                     shutil.rmtree(self.work, ignore_errors=True)
                     self._git("clone", "-q", str(bundle), str(self.work), cwd=self.dir)
-                    self._git("checkout", "-q", "-B", branch, f"origin/{branch}", check=False)
+                    for ref in (f"origin/{branch}", "origin/main", "origin/HEAD"):
+                        if self._git("rev-parse", "-q", "--verify", ref, check=False):
+                            self._git("checkout", "-q", "-B", branch, ref)
+                            break
+                self._git("rev-parse", "-q", "--verify", "HEAD")
                 self._git("remote", "set-url", "origin", self.client.git_remote())
                 cloned = True
             except (Refused, ConnectionError, RuntimeError):
@@ -320,7 +353,7 @@ class SeatWorker:
             self._git("clean", "-fd")
 
         self._fetch_brief_md()
-        link_skills(self.work)
+        link_skills(self.work, home=self._seat_home())
         setup_sh = self.work / "setup.sh"
         if not setup_sh.is_file():
             return ""
@@ -382,12 +415,12 @@ class SeatWorker:
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
         out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"
 
-        env = {
+        env = self._with_cli_path({
             **_clean_env(self.env), **self.harness.sandboxed, **self.harness.env(llm),
             "SWARMORY_TURN": str(turn), "SWARMORY_URL": self.client.url,
             "SWARMORY_SEAT": self.client.seat, "SWARMORY_GROUP": self.client.group, "SWARMORY_DIR": str(self.dir),
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-        }
+        })
         if self.client.token:
             env["SWARMORY_TOKEN"] = env["SWARMORY_SEAT_TOKEN"] = self.client.token
 
@@ -462,16 +495,30 @@ class SeatWorker:
             self._clear_empty_conversations()
         return code, all_events, term_err, err_tail
 
-    def _wait_budget_raise(self) -> tuple[int | None, str]:
+    def _wait_budget_raise(self, blocked_budget: dict[str, Any] | None = None, extra: str = "") -> tuple[int | None, str]:
+        snap = blocked_budget
+        if snap is None:
+            with contextlib.suppress(Exception):
+                probe = self.client.deliver(wait=0.0)
+                if probe.get("status") in ("ended", "removed"):
+                    return None, ""
+                snap = probe.get("budget")
         while self.left() > 0:
             nxt = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
             st = nxt.get("status")
             if st in ("ended", "removed"):
                 return None, ""
-            if st == "ok":
+            cur_budget = nxt.get("budget")
+            # Only wake once budget limits actually changed (or server lacks budget snapshot & transitioned out of budget_spent).
+            budget_raised = (snap is not None and cur_budget is not None and cur_budget != snap) or (snap is None and st == "ok")
+            if st == "ok" and budget_raised:
                 self._turn_counter += 1
-                return self._turn_counter, (format_events(nxt.get("events") or []) or "Budget raised. Continue your work.")
-            self.nap(min(5.0, self.left()))
+                ev_text = format_events(nxt.get("events") or [])
+                if not self.started():
+                    return self._turn_counter, self._build_first_prompt(ev_text, extra)
+                return self._turn_counter, (ev_text or "Budget raised. Continue your work.")
+            if st == "budget_spent":
+                self.nap(min(5.0, self.left()))
         return None, ""
 
     def live(self) -> None:
@@ -488,6 +535,7 @@ class SeatWorker:
         last_turn_at = time.monotonic()
         deferred_events: list[dict[str, Any]] = []
         stagger_wait = False
+        last_budget: dict[str, Any] | None = None
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
@@ -495,6 +543,8 @@ class SeatWorker:
                 if pending_turn is None:
                     poll_wait = 0.0 if (not self.started() and not stagger_wait) else min(25.0, max(0.1, self.left()))
                     res = self.client.deliver(wait=poll_wait)
+                    if "budget" in res:
+                        last_budget = res.get("budget")
                     st = res.get("status")
                     if st in ("ended", "removed"):
                         break
@@ -552,14 +602,16 @@ class SeatWorker:
 
                 if est == "budget_spent" or budget_hit:
                     self._log_diag(f"turn={pending_turn} budget_spent; waiting for budget raise")
-                    pending_turn, pending_prompt = self._wait_budget_raise()
+                    pending_turn, pending_prompt = self._wait_budget_raise(last_budget, extra)
                     if pending_turn is None:
                         return
+                    last_budget = None
                     continue
                 if est == "paused" or transient:
                     self.nap(max(1.0, float(end.get("wait_s", 5.0)), min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0))
                     pauses += 1
-                    pending_prompt = "Provider outage/rate-limit has passed. Continue your turn."
+                    if self.started():
+                        pending_prompt = "Provider outage/rate-limit has passed. Continue your turn."
                     continue
                 if est == "ok" and code == 0 and term_err is None:
                     fails = pauses = 0
@@ -571,7 +623,7 @@ class SeatWorker:
                 if fails >= 2:
                     extra = self.set_aside(f"{fails} consecutive failures ({est}, exit={code}, err={term_err})")
                     fails, pending_prompt = 0, self._build_first_prompt("", extra)
-                else:
+                elif self.started():
                     pending_prompt = f"Previous session failed ({est}, exit={code}{f', {term_err}' if term_err else ''}). Retry."
         finally:
             stop_hb.set()

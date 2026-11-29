@@ -810,3 +810,70 @@ def test_s5_git_fallback_never_persists_token_and_s7_quota_and_zero_self_wake(tm
     assert len(prompts) == 2, f"expected 2 turns (initial + real DM), got {len(prompts)}: {prompts}"
     assert "my own post" not in prompts[1]
     assert "quiet fyi" in prompts[1] and "direct ping" in prompts[1]
+
+
+def test_budget_402_waits_for_actual_raise_preserves_turn1_prompt_and_seat_home_skills(tmp_path: Path):
+    """402 before Turn 1 succeeds must NOT spin on 25s poll timeouts, must preserve Turn-1 brief/guide on raise, and link_skills uses seat HOME."""
+    from swarmory.worker import SKILL_DIRS, link_skills
+
+    # 1. link_skills(work, home=seat_home) targets isolated seat home without touching os.environ['HOME']
+    seat_home = tmp_path / "seat-home"
+    work = tmp_path / "seat-work"
+    (work / "skills" / "demo-skill").mkdir(parents=True)
+    (work / "skills" / "demo-skill" / "SKILL.md").write_text("---\nname: demo-skill\n---\nBody\n", encoding="utf-8")
+    link_skills(work, home=seat_home)
+    for rel in SKILL_DIRS:
+        assert (seat_home / rel / "demo-skill").is_symlink()
+
+    # 2. _wait_budget_raise ignores repeated unchanged-budget ok polls and wakes ONLY when budget changes, rebuilding Turn-1 prompt!
+    class _BudgetClient:
+        url = "http://fake"
+        seat = "ada"
+        group = "all"
+        token = "tok"
+
+        def __init__(self, responses: list[dict[str, Any]]):
+            self.responses = list(responses)
+            self.deliver_calls = 0
+
+        def heartbeat(self, _body: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        def deliver(self, wait: float = 25.0) -> dict[str, Any]:
+            self.deliver_calls += 1
+            return self.responses.pop(0) if self.responses else {"status": "ended"}
+
+        def turn_end(self, _turn: int, **_kw: Any) -> dict[str, Any]:
+            return {"status": "ok"}
+
+    bc = _BudgetClient([
+        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.02}}},  # turn 1 initial
+        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.02}}},  # 25s timeout #1 -> MUST NOT respawn!
+        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.02}}},  # 25s timeout #2 -> MUST NOT respawn!
+        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.35}}},  # budget ACTUALLY raised!
+        {"status": "ended"},
+    ])
+    wdir = tmp_path / "seat-budget"
+    (wdir / "work").mkdir(parents=True)
+    (wdir / "work" / "BRIEF.md").write_text("# Mission\nDebate SQLite vs JSONL.\n", encoding="utf-8")
+    w = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir), "SWARMORY_SEAT": "ada", "HOME": str(seat_home)},
+        client=bc,  # type: ignore[arg-type]
+    )
+    # Also verify CLI shim creation
+    bdir = w._ensure_cli_shim()
+    assert (bdir / "swarmory").is_file() and os.access(bdir / "swarmory", os.X_OK)
+
+    seen_prompts: list[str] = []
+
+    def _fake_run(turn: int, prompt: str):
+        seen_prompts.append(prompt)
+        if len(seen_prompts) == 1:
+            return 1, [], "API Error: 402 run exceeded usd budget (0.02)", "API Error: 402 run exceeded usd budget (0.02)"
+        w.resumable.write_text("1", encoding="utf-8")
+        return 0, [], None, ""
+
+    w.run_session = _fake_run  # type: ignore[method-assign]
+    w.live()
+    assert len(seen_prompts) == 2, f"expected 2 calls (initial 402 + post-raise), got {len(seen_prompts)}"
+    assert "Debate SQLite vs JSONL" in seen_prompts[1], "Turn-1 BRIEF.md lost after 402 budget raise!"

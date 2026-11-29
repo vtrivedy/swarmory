@@ -42,14 +42,19 @@ def _build_clean_env(workdir: Path) -> dict[str, str]:
 
 def _build_harbor_env(workdir: Path, *, job_key: str = "") -> dict[str, str]:
     """Minimal env strictly for the `harbor` CLI itself (preserves Modal creds for Harbor without leaking LLM keys)."""
-    env = _build_clean_env(workdir)
+    harbor_home = workdir.parent / "harbor_home"
+    harbor_home.mkdir(parents=True, exist_ok=True)
+    env = _build_clean_env(harbor_home)
     for k, v in os.environ.items():
         if k.startswith(("MODAL_", "UV_", "XDG_CACHE_")):
             env[k] = v
-    if "MODAL_CONFIG_PATH" not in env:
-        real_modal = Path.home() / ".modal.toml"
-        if real_modal.is_file():
-            env["MODAL_CONFIG_PATH"] = str(real_modal)
+    real_modal = Path.home() / ".modal.toml"
+    if real_modal.is_file():
+        env.setdefault("MODAL_CONFIG_PATH", str(real_modal))
+        link = harbor_home / ".modal.toml"
+        if not link.exists() and not link.is_symlink():
+            with contextlib.suppress(OSError):
+                link.symlink_to(real_modal)
     if job_key:
         env["SWARMORY_JOB_KEY"] = job_key
     return env
@@ -317,9 +322,10 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
     if seal_err := validate_harbor_task_dir(target, cfg_path):
         return {"ok": False, "passed": 0, "total": attempts, "error": seal_err}
 
+    job_name = str(job.get("id") or f"job-{time.monotonic_ns()}")
     out_dir = workdir.parent / "harbor_out"
+    job_out_dir = out_dir / job_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    job_name = str(job.get("id") or "job")
     concurrent = min(attempts, 8)
     cmd = [
         *harbor_cmd, "run", "-p", str(target), "--env", harbor_env,
@@ -373,7 +379,7 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
             _sweep_harbor_modal_sandboxes(job_tag)
         return {"ok": False, "passed": 0, "total": attempts, "env": harbor_env, "error": f"timed out after {timeout}s"}
 
-    trials = parse_harbor_results(out_dir)
+    trials = parse_harbor_results(job_out_dir if job_out_dir.is_dir() else out_dir)
     if not trials:
         tail = (err or out)[-1500:].strip()
         return {

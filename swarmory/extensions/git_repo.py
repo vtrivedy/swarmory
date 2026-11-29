@@ -373,7 +373,7 @@ class GitRepoExtension(BaseExtension):
                 run_git(self._store_path, "update-ref", f"refs/heads/{br}", seed_commit)
         run_git(self._store_path, "symbolic-ref", "HEAD", f"refs/heads/{self.default_branch}")
         if not self._seed_bundle.exists():
-            run_git(self._store_path, "bundle", "create", str(self._seed_bundle), f"refs/heads/{self.default_branch}")
+            run_git(self._store_path, "bundle", "create", str(self._seed_bundle), "HEAD", *(f"refs/heads/{br}" for br in branches))
         for gname, br in self._group_lines.items():
             if tip := self.branch_tip(br):
                 self._grp(gname).branch_tips[br] = tip

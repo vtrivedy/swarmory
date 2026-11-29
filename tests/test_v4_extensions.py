@@ -1453,3 +1453,52 @@ async def test_jobs_security_sealing_commit_pinning_rewards_and_cancel(tmp_path:
             assert jobs_c.state_for("all").jobs["j1"]["status"] == "canceled"
     finally:
         rt_c.close()
+
+
+def test_multi_group_seed_bundle_and_harbor_home_and_job_out_isolation(tmp_path: Path, monkeypatch):
+    """Multi-group seed.bundle includes every group branch; Harbor env uses sibling harbor_home and per-job result scoping."""
+    import sys
+    from swarmory.extensions.jobs import _build_harbor_env, default_job_runner
+
+    # 1. Multi-group seed.bundle contains HEAD + alpha + beta branches so cloning `-b alpha` works immediately
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "app.py").write_text("ok = True\n", encoding="utf-8")
+    g = GitRepoExtension(seed_path=seed)
+    g.init_store(tmp_path / "run", seed_path=seed, groups=[{"name": "alpha", "branch": "alpha"}, {"name": "beta", "branch": "beta"}], embargo_active=True)
+    heads = subprocess.check_output(["git", "bundle", "list-heads", str(tmp_path / "run" / "seed.bundle")], text=True)
+    assert "refs/heads/alpha" in heads and "refs/heads/beta" in heads and "HEAD" in heads
+
+    # 2. _build_harbor_env uses sibling harbor_home (outside task workdir) and symlinks ~/.modal.toml
+    fake_home = tmp_path / "user_home"
+    fake_home.mkdir()
+    (fake_home / ".modal.toml").write_text("[default]\ntoken_id = 't'\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    work = tmp_path / "jroot" / "work"
+    work.mkdir(parents=True)
+    henv = _build_harbor_env(work)
+    assert Path(henv["HOME"]) == work.parent / "harbor_home"
+    assert (Path(henv["HOME"]) / ".modal.toml").is_symlink()
+    assert not (work / ".modal.toml").exists()
+
+    # 3. Harbor results are scoped to harbor_out/<job_name>, never bleeding prior jobs' result.json
+    task = work / "t1"
+    task.mkdir()
+    (task / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n', encoding="utf-8")
+    stale = work.parent / "harbor_out" / "old-job" / "t1__old"
+    stale.mkdir(parents=True)
+    (stale / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}}), encoding="utf-8")
+    fake_hb = tmp_path / "fake_harbor.py"
+    fake_hb.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('-o') + 1])\n"
+        "jname = args[args.index('--job-name') + 1]\n"
+        "d = out / jname / 't1__new'\n"
+        "d.mkdir(parents=True, exist_ok=True)\n"
+        "(d / 'result.json').write_text(json.dumps({'verifier_result': {'rewards': {'reward': 0.0}}}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HARBOR", f"{sys.executable} {fake_hb}")
+    res = default_job_runner({"id": "new-job", "path": "t1", "agent": "nop", "env": "docker", "attempts": 1}, work, 30.0)
+    assert res["total"] == 1 and res["passed"] == 0 and res["ok"] is False

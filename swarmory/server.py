@@ -211,16 +211,24 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         ev = runtime.act(srt.auth_seat(req)["name"], await req.body())
         return JSONResponse({**ev.to_dict(include_meta=False), "woke_count": runtime.woke_count(ev.seq)})
 
+    def _seat_budget_limits(seat: str, grp: str) -> dict[str, dict[str, float]]:
+        nodes = ("run", f"group/{grp}", f"seat/{seat}")
+        return {n: {k: float(v) for k, v in sorted(lims.items())} for n in nodes if (lims := runtime.budgets.limits.get(n))}
+
     async def handle_deliver(req: Request) -> Response:
         info = srt.auth_seat(req)
         seat, grp = info["name"], info["group"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
         topics, deadline, was_budget_spent, was_wait = ((f"group:{grp}", f"seat:{seat}") if runtime.embargoed else ("all", f"group:{grp}", f"seat:{seat}")), time.monotonic() + wait, False, False
+        start_budget = _seat_budget_limits(seat, grp)
         while True:
             evs = srt.hub.capture(topics, seat)
             left = deadline - time.monotonic()
             res = runtime.deliver(seat, after=after, limit=limit, wake_only=(wait > 0))
-            if (res["events"] and (res.get("wake", True) or res.get("has_more"))) or res["status"] in ("ended", "paused", "removed") or ((was_budget_spent or was_wait) and res["status"] == "ok") or wait <= 0 or left <= 0:
+            cur_budget = _seat_budget_limits(seat, grp)
+            budget_changed = cur_budget != start_budget
+            if (res["events"] and (res.get("wake", True) or res.get("has_more"))) or res["status"] in ("ended", "paused", "removed") or ((was_budget_spent or was_wait) and res["status"] == "ok") or budget_changed or wait <= 0 or left <= 0:
+                res["budget"] = cur_budget
                 return JSONResponse(res)
             was_budget_spent = was_budget_spent or (res["status"] == "budget_spent")
             was_wait = was_wait or (res["status"] == "wait")
