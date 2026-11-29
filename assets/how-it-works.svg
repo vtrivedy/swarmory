@@ -75,11 +75,10 @@
   <text class="title" x="699" y="42" text-anchor="middle">model proxy</text>
   <text class="small" x="699" y="60" text-anchor="middle">separate process</text>
   <rect class="part" x="640" y="74" width="118" height="104" rx="6"/>
-  <text class="small" x="699" y="98" text-anchor="middle">holds API keys</text>
-  <text class="small" x="699" y="115" text-anchor="middle">or OAuth plans</text>
-  <text class="small" x="699" y="136" text-anchor="middle">LiteLLM costs</text>
-  <text class="small" x="699" y="153" text-anchor="middle">proxy_policy</text>
-  <text class="small" x="699" y="168" text-anchor="middle">(e.g. blind kit)</text>
+  <text class="small" x="699" y="100" text-anchor="middle">holds API keys</text>
+  <text class="small" x="699" y="117" text-anchor="middle">or OAuth plans</text>
+  <text class="small" x="699" y="140" text-anchor="middle">LiteLLM costs</text>
+  <text class="small" x="699" y="159" text-anchor="middle">proxy_policy</text>
 
   <!-- Server <-> Proxy holds/charges -->
   <line class="line dash" x1="609" y1="76" x2="627" y2="76" marker-start="url(#a)" marker-end="url(#a)"/>
