@@ -164,7 +164,7 @@ class Runtime:
             if not (node := str(req.get("node", ""))) or type(lims := req.get("limits")) is not dict: raise Refusal("bad_schema", "budget requires node and limits dict")
             return self.append("op", "op.budget", {"node": node, "limits": {k: float(v) for k, v in lims.items()}}, key=key)
     def internal_boot(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
-        return {"run_id": self.config.get("run_id") or self.folder.name, "cid": self.config.get("cid", ""), "seats": list(self.seats.values()), "groups": sorted(self.groups), "prices": self.config.get("prices") or {}, "proxy_policy": self.config.get("proxy_policy") or {}, "limits": self.config.get("limits") or {}, "strict_budget": bool(self.config.get("strict_budget", False)), "sealed": bool(self.config.get("sealed", False))}
+        return {"run_id": self.config.get("run_id") or self.folder.name, "cid": self.config.get("cid", ""), "seats": list(self.seats.values()), "groups": sorted(self.groups), "prices": self.config.get("prices") or {}, "proxy_policy": self.config.get("proxy_policy") or {}, "proxy_services": self.config.get("proxy_service") or [], "limits": self.config.get("limits") or {}, "strict_budget": bool(self.config.get("strict_budget", False)), "sealed": bool(self.config.get("sealed", False))}
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
         info = self.verify_proxy_token(str(req.get("token") or req.get("proxy_token") or req.get("gw_token") or ""))
         seat, grp, pol = info["name"], info["group"], self.config.get("proxy_policy") or {}

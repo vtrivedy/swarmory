@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ALLOWED_SEAT_TOKENS, FORBIDDEN_SEAT_ENV, Sandbox, SandboxError, check_seat_env, validate_net
+from .base import ALLOWED_SEAT_TOKENS, FORBIDDEN_SEAT_ENV, Sandbox, SandboxError, check_seat_env, parse_resources, validate_net
 from .local import LocalSandbox, build_runner_spec, extract_tree, grade_tree, json_eq, run_sandbox_cases, verify_tree_cmd
 from .modal import (
     DEFAULT_APP_NAME,
@@ -43,6 +43,7 @@ __all__ = [
     "ModalSandbox",
     "make_sandbox",
     "check_seat_env",
+    "parse_resources",
     "validate_net",
     "FORBIDDEN_SEAT_ENV",
     "ALLOWED_SEAT_TOKENS",

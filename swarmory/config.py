@@ -5,13 +5,22 @@ import random
 import re
 import tomllib
 from typing import Any
+from urllib.parse import urlsplit
 
 from swarmory.paths import norm_rel_path
+from swarmory.sandboxes.base import parse_resources
 
 IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+AUTH_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+\Z")
+AUTH_QUERY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+FORBIDDEN_AUTH_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
+FORBIDDEN_PROXY_SECRETS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_GW_AUTH"})
+VALID_PROXY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
+DEFAULT_PROXY_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
 RESERVED_EXTS = frozenset({"core", "sys", "meter", "op"})
 RESERVED_FIELDS = frozenset({"to", "on"})
 RESERVED_SEAT_NAMES = frozenset({
@@ -108,6 +117,119 @@ def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     if out.get("blind"):
         for k, v in BLIND_POLICY_DEFAULTS.items():
             out.setdefault(k, list(v) if isinstance(v, list) else v)
+    return out
+
+
+def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError("design.proxy_service: expected list of tables")
+    allowed = {"name", "upstream", "secret_env", "auth", "allow_methods", "allow_paths", "seats"}
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for i, entry in enumerate(raw):
+        p = f"design.proxy_service[{i}]"
+        _strict(entry, allowed, {"name", "upstream"}, p)
+        name = entry["name"]
+        if type(name) is not str or not KIT_RE.match(name) or name in seen:
+            raise ConfigError(f"{p}.name: duplicate or invalid service name {name!r}")
+        seen.add(name)
+
+        upstream = entry["upstream"]
+        if (
+            type(upstream) is not str
+            or not upstream
+            or "?" in upstream
+            or "#" in upstream
+            or any(ch.isspace() or ord(ch) < 32 for ch in upstream)
+        ):
+            raise ConfigError(f"{p}.upstream: invalid upstream URL {upstream!r}")
+        parsed = urlsplit(upstream)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ConfigError(f"{p}.upstream: invalid port in {upstream!r}") from exc
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ConfigError(f"{p}.upstream: invalid upstream URL {upstream!r}")
+
+        auth = entry.get("auth", "bearer")
+        if type(auth) is not str:
+            raise ConfigError(f"{p}.auth: expected string")
+        if auth in ("bearer", "none"):
+            pass
+        elif auth.startswith("header:"):
+            hdr = auth[len("header:"):]
+            if not AUTH_HEADER_RE.match(hdr) or hdr.lower() in FORBIDDEN_AUTH_HEADERS:
+                raise ConfigError(f"{p}.auth: invalid or forbidden header {hdr!r}")
+        elif auth.startswith("query:"):
+            param = auth[len("query:"):]
+            if not AUTH_QUERY_RE.match(param):
+                raise ConfigError(f"{p}.auth: invalid query param {param!r}")
+        else:
+            raise ConfigError(f"{p}.auth: unsupported auth mode {auth!r}")
+
+        secret_env = entry.get("secret_env")
+        if auth != "none" and secret_env is None:
+            raise ConfigError(f"{p}.secret_env: required unless auth == 'none'")
+        if secret_env is not None:
+            if type(secret_env) is not str or not ENV_NAME_RE.match(secret_env):
+                raise ConfigError(f"{p}.secret_env: invalid env var name {secret_env!r}")
+            su = secret_env.upper()
+            if su in FORBIDDEN_PROXY_SECRETS or su.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")):
+                raise ConfigError(f"{p}.secret_env: forbidden internal secret {secret_env!r}")
+
+        if "allow_methods" in entry:
+            raw_m = entry["allow_methods"]
+            if not isinstance(raw_m, list) or not raw_m or not all(type(m) is str and m in VALID_PROXY_METHODS for m in raw_m):
+                raise ConfigError(f"{p}.allow_methods: expected non-empty list of uppercase HTTP methods")
+            allow_methods = list(dict.fromkeys(raw_m))
+        else:
+            allow_methods = list(DEFAULT_PROXY_METHODS)
+
+        if "allow_paths" in entry:
+            raw_p = entry["allow_paths"]
+            if not isinstance(raw_p, list) or not raw_p:
+                raise ConfigError(f"{p}.allow_paths: expected non-empty list of path patterns")
+            for pat in raw_p:
+                if (
+                    type(pat) is not str
+                    or not pat.startswith("/")
+                    or ".." in pat
+                    or any(bad in pat for bad in ("\x00", "\r", "\n", "\\"))
+                ):
+                    raise ConfigError(f"{p}.allow_paths: invalid path pattern {pat!r}")
+            allow_paths = list(raw_p)
+        else:
+            allow_paths = ["/*"]
+
+        raw_seats = entry.get("seats")
+        if raw_seats is not None:
+            if not isinstance(raw_seats, list) or not all(
+                type(s) is str and s and SEAT_NAME_RE.match(s) and ".." not in s for s in raw_seats
+            ):
+                raise ConfigError(f"{p}.seats: expected list of valid seat names")
+            seats_val: list[str] | None = list(raw_seats)
+        else:
+            seats_val = None
+
+        out.append({
+            "name": name,
+            "upstream": upstream.rstrip("/"),
+            "secret_env": secret_env,
+            "auth": auth,
+            "allow_methods": allow_methods,
+            "allow_paths": allow_paths,
+            "seats": seats_val,
+        })
     return out
 
 
@@ -267,7 +389,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
     for i, s in enumerate(raw_seats):
         p = f"design.seat[{i}]"
         _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "actions",
-                    "budget", "args", "cmd", "resume", "setup", "private_prompt"}, set(), p)
+                    "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources"}, set(), p)
         raw_name = s.get("name")
         if raw_name is not None:
             if type(raw_name) is not str or not SEAT_NAME_RE.match(raw_name) or ".." in raw_name:
@@ -280,6 +402,12 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
         grp = s.get("group", "all")
         if groups and grp not in groups:
             raise ConfigError(f"{p}.group: unknown group {grp!r}")
+        resources: dict[str, Any] | None = None
+        if "resources" in s and s["resources"] is not None:
+            try:
+                resources = parse_resources(s["resources"])
+            except ValueError as exc:
+                raise ConfigError(f"{p}.resources: {exc}") from exc
         branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
         for idx in range(1, count + 1):
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
@@ -290,6 +418,8 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
                 if k in s:
                     seat[k] = s[k]
+            if resources is not None:
+                seat["resources"] = dict(resources)
             out.append(seat)
     return out
 
@@ -297,7 +427,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
 def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
     data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {"tick", "group", "seat", "budget", "kit", "kits", "extension", "limits",
-               "proxy_policy", "strict_budget", "embargo", "record_deliveries", "seed"}
+               "proxy_policy", "proxy_service", "strict_budget", "embargo", "record_deliveries", "seed"}
     _strict(data, allowed, set(), "design")
     if "tick" in data:
         _strict(data["tick"], {"driver", "period"}, {"driver"}, "design.tick")
@@ -318,6 +448,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     limits = load_limits(merged_limits)
     merged_policy = {**(kit_defaults.get("proxy_policy") or {}), **(data.get("proxy_policy") or {})}
     proxy_policy = load_proxy_policy(merged_policy)
+    proxy_services = load_proxy_services(data.get("proxy_service"))
     seats = expand_seats(data)
     out = dict(data)
     out["extension"] = exts
@@ -325,6 +456,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     out["groups"] = list(data.get("group") or [{"name": "all", "branch": "main"}])
     out["limits"] = limits.to_dict()
     out["proxy_policy"] = proxy_policy
+    out["proxy_service"] = proxy_services
     out["strict_budget"] = bool(data.get("strict_budget", kit_defaults.get("strict_budget", False)))
     out["embargo"] = bool(data.get("embargo", kit_defaults.get("embargo", False)))
     return out

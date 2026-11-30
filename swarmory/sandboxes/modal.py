@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import contextlib
 import io
 import json
@@ -19,7 +20,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from .base import SandboxError, check_seat_env, validate_net
+from .base import SandboxError, check_seat_env, parse_resources, validate_net
 
 logger = logging.getLogger(__name__)
 
@@ -86,18 +87,20 @@ def is_server_secret(key: str) -> bool:
     return ku in SERVER_EXACT_KEYS or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))
 
 
-def split_disjoint_env(env: dict[str, str]) -> dict[str, dict[str, str]]:
-    """Partition environment into disjoint `proxy` (LLM keys + gw_auth) and `server` (master/Modal + gw_auth)."""
+def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] = ()) -> dict[str, dict[str, str]]:
+    """Partition environment into disjoint `proxy` (LLM + service keys + gw_auth) and `server` (master/Modal + gw_auth)."""
+    extra = {k.upper() for k in extra_proxy_keys}
     proxy_env: dict[str, str] = {}
     server_env: dict[str, str] = {}
     for k, v in env.items():
-        if k.upper() == "SWARMORY_GW_AUTH":
+        ku = k.upper()
+        if ku == "SWARMORY_GW_AUTH":
             proxy_env[k] = v
             server_env[k] = v
-        elif is_proxy_secret(k):
-            proxy_env[k] = v
         elif is_server_secret(k):
             server_env[k] = v
+        elif is_proxy_secret(k) or ku in extra:
+            proxy_env[k] = v
     return {"proxy": proxy_env, "server": server_env}
 
 
@@ -450,7 +453,8 @@ class ModalSandbox:
             raise ValueError("seat sandbox forbids shared Modal Volume mounts (must use ephemeral NVMe)")
         net = validate_net(spec.get("net"))
         env = dict(spec.get("env") or {})
-        check_seat_env(env)
+        check_seat_env(env, extra_forbidden=spec.get("forbidden_env") or ())
+        res = parse_resources(spec.get("resources"))
 
         tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
         req_gen = int(tags["gen"]) if tags.get("gen", "").isdigit() else 0
@@ -464,13 +468,16 @@ class ModalSandbox:
         m = _modal(self._mod)
         cmd = list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))
         seat_env = {**SEAT_CACHES, "SWARMORY_DIR": SEAT_WORKDIR, "HOME": f"{SEAT_WORKDIR}/home", "PYTHONPATH": CODE_DIR, **env}
+        size = {**AGENT_SIZE, **{k: res[k] for k in ("cpu", "memory") if k in res}}
         kw: dict[str, Any] = {
             "app": self._app(),
             "image": self._resolve_image(spec.get("image", self._image), "SWARMORY_AGENT_IMAGE"),
             "env": seat_env, "secrets": [], "tags": tags,
             "timeout": min(MAX_SANDBOX_TIMEOUT, max(60, int(spec.get("timeout", 3600)))),
-            **AGENT_SIZE,
+            **size,
         }
+        if res.get("gpu") is not None:
+            kw["gpu"] = res["gpu"]
         if net == "none":
             kw["block_network"] = True
         else:
@@ -745,7 +752,8 @@ async def run_modal_swarm(
         "view": secrets.token_hex(24),
         "gateway": secrets.token_hex(24),
     }
-    split = split_disjoint_env({**host_env, "SWARMORY_GW_AUTH": run_secrets["gateway"]})
+    extra_proxy_keys = [s["secret_env"] for s in (cfg.get("proxy_service") or ()) if s.get("secret_env")]
+    split = split_disjoint_env({**host_env, "SWARMORY_GW_AUTH": run_secrets["gateway"]}, extra_proxy_keys=extra_proxy_keys)
     server_env = {
         **split["server"],
         "SWARMORY_SECRET": run_secrets["secret"],
