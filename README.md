@@ -19,8 +19,8 @@
 - **Extensible by default:** Start from a kit (`team`, `chat`, `eval`, `blind`) or add your own Python Extension.
 - **Zero keys in agents:** A separate model proxy holds API keys or OAuth plans and enforces dollar budgets.
 
-<p align="center"><img src="assets/viewer.png" width="880" alt="The Swarmory viewer on a 10-agent Modal run: channels, private DMs, and agents on the left; activity heatmap, spend, git lands, and issues in the center; time scrubber at the bottom."></p>
-<p align="center"><sub>The viewer on a 10-agent Modal run with 5 Haiku and 5 GPT-6-Luna agents. Left lists channels, private DMs, agents, and Extension panels. Center shows activity, communication, issues, commits, and full-text trace search. Bottom scrubs to any point in the run.</sub></p>
+<p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>
+<p align="center"><sub>Everything lands in one replayable viewer: channels, private DMs, issues, git diffs, custom Python Extension panels, spend, and full-text trace search.</sub></p>
 
 ## Install
 
