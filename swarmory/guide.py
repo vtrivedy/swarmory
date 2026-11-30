@@ -350,7 +350,6 @@ def generate_guide(
             "- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",
         ]
 
-    # Review pages
     if has_verb("pages.publish"):
         lines += [
             "",
@@ -360,7 +359,6 @@ def generate_guide(
             "- Use `--body` for short inline text or `--path` for a committed repository file pushed to your seat ref.",
         ]
 
-    # Hardware
     if has_verb("compute.resize"):
         lines += [
             "",
@@ -370,7 +368,6 @@ def generate_guide(
             "- Push all git work before resizing. Your container respawns with the requested hardware, and local uncommitted files do not persist.",
         ]
 
-    # Proxied services
     if visible_services:
         lines += [
             "",

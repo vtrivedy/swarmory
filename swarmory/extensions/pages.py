@@ -26,7 +26,6 @@ def _read_git_blob_checked(
     path: str,
     max_bytes: int,
 ) -> tuple[str | None, Refusal | None]:
-    """Validate and read UTF-8 git blob at `<commit>:<path>` with size cap and isolated git env."""
     spec = f"{commit}:{path}"
     env = _git_env()
     p_type = subprocess.run(
@@ -137,7 +136,6 @@ class PagesExtension(BaseExtension):
         group: str | None,
         git_ext: Any,
     ) -> tuple[str | None, str | None]:
-        """Resolve explicit or default commit (seat head -> group branch tip -> seed)."""
         c = (raw_commit or "").strip()
         if c:
             sha, err = git_ext.resolve_seat_commit(seat, c, group=group)

@@ -114,16 +114,23 @@ def _retry_delay(headers: httpx.Headers | dict[str, str], body: bytes, default_s
     return explicit if explicit is not None else default_s
 
 
-def _extract_client_token(request: Request) -> str:
+def _extract_client_token_with_source(request: Request) -> tuple[str, bool]:
     auth = request.headers.get("authorization") or ""
     bearer = auth[7:] if auth.lower().startswith("bearer ") else ""
-    return (
+    hdr_tok = (
         request.headers.get("x-api-key")
         or request.headers.get("x-goog-api-key")
         or bearer
-        or request.query_params.get("key")
         or ""
     ).strip()
+    if hdr_tok:
+        return hdr_tok, False
+    q_tok = (request.query_params.get("key") or "").strip()
+    return q_tok, bool(q_tok)
+
+
+def _extract_client_token(request: Request) -> str:
+    return _extract_client_token_with_source(request)[0]
 
 
 def _apply_proxy_policy(
@@ -689,6 +696,32 @@ class ProxyServer:
         )
         return await self._forward_upstream(ctx)
 
+    async def _authorize_service(
+        self,
+        server_url: str,
+        auth: str,
+        token: str,
+        run_id: str,
+        svc_name: str,
+        svc: dict[str, Any],
+    ) -> tuple[str | None, Response | None]:
+        try:
+            code, info = await self._internal_json(
+                server_url, auth, "POST", "/internal/hold",
+                {"token": token, "call_id": f"svc-{secrets.token_hex(6)}", "est_usd": 0.0, "check_only": True},
+            )
+        except httpx.HTTPError as exc:
+            return None, JSONResponse({"error": f"server check failed: {type(exc).__name__}"}, status_code=503)
+        if code != 200:
+            return None, JSONResponse({"error": info.get("detail") or info.get("error", "unauthorized")}, status_code=code)
+        seat = str(info.get("seat") or "")
+        allowed_seats = svc.get("seats")
+        if allowed_seats is not None and seat not in allowed_seats:
+            return None, JSONResponse({"error": f"seat {seat!r} not allowed for service {svc_name!r}"}, status_code=403)
+        if not self._rate_ok(run_id, seat, f"svc:{svc_name}"):
+            return None, JSONResponse({"error": f"rate limit exceeded for service {svc_name!r}"}, status_code=429)
+        return seat, None
+
     async def _handle_service(
         self,
         request: Request,
@@ -701,7 +734,7 @@ class ProxyServer:
         body = await request.body()
         if len(body) > MAX_BODY_BYTES:
             return JSONResponse({"error": "request exceeds 32 MB"}, status_code=413)
-        token = _extract_client_token(request)
+        token, token_from_query = _extract_client_token_with_source(request)
         if not token:
             return JSONResponse({"error": "missing proxy token"}, status_code=401)
         try:
@@ -724,30 +757,10 @@ class ProxyServer:
         if not any(fnmatch.fnmatchcase(norm_path, pat) for pat in (svc.get("allow_paths") or ())):
             return JSONResponse({"error": f"path {norm_path!r} not allowed for service {svc_name!r}"}, status_code=403)
 
-        # Authenticate token BEFORE reading any secret from self.env!
-        try:
-            code, info = await self._internal_json(
-                server_url, auth, "POST", "/internal/hold",
-                {"token": token, "call_id": f"svc-{secrets.token_hex(6)}", "est_usd": 0.0, "check_only": True},
-            )
-        except httpx.HTTPError as exc:
-            return JSONResponse({"error": f"server check failed: {type(exc).__name__}"}, status_code=503)
-        if code != 200:
-            return JSONResponse({"error": info.get("detail") or info.get("error", "unauthorized")}, status_code=code)
+        _seat, auth_resp = await self._authorize_service(server_url, auth, token, run_id, svc_name, svc)
+        if auth_resp is not None:
+            return auth_resp
 
-        seat = str(info.get("seat") or "")
-        allowed_seats = svc.get("seats")
-        if allowed_seats is not None and seat not in allowed_seats:
-            return JSONResponse({"error": f"seat {seat!r} not allowed for service {svc_name!r}"}, status_code=403)
-
-        if not self._rate_ok(run_id, seat, f"svc:{svc_name}"):
-            return JSONResponse({"error": f"rate limit exceeded for service {svc_name!r}"}, status_code=429)
-
-        token_from_query = not (
-            request.headers.get("x-api-key")
-            or request.headers.get("x-goog-api-key")
-            or (request.headers.get("authorization") or "").lower().startswith("bearer ")
-        )
         base_headers = _forward_headers(request.headers, force_json=False)
         up_hdrs, query_str, auth_err = _apply_service_auth(
             svc, self.env, base_headers, request.url.query, strip_query_key=token_from_query

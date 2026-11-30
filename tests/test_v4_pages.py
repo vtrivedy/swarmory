@@ -1,4 +1,3 @@
-"""Behavioral tests for PagesExtension, offline reader fold, and safe viewer `_html`/`_markdown`/`_pages` pipe."""
 from __future__ import annotations
 
 import json
@@ -63,16 +62,10 @@ def _base_config(
     }
 
 
-# ---------------------------------------------------------------------------
-# 1. Inline pages, versioning, pinning, compact snapshots, and schema guards
-# ---------------------------------------------------------------------------
-
-
 def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
     pages_ext = PagesExtension(max_pages=2, max_page_bytes=4096)
     rt = Runtime(tmp_path / "run-inline", _base_config(), SECRETS, extensions=[pages_ext])
     try:
-        # Publish first page (markdown) -> auto-pinned as version 1
         rt.act(
             "alice",
             _act_bytes(
@@ -97,7 +90,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         assert snap["_pages"][0]["by"] == "alice"
         assert snap["pages"][0]["summary"] == "First cut"
 
-        # Republish same slug -> version increments to 2, count stays 1
         rt.act(
             "bob",
             _act_bytes(
@@ -117,7 +109,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         assert snap2["pages"][0]["by"] == "bob"
         assert snap2["_markdown"] == "# Hello v2\nUpdated summary."
 
-        # Publish second page (html) without pin -> overview stays pinned
         rt.act(
             "alice",
             _act_bytes(
@@ -138,7 +129,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         assert [p["slug"] for p in snap3["_pages"]] == ["overview", "demo-app"]
         assert "_markdown" in snap3 and "_html" not in snap3
 
-        # Pin second page -> active switches to demo-app and exposes _html, pinned first
         rt.act(
             "alice",
             _act_bytes(
@@ -161,14 +151,12 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         assert snap4["_html"] == "<h1>Demo v2</h1><script>console.log(1)</script>"
         assert "_markdown" not in snap4
 
-        # Compact snapshot omits content blobs and pipe keys
         compact = pages_ext.snapshot({"compact": True}, rt.view())
         assert compact["count"] == 2
         assert compact["pinned"] == "demo-app"
         assert "_pages" not in compact and "_html" not in compact and "_markdown" not in compact
         assert all("content" not in p and "body" not in p for p in compact["pages"])
 
-        # max_pages=2 blocks a 3rd new slug (429), while updating an existing slug still succeeds
         with pytest.raises(Refusal) as exc_cap:
             rt.act(
                 "alice",
@@ -191,7 +179,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         )
         assert next(p["version"] for p in pages_ext.snapshot({}, rt.view())["pages"] if p["slug"] == "overview") == 3
 
-        # XOR validation: neither body nor path -> bad_schema
         with pytest.raises(Refusal) as exc_neither:
             rt.act(
                 "alice",
@@ -199,7 +186,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
             )
         assert exc_neither.value.kind == "bad_schema"
 
-        # XOR validation: both body and path -> bad_schema
         with pytest.raises(Refusal) as exc_both:
             rt.act(
                 "alice",
@@ -211,7 +197,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
             )
         assert exc_both.value.kind == "bad_schema"
 
-        # Path without git_repo -> no_git_repo
         with pytest.raises(Refusal) as exc_nogit:
             rt.act(
                 "alice",
@@ -223,7 +208,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
             )
         assert exc_nogit.value.kind == "no_git_repo"
 
-        # Invalid slugs rejected
         for idx, bad_slug in enumerate(("BadCaps", "-leading", "_under", "a/b", "has space", "")):
             with pytest.raises(Refusal) as exc_slug:
                 rt.act(
@@ -239,11 +223,6 @@ def test_inline_pages_versioning_pinning_and_validation(tmp_path: Path):
         rt.close()
 
 
-# ---------------------------------------------------------------------------
-# 2. Git-backed pages, path traversal, missing/oversized/binary/unpushed guards
-# ---------------------------------------------------------------------------
-
-
 def test_git_backed_pages_and_guards(tmp_path: Path):
     seed_dir = tmp_path / "seed"
     seed_dir.mkdir()
@@ -256,7 +235,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
     try:
         seed_sha = git_ext.init_store(run_dir, seed_path=seed_dir, groups=[{"name": "all", "branch": "main"}])
 
-        # Fallback to branch tip / seed when seat hasn't pushed yet
         rt.act(
             "alice",
             _act_bytes(
@@ -269,7 +247,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         assert snap_seed["_markdown"] == "# Seed Readme\n"
         assert snap_seed["pages"][0]["commit"] == seed_sha
 
-        # Alice commits an HTML report, an oversized file, and a non-UTF-8 binary file
         html_bytes = b"<!doctype html><html><body><h1>Benchmark Chart</h1></body></html>"
         big_bytes = b"x" * 400
         bin_bytes = b"\xff\xfe\x00\x80not-utf8"
@@ -286,7 +263,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         )
         _push_commit_as_seat(rt, git_ext, "alice", sha1)
 
-        # Publish git-backed HTML page with explicit commit
         rt.act(
             "alice",
             _act_bytes(
@@ -308,7 +284,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         assert snap["pages"][0]["path"] == "reports/bench.html"
         assert snap["pages"][0]["commit"] == sha1
 
-        # Reject path traversal
         for idx, bad_path in enumerate(("../etc/passwd", "/etc/passwd", "reports/../bench.html", ".git/HEAD")):
             with pytest.raises(Refusal) as exc_p:
                 rt.act(
@@ -321,7 +296,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
                 )
             assert exc_p.value.kind == "bad_path"
 
-        # Reject missing file (404)
         with pytest.raises(Refusal) as exc_miss:
             rt.act(
                 "alice",
@@ -334,7 +308,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         assert exc_miss.value.kind == "not_found"
         assert exc_miss.value.status == 404
 
-        # Reject directory tree path (404)
         with pytest.raises(Refusal) as exc_dir:
             rt.act(
                 "alice",
@@ -347,7 +320,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         assert exc_dir.value.kind == "not_found"
         assert exc_dir.value.status == 404
 
-        # Reject oversized file > max_page_bytes (413)
         with pytest.raises(Refusal) as exc_big:
             rt.act(
                 "alice",
@@ -360,7 +332,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
         assert exc_big.value.kind == "too_large"
         assert exc_big.value.status == 413
 
-        # Reject non-UTF-8 file (bad_schema)
         with pytest.raises(Refusal) as exc_bin:
             rt.act(
                 "alice",
@@ -372,7 +343,6 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
             )
         assert exc_bin.value.kind == "bad_schema"
 
-        # Reject unpushed commit
         with pytest.raises(Refusal) as exc_unpushed:
             rt.act(
                 "alice",
@@ -390,15 +360,9 @@ def test_git_backed_pages_and_guards(tmp_path: Path):
             )
         assert exc_unpushed.value.kind == "not_pushed"
 
-        # Helper read_page_content works directly on git-backed page dict
         assert read_page_content(snap["pages"][0], git_ext.store_path, max_bytes=256) == html_bytes.decode("utf-8")
     finally:
         rt.close()
-
-
-# ---------------------------------------------------------------------------
-# 3. SUTVA isolation under embargo=True
-# ---------------------------------------------------------------------------
 
 
 def test_pages_sutva_isolation_under_embargo(tmp_path: Path):
@@ -427,36 +391,27 @@ def test_pages_sutva_isolation_under_embargo(tmp_path: Path):
             ),
         )
 
-        # Group alpha seat only sees alpha's page
         sa = pages_ext.snapshot({}, rt.view(viewer_seat="a1"))
         assert sa["group"] == "alpha"
         assert sa["count"] == 1
         assert sa["_markdown"] == "Alpha secret findings"
         assert "Beta" not in json.dumps(sa)
 
-        # Group beta seat only sees beta's page
         sb = pages_ext.snapshot({}, rt.view(viewer_seat="b1"))
         assert sb["group"] == "beta"
         assert sb["count"] == 1
         assert sb["_html"] == "<p>Beta secret findings</p>"
         assert "Alpha" not in json.dumps(sb)
 
-        # Cross-group snapshot read raises PermissionError
         with pytest.raises(PermissionError):
             pages_ext.snapshot({"group": "beta"}, rt.view(viewer_seat="a1"))
 
-        # Operator / viewer unscoped snapshot sees both groups cleanly
         s_all = pages_ext.snapshot({}, rt.view())
         assert s_all["count"] == 2
         assert set(s_all["groups"].keys()) == {"alpha", "beta"}
         assert len(s_all["_pages"]) == 2
     finally:
         rt.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. Deterministic SQLite replay + offline fold_run_state + ViewerState.summary
-# ---------------------------------------------------------------------------
 
 
 def test_deterministic_replay_and_offline_viewer_fold(tmp_path: Path):
@@ -509,7 +464,6 @@ def test_deterministic_replay_and_offline_viewer_fold(tmp_path: Path):
     finally:
         rt.close()
 
-    # 1. Fresh Runtime replay from SQLite restores identical snapshot (lazily resolves store_path)
     git_replay = GitRepoExtension(seed_path=seed_dir)
     pages_replay = PagesExtension()
     rt2 = Runtime(run_dir, _base_config(), SECRETS, extensions=[git_replay, pages_replay])
@@ -520,7 +474,6 @@ def test_deterministic_replay_and_offline_viewer_fold(tmp_path: Path):
     finally:
         rt2.close()
 
-    # 2. Offline fold_run_state() produces identical rich pages section (not overwritten by ext_activity)
     folded = fold_run_state(run_dir)
     assert "pages" in folded["sections"]
     offline_pages = folded["sections"]["pages"]
@@ -529,7 +482,6 @@ def test_deterministic_replay_and_offline_viewer_fold(tmp_path: Path):
     assert [p["slug"] for p in offline_pages["_pages"]] == ["review-ui", "notes"]
     assert offline_pages["_pages"][1]["content"] == "**Key note**"
 
-    # 3. Offline ViewerState.summary() exposes `_pages` and `_html`
     offline_vs = ViewerState(run_dir=run_dir, cache_ttl=0.0)
     try:
         summary = offline_vs.summary(force=True)
@@ -547,11 +499,6 @@ def test_offline_fold_omits_pages_section_when_no_pages_published(tmp_path: Path
 
     folded = fold_run_state(run_dir)
     assert "pages" not in folded["sections"]
-
-
-# ---------------------------------------------------------------------------
-# 5. Viewer HTML sandbox & CSP safety contract
-# ---------------------------------------------------------------------------
 
 
 def test_viewer_html_uses_sandboxed_srcdoc_iframe_and_strict_csp():

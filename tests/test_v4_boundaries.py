@@ -1,4 +1,3 @@
-"""Observable boundary tests for direct compute resources and proxied external service configs."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -204,7 +203,6 @@ auth = "query:api_key"
     assert svcs["custom-hdr"]["auth"] == "header:X-Service-Key"
     assert svcs["search-q"]["auth"] == "query:api_key"
 
-    # Absent proxy_service normalizes to empty list
     assert load_design({"seat": [{"name": "a1"}]})["proxy_service"] == []
 
 
@@ -227,7 +225,7 @@ auth = "query:api_key"
         {"proxy_service": [{"name": "s1", "upstream": "https://user@a.example.com", "auth": "none"}]},
         {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com?k=v", "auth": "none"}]},
         {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com#frag", "auth": "none"}]},
-        {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com"}]},  # missing secret_env for bearer
+        {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com"}]},
         {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com", "secret_env": "OK", "auth": "basic"}]},
         {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com", "secret_env": "OK", "auth": "header:Host"}]},
         {"proxy_service": [{"name": "s1", "upstream": "https://a.example.com", "secret_env": "OK", "auth": "header:content-length"}]},
@@ -274,7 +272,6 @@ def test_check_seat_env_extra_forbidden():
     with pytest.raises(ValueError):
         check_seat_env({"github_token": "ghp_secret"}, extra_forbidden=["GITHUB_TOKEN"])
 
-    # ALLOWED_SEAT_TOKENS take precedence even if passed in extra_forbidden
     check_seat_env(
         {"SWARMORY_TOKEN": "seat.1.sig", "SWARMORY_PROXY_TOKEN": "seat.1.px"},
         extra_forbidden=["SWARMORY_TOKEN", "SWARMORY_PROXY_TOKEN"],
@@ -306,7 +303,6 @@ def test_split_disjoint_env_extra_proxy_keys_and_server_secret_isolation():
     assert "custom_svc_cred" not in split["server"]
     assert "UNRELATED" not in split["proxy"] and "UNRELATED" not in split["server"]
 
-    # Server/Modal secrets never leak into proxy even if requested via extra_proxy_keys
     for srv_key in ("SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "MODAL_TOKEN_ID", "MODAL_SECRET_FOO"):
         assert srv_key not in split["proxy"]
         assert srv_key in split["server"]
@@ -317,14 +313,12 @@ def test_modal_sandbox_start_sync_resources_and_forbidden_env():
     fake = _FakeModal()
     sb = ModalSandbox(app_name="test-app", modal_mod=fake)
 
-    # Default spec uses AGENT_SIZE and omits gpu
     sid_default = sb._start_sync({"net": ["srv.modal.run"], "env": {"SWARMORY_TOKEN": "s.1.x"}})
     kw_default = fake.sandboxes[sid_default].kwargs
     assert kw_default["cpu"] == AGENT_SIZE["cpu"]
     assert kw_default["memory"] == AGENT_SIZE["memory"]
     assert "gpu" not in kw_default
 
-    # Custom cpu, memory, gpu passed directly to Sandbox.create
     sid_gpu = sb._start_sync({
         "net": ["srv.modal.run"],
         "resources": {"cpu": 8, "memory": (4096, 16384), "gpu": "H100"},
@@ -334,7 +328,6 @@ def test_modal_sandbox_start_sync_resources_and_forbidden_env():
     assert kw_gpu["memory"] == (4096, 16384)
     assert kw_gpu["gpu"] == "H100"
 
-    # Partial resources overlay onto AGENT_SIZE defaults and gpu="none" omits gpu
     sid_nogpu = sb._start_sync({
         "net": ["srv.modal.run"],
         "resources": {"cpu": (1, 4), "gpu": "none"},
@@ -344,13 +337,11 @@ def test_modal_sandbox_start_sync_resources_and_forbidden_env():
     assert kw_nogpu["memory"] == AGENT_SIZE["memory"]
     assert "gpu" not in kw_nogpu
 
-    # Invalid resources rejected before Sandbox.create
     before = len(fake.sandboxes)
     with pytest.raises(ValueError):
         sb._start_sync({"net": ["srv.modal.run"], "resources": {"cpu": 0.1}})
     assert len(fake.sandboxes) == before
 
-    # forbidden_env blocks matching seat env var
     with pytest.raises(ValueError):
         sb._start_sync({
             "net": ["srv.modal.run"],

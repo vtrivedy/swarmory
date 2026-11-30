@@ -1,5 +1,3 @@
-"""End-to-end tests for Swarmory v4 external credential service proxying (/svc/<name>/<subpath>)."""
-
 from __future__ import annotations
 
 import asyncio
@@ -75,7 +73,6 @@ async def _raw_asgi_request(
     body: bytes = b"",
     query_string: bytes = b"",
 ) -> tuple[int, bytes]:
-    """Send an exact wire-level ASGI HTTP request without client-side URL normalization."""
     sent_body = False
     status_holder: list[int] = []
     chunks: list[bytes] = []
@@ -168,7 +165,6 @@ async def test_bearer_service_injects_secret_strips_client_auth_and_supports_ver
             assert "x-api-key" not in sent["headers"]
             assert sent["headers"]["accept"] == "application/vnd.github+json"
 
-            # Client authenticating via x-api-key also has x-api-key stripped before upstream call
             r_xak = await client.get(
                 "/svc/github/repos/myorg/app/",
                 headers={"x-api-key": ada_tok},
@@ -178,7 +174,6 @@ async def test_bearer_service_injects_secret_strips_client_auth_and_supports_ver
             assert "x-api-key" not in captured[-1]["headers"]
             assert captured[-1]["headers"]["authorization"] == "Bearer ghp_real_secret_123"
 
-            # POST, PATCH, PUT, DELETE, HEAD all pass through with preserved content-type/body
             r_post = await client.post(
                 "/svc/github/repos/myorg/app/issues",
                 headers={"authorization": f"Bearer {ada_tok}", "content-type": "application/json"},
@@ -246,7 +241,6 @@ async def test_custom_header_query_and_none_auth_modes(tmp_path: Path):
     ada_tok = rt.proxy_token("ada")
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
-            # 1. header:X-Custom-Key replaces any client-supplied X-Custom-Key and strips proxy Bearer token
             r1 = await client.get(
                 "/svc/hdrsvc/data/items",
                 headers={
@@ -260,7 +254,6 @@ async def test_custom_header_query_and_none_auth_modes(tmp_path: Path):
             assert s1["headers"]["x-custom-key"] == "hdr-secret-xyz"
             assert "authorization" not in s1["headers"]
 
-            # 2. query:api_key strips client-supplied api_key (including duplicates/case variants) and appends real secret once
             r2 = await client.get(
                 "/svc/qsvc/search?q=swarm&api_key=spoof1&API_KEY=spoof2&limit=5",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -271,7 +264,6 @@ async def test_custom_header_query_and_none_auth_modes(tmp_path: Path):
             assert "authorization" not in s2["headers"]
             assert s2["query"] == [("q", "swarm"), ("limit", "5"), ("api_key", "qry-secret-999")]
 
-            # 3. auth="none" injects no upstream auth and still strips Swarmory proxy token
             r3 = await client.get(
                 "/svc/pubsvc/status?verbose=1",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -282,7 +274,6 @@ async def test_custom_header_query_and_none_auth_modes(tmp_path: Path):
             assert "authorization" not in s3["headers"]
             assert "x-api-key" not in s3["headers"]
 
-            # 4. Empty subpath normalizes to "/"
             r4 = await client.get(
                 "/svc/pubsvc",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -395,17 +386,14 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
     bram_tok = rt.proxy_token("bram")
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
-            # 1. Unknown service -> 404
             r = await client.get("/svc/unknown/anything", headers={"authorization": f"Bearer {ada_tok}"})
             assert r.status_code == 404
             assert upstream_calls == []
 
-            # 2. Missing proxy token -> 401
             r = await client.get("/svc/github/repos/myorg/app")
             assert r.status_code == 401
             assert upstream_calls == []
 
-            # 3. Invalid proxy token -> 403, even on missing_secret service (proves auth runs BEFORE reading env secret!)
             r = await client.get(
                 "/svc/missing_secret/ping",
                 headers={"authorization": "Bearer ada.1.badsignature"},
@@ -413,7 +401,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r.status_code == 403
             assert upstream_calls == []
 
-            # 4. Disallowed HTTP method -> 405
             r = await client.delete(
                 "/svc/github/repos/myorg/app",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -421,13 +408,11 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r.status_code == 405
             assert upstream_calls == []
 
-            # 5. Disallowed paths -> 403
             for bad_path in ("/svc/github/user", "/svc/github/repos/other/x"):
                 r = await client.get(bad_path, headers={"authorization": f"Bearer {ada_tok}"})
                 assert r.status_code == 403
             assert upstream_calls == []
 
-            # 6. Path traversal via percent-encoding (%2e%2e, %2f, %5c) -> 400
             for trav in (
                 "/svc/github/repos/myorg/%2e%2e/other",
                 "/svc/github/repos/myorg/%2E%2E/other",
@@ -439,7 +424,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
                 assert r.status_code == 400, f"expected 400 for {trav}, got {r.status_code}"
             assert upstream_calls == []
 
-            # 6b. Literal '..', '.', and backslash sent at raw ASGI layer -> 400
             auth_hdr = [(b"authorization", f"Bearer {ada_tok}".encode())]
             for raw_p in (
                 b"/svc/github/repos/myorg/../other",
@@ -456,7 +440,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
                 assert status == 400, f"expected 400 for {raw_p!r}, got {status}"
             assert upstream_calls == []
 
-            # 7. Seat allowlist: bram rejected (403), ada allowed (200)
             r_bram = await client.get(
                 "/svc/github/repos/myorg/app",
                 headers={"authorization": f"Bearer {bram_tok}"},
@@ -471,7 +454,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r_ada.status_code == 200
             assert len(upstream_calls) == 1
 
-            # 8. Missing secret env var -> 503 (never calls upstream with empty auth)
             before = len(upstream_calls)
             r_miss = await client.get(
                 "/svc/missing_secret/ping",
@@ -480,7 +462,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r_miss.status_code == 503
             assert len(upstream_calls) == before
 
-            # 9. Redirect 302 returned directly without following or leaking secret
             before = len(upstream_calls)
             r_redir = await client.get(
                 "/svc/github/repos/myorg/redirect",
@@ -492,7 +473,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert len(upstream_calls) == before + 1
             assert upstream_calls[-1]["url"] == "https://api.github.com/repos/myorg/redirect"
 
-            # 10. Upstream HTTPError returns 502 and NEVER leaks query secret in error response
             r_boom = await client.get(
                 "/svc/qboom/boom",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -500,7 +480,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r_boom.status_code == 502
             assert "ultra-secret-query-val" not in r_boom.text
 
-            # 11. Stale token after seat restart -> 403 (upstream never called)
             rt.op({"action": "restart", "seat": "ada", "key": "op-restart-ada"})
             before = len(upstream_calls)
             r_stale = await client.get(
@@ -509,7 +488,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             )
             assert r_stale.status_code == 403
             assert len(upstream_calls) == before
-            # Fresh token works again
             fresh_tok = rt.proxy_token("ada")
             r_fresh = await client.get(
                 "/svc/github/repos/myorg/app",
@@ -518,7 +496,6 @@ async def test_fail_closed_security_checks_and_no_redirect_follow(tmp_path: Path
             assert r_fresh.status_code == 200
             assert len(upstream_calls) == before + 1
 
-            # 12. Per-seat per-service rate limit -> 429
             statuses = []
             for _ in range(32):
                 rr = await client.get(
@@ -579,7 +556,6 @@ async def test_google_gemini_llm_route_coexists_with_proxy_services(
     ada_tok = rt.proxy_token("ada")
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
-            # 1. External credential service works
             r_svc = await client.get(
                 "/svc/github/repos/myorg/app",
                 headers={"authorization": f"Bearer {ada_tok}"},
@@ -588,7 +564,6 @@ async def test_google_gemini_llm_route_coexists_with_proxy_services(
             assert r_svc.json() == {"service": "github", "ok": True}
             assert captured[-1]["headers"]["authorization"] == "Bearer ghp_coexist"
 
-            # 2. Google/Gemini LLM route works on the exact same ProxyServer instance
             r_gem = await client.post(
                 f"/{prefix}/v1beta/models/gemini-2.5-pro:generateContent?key={ada_tok}",
                 json={"contents": [{"parts": [{"text": "hi"}]}]},
@@ -598,7 +573,6 @@ async def test_google_gemini_llm_route_coexists_with_proxy_services(
             assert "key=" not in captured[-1]["url"]
             assert captured[-1]["url"] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
 
-            # Verify Gemini call was metered in Runtime while /svc/github did not create fake LLM spend
             charges = [ev for ev in rt.log.iter_events() if ev.kind == "meter.charge"]
             assert len(charges) == 1
             assert charges[0].body["seat"] == "ada"

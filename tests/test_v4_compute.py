@@ -1,4 +1,3 @@
-"""Tests for ComputeExtension direct hardware pass-through, AsyncLauncher wiring, and ServerRuntime.apply_op."""
 from __future__ import annotations
 
 import asyncio
@@ -30,8 +29,6 @@ def _act_bytes(action: str, key: str, body: dict[str, Any]) -> bytes:
 
 
 class _FakeSandbox:
-    """Minimal async Sandbox fake recording start(spec) and stop(sid) calls."""
-
     def __init__(self, kind: str = "modal") -> None:
         self.kind = kind
         self.sealed = kind == "modal"
@@ -96,15 +93,12 @@ def test_compute_resize_direct_passthrough_and_gpu_clear(tmp_path: Path):
     }
     rt = Runtime(tmp_path / "run", cfg, _make_secrets(), extensions=[ext])
     try:
-        # Partial update: cpu + memory preserves initial GPU when merged
         rt.act("a1", _act_bytes("compute.resize", "r1", {"cpu": 4.0, "memory": 8192, "reason": "compile faster"}))
         assert ext.resources_for("a1") == {"cpu": 4.0, "memory": 8192}
 
-        # Upgrade GPU directly (no tiers)
         rt.act("a1", _act_bytes("compute.resize", "r2", {"gpu": "H100:2"}))
         assert ext.resources_for("a1") == {"cpu": 4.0, "memory": 8192, "gpu": "H100:2"}
 
-        # Clear GPU explicitly via "none"
         rt.act("a1", _act_bytes("compute.resize", "r3", {"gpu": "NONE", "reason": "done training"}))
         assert ext.resources_for("a1") == {"cpu": 4.0, "memory": 8192, "gpu": None}
 
@@ -126,7 +120,6 @@ def test_compute_resize_direct_passthrough_and_gpu_clear(tmp_path: Path):
 
 
 def test_compute_resize_refusals(tmp_path: Path):
-    # 1. Ceiling, invalid GPU, allowed_gpus, empty request, and max_resizes_per_seat
     ext = ComputeExtension(max_cpu=4.0, max_memory=4096, allow_gpu=True, allowed_gpus=["T4", "L4"], max_resizes_per_seat=2)
     cfg = {
         "run_id": "compute-refusals",
@@ -135,46 +128,37 @@ def test_compute_resize_refusals(tmp_path: Path):
     }
     rt = Runtime(tmp_path / "run1", cfg, _make_secrets(), extensions=[ext])
     try:
-        # Empty request (no cpu/memory/gpu)
         with pytest.raises(Refusal) as exc_empty:
             rt.act("a1", _act_bytes("compute.resize", "k-empty", {"reason": "nothing"}))
         assert exc_empty.value.kind == "bad_schema" and exc_empty.value.status == 400
 
-        # Exceeds max_cpu
         with pytest.raises(Refusal) as exc_cpu:
             rt.act("a1", _act_bytes("compute.resize", "k-cpu", {"cpu": 8.0}))
         assert exc_cpu.value.kind == "limit_exceeded" and exc_cpu.value.status == 403
 
-        # Exceeds max_memory
         with pytest.raises(Refusal) as exc_mem:
             rt.act("a1", _act_bytes("compute.resize", "k-mem", {"memory": 8192}))
         assert exc_mem.value.kind == "limit_exceeded" and exc_mem.value.status == 403
 
-        # GPU not in allowed_gpus
         with pytest.raises(Refusal) as exc_gpu:
             rt.act("a1", _act_bytes("compute.resize", "k-gpu-bad", {"gpu": "H100"}))
         assert exc_gpu.value.kind == "gpu_not_allowed" and exc_gpu.value.status == 403
 
-        # Invalid GPU string syntax
         with pytest.raises(Refusal) as exc_gpu_syntax:
             rt.act("a1", _act_bytes("compute.resize", "k-gpu-syn", {"gpu": "bad gpu!"}))
         assert exc_gpu_syntax.value.kind == "bad_schema" and exc_gpu_syntax.value.status == 400
 
-        # Case-insensitive match on allowed_gpus succeeds (resize #1)
         rt.act("a1", _act_bytes("compute.resize", "k-ok-1", {"gpu": "t4"}))
         assert ext.resources_for("a1") == {"gpu": "t4"}
 
-        # Resize #2 succeeds
         rt.act("a1", _act_bytes("compute.resize", "k-ok-2", {"cpu": 4.0, "memory": 4096}))
 
-        # Resize #3 exceeds max_resizes_per_seat=2
         with pytest.raises(Refusal) as exc_rate:
             rt.act("a1", _act_bytes("compute.resize", "k-rate", {"cpu": 2.0}))
         assert exc_rate.value.kind == "too_many_resizes" and exc_rate.value.status == 429
     finally:
         rt.close()
 
-    # 2. allow_gpu=False blocks GPU requests but still permits gpu="none" clearing
     ext_no_gpu = ComputeExtension(allow_gpu=False)
     rt2 = Runtime(
         tmp_path / "run2",
@@ -187,13 +171,11 @@ def test_compute_resize_refusals(tmp_path: Path):
             rt2.act("a1", _act_bytes("compute.resize", "k-dis", {"gpu": "T4"}))
         assert exc_dis.value.kind == "gpu_disabled" and exc_dis.value.status == 403
 
-        # Clearing GPU is still allowed
         rt2.act("a1", _act_bytes("compute.resize", "k-clr", {"gpu": "none"}))
         assert ext_no_gpu.resources_for("a1") == {"gpu": None}
     finally:
         rt2.close()
 
-    # 3. Empty allowed_gpus=[] rejects any GPU string
     ext_empty_allow = ComputeExtension(allow_gpu=True, allowed_gpus=[])
     rt3 = Runtime(
         tmp_path / "run3",
@@ -228,7 +210,6 @@ async def test_compute_deterministic_replay_no_spurious_restarts(tmp_path: Path)
     finally:
         rt1.close()
 
-    # Reopen on the same folder with a fresh ComputeExtension
     restarted_ops: list[Any] = []
     ext2 = ComputeExtension(max_cpu=16.0, max_memory=32768)
     rt2 = Runtime(tmp_path / "run", cfg, sec, extensions=[ext2])
@@ -238,7 +219,6 @@ async def test_compute_deterministic_replay_no_spurious_restarts(tmp_path: Path)
         assert ext2.snapshot({}, rt2.view()) == snap1
         assert rt2.log.last_seq() == seq_before
 
-        # Starting the server after replay must not re-trigger old restarts
         async with app.router.lifespan_context(app):
             await asyncio.sleep(0.05)
             assert restarted_ops == []
@@ -271,7 +251,6 @@ async def test_live_compute_resize_triggers_restart_with_updated_spec(tmp_path: 
 
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                # 1. Resize up via /act -> triggers op.restart -> sandbox restarted with new resources
                 fake_sb.start_event.clear()
                 h1 = {"Authorization": f"Bearer {rt.seat_token('a1')}"}
                 r1 = await client.post(
@@ -288,7 +267,6 @@ async def test_live_compute_resize_triggers_restart_with_updated_spec(tmp_path: 
                 assert spec2["resources"] == {"cpu": 8.0, "memory": 16384, "gpu": "A100"}
                 assert spec2["tags"]["gen"] == "2"
 
-                # 2. Clear GPU via /act (using refreshed session-2 token) -> GPU stripped from restarted spec
                 fake_sb.start_event.clear()
                 h2 = {"Authorization": f"Bearer {rt.seat_token('a1')}"}
                 r2 = await client.post(
@@ -306,7 +284,6 @@ async def test_live_compute_resize_triggers_restart_with_updated_spec(tmp_path: 
                 assert "gpu" not in spec3["resources"]
                 assert spec3["tags"]["gen"] == "3"
 
-                # Verify op.restart events are in the log
                 restarts = [e for e in rt.log.iter_events() if e.kind == "op.restart"]
                 assert len(restarts) == 2
                 assert all(e.body["seat"] == "a1" for e in restarts)
@@ -333,12 +310,10 @@ async def test_server_runtime_apply_op_and_handle_op_parity(tmp_path: Path):
     srt: ServerRuntime = app.state.server_runtime
     try:
         async with app.router.lifespan_context(app):
-            # Direct ServerRuntime.apply_op
             ev = await srt.apply_op({"action": "restart", "seat": "a1", "key": "direct-rst"})
             assert ev.kind == "op.restart"
             assert seen_ops == ["op.restart"]
 
-            # HTTP /op delegates to ServerRuntime.apply_op (including stop_extensions on stop)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 r = await client.post(
                     "/op",
@@ -375,17 +350,14 @@ def test_build_seat_spec_merges_resources_and_forbidden_env(tmp_path: Path):
         modal_launcher = AsyncLauncher(rt, _FakeSandbox("modal"), server_url="http://127.0.0.1:8080")
         local_launcher = AsyncLauncher(rt, _FakeSandbox("local"), server_url="http://127.0.0.1:8080")
 
-        # Initial spec merges seat["resources"] + forbidden_env
         sp1 = modal_launcher.build_seat_spec(rt.seats["a1"])
         assert sp1["resources"] == {"cpu": 2.0, "memory": 2048, "gpu": "T4"}
         assert sp1["forbidden_env"] == ["GITHUB_TOKEN", "STRIPE_SECRET"]
 
-        # Seat without resources omits "resources" key
         sp2 = modal_launcher.build_seat_spec(rt.seats["a2"])
         assert "resources" not in sp2
         assert sp2["forbidden_env"] == ["GITHUB_TOKEN", "STRIPE_SECRET"]
 
-        # After resize + GPU clear, build_seat_spec merges override and drops cleared GPU
         rt.act("a1", _act_bytes("compute.resize", "m1", {"cpu": 4.0, "gpu": "none"}))
         sp1_after = modal_launcher.build_seat_spec(rt.seats["a1"])
         assert sp1_after["resources"] == {"cpu": 4.0, "memory": 2048}
@@ -395,7 +367,6 @@ def test_build_seat_spec_merges_resources_and_forbidden_env(tmp_path: Path):
         assert sp1_local["resources"] == {"cpu": 4.0, "memory": 2048}
         assert "forbidden_env" not in sp1_local
 
-        # Verify extra_forbidden from proxy_service actually blocks matching env vars on both Modal and local paths
         rt.config["proxy_service"].append({"name": "leak", "upstream": "https://x.example.com", "secret_env": "SWARMORY_SEAT"})
         with pytest.raises(ValueError, match="forbidden credential/variable"):
             modal_launcher.build_seat_spec(rt.seats["a1"])
@@ -424,7 +395,6 @@ async def test_compute_sutva_isolation_under_embargo(tmp_path: Path):
         rt.act("r1", _act_bytes("compute.resize", "red-1", {"cpu": 8.0, "gpu": "L4"}))
         rt.act("b1", _act_bytes("compute.resize", "blue-1", {"cpu": 4.0, "memory": 4096}))
 
-        # Direct snapshot SUTVA checks
         r_snap = ext.snapshot({}, rt.view(viewer_seat="r1"))
         assert r_snap["group"] == "red"
         assert set(r_snap["seats"]) == {"r1"}
@@ -434,7 +404,6 @@ async def test_compute_sutva_isolation_under_embargo(tmp_path: Path):
         with pytest.raises(PermissionError):
             ext.snapshot({"group": "blue"}, rt.view(viewer_seat="r1"))
 
-        # HTTP /view/compute SUTVA checks
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 h_red = {"Authorization": f"Bearer {rt.seat_token('r1')}"}

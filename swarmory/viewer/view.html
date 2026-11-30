@@ -2199,7 +2199,6 @@ button.drow:hover { background: var(--hover); }
     $("#headMain").innerHTML = `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered plugin panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
     $("#headRight").innerHTML = "";
 
-    // Safe rendered view for `_pages`, `_html`, or `_markdown` snapshot pipes
     let richHtml = "";
     let pendingIframeHtml = null;
     const iframeTag = `<iframe id="extPageFrame" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;min-height:460px;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`;
@@ -2248,7 +2247,6 @@ button.drow:hover { background: var(--hover); }
       }
     }
 
-    // Extract scalar KPIs, object arrays, and nested objects from snapshot (ignoring `_`-prefixed pipe keys)
     const scalars = [];
     const tables = [];
     if (snap && typeof snap === "object" && !Array.isArray(snap)) {

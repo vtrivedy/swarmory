@@ -1,4 +1,3 @@
-"""Phase 3 integration tests for built-in pages/compute registry, /guide rendering, and live app routes."""
 from __future__ import annotations
 
 import asyncio
@@ -110,13 +109,11 @@ def test_generate_guide_includes_and_omits_pages_compute_and_scoped_proxy_servic
         assert "/repos/my-org/*" in guide
         assert "## Additional Actions" not in guide
 
-    # Seat-scoped service appears only for allowed seat
     assert "$SWARMORY_PROXY_URL/svc/stripe" in ada_guide
     assert "/v1/charges/*" in ada_guide
     assert "stripe" not in bram_guide
     assert "/v1/charges/*" not in bram_guide
 
-    # When not configured (or restricted to other seats), all three sections are omitted
     minimal_design = load_design(
         {
             "seat": [{"name": "ada"}, {"name": "bram"}],
@@ -195,7 +192,6 @@ async def test_runtime_and_app_end_to_end_pages_compute_guide_and_summary(tmp_pa
                 h_bram = {"Authorization": f"Bearer {rt.seat_token('bram')}"}
                 h_view = {"Authorization": f"Bearer {rt.view_token}"}
 
-                # 1. /guide renders built-in pages, compute, and seat-scoped proxy services
                 r_guide_ada = await client.get("/guide", headers=h_ada)
                 assert r_guide_ada.status_code == 200
                 assert "## Review Pages" in r_guide_ada.text
@@ -209,7 +205,6 @@ async def test_runtime_and_app_end_to_end_pages_compute_guide_and_summary(tmp_pa
                 assert "$SWARMORY_PROXY_URL/svc/github" in r_guide_bram.text
                 assert "secret_api" not in r_guide_bram.text
 
-                # 2. /act publishes a review page and resizes hardware
                 r_page = await client.post(
                     "/act",
                     headers=h_ada,
@@ -245,7 +240,6 @@ async def test_runtime_and_app_end_to_end_pages_compute_guide_and_summary(tmp_pa
                 await asyncio.wait_for(restart_ev.wait(), timeout=2.0)
                 assert restarts == ["ada"]
 
-                # 3. /view/pages and /view/compute return live snapshots
                 r_vp = await client.get("/view/pages", headers=h_bram)
                 assert r_vp.status_code == 200
                 vp = r_vp.json()
@@ -262,7 +256,6 @@ async def test_runtime_and_app_end_to_end_pages_compute_guide_and_summary(tmp_pa
                 assert vc["seats"]["ada"]["resizes"] == 1
                 assert vc["seats"]["bram"]["resizes"] == 0
 
-                # 4. /api/summary surfaces both pages and compute sections for the viewer
                 r_sum = await client.get("/api/summary", headers=h_view)
                 assert r_sum.status_code == 200
                 summary = r_sum.json()

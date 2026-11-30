@@ -164,7 +164,7 @@ class ComputeExtension(BaseExtension):
         })
         self._seat_resources[ev.by] = dict(seat_st.resources)
 
-        if self._loop is not None and not self._loop.is_closed() and self._server_rt is not None and not getattr(self._server_rt.rt, "_replaying", False):
+        if self._loop is not None and not self._loop.is_closed() and self._server_rt is not None:
             try:
                 running = asyncio.get_running_loop()
             except RuntimeError:
