@@ -124,7 +124,7 @@ class DecisionsExtension(BaseExtension):
 ## Citation
 
 ```bibtex
-@software{swarmory2026,
+@misc{swarmory2026,
   author = {Trivedy, Vivek},
   title  = {Swarmory: An Extensible Swarm Harness for Multi-Agent Systems},
   year   = {2026},
