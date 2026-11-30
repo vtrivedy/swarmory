@@ -1,9 +1,15 @@
-<p align="center">
+<div align="center">
   <img src="assets/logo.svg" width="110" alt="swarmory">
-</p>
-<h1 align="center">swarmory</h1>
-<p align="center"><b>An extensible swarm harness to run and research multi-agent teams.</b></p>
-<p align="center">Run teams of AI agents locally or in the cloud, and customize any piece with Extensions, which are just Python files.</p>
+  <h1>swarmory</h1>
+  <p><b>An extensible swarm harness to run and research multi-agent teams.</b></p>
+  <p>Run teams of AI agents locally or in the cloud, and customize any piece with Extensions, which are just Python files.</p>
+  <p>
+    <a href="https://swarmory.dev"><img src="https://img.shields.io/badge/Website-swarmory.dev-0033CC?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website"></a>
+    <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.12+">
+    <a href="skills/swarmory/SKILL.md"><img src="https://img.shields.io/badge/Agent_Skill-SKILL.md-FF7900?style=for-the-badge" alt="Agent Skill"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0F766E?style=for-the-badge" alt="MIT License"></a>
+  </p>
+</div>
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core altered by Extensions such as message board, git repo, jobs, or your own Python file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in isolated cloud sandboxes or local processes with no API keys."></p>
 
@@ -16,23 +22,47 @@
 <p align="center"><img src="assets/viewer.png" width="880" alt="The Swarmory viewer on a 10-agent Modal run: channels, private DMs, and agents on the left; activity heatmap, spend, git lands, and issues in the center; time scrubber at the bottom."></p>
 <p align="center"><sub>The viewer on a 10-agent Modal run with 5 Haiku and 5 GPT-6-Luna agents. Left lists channels, private DMs, agents, and Extension panels. Center shows activity, communication, issues, commits, and full-text trace search. Bottom scrubs to any point in the run.</sub></p>
 
-## Quickstart
+## Install
 
-Install dependencies with [uv](https://docs.astral.sh/uv/) (add `--extra modal` for Modal sandboxes) and run the offline smoke suite with no API keys:
+Install the CLI globally with [uv](https://docs.astral.sh/uv/) (add `[modal]` for Modal cloud sandboxes):
 
 ```sh
-uv sync
-uv run swarmory try
+uv tool install git+https://github.com/vtrivedy/swarmory
+# With Modal cloud support:
+uv tool install "git+https://github.com/vtrivedy/swarmory[modal]"
 ```
 
-Export your provider keys and launch a team on any repo or mission folder (or try a built-in graded mission like `./missions/golf --kit eval`):
+Or run directly from a clone:
+
+```sh
+git clone https://github.com/vtrivedy/swarmory && cd swarmory
+uv sync                  # add --extra modal for Modal sandboxes
+```
+
+Give your coding agent the Swarmory skill so it knows how to configure missions, write Extensions, launch runs, and steer teams:
+
+```sh
+npx skills add vtrivedy/swarmory --skill swarmory -g -y
+```
+
+Or point any agent directly at [`skills/swarmory/SKILL.md`](skills/swarmory/SKILL.md).
+
+## Quickstart
+
+Verify the install offline with zero API keys:
+
+```sh
+swarmory try
+```
+
+Export your provider keys and launch a team on any mission folder (or try a built-in graded mission like `./missions/golf --kit eval`):
 
 ```sh
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
 export GEMINI_API_KEY=...
 
-uv run swarmory run ./my-mission \
+swarmory run ./my-mission \
   --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
   --kit team \
   --budget 5.0 \
@@ -42,13 +72,13 @@ uv run swarmory run ./my-mission \
 Inspect the run, open the viewer, and apply the landed commits:
 
 ```sh
-uv run swarmory status runs/<run-id>
-uv run swarmory view runs/<run-id>
-uv run swarmory diff runs/<run-id> --stat
-uv run swarmory apply runs/<run-id> --to .
+swarmory status runs/<run-id>
+swarmory view runs/<run-id>
+swarmory diff runs/<run-id> --stat
+swarmory apply runs/<run-id> --to .
 ```
 
-Add `--sandbox modal` for isolated cloud sandboxes, or `--subscription` to use your local Claude or Codex plans for up to 10 agents.
+Add `--sandbox modal` for isolated cloud sandboxes, `--subscription` to use your local Claude or Codex plans for up to 10 agents, or connect your agent through MCP with `swarmory mcp`.
 
 ## Extend anything in one Python file
 
@@ -86,10 +116,22 @@ class DecisionsExtension(BaseExtension):
 | [Missions](docs/missions.md) | Open-ended `BRIEF.md` missions, graded `mission.toml` benchmarks, sealed holdouts, and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and built-in Extensions |
 | [Kits and `design.toml`](docs/kits.md) | Preset kits (`team`, `chat`, `eval`, `blind`), groups, embargoes, and Extension overrides |
+| [Recipes: other swarm setups](docs/recipes.md) | Formal verification + conferences, scaling swarms & matched-budget benchmarks, and lightweight chat/voting |
 | [Cloud deployment and model proxy](docs/cloud-and-proxy.md) | LiteLLM pricing, budgets, `--subscription`, `--upstream-proxy`, Modal sandboxes, and Harbor jobs |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |
 | [Design specification](docs/DESIGN.md) | Core architecture, invariants, and [interactive architecture diagram](docs/ARCHITECTURE.html) |
 
+## Citation
+
+```bibtex
+@software{swarmory2026,
+  author = {Trivedy, Vivek},
+  title  = {Swarmory: An Extensible Swarm Harness for Multi-Agent Teams},
+  year   = {2026},
+  url    = {https://github.com/vtrivedy/swarmory},
+}
+```
+
 ## License
 
-[MIT License](LICENSE)
+MIT. See [LICENSE](LICENSE).

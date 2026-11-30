@@ -221,8 +221,13 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
     from swarmory.launcher import PreflightError, preflight
     cfg, run_dir, seed_path, mission_dir, brief_text, staged_seed = prepare_run_config(args)
     try:
-        try: preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy, verify_keys=not bool(args.upstream_proxy))
+        try: preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy,
+                       check_cli=(args.sandbox == "local"), verify_keys=not bool(args.upstream_proxy))
         except PreflightError as exc: raise SystemExit(f"preflight failed: {exc}") from None
+        if args.sandbox == "modal":
+            import importlib.util
+            if importlib.util.find_spec("modal") is None:
+                raise SystemExit('error: Modal sandbox requires the modal extra. Install with:\n  uv sync --extra modal\n  # or: uv tool install "git+https://github.com/vtrivedy/swarmory[modal]"')
 
         ext_base = Path(args.design).resolve().parent if args.design else None
         exts, hashes = load_extensions(

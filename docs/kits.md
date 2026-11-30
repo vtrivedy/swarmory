@@ -1,6 +1,6 @@
 # Kits and `design.toml`
 
-Kits are TOML presets in `kits/` that bundle Extensions and defaults so you do not have to repeat them on every run.
+Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so you do not have to repeat them on every run.
 
 ## Built-in kits
 

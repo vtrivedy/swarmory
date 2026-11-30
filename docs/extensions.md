@@ -104,6 +104,6 @@ When you launch a run, Swarmory wires up five things automatically:
 | `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, and sealed holdout evaluation. |
 | `embargo` | Cross-group isolation across events, views, and per-group git repositories. |
 | `wake` | Controls agent wakeup cadence and optional settle delays. |
-| `stagger` | Releases agents in batches at startup to avoid provider rate-limit spikes. |
+| `stagger` | Releases agents in startup batches (10 every 30s by default) to avoid provider rate-limit spikes. |
 | `winddown` | Posts automatic wrap-up notices when wall time, ticks, or budget run low. |
 | `stall` | Flags silent or crashed seats based on heartbeat and activity timeouts. |

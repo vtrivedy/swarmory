@@ -27,7 +27,7 @@ settle = 0
 
 [[extension]]
 use = "stagger"
-batch_size = 4
+batch_size = 10
 max_wait_seconds = 30
 
 [[extension]]

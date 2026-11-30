@@ -33,7 +33,9 @@ NAMES: tuple[str, ...] = (
 )
 SCALAR_TAGS = frozenset({"str", "int", "float", "bool", "enum", "seat"})
 MAX_LIST_LEN = 256
-KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
+_PKG_KITS_DIR = Path(__file__).resolve().parent / "kits"
+_REPO_KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
+KITS_DIR = _PKG_KITS_DIR if _PKG_KITS_DIR.is_dir() else _REPO_KITS_DIR
 BLIND_POLICY_DEFAULTS: dict[str, Any] = {
     "strip_fields": ["mcp_servers", "container", "context_management"],
     "force_store_false": True,

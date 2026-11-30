@@ -16,7 +16,7 @@ class StaggerExtension(BaseExtension):
 
     def __init__(
         self,
-        batch_size: int = 4,
+        batch_size: int = 10,
         max_wait_seconds: float = 30.0,
         max_wait_ticks: int = 3,
         lead: str | None = None,

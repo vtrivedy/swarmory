@@ -105,6 +105,8 @@ def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
     pkg = Path(package_dir) if package_dir else PACKAGE_DIR
     image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__"])
     kits = pkg.parent / "kits"
+    if not kits.is_dir():
+        kits = pkg / "kits"
     if kits.is_dir():
         image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return image.run_commands(
@@ -184,7 +186,7 @@ def server_asgi_app() -> Any:
     if not (nvme_run / "traces").exists() and (backup_run / "traces").is_dir():
         shutil.copytree(backup_run / "traces", nvme_run / "traces")
 
-    kits_dir = Path(CODE_DIR) / "kits" if (Path(CODE_DIR) / "kits").is_dir() else None
+    kits_dir = next((p for p in (Path(CODE_DIR) / "kits", Path(CODE_DIR) / "swarmory" / "kits") if p.is_dir()), None)
     config: dict[str, Any] = {"run_id": run_id}
     base_dir: Path | None = None
     for cand_dir in (nvme_run, backup_run):
