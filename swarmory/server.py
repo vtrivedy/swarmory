@@ -137,6 +137,16 @@ class ServerRuntime:
             self.on_backup(self.backup_dir)
         return dest
 
+    async def apply_op(self, body: dict[str, Any]) -> Any:
+        ev = self.rt.op(body)
+        if self.op_callback is not None:
+            res = self.op_callback(ev)
+            if inspect.isawaitable(res):
+                await res
+        if body.get("action") == "stop":
+            self._stop_tasks.append(asyncio.create_task(self.stop_extensions(str(body.get("why", "operator")))))
+        return ev
+
     async def stop_extensions(self, why: str) -> None:
         if self._stopped_exts:
             return
@@ -284,14 +294,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
 
     async def handle_op(req: Request) -> Response:
         srt.auth_op(req)
-        body = await req.json()
-        ev = runtime.op(body)
-        if srt.op_callback is not None:
-            res = srt.op_callback(ev)
-            if inspect.isawaitable(res):
-                await res
-        if body.get("action") == "stop":
-            srt._stop_tasks.append(asyncio.create_task(srt.stop_extensions(str(body.get("why", "operator")))))
+        ev = await srt.apply_op(await req.json())
         return JSONResponse(ev.to_dict(include_meta=False))
 
     async def handle_status(req: Request) -> Response:

@@ -283,15 +283,33 @@ class AsyncLauncher:
         if fresh_session:
             common_env["SWARMORY_FRESH_SESSION"] = "1"
         tags = {"run": self.run_id, "role": "seat", "seat": name, "group": grp, "gen": gen}
+        eff_res: dict[str, Any] = dict(seat.get("resources") or {})
+        if (compute_ext := self.rt.exts.by_name.get("compute")) is not None and callable(getattr(compute_ext, "resources_for", None)):
+            for rk, rv in (compute_ext.resources_for(name) or {}).items():
+                if rv is None:
+                    eff_res.pop(rk, None)
+                else:
+                    eff_res[rk] = rv
+        eff_res = {rk: rv for rk, rv in eff_res.items() if rv is not None}
+        forbidden_env = list(dict.fromkeys(
+            str(s["secret_env"])
+            for s in (self.rt.config.get("proxy_service") or ())
+            if isinstance(s, dict) and s.get("secret_env")
+        ))
 
         if self.sandbox.kind == "modal":
             modal_env = {**common_env, "SWARMORY_GUIDE": f"{self.server_url}/guide"}
-            check_seat_env(modal_env)
-            return {
+            check_seat_env(modal_env, extra_forbidden=forbidden_env)
+            spec: dict[str, Any] = {
                 "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
                 "env": modal_env, "net": self._allowlist_hosts(), "tags": tags,
                 "timeout": int((self.run_timeout_seconds or 3600.0) + 300),
             }
+            if eff_res:
+                spec["resources"] = eff_res
+            if forbidden_env:
+                spec["forbidden_env"] = forbidden_env
+            return spec
 
         sdir, tok_file, guide_file = self._write_local_seat_files(seat)
         local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
@@ -300,9 +318,12 @@ class AsyncLauncher:
             SWARMORY_TOKEN_FILE=str(tok_file), SWARMORY_GUIDE=str(guide_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
-        check_seat_env(local_env)
+        check_seat_env(local_env, extra_forbidden=forbidden_env)
         cmd = [str(c).format(python=sys.executable) for c in seat["cmd"]] if seat.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
-        return {"cmd": cmd, "cwd": str(sdir), "env": local_env, "net": self._allowlist_hosts(), "tags": tags, "log_path": str(sdir / "worker.log")}
+        spec = {"cmd": cmd, "cwd": str(sdir), "env": local_env, "net": self._allowlist_hosts(), "tags": tags, "log_path": str(sdir / "worker.log")}
+        if eff_res:
+            spec["resources"] = eff_res
+        return spec
 
     def _is_runnable(self, seat: dict[str, Any]) -> bool:
         return bool(seat.get("harness") or seat.get("cmd"))
