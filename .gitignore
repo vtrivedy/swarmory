@@ -16,3 +16,4 @@ runs/
 uv.lock
 bench-runs/
 experiments/runs/
+.claude/

@@ -63,9 +63,9 @@ my-mission/
 ```
 
 Built-in example missions in `missions/`:
-- `missions/build` — 6 dependency-ordered graded Python targets (`needs` DAG, `merge` landing).
-- `missions/golf` — Code-golf optimization benchmark (`metric = "bytes"`, `better = "lower"`).
-- `missions/eval-factory` — Open-ended `BRIEF.md` mission with mission skills.
+- `missions/build`: 6 dependency-ordered graded Python targets (`needs` DAG, `merge` landing).
+- `missions/golf`: Code-golf optimization benchmark (`metric = "bytes"`, `better = "lower"`).
+- `missions/eval-factory`: Open-ended `BRIEF.md` mission with mission skills.
 
 ---
 
@@ -93,12 +93,12 @@ swarmory run ./my-mission --design ./design.toml --sandbox local --budget 5.0
 ```
 
 Useful `swarmory run` flags:
-- `--sandbox local|modal` — local subprocesses (default) or isolated Modal containers.
-- `--budget <usd|none>` — live LiteLLM cache-aware dollar cap (`402` zero-spin pause when hit; `--budget none` disables cap).
-- `--subscription` — single-flight OAuth (`<= 10` seats).
-- `--upstream-proxy <url>` — route calls to vLLM / LiteLLM / OpenAI-compatible server.
-- `--record-llm` — record full normalized LLM requests/responses into `llm_calls/<seat>.jsonl`.
-- `--out <dir>` — output directory (default `./runs`).
+- `--sandbox local|modal`: local subprocesses (default) or isolated Modal containers.
+- `--budget <usd|none>`: live LiteLLM cache-aware dollar cap (`402` zero-spin pause when hit; `--budget none` disables cap).
+- `--subscription`: single-flight OAuth (`<= 10` seats).
+- `--upstream-proxy <url>`: route calls to vLLM / LiteLLM / OpenAI-compatible server.
+- `--record-llm`: record full normalized LLM requests/responses into `llm_calls/<seat>.jsonl`.
+- `--out <dir>`: output directory (default `./runs`).
 
 ---
 
@@ -166,13 +166,13 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 Drop a Python file next to `design.toml` and load it with `use = "./my_ext.py:MyExtension"`. Swarmory automatically documents its `actions` in every agent's `/guide`, uploads it to Modal, AST-hashes it into the run ID (`cid`), and renders a live panel for `snapshot()` in `swarmory view`.
 
 Subclass `BaseExtension` from `swarmory.core` and override only the hooks you need:
-- `actions` — dict of action names to FieldSpecs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("seat",)`, `("opt", spec)`, `("list", spec, max_len)`).
-- `validate(act, view) -> Refusal | None` — approve or refuse any action before commit (including actions from other Extensions).
-- `on_event(ev)` — pure deterministic state fold (runs live and during replay; never do I/O).
-- `emit(ev, view) -> list[EmittedEvent]` — append depth-1 derived events.
-- `route(ev, view) -> RouteDirective | None` — custom visibility topologies (`topics`, `wake_seats`, `suppress_wake`).
-- `wake(seat, pending_count, view) -> int | None` — delay or batch wakeups.
-- `snapshot(params, view) -> dict` — read-only JSON for `swarmory read <name>` and `swarmory view`.
+- `actions`: dict of action names to FieldSpecs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("seat",)`, `("opt", spec)`, `("list", spec, max_len)`).
+- `validate(act, view) -> Refusal | None`: approve or refuse any action before commit (including actions from other Extensions).
+- `on_event(ev)`: pure deterministic state fold (runs live and during replay; never do I/O).
+- `emit(ev, view) -> list[EmittedEvent]`: append depth-1 derived events.
+- `route(ev, view) -> RouteDirective | None`: custom visibility topologies (`topics`, `wake_seats`, `suppress_wake`).
+- `wake(seat, pending_count, view) -> int | None`: delay or batch wakeups.
+- `snapshot(params, view) -> dict`: read-only JSON for `swarmory read <name>` and `swarmory view`.
 - Optional `ServiceExtension` async hooks (`on_start`, `on_stop`, `before_tick`, `routes`) for background workers or HTTP routes.
 
 ### Adapting Swarmory to Published Swarm Architectures (see `docs/recipes.md`)
