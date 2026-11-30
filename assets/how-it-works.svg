@@ -139,8 +139,8 @@
 
   <rect class="box" x="638" y="334" width="138" height="76" rx="8"/>
   <text class="title" x="707" y="360" text-anchor="middle">…</text>
-  <text class="small" x="707" y="378" text-anchor="middle">mix models, groups,</text>
-  <text class="small" x="707" y="394" text-anchor="middle">or embargoed arms</text>
+  <text class="small" x="707" y="378" text-anchor="middle">any number of agents</text>
+  <text class="small" x="707" y="394" text-anchor="middle">or separate teams</text>
 
   <text class="small" x="472" y="450" text-anchor="middle">Every action, push, and model call flows through one replayable log. Customize any piece by adding a Python Extension.</text>
 </svg>
