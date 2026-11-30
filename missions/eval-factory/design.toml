@@ -1,5 +1,9 @@
 kit = "team"
 
+[sandbox]
+pip = ["harbor[modal]==0.27.0", "pytest"]
+run = ["ln -sf \"$(command -v python3)\" /usr/local/bin/harbor-python"]
+
 [tick]
 driver = "wall"
 period = 30

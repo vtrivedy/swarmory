@@ -527,3 +527,54 @@ async def test_compute_passthrough_gpu_clear_embargo_and_replay(tmp_path: Path):
             assert ops_replay == []
             assert comp2.snapshot({}, rt2.view(viewer_seat="a1"))["seats"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
             assert comp2.snapshot({}, rt2.view(viewer_seat="b1"))["seats"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
+
+
+def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
+    """Regressions from live Modal eval-factory smoke run: auto-discover design.toml, hold_ttl=300, Harbor error tail, live.json fallback, and issue ID hints."""
+    import argparse, io, shutil
+    from swarmory.cli import prepare_run_config
+    from swarmory.config import Limits
+    from swarmory.extensions.jobs import _summarize_harbor_error
+    from swarmory.reader import iter_sqlite_events
+
+    assert Limits().hold_ttl == 300.0
+    ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml")
+    assert len(ef["seats"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
+
+    m_dir = tmp_path / "mission_auto"
+    m_dir.mkdir()
+    (m_dir / "design.toml").write_text('kit = "team"\n[[seat]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
+    (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
+    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, team=None, kit="team", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), keep_agent_docs=False)
+    cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
+    try:
+        assert ns.design == str((m_dir / "design.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"
+    finally:
+        if staged and staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
+
+    rich_err = "\x1b[31m╭─── Traceback ───╮\x1b[0m\n" + "\n".join(f"│ {i:3d} │ filler_{i} = 'x'*40 │" for i in range(40)) + "\n╰─────────────────╯\nValidationError: task.toml invalid field\n"
+    summary = _summarize_harbor_error(rich_err)
+    assert "ValidationError: task.toml" in summary and "\x1b[" not in summary
+
+    live_dir = tmp_path / "live_modal_run"
+    live_dir.mkdir()
+    (live_dir / "live.json").write_text(json.dumps({"url": "https://example.modal.run", "view_token": "vt-1"}), encoding="utf-8")
+
+    class _Resp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _fake_urlopen(req, timeout=15.0):
+        assert req.headers.get("Authorization") == "Bearer vt-1"
+        return _Resp(json.dumps({"last_seq": 1, "events": [{"seq": 1, "ts": 100.0, "tick": 0, "by": "core", "kind": "sys.boot", "body": {"run_id": "r-live", "seats": []}}]}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    evs, last_seq = iter_sqlite_events(live_dir)
+    assert last_seq == 1 and len(evs) == 1 and evs[0].kind == "sys.boot"
+
+    with open_rt(tmp_path / "iss_hint", {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "a", "group": "all"}]}, [IssuesExtension()]) as rt:
+        rt.act("a", act_bytes("issues.open", "o1", {"title": "Task one"}))
+        with pytest.raises(Refusal) as exc:
+            rt.act("a", act_bytes("issues.claim", "c1", {"id": "99"}))
+        assert "i1" in exc.value.text

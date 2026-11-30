@@ -197,6 +197,16 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 
 def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path | None, Path | None, str | None, Path | None]:
+    auto_design: Path | None = None
+    if not args.design and not args.team:
+        for raw_dir in (getattr(args, "mission", None), getattr(args, "path", None)):
+            if raw_dir:
+                cand = Path(raw_dir).resolve()
+                cand_dir = cand if cand.is_dir() else cand.parent
+                if (cand_dir / "design.toml").is_file():
+                    auto_design = cand_dir / "design.toml"
+                    args.design = str(auto_design)
+                    break
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
     elif args.team: design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
     else: raise SystemExit("error: specify --design <path> or --team harness:model[=count]")

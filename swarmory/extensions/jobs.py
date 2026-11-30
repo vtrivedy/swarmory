@@ -230,6 +230,23 @@ def _run_interruptible(
             register_proc(None)
 
 
+def _summarize_harbor_error(text: str, max_chars: int = 400) -> str:
+    """Extract the actionable tail of Harbor stderr/stdout, stripping ANSI and Rich box borders."""
+    if not text:
+        return ""
+    clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    lines: list[str] = []
+    for raw in clean.splitlines():
+        s = raw.strip()
+        if not s or all(ch in "─━╭╮╰╯│┃═╔╗╚╝║ +-=" for ch in s):
+            continue
+        s = s.strip("│┃").strip()
+        if s:
+            lines.append(s)
+    joined = "\n".join(lines[-12:]) if lines else clean.strip()
+    return joined[-max_chars:].strip()
+
+
 def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
     """Run Harbor CLI (preferred), or explicit `cmd` / `check.sh` with a secret-free clean env."""
     attempts = max(1, int(job.get("attempts") or 1))
@@ -352,10 +369,10 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
 
     trials = parse_harbor_results(job_out_dir)
     if not trials:
-        tail = (err or out)[-1500:].strip()
+        summary = _summarize_harbor_error(err or out, max_chars=400)
         return {
             "ok": False, "passed": 0, "total": attempts, "env": harbor_env, "rc": rc,
-            "trials": [], "error": f"Harbor exited {rc} with no trial results" + (f": {tail[:300]}" if tail else ""),
+            "trials": [], "error": f"Harbor exited {rc} with no trial results" + (f": {summary}" if summary else ""),
         }
     passed = sum(1 for t in trials if t["ok"])
     errored = sum(1 for t in trials if t.get("error"))

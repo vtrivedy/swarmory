@@ -69,7 +69,7 @@ class Limits:
     max_emit_per_fact: int = 64
     sealed_k: int = 3
     sealed_sd_tol: float = 0.0
-    hold_ttl: float = 60.0
+    hold_ttl: float = 300.0
     max_inflight: int = 8
 
     def to_dict(self) -> dict[str, Any]:

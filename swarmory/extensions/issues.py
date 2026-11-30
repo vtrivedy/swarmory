@@ -285,7 +285,9 @@ class IssuesExtension(BaseExtension):
             return None if st.pick_next_ready(tuple(body.get("tags") or ()), view.now) else Refusal("no_ready_issue", "no ready unclaimed issue available", 404)
         iid, iss = body["id"], st.issues.get(body["id"])
         if iss is None:
-            return Refusal("not_found", f"unknown issue {iid!r}", 404)
+            known = sorted(st.issues)[-10:]
+            hint = f" (known: {', '.join(known)}; run `swarmory read issues`)" if known else " (no issues open yet)"
+            return Refusal("not_found", f"unknown issue {iid!r}{hint}", 404)
         if kind == "a.issues.claim":
             if iss["status"] != "open":
                 return Refusal("bad_state", f"issue {iid} is {iss['status']}", 409)

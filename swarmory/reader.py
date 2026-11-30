@@ -3,8 +3,40 @@ import json
 from pathlib import Path
 import sqlite3
 from typing import Any
+import urllib.request
 
 from swarmory.core.event_log import Event
+
+
+def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
+    """Fetch events from a live remote server described by `live.json` (e.g. Modal run before final export)."""
+    meta = json.loads((run_dir / "live.json").read_text(encoding="utf-8"))
+    base = str(meta.get("url") or meta.get("server_url") or "").rstrip("/")
+    tok = str(meta.get("view_token") or meta.get("op_token") or "")
+    if not base or not tok:
+        raise FileNotFoundError(f"live.json in {run_dir} missing url or view_token")
+    hdrs = {"Authorization": f"Bearer {tok}"}
+    out: list[Event] = []
+    cursor, last = int(after), int(after)
+    while True:
+        page_sz = 1000 if limit is None else min(1000, max(1, int(limit) - len(out)))
+        req = urllib.request.Request(f"{base}/api/events?after={cursor}&limit={page_sz}", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        batch = data.get("events") or []
+        last = max(last, int(data.get("last_seq") or 0))
+        for raw in batch:
+            seq = int(raw["seq"])
+            out.append(Event(
+                seq=seq, ts=float(raw.get("ts") or 0.0), tick=int(raw.get("tick") or 0),
+                by=str(raw.get("by") or ""), kind=str(raw.get("kind") or ""), key=raw.get("key"),
+                on=raw.get("on"), to=raw.get("to"), group=raw.get("group"),
+                body=dict(raw.get("body") or {}), meta=dict(raw.get("meta") or {}),
+            ))
+            cursor = max(cursor, seq)
+        if not batch or cursor >= last or (limit is not None and len(out) >= int(limit)):
+            break
+    return out, last
 
 
 def load_run_config(run_dir: Path) -> dict[str, Any]:
@@ -28,8 +60,11 @@ def connect_sqlite_ro(db: Path, *, check_same_thread: bool = True) -> sqlite3.Co
 
 
 def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
-    db = Path(run_dir) / "events.sqlite"
+    run = Path(run_dir)
+    db = run / "events.sqlite"
     if not db.is_file():
+        if (run / "live.json").is_file():
+            return _fetch_live_events(run, after=after, limit=limit)
         raise FileNotFoundError(f"missing {db}")
     conn = connect_sqlite_ro(db)
     try:
