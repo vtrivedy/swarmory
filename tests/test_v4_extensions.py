@@ -534,10 +534,12 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     import argparse, io, shutil
     from swarmory.cli import prepare_run_config
     from swarmory.config import Limits
-    from swarmory.extensions.jobs import _summarize_harbor_error
+    from swarmory.extensions.jobs import _build_harbor_env, _summarize_harbor_error
     from swarmory.reader import iter_sqlite_events
 
     assert Limits().hold_ttl == 300.0
+    jenv = _build_harbor_env(tmp_path, job_key="job-proxy-tok", harbor_env="modal")
+    assert jenv["SWARMORY_JOB_KEY"] == "job-proxy-tok" and jenv["ANTHROPIC_API_KEY"] == "job-proxy-tok" and jenv["OPENAI_API_KEY"] == "job-proxy-tok" and jenv["GEMINI_API_KEY"] == "job-proxy-tok"
     ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml")
     assert len(ef["seats"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
 

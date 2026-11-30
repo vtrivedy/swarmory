@@ -15,7 +15,7 @@ default_branch = "main"
 [[extension]]
 use = "jobs"
 max_concurrent_swarm = 8
-max_concurrent_per_seat = 2
+max_concurrent_per_seat = 4
 
 [[extension]]
 use = "review"

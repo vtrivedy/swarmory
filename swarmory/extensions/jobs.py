@@ -79,6 +79,9 @@ def _build_harbor_env(workdir: Path, *, job_key: str = "", harbor_env: str = "mo
         _symlink_into(real_docker, harbor_home / ".docker")
     if job_key:
         env["SWARMORY_JOB_KEY"] = job_key
+        for _, _, key_vars in HARBOR_GATEWAY_ROUTES:
+            for key_var in key_vars:
+                env[key_var] = job_key
     return env
 
 
