@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fnmatch
 import json
 import math
 import os
@@ -192,9 +193,79 @@ def _apply_proxy_policy(
     return mutated
 
 
-def _forward_headers(raw_headers: Any) -> dict[str, str]:
+_BAD_SUBPATH_TOKENS: tuple[str, ...] = ("\x00", "\r", "\n", "\\", "%2e", "%2f", "%5c", "%00")
+
+
+def _match_service_path(raw_path: str) -> tuple[str, str] | None:
+    p = raw_path.lstrip("/")
+    if not p.startswith("svc/"):
+        return None
+    rest = p[4:]
+    if "/" in rest:
+        name, subpath = rest.split("/", 1)
+    else:
+        name, subpath = rest, ""
+    return (name, subpath) if name else None
+
+
+def _normalize_service_subpath(raw_subpath: str) -> str | None:
+    low = raw_subpath.lower()
+    if any(tok in low for tok in _BAD_SUBPATH_TOKENS):
+        return None
+    if not raw_subpath:
+        return "/"
+    segments = raw_subpath.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        return None
+    kept = [seg for seg in segments if seg]
+    if not kept:
+        return "/"
+    trailing = "/" if raw_subpath.endswith("/") else ""
+    return "/" + "/".join(kept) + trailing
+
+
+def _apply_service_auth(
+    svc: dict[str, Any],
+    env: dict[str, str],
+    headers: dict[str, str],
+    raw_query: str,
+    *,
+    strip_query_key: bool = False,
+) -> tuple[dict[str, str], str, str | None]:
+    auth_mode = str(svc.get("auth") or "bearer")
+    secret_env = svc.get("secret_env")
+    out_hdrs = dict(headers)
+    if auth_mode == "none":
+        return out_hdrs, _clean_query(raw_query, strip_key=strip_query_key), None
+
+    val = (env.get(secret_env) or "").strip() if isinstance(secret_env, str) and secret_env else ""
+    if not val:
+        return out_hdrs, raw_query, f"service {svc.get('name')!r} credential unavailable ({secret_env})"
+
+    if auth_mode == "bearer":
+        out_hdrs["authorization"] = f"Bearer {val}"
+        return out_hdrs, _clean_query(raw_query, strip_key=strip_query_key), None
+    if auth_mode.startswith("header:"):
+        hdr_name = auth_mode[len("header:"):].strip()
+        if not hdr_name:
+            return out_hdrs, raw_query, f"service {svc.get('name')!r} has invalid auth header"
+        out_hdrs[hdr_name.lower()] = val
+        return out_hdrs, _clean_query(raw_query, strip_key=strip_query_key), None
+    if auth_mode.startswith("query:"):
+        param = auth_mode[len("query:"):].strip()
+        if not param:
+            return out_hdrs, raw_query, f"service {svc.get('name')!r} has invalid auth query param"
+        drop = {param.lower()} | ({"key"} if strip_query_key else set())
+        pairs = [(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k.lower() not in drop]
+        pairs.append((param, val))
+        return out_hdrs, urlencode(pairs), None
+    return out_hdrs, raw_query, f"service {svc.get('name')!r} has unsupported auth mode"
+
+
+def _forward_headers(raw_headers: Any, *, force_json: bool = True) -> dict[str, str]:
     out = {k.lower(): v for k, v in raw_headers.items() if k.lower() not in STRIP_REQ_HEADERS}
-    out["content-type"] = "application/json"
+    if force_json:
+        out["content-type"] = "application/json"
     return out
 
 
@@ -494,6 +565,11 @@ class ProxyServer:
             return JSONResponse({"error": "unknown run"}, status_code=404)
         server_url, auth = target
 
+        raw_b = request.scope.get("raw_path")
+        raw_req_path = raw_b.decode("latin-1").split("?", 1)[0] if isinstance(raw_b, (bytes, bytearray)) and raw_b else request.url.path
+        if (svc_hit := _match_service_path(raw_req_path)) is not None:
+            return await self._handle_service(request, run_id, server_url, auth, svc_hit[0], svc_hit[1])
+
         resolved = resolve_route(request.method, request.url.path)
         if not resolved:
             return JSONResponse({"error": f"proxy does not serve {request.method} {request.url.path}"}, status_code=404)
@@ -612,6 +688,103 @@ class ProxyServer:
             prices=prices,
         )
         return await self._forward_upstream(ctx)
+
+    async def _handle_service(
+        self,
+        request: Request,
+        run_id: str,
+        server_url: str,
+        auth: str,
+        svc_name: str,
+        raw_subpath: str,
+    ) -> Response:
+        body = await request.body()
+        if len(body) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "request exceeds 32 MB"}, status_code=413)
+        token = _extract_client_token(request)
+        if not token:
+            return JSONResponse({"error": "missing proxy token"}, status_code=401)
+        try:
+            boot = self.boot_cache[run_id] if run_id in self.boot_cache else await self.boot_run(run_id)
+        except Exception as exc:
+            return JSONResponse({"error": f"server unavailable: {exc}"}, status_code=503)
+
+        svc = next((s for s in (boot.get("proxy_services") or ()) if isinstance(s, dict) and s.get("name") == svc_name), None)
+        if svc is None:
+            return JSONResponse({"error": f"unknown proxy service {svc_name!r}"}, status_code=404)
+
+        method = request.method.upper()
+        if method not in (svc.get("allow_methods") or ()):
+            return JSONResponse({"error": f"method {method} not allowed for service {svc_name!r}"}, status_code=405)
+
+        norm_path = _normalize_service_subpath(raw_subpath)
+        if norm_path is None:
+            return JSONResponse({"error": "invalid service path"}, status_code=400)
+
+        if not any(fnmatch.fnmatchcase(norm_path, pat) for pat in (svc.get("allow_paths") or ())):
+            return JSONResponse({"error": f"path {norm_path!r} not allowed for service {svc_name!r}"}, status_code=403)
+
+        # Authenticate token BEFORE reading any secret from self.env!
+        try:
+            code, info = await self._internal_json(
+                server_url, auth, "POST", "/internal/hold",
+                {"token": token, "call_id": f"svc-{secrets.token_hex(6)}", "est_usd": 0.0, "check_only": True},
+            )
+        except httpx.HTTPError as exc:
+            return JSONResponse({"error": f"server check failed: {type(exc).__name__}"}, status_code=503)
+        if code != 200:
+            return JSONResponse({"error": info.get("detail") or info.get("error", "unauthorized")}, status_code=code)
+
+        seat = str(info.get("seat") or "")
+        allowed_seats = svc.get("seats")
+        if allowed_seats is not None and seat not in allowed_seats:
+            return JSONResponse({"error": f"seat {seat!r} not allowed for service {svc_name!r}"}, status_code=403)
+
+        if not self._rate_ok(run_id, seat, f"svc:{svc_name}"):
+            return JSONResponse({"error": f"rate limit exceeded for service {svc_name!r}"}, status_code=429)
+
+        token_from_query = not (
+            request.headers.get("x-api-key")
+            or request.headers.get("x-goog-api-key")
+            or (request.headers.get("authorization") or "").lower().startswith("bearer ")
+        )
+        base_headers = _forward_headers(request.headers, force_json=False)
+        up_hdrs, query_str, auth_err = _apply_service_auth(
+            svc, self.env, base_headers, request.url.query, strip_query_key=token_from_query
+        )
+        if auth_err is not None:
+            return JSONResponse({"error": auth_err}, status_code=503)
+
+        upstream_url = str(svc["upstream"]).rstrip("/") + norm_path + (f"?{query_str}" if query_str else "")
+        req = self._upstream_client.build_request(
+            method,
+            upstream_url,
+            headers=up_hdrs,
+            content=body or None,
+        )
+        try:
+            resp = await self._upstream_client.send(req, stream=True, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                {"error": f"upstream request failed for service {svc_name!r}: {type(exc).__name__}"},
+                status_code=502,
+            )
+
+        async def _stream_svc():
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            except httpx.HTTPError:
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+
+        return StreamingResponse(
+            _stream_svc(),
+            status_code=resp.status_code,
+            headers=_downstream_headers(resp.headers),
+        )
 
     async def _handle_aux(self, run_id: str, server_url: str, auth: str, route: Any, route_key: str, token: str, body: bytes, prices: dict[str, Any]) -> Response:
         try:
@@ -806,7 +979,11 @@ def create_app(proxy: ProxyServer) -> Starlette:
     return Starlette(
         routes=[
             StarletteRoute("/healthz", lambda _req: JSONResponse({"ok": True}), methods=["GET"]),
-            StarletteRoute("/{path:path}", proxy.handle, methods=["GET", "POST"]),
+            StarletteRoute(
+                "/{path:path}",
+                proxy.handle,
+                methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+            ),
         ],
         lifespan=lifespan,
     )
