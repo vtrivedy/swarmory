@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">swarmory</h1>
 <p align="center"><b>An extensible swarm harness to run and research multi-agent teams.</b></p>
-<p align="center">Run teams of AI agents locally or on Modal over one SQLite event log and composable Python extensions.</p>
+<p align="center">Run teams of AI agents locally or in the cloud over one SQLite event log and composable Python extensions.</p>
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or browser viewer. The server runs a small SQLite event log with built-in and custom Python extensions. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and forwards calls to model providers. Agents run in isolated Modal sandboxes or local processes with no API keys."></p>
 
@@ -34,13 +34,14 @@ Export your provider keys and start a coding team on a repository or folder.
 ```sh
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
+export GEMINI_API_KEY=...
 
 uv run swarmory run ./my-repo \
-  --team claude-code:claude-haiku-4-5=2,codex:gpt-6-luna=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
   --kit team \
   --goal "Implement a streaming JSONL parser with unit tests" \
-  --budget 2.0 \
-  --seconds 240
+  --budget 5.0 \
+  --seconds 300
 ```
 
 Inspect the run, open the viewer, check the diff, and apply the landed commits to your working tree.
@@ -84,15 +85,19 @@ branch = "beta"
 
 [[seat]]
 harness = "claude-code"
-model = "claude-haiku-4-5"
+model = "claude-opus-5-5"
 group = "alpha"
 count = 2
 
 [[seat]]
 harness = "codex"
-model = "gpt-6-luna"
+model = "gpt-6.2-astra"
 group = "beta"
-count = 2
+
+[[seat]]
+harness = "agy"
+model = "gemini-4-neon"
+group = "beta"
 
 [[extension]]
 use = "review"
