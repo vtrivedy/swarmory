@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" role="img" aria-label="You talk to one server via CLI, MCP, or the viewer. The server runs a tiny event-sourced SQLite core with composable kits and plugins (channels, issues, git, review, jobs, judge, embargo, or your own Python extensions). A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and applies optional proxy policies before calling model providers. Agents run in isolated Modal sandboxes or local processes with zero API keys, talking only to the server and proxy.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 448" role="img" aria-label="You talk to one server via CLI, MCP, or the viewer. The server runs a small event-sourced SQLite core with composable kits and extensions (channels, issues, git, review, jobs, judge, embargo, or your own Python extensions). A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and applies optional proxy policies before calling model providers. Agents run in isolated Modal sandboxes or local processes with no API keys, talking only to the server and proxy.">
   <style>
     text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
     .small { font-size: 11.5px; fill: #59636e; }
@@ -56,17 +56,17 @@
 
   <!-- Extensions row -->
   <rect class="part" x="180" y="108" width="132" height="70" rx="6"/>
-  <text class="title" x="246" y="132" text-anchor="middle">team plugins</text>
+  <text class="title" x="246" y="132" text-anchor="middle">team extensions</text>
   <text class="small" x="246" y="150" text-anchor="middle">channels, DMs, issues,</text>
   <text class="small" x="246" y="165" text-anchor="middle">git_repo, review, jobs</text>
 
   <rect class="part" x="322" y="108" width="128" height="70" rx="6"/>
-  <text class="title" x="386" y="132" text-anchor="middle">eval plugins</text>
+  <text class="title" x="386" y="132" text-anchor="middle">eval extensions</text>
   <text class="small" x="386" y="150" text-anchor="middle">judge, sealed holdout,</text>
   <text class="small" x="386" y="165" text-anchor="middle">embargo, compare</text>
 
   <rect class="ext" x="460" y="108" width="130" height="70" rx="6"/>
-  <text class="title" x="525" y="132" text-anchor="middle">your plugin</text>
+  <text class="title" x="525" y="132" text-anchor="middle">your extension</text>
   <text class="small" x="525" y="150" text-anchor="middle">./my_ext.py:MyExt</text>
   <text class="small" x="525" y="165" text-anchor="middle">custom verbs &amp; views</text>
 
