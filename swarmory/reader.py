@@ -56,14 +56,22 @@ def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
-    """Single offline replay pass producing seats, spend, main_pulse, channels, issues, and scores."""
+    """Single offline replay pass producing seats, spend, main_pulse, channels, issues, pages, and scores."""
     from swarmory.extensions.issues import IssuesExtension
+    from swarmory.extensions.pages import PagesExtension
 
     run = Path(run_dir).resolve()
     cfg = load_run_config(run)
     events, last_seq = iter_sqlite_events(run)
     iss_cfg = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "issues"), {})
     issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
+    pages_cfg = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "pages"), {})
+    store_dir = run / "store.git"
+    pages_ext = PagesExtension(
+        max_pages=int(pages_cfg.get("max_pages", 32)),
+        max_page_bytes=int(pages_cfg.get("max_page_bytes", 262144)),
+        store_path=store_dir if store_dir.is_dir() else None,
+    )
     seats: dict[str, dict[str, Any]] = {}
     limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
     spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
@@ -71,7 +79,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, ch_recent, scores, best_score, cutoff_seq = set(), [], [], {}, None
     ext_activity: dict[str, dict[str, Any]] = {}
-    _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "git", "git_repo"})
+    _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "pages", "git", "git_repo"})
 
     def _add_seat(s: dict[str, Any], ts: float) -> None:
         seats[s["name"]] = {"name": s["name"], "group": s.get("group", "all"), "model": s.get("model", ""), "harness": s.get("harness", ""),
@@ -156,6 +164,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             if len(rec["recent"]) > 50:
                 del rec["recent"][:-50]
         issues_ext.on_event(ev)
+        pages_ext.on_event(ev)
 
     if events:
         last_ts = events[-1].ts
@@ -170,6 +179,9 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
         **ext_activity,
     }
+    pages_snap = pages_ext.build_snapshot()
+    if pages_snap.get("count", 0) > 0:
+        sections["pages"] = pages_snap
     return {
         "run_id": run_id, "cid": cid, "tick": tick, "ended": ended, "end_why": end_why, "last_seq": last_seq,
         "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "seats": seats,

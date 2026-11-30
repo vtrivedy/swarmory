@@ -459,6 +459,7 @@ button.drow:hover { background: var(--hover); }
     commitsData: { commits: [], branches: {}, seat_heads: {}, seed: null },
     commitCache: new Map(),
     traceCache: new Map(),
+    extPageSlug: new Map(),
     fts: { q: "", seat: "", kind: "", items: [], loading: false, searched: false },
 
     // UI selection
@@ -1040,8 +1041,13 @@ button.drow:hover { background: var(--hover); }
     const HOUSEKEEPING_EXTS = new Set(["wake", "stagger", "stall", "winddown", "review", "jobs"]);
     const extEvents = new Map();
     const sections = (S.summary && S.summary.sections) || {};
+    const hasRichSnap = s => !!(s && typeof s === "object" && (
+      (Array.isArray(s._pages) && s._pages.length > 0) ||
+      typeof s._html === "string" ||
+      typeof s._markdown === "string"
+    ));
     for (const k of Object.keys(sections)) {
-      if (!CORE_NS.has(k) && !HOUSEKEEPING_EXTS.has(k)) extEvents.set(k, []);
+      if (!CORE_NS.has(k) && (!HOUSEKEEPING_EXTS.has(k) || hasRichSnap(sections[k]))) extEvents.set(k, []);
     }
     for (const ev of feedEvents) {
       const ns = ev.kind.startsWith("a.") && ev.kind.indexOf(".", 2) > 0
@@ -1275,7 +1281,9 @@ button.drow:hover { background: var(--hover); }
     if (extList.length) {
       html += `<div class="sec"><div class="sec-h"><span>Extensions</span><span>${extList.length}</span></div>`;
       for (const [ename, evs] of extList) {
-        html += `<button class="row ${isSel("ext", ename) ? "sel" : ""}" data-nav="ext" data-id="${esc(ename)}"><span class="ic">❖</span><span class="lb">${esc(ename)}</span><span class="cnt">${evs.length}</span></button>`;
+        const snap = M.sections && M.sections[ename];
+        const cnt = (snap && Array.isArray(snap._pages) && snap._pages.length) ? snap._pages.length : evs.length;
+        html += `<button class="row ${isSel("ext", ename) ? "sel" : ""}" data-nav="ext" data-id="${esc(ename)}"><span class="ic">❖</span><span class="lb">${esc(ename)}</span><span class="cnt">${cnt}</span></button>`;
       }
       html += `</div>`;
     }
@@ -2153,18 +2161,99 @@ button.drow:hover { background: var(--hover); }
   }
 
   /* ---------- VIEW 10: Auto-Rendered Custom Extension Panel ---------- */
+  const PAGE_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:;">`;
+
+  function wrapSafeHtml(rawHtml) {
+    const src = String(rawHtml ?? "");
+    const headMatch = src.match(/^\s*(?:<!doctype[^>]*>\s*)?(?:<html[^>]*>\s*)?<head[^>]*>/i);
+    if (headMatch) {
+      const idx = headMatch[0].length;
+      return src.slice(0, idx) + PAGE_CSP_META + src.slice(idx);
+    }
+    const htmlMatch = src.match(/^\s*(?:<!doctype[^>]*>\s*)?<html[^>]*>/i);
+    if (htmlMatch) {
+      const idx = htmlMatch[0].length;
+      return src.slice(0, idx) + `<head>${PAGE_CSP_META}</head>` + src.slice(idx);
+    }
+    return `<!doctype html><html><head><meta charset="utf-8">${PAGE_CSP_META}</head><body>${src}</body></html>`;
+  }
+
+  function sanitizeSnapForJson(snap) {
+    if (!snap || typeof snap !== "object" || Array.isArray(snap)) return snap;
+    const out = {};
+    for (const [k, v] of Object.entries(snap)) {
+      if (k === "_html" || k === "_markdown") {
+        out[k] = typeof v === "string" ? `[rendered above: ${v.length} chars]` : v;
+      } else if (k === "_pages") {
+        out[k] = Array.isArray(v) ? `[${v.length} page(s) rendered above]` : v;
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
   function renderExtension(M, name) {
     const snap = (M.sections && M.sections[name]) || null;
     const evs = M.extEvents.get(name) || [];
     $("#headMain").innerHTML = `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered plugin panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
     $("#headRight").innerHTML = "";
 
-    // Extract scalar KPIs, object arrays, and nested objects from snapshot
+    // Safe rendered view for `_pages`, `_html`, or `_markdown` snapshot pipes
+    let richHtml = "";
+    let pendingIframeHtml = null;
+    const iframeTag = `<iframe id="extPageFrame" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;min-height:460px;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`;
+    if (snap && typeof snap === "object" && !Array.isArray(snap)) {
+      if (Array.isArray(snap._pages) && snap._pages.length > 0) {
+        const pages = snap._pages;
+        const wanted = S.extPageSlug.get(name) || snap.pinned || pages[0].slug;
+        const active = pages.find(p => p && p.slug === wanted) || pages[0];
+        const switcher = pages.map(p => {
+          const on = p.slug === active.slug ? " on" : "";
+          const pinMark = snap.pinned && p.slug === snap.pinned ? " ★" : "";
+          return `<button class="${on.trim()}" data-ext-page-ext="${esc(name)}" data-ext-page-slug="${esc(p.slug)}">${esc(p.title || p.slug)}${pinMark}</button>`;
+        }).join("");
+        const metaBits = [
+          active.format ? `<span class="badge neu">${esc(active.format)}</span>` : "",
+          active.version ? `<span class="cap">v${esc(active.version)}</span>` : "",
+          active.by ? `<span class="cap">by <b>${esc(active.by)}</b></span>` : "",
+          active.slug ? `<code class="cap">${esc(active.slug)}</code>` : "",
+        ].filter(Boolean).join(" ");
+        let bodyView = "";
+        if (active.format === "html") {
+          bodyView = iframeTag;
+          pendingIframeHtml = String(active.content ?? "");
+        } else {
+          bodyView = `<div class="tx">${fmtText(String(active.content ?? ""), M)}</div>`;
+        }
+        richHtml = `<section class="card">
+          <div class="sh">
+            <div class="sh-l"><h2>${esc(active.title || active.slug || name)}</h2>${metaBits}</div>
+            ${pages.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
+          </div>
+          ${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}
+          ${bodyView}
+        </section>`;
+      } else if (typeof snap._html === "string") {
+        pendingIframeHtml = snap._html;
+        richHtml = `<section class="card">
+          <div class="sh"><h2>${esc(name)}</h2><span class="badge neu">html</span></div>
+          ${iframeTag}
+        </section>`;
+      } else if (typeof snap._markdown === "string") {
+        richHtml = `<section class="card">
+          <div class="sh"><h2>${esc(name)}</h2><span class="badge neu">markdown</span></div>
+          <div class="tx">${fmtText(snap._markdown, M)}</div>
+        </section>`;
+      }
+    }
+
+    // Extract scalar KPIs, object arrays, and nested objects from snapshot (ignoring `_`-prefixed pipe keys)
     const scalars = [];
     const tables = [];
     if (snap && typeof snap === "object" && !Array.isArray(snap)) {
       for (const [k, v] of Object.entries(snap)) {
-        if (k === "recent") continue;
+        if (k === "recent" || k.startsWith("_")) continue;
         if (typeof v === "number" || typeof v === "boolean" || (typeof v === "string" && v.length <= 48)) {
           scalars.push([k, v]);
         } else if (Array.isArray(v) && v.length && v.every(x => x && typeof x === "object" && !Array.isArray(x))) {
@@ -2181,7 +2270,7 @@ button.drow:hover { background: var(--hover); }
     const seatBars = [...bySeat.entries()].sort((a, b) => b[1] - a[1]);
     const maxS = Math.max(1, ...seatBars.map(x => x[1]));
 
-    const adjScalars = scalars.map(([k, v]) => (S.groupFilter !== "all" && k === "count" ? [k, evs.length] : [k, v]));
+    const adjScalars = scalars.map(([k, v]) => (S.groupFilter !== "ALL" && k === "count" && !Array.isArray(snap && snap._pages) ? [k, evs.length] : [k, v]));
     const tilesHtml = adjScalars.length ? `<div class="tiles">${adjScalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
     const tablesHtml = tables.map(([k, arr]) => {
       const cols = [...new Set(arr.slice(0, 20).flatMap(o => Object.keys(o)))].slice(0, 8);
@@ -2202,6 +2291,7 @@ button.drow:hover { background: var(--hover); }
     }).join("");
 
     $("#pane").innerHTML = `<div class="page">
+      ${richHtml}
       ${tilesHtml}
       ${tablesHtml}
       <div class="split">
@@ -2217,10 +2307,15 @@ button.drow:hover { background: var(--hover); }
               <div class="meter"><i style="width:${(n / maxS) * 100}%;background:${seatColor(s, M.allSeatNames)}"></i></div>
               <span class="n">${n}</span>`).join("")}</div>` : `<div class="none">No per-agent actions yet.</div>`}
           </section>
-          ${snap ? `<section class="card"><h2>Live / Folded Snapshot</h2><details open><summary class="cap">Raw JSON (/api/view/${esc(name)})</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(snap, null, 2))}</pre></details></section>` : ""}
+          ${snap ? `<section class="card"><h2>Live / Folded Snapshot</h2><details open><summary class="cap">Raw JSON (/api/view/${esc(name)})</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(sanitizeSnapForJson(snap), null, 2))}</pre></details></section>` : ""}
         </div>
       </div>
     </div>`;
+
+    if (pendingIframeHtml !== null) {
+      const frame = $("#extPageFrame");
+      if (frame) frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
+    }
   }
 
   /* ---------- Time-travel playhead bar ---------- */
@@ -2328,6 +2423,7 @@ button.drow:hover { background: var(--hover); }
     if (btn.dataset.cf) { S.commsFilter = btn.dataset.cf; renderAll(); return; }
     if (btn.dataset.atab) { S.agentTab = btn.dataset.atab; renderAll(); return; }
     if (btn.dataset.af) { S.agentActionFilter = btn.dataset.af; renderAll(); return; }
+    if (btn.dataset.extPageSlug && btn.dataset.extPageExt) { S.extPageSlug.set(btn.dataset.extPageExt, btn.dataset.extPageSlug); renderAll(); return; }
     if (btn.dataset.jumpTrace) { S.agentTab = "trace"; go({ type: "agent", id: btn.dataset.jumpTrace }); return; }
   });
 
