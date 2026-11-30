@@ -66,7 +66,7 @@ export OPENAI_API_KEY=...
 export GEMINI_API_KEY=...
 
 swarmory run ./my-mission \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --kit team \
   --budget 5.0 \
   --seconds 300
@@ -81,7 +81,7 @@ swarmory diff runs/<run-id> --stat
 swarmory apply runs/<run-id> --to .
 ```
 
-Add `--sandbox modal` for isolated cloud sandboxes, `--subscription` to use your local Claude or Codex plans for up to 10 agents, or connect your agent through MCP with `swarmory mcp`.
+Add `--sandbox modal` for isolated cloud sandboxes (customize packages with `[sandbox]` in `design.toml`), `--subscription` to use your local Claude or Codex plans for up to 10 agents (`--budget` still counts list-price dollars; pass `--budget none` to uncap), or connect your agent through MCP with `swarmory mcp`.
 
 ## Extend anything in one Python file
 

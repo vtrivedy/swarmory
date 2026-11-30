@@ -90,6 +90,7 @@ FALLBACK_PRICES: dict[str, dict[str, float]] = {
     "claude-3-5-sonnet": _anthropic_entry(3.0, 15.0),
     "gpt-5.4": _token_entry(2.5, 15.0, 0.25),
     "gpt-5.4-mini": _token_entry(0.75, 4.5, 0.075),
+    "gpt-6-astra": _token_entry(2.5, 15.0, 0.25),
     "gpt-6.1-sol": _token_entry(2.0, 10.0, 0.2),
     "gpt-6.2-astra": _token_entry(2.5, 15.0, 0.25),
     "gpt-4.1": _token_entry(2.0, 8.0, 0.5),

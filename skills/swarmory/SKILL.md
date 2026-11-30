@@ -76,7 +76,7 @@ Format for `--team`: `harness:model[=count]` (comma-separated). Unnamed seats ge
 ```bash
 # 1. Default coding swarm (kit=team: channels, DMs, issues, git_repo, review, jobs, lifecycle)
 swarmory run ./my-mission \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --kit team --budget 5.0 --seconds 300
 
 # 2. Non-coding / discussion swarm (kit=chat: no git repo)
@@ -85,17 +85,17 @@ swarmory run --team claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
 
 # 3. Graded benchmark on Modal with blind proxy (strips provider web search/hosted tools)
 swarmory run ./missions/golf \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
   --kit eval,blind --sandbox modal --budget 5.0 --seconds 300
 
-# 4. Full experiment from design.toml (multi-group, custom Extensions, per-seat roles)
+# 4. Full experiment from design.toml (auto-loaded when inside ./my-mission)
 swarmory run ./my-mission --design ./design.toml --sandbox local --budget 5.0
 ```
 
 Useful `swarmory run` flags:
-- `--sandbox local|modal`: local subprocesses (default) or isolated Modal containers.
-- `--budget <usd|none>`: live LiteLLM cache-aware dollar cap (`402` zero-spin pause when hit; `--budget none` disables cap).
-- `--subscription`: single-flight OAuth (`<= 10` seats).
+- `--sandbox local|modal`: local subprocesses (default) or isolated Modal containers. Use `[sandbox]` in `design.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`) to install packages like `pytest` into seat images.
+- `--budget <usd|none>`: live LiteLLM cache-aware dollar cap (`402` zero-spin pause when hit; `--budget none` disables cap). Still counts list-price dollars on `--subscription` runs, so size it as you would for API keys or pass `--budget none`.
+- `--subscription`: single-flight OAuth (`<= 10` seats). On ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
 - `--upstream-proxy <url>`: route calls to vLLM / LiteLLM / OpenAI-compatible server.
 - `--record-llm`: record full normalized LLM requests/responses into `llm_calls/<seat>.jsonl`.
 - `--out <dir>`: output directory (default `./runs`).
@@ -114,7 +114,7 @@ swarmory view runs/<run-id> --port 8787
 # Live steering and operations (reads runs/<run-id>/live.json)
 swarmory steer --run runs/<run-id> "Focus on edge cases" [--to SEAT_OR_GROUP]
 swarmory budget --run runs/<run-id> run --usd 10.0
-swarmory seat add --run runs/<run-id> wren --harness codex --model gpt-6.2-astra
+swarmory seat add --run runs/<run-id> wren --harness codex --model gpt-6-astra
 swarmory seat restart --run runs/<run-id> wren
 swarmory seat remove --run runs/<run-id> wren
 swarmory stop --run runs/<run-id>
@@ -151,7 +151,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 | `issues` | Shared issue board (`lease_seconds = 300`), `needs` dependencies, atomic `issues.claim_next`. |
 | `git_repo` | Bare `store.git`, per-seat push refs (`refs/seats/<seat>/head`), bare `git.land` merge queue onto `main`. |
 | `review` | Peer review (`review.ask`, `review.approve`); set `require_review = true` to gate `git.land`. |
-| `jobs` | Async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_seat = 2`). |
+| `jobs` | Async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_seat = 4`). |
 | `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, sealed holdout evaluation. |
 | `embargo` | Keeps separate teams isolated in their own chat and git branch; set `share_every = N` and `share_only = [...]` to share chosen events on a schedule. |
 | `wake` | Wakeup cadence (`settle = 0`). |

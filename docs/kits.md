@@ -44,7 +44,7 @@ count = 2
 
 [[seat]]
 harness = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6-astra"
 group = "beta"
 
 [[seat]]
@@ -77,9 +77,30 @@ Key `design.toml` rules:
 - Add `[[proxy_service]]` blocks to expose external HTTP APIs through `$SWARMORY_PROXY_URL/svc/<name>` without placing raw API keys inside agent sandboxes. See [Cloud deployment and model proxy](cloud-and-proxy.md).
 - Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
+## Customizing the seat image with `[sandbox]`
+
+The default Modal seat image includes Python 3.12, git, and the agent CLIs, without `pytest` or project packages. Add a top-level `[sandbox]` table in `design.toml` to install tools, set environment variables, or set default hardware for every seat:
+
+```toml
+[sandbox]
+pip = ["pytest", "numpy"]
+apt = ["sqlite3"]
+run = ["ln -sf \"$(command -v python3)\" /usr/local/bin/my-python"]
+cpu = 2.0
+memory = 4096
+# Optional: image = "python:3.12-slim" (or a Modal "im-..." ID), gpu = "T4"
+
+[sandbox.env]
+PYTHONUNBUFFERED = "1"
+```
+
+- On `--sandbox modal`, Swarmory layers `apt`, `pip`, `run`, and `env` onto the agent image (cached by Modal) and applies `cpu`, `memory`, and `gpu` as defaults that `[seat.resources]` or `compute.resize` can override per seat.
+- On `--sandbox local`, `[sandbox.env]` is passed to each seat process and Modal-only build keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
+- Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
+
 ## Pairing `design.toml` with a mission
 
-Pass a mission folder alongside `--design` to run a specific team and Extension setup on that mission:
+When a mission folder contains `design.toml`, `swarmory run ./my-mission` loads it automatically. You can also pass an explicit `--design` file alongside any mission folder:
 
 ```sh
 uv run swarmory run ./my-mission --design ./design.toml

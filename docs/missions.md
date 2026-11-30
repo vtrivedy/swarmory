@@ -6,7 +6,7 @@ Pass any mission folder directly to `swarmory run`:
 
 ```sh
 uv run swarmory run ./my-mission \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --kit team \
   --budget 5.0 \
   --seconds 300
@@ -19,14 +19,14 @@ For coding, research, or repository work, a mission is just a folder containing 
 ```text
 my-mission/
   BRIEF.md          # Goal, constraints, and how the team works
-  design.toml       # Optional: kit, seats, groups, and custom Extensions
+  design.toml       # Optional: kit, seats, groups, [sandbox], and custom Extensions
   decisions_ext.py  # Optional: local Python Extension referenced by design.toml
   src/              # Starting code, docs, tests, or data
 ```
 
 When you launch a run, Swarmory snapshots the folder into `store.git` (stripping `.git/`, `runs/`, and private files), gives every agent its own workspace cloned from that snapshot, and puts `BRIEF.md` into every agent's guide. You can also skip `BRIEF.md` and pass `--goal "..."` on the command line.
 
-If the mission folder includes a `design.toml`, pass `--design my-mission/design.toml` (or put `--mission my-mission` alongside any `--design`).
+If the mission folder includes a `design.toml`, `swarmory run ./my-mission` loads it automatically (or pass an explicit `--design` / `--mission` path).
 
 ## Graded benchmark missions
 
@@ -98,7 +98,7 @@ Run a graded mission with `--kit eval` (add `,blind` to strip provider-hosted to
 
 ```sh
 uv run swarmory run ./missions/golf \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2 \
+  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
   --kit eval,blind \
   --budget 5.0 \
   --seconds 300

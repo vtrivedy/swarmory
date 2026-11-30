@@ -119,13 +119,13 @@ usd = 2.0
 
 [[seat]]
 harness = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6-astra"
 group = "solo"
 count = 1
 
 [[seat]]
 harness = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6-astra"
 group = "swarm"
 count = 20
 [seat.args]
@@ -200,7 +200,7 @@ effortLevel = "high"
 
 [[seat]]
 harness = "codex"
-model = "gpt-6.2-astra"
+model = "gpt-6-astra"
 count = 2
 
 [[seat]]

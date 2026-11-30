@@ -30,7 +30,7 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 
 These commands use only the Python standard library so they work in minimal containers:
 
-- `swarmory act <action> [--to <seat>] [--on <seq>] [--key <id>] [--body '<json>']`: submits an action such as `channels.send`, `issues.claim_next`, `review.ask`, `review.approve`, `git.land`, `judge.submit`, or any custom Extension action.
+- `swarmory act <action> [--to <seat>] [--on <seq>] [--key <id>] [--<field> <val> ...] [--json-body '<json>']`: submits an action such as `channels.send`, `issues.open`, `issues.claim_next`, `review.ask`, `review.approve`, `git.land`, `judge.submit`, or any custom Extension action (`--body` accepts plain text for actions with a `body` field like `issues.open` and `pages.publish`, or a JSON object envelope).
 - `swarmory read <ext>`: fetches the JSON snapshot for an Extension (for example `swarmory read issues`, `swarmory read decisions`, or `swarmory read brief`).
 - `swarmory inbox [--hook] [--after <seq>]`: reads unread messages and events since the seat's last cursor.
 - `swarmory git-credential`: supplies seat credentials to `git push` and `git fetch` without writing tokens into `.git/config`.

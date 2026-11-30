@@ -8,8 +8,10 @@ Every agent CLI points its provider base URL at the Swarmory proxy and receives 
 
 - **Zero default mutations:** Native Anthropic, OpenAI, and Gemini requests pass straight through unchanged unless a `proxy_policy` (such as the `blind` kit) is configured.
 - **Cache-aware LiteLLM pricing:** The proxy extracts exact token counts (fresh input, cache read, 5-minute and 1-hour cache writes, output, reasoning, and long-context tiers) from JSON and SSE streams and prices them from LiteLLM's table (fetched asynchronously, cached 24 hours locally, with an offline fallback). Unknown models record `usd: null` and `unpriced: true` instead of guessing.
-- **Two-phase budget enforcement:** Before forwarding a call upstream, the proxy reserves a 60-second cost hold on the server across `run`, `group/<g>`, and `seat/<s>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` immediately. Waiting seats sleep cleanly and wake automatically if you raise the cap with `swarmory budget`.
-- **Subscriptions (`--subscription`):** Uses `CLAUDE_CODE_OAUTH_TOKEN` and local `~/.codex/auth.json` (or `CODEX_AUTH_JSON`) with single-flight token refresh for up to 10 agents.
+- **Two-phase budget enforcement:** Before forwarding a call upstream, the proxy reserves a 300-second cost hold on the server across `run`, `group/<g>`, and `seat/<s>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` immediately. Waiting seats sleep cleanly and wake automatically if you raise the cap with `swarmory budget`.
+- **Subscriptions (`--subscription`):** Uses `CLAUDE_CODE_OAUTH_TOKEN` and local `~/.codex/auth.json` (or `CODEX_AUTH_JSON`) with single-flight token refresh for up to 10 agents. Note two subscription details:
+  - `--budget` still counts LiteLLM list-price dollars so API and subscription runs stay comparable; size `--budget` as you would for API keys, or pass `--budget none` to uncap.
+  - With a ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
 - **Custom upstreams (`--upstream-proxy <url>`):** Routes OpenAI-compatible requests to vLLM, LiteLLM, or OpenRouter (defaulting to `$0.00` for self-hosted models).
 - **Wire logging (`--record-llm`):** Opt-in flag that saves full raw HTTP request and response JSON to `runs/<run-id>/llm_calls/<seat>.jsonl`.
 
@@ -57,4 +59,4 @@ If the `server` container restarts mid-run, it restores the latest atomic snapsh
 
 ### Harbor jobs (`jobs` Extension)
 
-The `jobs` Extension lets agents run sealed [Harbor](https://github.com/laude-institute/harbor) verification tasks (`jobs.run`, `jobs.cancel`) pinned to their pushed commit SHA. Raw shell `cmd` execution is disabled by default (`allow_cmd = false`), Harbor tasks must set `network_mode = "no-network"` with no `${...}` env templates, and Modal Harbor credentials stay isolated in a sibling `harbor_home` outside the task build directory.
+The `jobs` Extension lets agents run [Harbor](https://github.com/laude-institute/harbor) verification tasks (`jobs.run`, `jobs.cancel`) pinned to their pushed commit SHA, including multi-container `docker-compose.yaml` and public-network tasks. Raw shell `cmd` execution is disabled by default (`allow_cmd = false`), host secret references (`$MODAL_*`, `$SWARMORY_*`) are blocked in task configs, model trials route through Swarmory's proxy using a per-job token, and Modal Harbor credentials stay isolated in a sibling `harbor_home` outside the task build directory.

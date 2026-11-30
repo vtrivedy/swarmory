@@ -580,3 +580,45 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
         with pytest.raises(Refusal) as exc:
             rt.act("a", act_bytes("issues.claim", "c1", {"id": "99"}))
         assert "i1" in exc.value.text
+
+
+def test_cli_act_body_plain_text_and_json_envelope():
+    """Regression for #14 item 2: --body works as plain text on issues.open/pages.publish and keeps JSON envelope compatibility."""
+    from swarmory.cli import _parse_act_body, build_parser
+
+    def parse_cli(argv: list[str]) -> dict[str, Any]:
+        ns, extra = build_parser().parse_known_args(["act", *argv])
+        return _parse_act_body(ns.action, ns.json_body, ns.body, extra)
+
+    assert parse_cli(["issues.open", "--title", "Fix bug", "--body", "Scope and files", "--tags", "calc"]) == {
+        "title": "Fix bug", "tags": ["calc"], "body": "Scope and files",
+    }
+    assert parse_cli(["issues.open", "--title", "Empty", "--body", ""]) == {"title": "Empty", "body": ""}
+    assert parse_cli(["issues.open", "--title", "Num", "--body", "123"]) == {"title": "Num", "body": "123"}
+    assert parse_cli(["issues.open", "--title", "JSON literal", "--body", '{"not_envelope": true}']) == {
+        "title": "JSON literal", "body": '{"not_envelope": true}',
+    }
+    assert parse_cli(["pages.publish", "--slug", "rep", "--title", "Rep", "--format", "markdown", "--body", "- bullet\n- item 2"]) == {
+        "slug": "rep", "title": "Rep", "format": "markdown", "body": "- bullet\n- item 2",
+    }
+    assert parse_cli(["issues.open", "--body", '{"title": "From JSON", "body": "details"}']) == {
+        "title": "From JSON", "body": "details",
+    }
+    assert parse_cli(["issues.open", "--json-body", '{"title": "T"}', "--body", '{"title": "literal"}']) == {
+        "title": "T", "body": '{"title": "literal"}',
+    }
+    assert parse_cli(["channels.send", "--body", '{"text": "hello"}']) == {"text": "hello"}
+    assert parse_cli(["channels.send", "--json-body", '{"channel": "general"}', "--text", "hi"]) == {
+        "channel": "general", "text": "hi",
+    }
+    assert parse_cli(["custom.note", "--topic", "t1", "--body", "plain note"]) == {"topic": "t1", "body": "plain note"}
+    assert parse_cli(["custom.note", "--json-body", '{"topic": "t1"}', "--body", "plain note"]) == {
+        "topic": "t1", "body": "plain note",
+    }
+    assert parse_cli(["custom.note", "--body", '{"topic": "t1", "x": 2}']) == {"topic": "t1", "x": 2}
+    with pytest.raises(SystemExit):
+        parse_cli(["channels.send", "--body", "not json"])
+    with pytest.raises(SystemExit):
+        parse_cli(["channels.send", "--json-body", '{"channel": "general"}', "--body", '{"text": "hi"}'])
+    with pytest.raises(SystemExit):
+        parse_cli(["issues.open", "--json-body", "not json", "--title", "x"])

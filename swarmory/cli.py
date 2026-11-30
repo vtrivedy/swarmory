@@ -479,10 +479,17 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
     return raw
 
 
-def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
-    from swarmory.client import Refused, SeatClient
-    schema = BUILTIN_ACTION_SCHEMAS.get(args.action, {})
-    body: dict[str, Any] = json.loads(args.body) if args.body else {}
+def _parse_act_body(action: str, raw_json_body: str | None, raw_body: str | None, extra: list[str]) -> dict[str, Any]:
+    schema = BUILTIN_ACTION_SCHEMAS.get(action, {})
+    body: dict[str, Any] = {}
+    if raw_json_body is not None:
+        try:
+            parsed = json.loads(raw_json_body)
+        except ValueError as exc:
+            raise SystemExit(f"error: --json-body must be a valid JSON object ({exc})") from None
+        if not isinstance(parsed, dict):
+            raise SystemExit("error: --json-body must be a JSON object")
+        body.update(parsed)
     pairs: dict[str, list[str]] = {}
     i = 0
     while i < len(extra):
@@ -492,6 +499,28 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
         elif i + 1 < len(extra) and not extra[i + 1].startswith("--"): fn, fv, i = kp, extra[i + 1], i + 2
         else: fn, fv, i = kp, "true", i + 1
         pairs.setdefault(fn.replace("-", "_"), []).append(fv)
+    if raw_body is not None:
+        if raw_json_body is not None:
+            if "body" in schema or not schema:
+                pairs.setdefault("body", []).append(raw_body)
+            else:
+                raise SystemExit("error: cannot pass both --json-body and --body for this action")
+        else:
+            has_body_field = "body" in schema or (not schema and bool(pairs))
+            used_as_envelope = False
+            if not has_body_field or not pairs:
+                try:
+                    parsed_b = json.loads(raw_body)
+                except ValueError:
+                    parsed_b = None
+                if isinstance(parsed_b, dict) and (not has_body_field or not schema or any(k in schema for k in parsed_b)):
+                    body.update(parsed_b)
+                    used_as_envelope = True
+            if not used_as_envelope:
+                if has_body_field:
+                    pairs.setdefault("body", []).append(raw_body)
+                else:
+                    raise SystemExit("error: --body must be a JSON object for this action (or use --json-body)")
     for fn, vals in pairs.items():
         sp = schema.get(fn)
         is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
@@ -505,6 +534,12 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
             body[fn] = items
         else:
             body[fn] = _coerce_cli_val(vals[0], sp)
+    return body
+
+
+def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
+    from swarmory.client import Refused, SeatClient
+    body = _parse_act_body(args.action, getattr(args, "json_body", None), args.body, extra)
     try: print(json.dumps(SeatClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.on)))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
@@ -698,7 +733,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--to", {"help": "Optional target seat or group"}),
         ("--on", {"type": int, "help": "Optional referenced event sequence number"}),
         ("--key", {"help": "Optional idempotency key"}),
-        ("--body", {"help": "Optional JSON object body (merged with extra --field flags)"}),
+        ("--json-body", {"help": "Optional raw JSON object body (merged with extra --field flags)"}),
+        ("--body", {"help": "Action body field (plain text for issues.open/pages.publish) or JSON object body"}),
         ("--json", {"action": "store_true", "help": "Output raw JSON"}),
     ):
         pa.add_argument(f, **kw)

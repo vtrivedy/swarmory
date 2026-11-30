@@ -44,3 +44,36 @@ Without Docker, Modal, or Harbor:
 - Run any task linter or static validation scripts.
 - Verify `solution/solve.sh` and `tests/` logic directly on a local scratch copy of the files.
 - Then run `oracle` and `nop` jobs via `swarmory act jobs.run` to prove the task end-to-end inside Harbor.
+
+## Minimal Harbor Task Layout
+
+`tasks/my-task/task.toml`:
+
+```toml
+version = "1.0"
+
+[verifier]
+timeout_sec = 60.0
+
+[agent]
+timeout_sec = 180.0
+
+[environment]
+cpus = 1
+memory_mb = 1024
+```
+
+`tasks/my-task/tests/test.sh`:
+
+```sh
+#!/bin/sh
+set -u
+mkdir -p /logs/verifier
+if python3 -m pytest /tests/test_outputs.py -q; then
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo 0 > /logs/verifier/reward.txt
+fi
+```
+
+Harbor expects `instruction.md`, `environment/Dockerfile`, `solution/solve.sh` (used by `--agent oracle`), and `tests/test.sh` writing `1` (pass) or `0` (fail) to `/logs/verifier/reward.txt`.
