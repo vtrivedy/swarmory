@@ -51,10 +51,15 @@ class ClaudeCodeHarness:
         *,
         model: str | None = None,
         hooks_midturn: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> None:
         settings = Path.home() / self.home / "settings.json"
         settings.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"hooks": POST_TOOL_HOOK} if hooks_midturn else {}
+        payload: dict[str, Any] = dict(config) if isinstance(config, dict) else {}
+        if hooks_midturn:
+            merged_hooks = dict(payload.get("hooks") or {})
+            merged_hooks.update(POST_TOOL_HOOK)
+            payload["hooks"] = merged_hooks
         settings.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
     def cmd(

@@ -41,22 +41,26 @@ class CodexHarness:
         *,
         model: str | None = None,
         hooks_midturn: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> None:
-        config = Path.home() / self.home / "config.toml"
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(
+        config_path = Path.home() / self.home / "config.toml"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_top, extra_tables = _format_codex_toml(config if isinstance(config, dict) else {})
+        config_path.write_text(
             'model_provider = "swarmory"\n'
             "project_doc_max_bytes = 0\n"
+            f"{extra_top}"
             "[model_providers.swarmory]\n"
             'name = "swarmory"\n'
             f'base_url = "{llm.url.rstrip("/")}/openai/v1"\n'
             'env_key = "SWARMORY_PROXY_TOKEN"\n'
             'wire_api = "responses"\n'
-            "supports_websockets = false\n",
+            "supports_websockets = false\n"
+            f"{extra_tables}",
             encoding="utf-8",
         )
         hooks_payload = {"hooks": POST_TOOL_HOOK} if hooks_midturn else {}
-        (config.parent / "hooks.json").write_text(json.dumps(hooks_payload) + "\n", encoding="utf-8")
+        (config_path.parent / "hooks.json").write_text(json.dumps(hooks_payload) + "\n", encoding="utf-8")
 
     def cmd(
         self,
@@ -193,3 +197,26 @@ def _parse_event(e: dict[str, Any], out: list[dict[str, Any]], seen: set[str]) -
             out.append(other_event(item))
     else:
         out.append(other_event(e))
+
+
+def _toml_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_val(x) for x in val) + "]"
+    return json.dumps(str(val))
+
+
+def _format_codex_toml(config: dict[str, Any]) -> tuple[str, str]:
+    top_lines: list[str] = []
+    table_lines: list[str] = []
+    for k, v in config.items():
+        if isinstance(v, dict):
+            table_lines.append(f"\n[{k}]\n")
+            for tk, tv in v.items():
+                table_lines.append(f"{tk} = {_toml_val(tv)}\n")
+        else:
+            top_lines.append(f"{k} = {_toml_val(v)}\n")
+    return "".join(top_lines), "".join(table_lines)

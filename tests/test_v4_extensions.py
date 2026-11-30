@@ -1502,3 +1502,29 @@ def test_multi_group_seed_bundle_and_harbor_home_and_job_out_isolation(tmp_path:
     monkeypatch.setenv("HARBOR", f"{sys.executable} {fake_hb}")
     res = default_job_runner({"id": "new-job", "path": "t1", "agent": "nop", "env": "docker", "attempts": 1}, work, 30.0)
     assert res["total"] == 1 and res["passed"] == 0 and res["ok"] is False
+
+
+def test_embargo_share_every_and_share_only(tmp_path: Path):
+    """Embargo with share_every + share_only periodically shares only selected event kinds across teams."""
+    emb = EmbargoExtension(share_every=2, share_only=["a.issues.open"])
+    exts = [emb, ChannelsExtension(), IssuesExtension()]
+    design = {
+        "run_id": "share-only-test",
+        "embargo": True,
+        "groups": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
+        "seats": [{"name": "a1", "group": "team_a"}, {"name": "b1", "group": "team_b"}],
+    }
+    sec = {"secret": "a" * 64, "op": "b" * 32, "view": "c" * 32, "gateway": "d" * 32}
+    rt = Runtime(tmp_path / "run", design, sec, extensions=exts)
+    try:
+        rt.act("a1", _act_bytes("channels.send", "m1", {"channel": "general", "text": "private chatter"}))
+        rt.act("a1", _act_bytes("issues.open", "i1", {"title": "verified result"}))
+        rt.step_tick()
+        rt.step_tick()
+        deliv_b = rt.deliver("b1", after=0, limit=100)
+        releases = [e for e in deliv_b["events"] if e["kind"] == "embargo.release"]
+        assert len(releases) == 1
+        assert releases[0]["body"]["kind"] == "a.issues.open"
+        assert "private chatter" not in json.dumps(deliv_b)
+    finally:
+        rt.close()

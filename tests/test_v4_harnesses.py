@@ -877,3 +877,40 @@ def test_budget_402_waits_for_actual_raise_preserves_turn1_prompt_and_seat_home_
     w.live()
     assert len(seen_prompts) == 2, f"expected 2 calls (initial 402 + post-raise), got {len(seen_prompts)}"
     assert "Debate SQLite vs JSONL" in seen_prompts[1], "Turn-1 BRIEF.md lost after 402 budget raise!"
+
+
+def test_harness_setup_and_resume_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """design.toml seat.setup and seat.resume pass through cleanly to Claude Code, Codex, Agy, and SeatWorker."""
+    import tomllib
+    from swarmory.harnesses import AgyHarness, ClaudeCodeHarness, CodexHarness, Endpoint
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    llm = Endpoint("http://127.0.0.1:9000", "tok-123")
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # Claude Code merges setup dict into ~/.claude/settings.json while preserving Swarmory hooks
+    ClaudeCodeHarness().setup(work, llm, hooks_midturn=True, config={"effortLevel": "high", "autoCompact": True})
+    c_cfg = json.loads((fake_home / ".claude" / "settings.json").read_text())
+    assert c_cfg["effortLevel"] == "high" and c_cfg["autoCompact"] is True and "hooks" in c_cfg
+
+    # Codex writes setup dict keys/tables into valid ~/.codex/config.toml
+    CodexHarness().setup(work, llm, config={"model_reasoning_effort": "high", "features": {"shell_tool": True}})
+    x_cfg = tomllib.loads((fake_home / ".codex" / "config.toml").read_text())
+    assert x_cfg["model_provider"] == "swarmory"
+    assert x_cfg["model_reasoning_effort"] == "high"
+    assert x_cfg["features"]["shell_tool"] is True
+
+    # Agy merges setup dict into ~/.gemini/antigravity-cli/settings.json
+    AgyHarness().setup(work, llm, config={"thinkingBudget": 4096})
+    a_cfg = json.loads((fake_home / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+    assert a_cfg["modelProvider"] == "gemini" and a_cfg["thinkingBudget"] == 4096
+
+    # SeatWorker respects SWARMORY_RESUME=0 (forces fresh conversation even after resumable marker exists)
+    w = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(tmp_path / "s"), "SWARMORY_SEAT": "ada", "SWARMORY_RESUME": "0"},
+        client=type("_DummyClient", (), {"url": "http://127.0.0.1:9", "seat": "ada", "group": "all", "token": "t"})(),  # type: ignore[arg-type]
+    )
+    assert w.allow_resume is False

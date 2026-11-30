@@ -197,6 +197,12 @@ class SeatWorker:
         self.conversations = (Path.home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
+        self.allow_resume = self.env.get("SWARMORY_RESUME", "1") not in ("0", "false", "False")
+        raw_setup = (self.env.get("SWARMORY_SETUP") or "").strip()
+        try:
+            self.setup_cfg = json.loads(raw_setup) if raw_setup else None
+        except ValueError:
+            self.setup_cfg = None
         self.hooks_midturn = self.env.get("SWARMORY_HOOKS_MIDTURN", "0") in ("1", "true", "True")
         self.deadline = float(self.env.get("SWARMORY_DEADLINE") or (time.time() + 3600))
         self.proxy_url = (self.env.get("SWARMORY_PROXY_URL") or self.env.get("SWARMORY_GATEWAY_URL") or self.client.url).rstrip("/")
@@ -405,12 +411,15 @@ class SeatWorker:
 
     def run_session(self, turn: int, prompt: str) -> tuple[int, list[dict[str, Any]], str | None, str]:
         """Run one harness turn with live normalized trace streaming and stderr capture."""
-        was_resumed = self.started()
+        was_resumed = self.allow_resume and self.started()
         if self.has_git and any((self.work / ".git" / p).exists() for p in ("rebase-merge", "rebase-apply", "MERGE_HEAD")):
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
-        self.harness.setup(self.work, llm, model=self.model, hooks_midturn=self.hooks_midturn)
+        try:
+            self.harness.setup(self.work, llm, model=self.model, hooks_midturn=self.hooks_midturn, config=self.setup_cfg)
+        except TypeError:
+            self.harness.setup(self.work, llm, model=self.model, hooks_midturn=self.hooks_midturn)
         cmd = self.harness.cmd(prompt, resume=was_resumed, model=self.model, args=self.args)
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
         out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"

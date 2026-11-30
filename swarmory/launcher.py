@@ -271,6 +271,8 @@ class AsyncLauncher:
             "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
             "SWARMORY_HAS_GIT": "1" if "git_repo" in self.rt.exts.by_name else "0",
             "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
+            "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
+            "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
             "SWARMORY_SEED": str(self.rt.config.get("seed", "0")),
             "SWARMORY_TICK_DRIVER": self.rt.tick_driver,
             "SWARMORY_DEADLINE": str(round(time.time() + float(self.run_timeout_seconds or 3600.0), 1)),

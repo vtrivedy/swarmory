@@ -21,9 +21,14 @@ class EmbargoExtension(BaseExtension):
         self,
         every: int = 0,
         exempt_kinds: tuple[str, ...] | list[str] = (),
+        share_every: int | None = None,
+        share_only: tuple[str, ...] | list[str] = (),
+        always_shared: tuple[str, ...] | list[str] = (),
     ) -> None:
-        self.every = max(0, int(every))
-        self.exempt_kinds = frozenset(exempt_kinds)
+        interval = every if share_every is None else share_every
+        self.every = max(0, int(interval))
+        self.share_only = frozenset(share_only)
+        self.exempt_kinds = frozenset(exempt_kinds) | frozenset(always_shared)
         self._visible_seq_by_group: dict[str, int] = {}
         self._seq_to_vseq: dict[int, int] = {}
         self._known_groups: set[str] = set()
@@ -54,7 +59,12 @@ class EmbargoExtension(BaseExtension):
         self._known_groups.add(grp)
         vseq = self.next_visible_seq(grp)
         self._seq_to_vseq[ev.seq] = vseq
-        if self.every > 0 and not ev.kind.startswith("sys.") and ev.kind != "embargo.release":
+        if (
+            self.every > 0
+            and not ev.kind.startswith("sys.")
+            and ev.kind != "embargo.release"
+            and (not self.share_only or ev.kind in self.share_only)
+        ):
             release_tick = (ev.tick // self.every + 1) * self.every
             for peer_grp in sorted(self._known_groups):
                 if peer_grp == grp:

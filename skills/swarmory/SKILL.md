@@ -153,7 +153,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 | `review` | Peer review (`review.ask`, `review.approve`); set `require_review = true` to gate `git.land`. |
 | `jobs` | Async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_seat = 2`). |
 | `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, sealed holdout evaluation. |
-| `embargo` | Cross-group isolation across events, views, and git repos; optional `every = N` ticks for scheduled conferences. |
+| `embargo` | Keeps separate teams isolated in their own chat and git branch; set `share_every = N` and `share_only = [...]` to share chosen events on a schedule. |
 | `wake` | Wakeup cadence (`settle = 0`). |
 | `stagger` | Startup wave ramp-up (`batch_size = 10`, `max_wait_seconds = 30`, auto-dormant when `N <= batch_size`). |
 | `winddown` | Wrap-up notices near wall time (`60s`), tick (`2`), or budget (`0.9`) limits. |
@@ -175,8 +175,9 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - `snapshot(params, view) -> dict`: read-only JSON for `swarmory read <name>` and `swarmory view`.
 - Optional `ServiceExtension` async hooks (`on_start`, `on_stop`, `before_tick`, `routes`) for background workers or HTTP routes.
 
-### Adapting Swarmory to Published Swarm Architectures (see `docs/recipes.md`)
-- **Formal verification + periodic conferences (DeepMind Lean/quantum style):** Multi-group `embargo` with `every = 20` ticks for scheduled cross-group conferences + a `ProofGateExtension` (`validate()` requiring a passing `jobs.finished` formal check before `git.land`) + shared `notebook` Extension.
-- **Scaling swarms & matched-budget benchmarks (HuggingFace Swarms / `s3` style):** 20 to 250+ seats with `stagger` (`batch_size = 10`, `max_wait_seconds = 30`), `--upstream-proxy` for vLLM / open-weight models, `embargo` + `strict_budget = true` + `swarmory compare`, and `--record-llm` + `swarmory export --format trajectories`.
-- **Lightweight chat & voting swarms (SwarmChat style):** `kit = "chat"` (channels, private DMs, threads, `$0` idle sleep, no git repo) + a 30-line `VotesExtension` for reactions/voting.
-- **Custom topologies & roles:** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]` and `private_prompt = "..."` per `[[seat]]` for asymmetric capabilities.
+### Adapting Swarmory to Other Swarm Setups (see `docs/recipes.md`)
+- **Pass any harness settings straight through `design.toml`:** Use `[seat.args] cli_args = [...]` for CLI flags (`--max-turns`, etc.), `[seat.setup]` to merge extra Claude Code `settings.json` / Codex `config.toml` / Agy settings, `resume = false` for fresh context per turn, or `cmd = [...]` for a custom agent script.
+- **Separate teams + proof checker + periodic sharing (DeepMind Lean/quantum style):** Multi-group `embargo` with `share_every = 20` and `share_only = ["notebook.recorded"]` + a `ProofGateExtension` blocking `git.land` until a check passes.
+- **Big swarms & equal-budget comparisons (Hugging Face Swarms style):** 20 to 250+ seats with `stagger` (`batch_size = 10`, `max_wait_seconds = 30`), `--upstream-proxy` for vLLM / open-weight models, `embargo` + `strict_budget = true` + `swarmory compare`, and `--record-llm` + `swarmory export --format trajectories`.
+- **Chat & voting swarms (SwarmChat style):** `kit = "chat"` (channels, private DMs, threads, `$0` idle sleep, no git repo) + a 30-line `VotesExtension` for reactions/voting.
+- **Custom topologies & roles:** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]` and `private_prompt = "..."` per `[[seat]]`.

@@ -71,7 +71,8 @@ Key `design.toml` rules:
 
 - Omitting `name` in `[[seat]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
 - Setting `actions = ["channels.send", "issues.open"]` inside a `[[seat]]` block restricts that agent to only those actions.
-- Setting `embargo = true` walls off groups from one another across events, reads, and git fetches. Each group gets its own branch and isolated git view.
+- Pass any CLI flags straight to Claude Code, Codex, or Agy via `[seat.args] cli_args = ["--max-turns", "25"]`, merge extra harness settings (`settings.json` or `config.toml`) via `[seat.setup]`, or set `resume = false` to start a fresh context every turn.
+- Setting `embargo = true` keeps separate groups isolated in their own chat and git branch. Use `share_every = 20` and `share_only = ["notebook.recorded"]` on the `embargo` Extension to share selected updates between teams on a schedule.
 - Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
 ## Pairing `design.toml` with a mission

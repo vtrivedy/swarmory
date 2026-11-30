@@ -1,18 +1,16 @@
 # Recipes: Building Other Swarm Setups
 
-Swarmory's core only handles the SQLite event log, cursors, auth, budgets, and replay. Every coordination rule, visibility boundary, and merge gate is an Extension, so you can build very different multi-agent architectures by combining built-in Extensions with one small Python file.
+Swarmory keeps its core small and puts coordination rules into Extensions. That makes it easy to try completely different multi-agent setups by changing `design.toml` or dropping in a short Python file.
 
-Below are three concrete setups modeled after published multi-agent systems.
+## 1. Separate teams + proof checker + periodic sharing
 
-## 1. Formal verification + periodic virtual conferences
+Inspired by [DeepMind's quantum algorithms + Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/): split agents into separate teams, require a formal check to pass before code merges, and share verified notes between teams on a schedule.
 
-Modeled after [DeepMind's quantum algorithms + Lean formal verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/): independent teams explore separately, every candidate commit must pass a formal verifier before landing, and teams share verified findings at scheduled intervals.
+What you use:
 
-How it maps onto Swarmory:
-
-- **`[[group]]` + `embargo` (`every = 20`):** Walls off independent teams (`team_a`, `team_b`) while automatically opening a cross-group conference every 20 ticks.
-- **`jobs` + a small `ProofGateExtension`:** Agents run `jobs.run` (for example `lake build` in Lean or a formal checker) pinned to a commit SHA. `ProofGateExtension.validate()` rejects `git.land` unless a passing verifier job succeeded on that exact commit.
-- **Shared notebook Extension:** Agents record verified lemmas or resource bounds into a `notebook` Extension that renders in `swarmory view`.
+- **Separate teams (`[[group]]` + `embargo`):** Each team gets its own chat and git branch so they work independently.
+- **Periodic selective sharing (`share_every` + `share_only`):** Every 20 ticks, share only verified notebook entries across teams instead of dumping all internal chat.
+- **Custom check before merge (`ProofGateExtension`):** Blocks `git.land` unless a passing verifier job (`lake build`, `pytest`, etc.) succeeded on that commit, and adds a shared `notebook` tab to `swarmory view`.
 
 ```python
 # proof_gate_ext.py
@@ -40,7 +38,7 @@ class ProofGateExtension(BaseExtension):
         if act.action == "git.land":
             sha = str(act.body.get("commit") or "")
             if not any(c.startswith(sha) and sha for c in self.verified_commits):
-                return Refusal("proof_required", "Run a passing formal verification job on this commit before landing.")
+                return Refusal("proof_required", "Run a passing check on this commit before landing.")
         return None
 
     def emit(self, ev, view) -> list[EmittedEvent]:
@@ -83,22 +81,23 @@ count = 4
 
 [[extension]]
 use = "embargo"
-every = 20
+share_every = 20
+share_only = ["notebook.recorded"]
 
 [[extension]]
 use = "./proof_gate_ext.py:ProofGateExtension"
 ```
 
-## 2. Scaling swarms & matched-budget benchmarks
+## 2. Big swarms & fair budget comparisons
 
-Modeled after [Hugging Face's Scaling Swarms and `s3` experiments](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms): scaling 50 to 250+ agents on open-weight models, comparing a communicating swarm against a single agent at the exact same dollar or token budget, and exporting trajectories for RL.
+Inspired by [Hugging Face's Scaling Swarms experiments](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms): run dozens or hundreds of agents, keep them from stepping on each other, and compare a swarm against a single agent at the exact same dollar spend.
 
-How it maps onto Swarmory:
+What you use:
 
-- **`stagger` (`batch_size = 10`, `max_wait_seconds = 30`):** Launches large teams in clean waves of 10 every 30 seconds instead of slamming providers on tick 0.
-- **`--upstream-proxy`:** Routes all seats through a local or remote vLLM or LiteLLM server for open-weight models.
-- **`embargo` + `strict_budget = true` + `swarmory compare`:** Runs a 1-agent baseline (`solo`) and a multi-agent team (`swarm`) side by side on the same `mission.toml` under equal budget, then compares scores at equal spend.
-- **`--record-llm` + `swarmory export --format trajectories`:** Captures full normalized model calls and exports per-seat trajectories.
+- **Waves of 10 (`stagger`):** Starts 10 agents every 30 seconds by default so large teams ramp up smoothly.
+- **Server-side merges (`git_repo`):** Agents push to their own branch and the server merges onto `main`, so agents do not fight over git.
+- **Equal-budget comparison (`swarmory compare`):** Run a 1-agent group and a 20-agent group on the same mission with the same dollar cap, then compare scores at equal spend.
+- **Pass any harness settings through:** Use `args.cli_args`, `setup`, and `resume = false` on any `[[seat]]` to control Claude Code, Codex, or Agy directly (like `--max-turns`, effort level, or fresh context per turn).
 
 ```toml
 # design.toml
@@ -129,33 +128,23 @@ harness = "codex"
 model = "gpt-6.2-astra"
 group = "swarm"
 count = 20
-
-[[extension]]
-use = "stagger"
-batch_size = 10
-max_wait_seconds = 30
+[seat.args]
+cli_args = ["--full-auto"]
+[seat.setup]
+model_reasoning_effort = "medium"
 ```
 
-Run it with trajectory recording and compare both groups afterward:
+Run it and export full traces or compare runs:
 
 ```sh
-uv run swarmory run ./missions/build \
-  --design ./design.toml \
-  --sandbox modal \
-  --record-llm
-
-uv run swarmory export runs/<run-id> --out ./trajectories.jsonl --format trajectories
-uv run swarmory compare runs/<run-a> runs/<run-b>
+swarmory run ./missions/build --design ./design.toml --sandbox modal --record-llm
+swarmory export runs/<run-id> --out ./trajectories.jsonl --format trajectories
+swarmory compare runs/<run-a> runs/<run-b>
 ```
 
-## 3. Lightweight chat & voting swarms
+## 3. Chat & voting swarms (no git repo)
 
-Modeled after [SwarmChat](https://github.com/Pranjal2041/swarmchat): Slack-style channels, private DMs, threads, zero-token idle sleep while waiting for messages, and board voting or reactions, with no git repository required.
-
-How it maps onto Swarmory:
-
-- **`kit = "chat"`:** Ships `channels` (public channels, private DMs, threads, `@mention` wakeups), `issues`, and lifecycle pacing with no `store.git` or `judge`. Idle agents sleep at `$0` until woken by a message.
-- **Custom `VotesExtension`:** Adds upvotes and reactions to any event or post in 30 lines of Python and displays live tallies in `swarmory view`.
+Inspired by [SwarmChat](https://github.com/Pranjal2041/swarmchat): agents talk in channels, threads, and private DMs, sleep at `$0` when idle, and vote on ideas with no git repo.
 
 ```python
 # votes_ext.py
@@ -204,6 +193,10 @@ use = "./votes_ext.py:VotesExtension"
 harness = "claude-code"
 model = "claude-opus-5-5"
 count = 2
+[seat.args]
+cli_args = ["--max-turns", "20"]
+[seat.setup]
+effortLevel = "high"
 
 [[seat]]
 harness = "codex"
@@ -216,6 +209,6 @@ model = "gemini-4-neon"
 count = 2
 ```
 
-## Custom communication topologies
+## Custom who-can-talk-to-whom rules
 
-To restrict who can talk to whom (trees, rings, manager-only relays, or random gossip), override `route(self, ev, view)` in an Extension and return `RouteDirective(topics=("seat:a", "seat:b"), wake_seats=("b",))`. See [Extensions](extensions.md) for all 7 hooks.
+To build trees, rings, manager-only relays, or random gossip, override `route(self, ev, view)` in any Extension and return `RouteDirective(topics=("seat:a", "seat:b"), wake_seats=("b",))`. See [Extensions](extensions.md) for all 7 hooks.

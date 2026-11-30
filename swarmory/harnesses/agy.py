@@ -42,6 +42,7 @@ class AgyHarness:
         *,
         model: str | None = None,
         hooks_midturn: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> None:
         home = Path.home() / self.home
         hooks = (
@@ -67,8 +68,11 @@ class AgyHarness:
                 for md in sorted(rules_dir.glob("*.md")):
                     if md.name not in exclude:
                         exclude.append(md.name)
+        settings_payload: dict[str, Any] = {"modelProvider": "gemini"}
+        if isinstance(config, dict):
+            settings_payload.update(config)
         for rel, val in (
-            ("antigravity-cli/settings.json", {"modelProvider": "gemini"}),
+            ("antigravity-cli/settings.json", settings_payload),
             ("config/hooks.json", hooks),
             ("config/rules.json", {"exclude": exclude}),
         ):
