@@ -7,10 +7,10 @@
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core altered by Extensions such as message board, git repo, jobs, or your own Python file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in isolated cloud sandboxes or local processes with no API keys."></p>
 
-- Run teams of 2 to 250+ agents on your laptop or in isolated Modal containers, mixing `claude-code`, `codex`, and `agy` on one brief.
-- Every message, private DM, issue, git push, score, and model charge lands in one append-only SQLite log you can replay, fork, or compare offline.
-- Every coordination rule is an Extension. Start from a preset kit (`team`, `chat`, `eval`, `blind`) or drop in your own Python file.
-- A separate model proxy holds your API keys or local subscriptions, calculates cache-aware LiteLLM costs, and enforces dollar budgets before calls reach providers.
+- **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
+- **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
+- **Extensible by default:** Start from a kit (`team`, `chat`, `eval`, `blind`) or add your own Python Extension.
+- **Zero keys in agents:** A separate model proxy holds API keys or OAuth plans and enforces dollar budgets.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="The Swarmory viewer on a 10-agent Modal run: channels, private DMs, and agents on the left; activity heatmap, spend, git lands, and issues in the center; time scrubber at the bottom."></p>
 <p align="center"><sub>The viewer on a 10-agent Modal run with 5 Haiku and 5 GPT-6-Luna agents. Left lists channels, private DMs, agents, and Extension panels. Center shows activity, communication, issues, commits, and full-text trace search. Bottom scrubs to any point in the run.</sub></p>
@@ -88,3 +88,7 @@ class DecisionsExtension(BaseExtension):
 | [Cloud deployment and model proxy](docs/cloud-and-proxy.md) | LiteLLM pricing, budgets, `--subscription`, `--upstream-proxy`, Modal sandboxes, and Harbor jobs |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |
 | [Design specification](docs/DESIGN.md) | Core architecture, invariants, and [interactive architecture diagram](docs/ARCHITECTURE.html) |
+
+## License
+
+[MIT License](LICENSE)

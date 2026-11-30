@@ -1,7 +1,7 @@
 [project]
 name = "swarmory"
 version = "0.5.0"
-description = "swarm x factory: run a team of coding agents on one mission, on your machine or on Modal."
+description = "An extensible swarm harness to run and research multi-agent teams."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
