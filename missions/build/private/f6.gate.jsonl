@@ -1,0 +1,2 @@
+{"id":"f6_0","call":"units.f6:dist2","args":[[1,2],[4,6]],"want":25}
+{"id":"f6_1","call":"units.f6:dist2","args":[[0,0,0],[1,2,2]],"want":9}

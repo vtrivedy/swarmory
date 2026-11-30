@@ -1,0 +1,180 @@
+"""Unified read-only SQLite event reader & offline state folder shared by CLI, Viewer, and Tools."""
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+from swarmory.core.event_log import Event
+
+
+def load_run_config(run_dir: Path) -> dict[str, Any]:
+    if (f := Path(run_dir) / "config.json").is_file():
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+    return {}
+
+
+def connect_sqlite_ro(db: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to `immutable=1` when the parent directory is read-only (WAL -shm)."""
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, check_same_thread=check_same_thread)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        return sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True, check_same_thread=check_same_thread)
+
+
+def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
+    db = Path(run_dir) / "events.sqlite"
+    if not db.is_file():
+        raise FileNotFoundError(f"missing {db}")
+    conn = connect_sqlite_ro(db)
+    try:
+        sql = "SELECT seq,ts,tick,by,kind,key,on_seq,to_seat,group_name,body_json,meta_json FROM events WHERE seq>? ORDER BY seq ASC" + ("" if limit is None else " LIMIT ?")
+        rows = conn.execute(sql, (int(after),) if limit is None else (int(after), int(limit))).fetchall()
+        last = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+    finally:
+        conn.close()
+    return [Event(*r[:9], json.loads(r[9]), json.loads(r[10])) for r in rows], last
+
+
+def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
+    db = Path(run_dir) / "events.sqlite"
+    if not db.is_file():
+        raise FileNotFoundError(f"missing {db}")
+    out: dict[int, list[tuple[str, int]]] = {}
+    conn = connect_sqlite_ro(db)
+    try:
+        for topic, vseq, eseq in conn.execute("SELECT topic, visible_seq, event_seq FROM event_topics"):
+            out.setdefault(int(eseq), []).append((str(topic), int(vseq)))
+    finally:
+        conn.close()
+    return out
+
+
+def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
+    """Single offline replay pass producing seats, spend, main_pulse, channels, issues, and scores."""
+    from swarmory.extensions.issues import IssuesExtension
+
+    run = Path(run_dir).resolve()
+    cfg = load_run_config(run)
+    events, last_seq = iter_sqlite_events(run)
+    iss_cfg = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "issues"), {})
+    issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
+    seats: dict[str, dict[str, Any]] = {}
+    limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
+    spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
+    tick, ended, end_why, run_id, cid = 0, False, None, cfg.get("run_id") or run.name, cfg.get("cid", "")
+    lands = pushes = conflicts = messages = broadcasts = turns = 0
+    speakers, ch_recent, scores, best_score, cutoff_seq = set(), [], [], {}, None
+    ext_activity: dict[str, dict[str, Any]] = {}
+    _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "git", "git_repo"})
+
+    def _add_seat(s: dict[str, Any], ts: float) -> None:
+        seats[s["name"]] = {"name": s["name"], "group": s.get("group", "all"), "model": s.get("model", ""), "harness": s.get("harness", ""),
+                            "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
+
+    for ev in events:
+        kind, b = ev.kind, ev.body
+        tick = max(tick, ev.tick)
+        if kind == "meter.charge" and not b.get("aborted"):
+            raw_usd = b.get("usd")
+            is_unpriced = bool(b.get("unpriced")) or raw_usd is None
+            usd_val = 0.0 if raw_usd is None else float(raw_usd)
+            nxt = spent["usd"] + usd_val
+            if max_usd is not None and nxt > max_usd:
+                cutoff_seq = ev.seq
+                break
+            spent["usd"], toks = round(nxt, 6), int(b.get("tokens") or 0)
+            spent["tokens"] += toks
+            if is_unpriced:
+                spent["unpriced"] += 1
+            if (sn := b.get("seat")) in seats:
+                seats[sn]["usd"] = round(seats[sn]["usd"] + usd_val, 6)
+                seats[sn]["tokens"] += toks
+                if is_unpriced:
+                    seats[sn]["unpriced"] += 1
+                seats[sn]["last_act_ts"] = ev.ts
+        elif kind == "sys.boot":
+            run_id, cid = b.get("run_id") or run_id, b.get("cid") or cid
+            for s in b.get("seats") or (): _add_seat(s, ev.ts)
+        elif kind == "op.add": _add_seat(b["seat"], ev.ts)
+        elif kind == "op.remove" and b.get("seat") in seats: seats[b["seat"]]["state"] = "removed"
+        elif kind == "op.budget": limits.setdefault(b["node"], {}).update({k: float(v) for k, v in (b.get("limits") or {}).items()})
+        elif kind == "sys.turn.end":
+            turns += 1
+            if (sn := b.get("seat")) in seats:
+                seats[sn]["turn"], seats[sn]["last_act_ts"] = max(seats[sn]["turn"], int(b.get("turn", 0))), ev.ts
+                if b.get("status", "ok") == "ok" and seats[sn]["paused_until"] <= ev.ts:
+                    seats[sn]["last_error"] = None
+        elif kind == "sys.refusal" and b.get("seat") in seats: seats[b["seat"]]["last_error"] = f"{b.get('kind')}: {b.get('text')}"
+        elif kind == "sys.end": ended, end_why = True, b.get("why", "completed")
+        elif kind == "meter.pause":
+            until, tgt = float(b.get("until_wall") or 0.0), b.get("seat")
+            for sn, info in seats.items():
+                if tgt is None or sn == tgt:
+                    info["paused_until"], info["last_error"] = max(info["paused_until"], until), f"paused ({b.get('reason', 'upstream')})"
+        elif kind == "git.push": pushes += 1
+        elif kind == "git.landed":
+            lands += 1
+            if b.get("branch") and b.get("tip"): tips[b["branch"]] = b["tip"]
+        elif kind == "git.conflict": conflicts += 1
+        elif kind == "a.channels.send":
+            messages += 1
+            speakers.add(ev.by)
+            if ev.by in seats:
+                seats[ev.by]["last_act_ts"] = ev.ts
+                if seats[ev.by]["paused_until"] <= ev.ts:
+                    seats[ev.by]["last_error"] = None
+            if ev.to in (None, "all") and not b.get("to") and b.get("channel", "general") == "general": broadcasts += 1
+            ch_recent.append({"seq": ev.seq, "by": ev.by, "channel": b.get("channel", "general"), "text": b.get("text", ""), "thread_id": b.get("thread_id")})
+        elif kind.startswith("a.") and ev.by in seats:
+            speakers.add(ev.by)
+            seats[ev.by]["last_act_ts"] = ev.ts
+            if seats[ev.by]["paused_until"] <= ev.ts:
+                seats[ev.by]["last_error"] = None
+        if kind in ("judge.score", "judge.verdict") and b.get("landed"):
+            lands += 1
+            if b.get("tip"):
+                tips[b.get("line") or b.get("branch") or "main"] = b["tip"]
+        if (kind.endswith(".score") or kind == "sys.score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
+            tid = str(b.get("target") or kind)
+            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "by": b.get("by") or b.get("seat") or ev.by, "landed": bool(b.get("landed", True))})
+            best_score[tid] = float(val) if tid not in best_score else (min if b.get("better") == "lower" else max)(best_score[tid], float(val))
+        # Track custom / extra extension namespaces for offline viewer auto-rendering
+        ns = (kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0])
+        if ns and ns not in _BUILTIN_NS:
+            rec = ext_activity.setdefault(ns, {"count": 0, "kinds": {}, "by_seat": {}, "recent": []})
+            rec["count"] += 1
+            rec["kinds"][kind] = rec["kinds"].get(kind, 0) + 1
+            if ev.by in seats:
+                rec["by_seat"][ev.by] = rec["by_seat"].get(ev.by, 0) + 1
+            rec["recent"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "to": ev.to, "kind": kind, "body": b})
+            if len(rec["recent"]) > 50:
+                del rec["recent"][:-50]
+        issues_ext.on_event(ev)
+
+    if events:
+        last_ts = events[-1].ts
+        for st in getattr(issues_ext, "_groups", {}).values():
+            st.expire_leases(last_ts)
+    all_iss = [iss for st in getattr(issues_ext, "_groups", {}).values() for iss in st.issues.values()]
+    counts = {"total": len(all_iss), "open": sum(i["status"] == "open" for i in all_iss),
+              "claimed": sum(i["status"] == "open" and bool(i.get("assignee")) for i in all_iss), "closed": sum(i["status"] == "closed" for i in all_iss)}
+    sections: dict[str, Any] = {
+        "channels": {"recent": ch_recent[-50:]},
+        "issues": {"counts": counts, "issues": all_iss},
+        "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
+        **ext_activity,
+    }
+    return {
+        "run_id": run_id, "cid": cid, "tick": tick, "ended": ended, "end_why": end_why, "last_seq": last_seq,
+        "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "seats": seats,
+        "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
+        "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,
+        "main_pulse": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},
+        "sections": sections,
+    }

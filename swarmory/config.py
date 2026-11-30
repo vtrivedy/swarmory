@@ -1,0 +1,355 @@
+"""Strict TOML loaders for design, kits, limits, proxy_policy, private_prompt, and optional mission."""
+from dataclasses import asdict, dataclass
+from pathlib import Path
+import random
+import re
+import tomllib
+from typing import Any
+
+from swarmory.paths import norm_rel_path
+
+IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
+SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
+EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
+RESERVED_EXTS = frozenset({"core", "sys", "meter", "op"})
+RESERVED_FIELDS = frozenset({"to", "on"})
+RESERVED_SEAT_NAMES = frozenset({
+    "all", "channel", "here", "general", "me", "operator", "sys", "judge", "core", "proxy",
+})
+NAMES: tuple[str, ...] = (
+    "ada", "grace", "alan", "linus", "maya", "omar", "priya", "soren",
+    "clara", "diego", "elena", "farid", "hana", "ivan", "juno", "kai",
+    "leila", "mateo", "nina", "oscar", "petra", "quinn", "ravi", "sara",
+    "tariq", "uma", "vera", "wren", "yael", "zara", "amir", "bea",
+    "cyrus", "dalia", "eli", "freya", "gael", "helen", "ines", "jules",
+    "kiran", "lara", "milo", "nadia", "owen", "pia", "remy", "selma",
+    "theo", "ursa", "vikram", "willa", "xena", "yuri", "zane", "anya",
+    "bram", "cora", "dev", "esme", "finn", "gita", "hugo", "iris",
+    "joel", "kaia", "leo", "mira", "noah", "orla", "pavel", "rosa",
+    "sami", "tessa", "uri", "viva", "walt", "yara", "zoe", "arjun",
+    "bryn", "cleo", "dante", "evie", "felix", "greta", "hadi", "isla",
+    "jasmin", "kenji", "lyra", "marco", "neve", "otto", "paloma", "ren",
+)
+SCALAR_TAGS = frozenset({"str", "int", "float", "bool", "enum", "seat"})
+MAX_LIST_LEN = 256
+KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
+BLIND_POLICY_DEFAULTS: dict[str, Any] = {
+    "strip_fields": ["mcp_servers", "container", "context_management"],
+    "force_store_false": True,
+    "strip_tool_prefixes": ["web_search", "web_fetch", "mcp", "computer", "bash", "code_execution"],
+    "strip_gemini_tool_keys": ["googleSearch", "google_search", "googleSearchRetrieval", "urlContext", "url_context", "codeExecution", "code_execution"],
+    "allowed_anthropic_betas": ["prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14"],
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_answer_bytes: int = 65536
+    max_act_bytes: int = 16384
+    max_str_bytes: int = 4096
+    max_tree_bytes: int = 32 * 1024 * 1024
+    max_tree_files: int = 1000
+    max_push_bytes: int = 16 * 1024 * 1024
+    max_emit_per_fact: int = 16
+    sealed_k: int = 3
+    sealed_sd_tol: float = 0.0
+    hold_ttl: float = 60.0
+    max_inflight: int = 8
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: expected table")
+    for k in data:
+        if k not in allowed:
+            raise ConfigError(f"{path}.{k}: unknown key")
+    for k in required:
+        if k not in data:
+            raise ConfigError(f"{path}.{k}: missing required key")
+
+
+def load_limits(raw: dict[str, Any] | None = None) -> Limits:
+    data = raw or {}
+    fields = set(Limits.__dataclass_fields__)
+    _strict(data, fields, set(), "limits")
+    for k, v in data.items():
+        if k in ("sealed_sd_tol", "hold_ttl"):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                raise ConfigError(f"limits.{k}: expected non-negative number")
+        elif type(v) is not int or v <= 0:
+            raise ConfigError(f"limits.{k}: expected positive int")
+    return Limits(**data)
+
+
+def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = raw or {}
+    allowed = {
+        "strip_fields", "force_store_false", "strip_tool_prefixes", "strip_gemini_tool_keys",
+        "allowed_anthropic_betas", "strip_betas", "strip_headers", "blind",
+    }
+    _strict(data, allowed, set(), "proxy_policy")
+    for k in ("strip_fields", "strip_tool_prefixes", "strip_gemini_tool_keys", "allowed_anthropic_betas", "strip_betas", "strip_headers"):
+        if k in data and (not isinstance(data[k], list) or not all(isinstance(x, str) for x in data[k])):
+            raise ConfigError(f"proxy_policy.{k}: expected list[str]")
+    for k in ("force_store_false", "blind"):
+        if k in data and type(data[k]) is not bool:
+            raise ConfigError(f"proxy_policy.{k}: expected bool")
+    out = dict(data)
+    if out.get("blind"):
+        for k, v in BLIND_POLICY_DEFAULTS.items():
+            out.setdefault(k, list(v) if isinstance(v, list) else v)
+    return out
+
+
+def _check_scalar(spec: Any, path: str) -> None:
+    if not isinstance(spec, (tuple, list)) or not spec or spec[0] not in SCALAR_TAGS:
+        raise ConfigError(f"{path}: invalid scalar spec {spec!r}")
+    tag = spec[0]
+    if tag == "str":
+        if len(spec) != 2 or type(spec[1]) is not int or spec[1] <= 0:
+            raise ConfigError(f"{path}: str requires positive int max_bytes")
+    elif tag == "int":
+        if len(spec) != 3 or type(spec[1]) is not int or type(spec[2]) is not int or spec[1] > spec[2]:
+            raise ConfigError(f"{path}: int requires (lo, hi) ints")
+    elif tag == "float":
+        if (len(spec) != 3 or type(spec[1]) is bool or type(spec[2]) is bool
+                or not isinstance(spec[1], (int, float)) or not isinstance(spec[2], (int, float)) or spec[1] > spec[2]):
+            raise ConfigError(f"{path}: float requires (lo, hi) numbers")
+    elif tag == "enum":
+        if len(spec) != 2 or not isinstance(spec[1], (tuple, list)) or not spec[1] or not all(type(v) is str and v for v in spec[1]):
+            raise ConfigError(f"{path}: enum requires non-empty tuple of strings")
+    elif len(spec) != 1:
+        raise ConfigError(f"{path}: {tag} takes no arguments")
+
+
+def norm_field_spec(spec: Any, path: str = "field") -> tuple:
+    if not isinstance(spec, (tuple, list)) or not spec:
+        raise ConfigError(f"{path}: invalid field spec {spec!r}")
+    tag = spec[0]
+    if tag == "opt":
+        if len(spec) != 2:
+            raise ConfigError(f"{path}: opt takes one inner spec")
+        return ("opt", norm_field_spec(spec[1], f"{path}.opt"))
+    if tag == "list":
+        if len(spec) != 3 or type(spec[2]) is not int or not (1 <= spec[2] <= MAX_LIST_LEN):
+            raise ConfigError(f"{path}: list requires (scalar, 1..{MAX_LIST_LEN})")
+        _check_scalar(spec[1], f"{path}.list")
+        return ("list", norm_field_spec(spec[1], f"{path}.list"), spec[2])
+    _check_scalar(spec, path)
+    return ("enum", tuple(spec[1])) if tag == "enum" else tuple(spec)
+
+
+def _paths_overlap(a: list[str], b: list[str]) -> bool:
+    for p in (norm_rel_path(x) for x in a):
+        for q in (norm_rel_path(x) for x in b):
+            if not p or not q or p == q or p.startswith(q + "/") or q.startswith(p + "/"):
+                return True
+    return False
+
+
+def load_mission(src: Path | dict[str, Any]) -> dict[str, Any]:
+    data = tomllib.loads((src / "mission.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    _strict(data, {"brief", "seed", "frozen", "aggregate", "target"}, {"target"}, "mission")
+    agg = data.get("aggregate", "mean")
+    if agg not in ("mean", "worst", "pass_all"):
+        raise ConfigError(f"mission.aggregate: invalid value {agg!r}")
+    targets = data["target"]
+    if not isinstance(targets, list) or not targets:
+        raise ConfigError("mission.target: expected non-empty list")
+    seen_ids: set[str] = set()
+    replace_paths: list[tuple[str, list[str]]] = []
+    for i, t in enumerate(targets):
+        p = f"mission.target[{i}]"
+        _strict(t, {"id", "says", "paths", "frozen", "needs", "landing", "metric", "better", "delta", "runner", "seconds", "check", "cmd"}, {"id"}, p)
+        tid = t["id"]
+        if type(tid) is not str or not tid or tid in seen_ids:
+            raise ConfigError(f"{p}.id: duplicate or invalid target id {tid!r}")
+        seen_ids.add(tid)
+        landing = t.get("landing", "replace")
+        if landing not in ("replace", "merge"):
+            raise ConfigError(f"{p}.landing: invalid landing {landing!r}")
+        if "metric" in t and t["metric"] not in ("pass", "fraction", "bytes"):
+            raise ConfigError(f"{p}.metric: invalid metric {t['metric']!r}")
+        if "better" in t and t["better"] not in ("lower", "higher"):
+            raise ConfigError(f"{p}.better: invalid better {t['better']!r}")
+        if "runner" in t and t["runner"] not in ("python-call", "stdio", "command"):
+            raise ConfigError(f"{p}.runner: invalid runner {t['runner']!r}")
+        if landing == "replace" and t.get("paths"):
+            for prev_id, prev_paths in replace_paths:
+                if _paths_overlap(t["paths"], prev_paths):
+                    raise ConfigError(f"{p}.paths: overlaps replace target {prev_id!r}")
+            replace_paths.append((tid, t["paths"]))
+    for i, t in enumerate(targets):
+        for dep in t.get("needs", ()):
+            if dep not in seen_ids:
+                raise ConfigError(f"mission.target[{i}].needs: unknown target {dep!r}")
+    return data
+
+
+def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    exts = list(design.get("extension") or [])
+    kits: list[str] = []
+    if "kit" in design:
+        kits.append(design["kit"])
+    kits.extend(design.get("kits") or [])
+    defaults: dict[str, Any] = {}
+    if not kits:
+        return exts, defaults
+    kdir = KITS_DIR if kits_dir is None else Path(kits_dir)
+    expanded: list[dict[str, Any]] = []
+    for kname in kits:
+        if type(kname) is not str or not KIT_RE.match(kname):
+            raise ConfigError(f"design.kit: invalid kit name {kname!r}")
+        kfile = kdir / f"{kname}.toml"
+        if not kfile.is_file():
+            raise ConfigError(f"design.kit: unknown kit {kname!r}")
+        kdata = tomllib.loads(kfile.read_text())
+        _strict(kdata, {"extension", "proxy_policy", "strict_budget", "limits", "embargo"}, {"extension"}, f"kit.{kname}")
+        expanded.extend(kdata["extension"])
+        for opt_k in ("proxy_policy", "strict_budget", "limits", "embargo"):
+            if opt_k in kdata:
+                defaults[opt_k] = kdata[opt_k]
+    merged: list[dict[str, Any]] = []
+    idx_by_use: dict[str, int] = {}
+    for ex in expanded + exts:
+        if isinstance(ex, dict) and isinstance(ex.get("use"), str):
+            use = ex["use"]
+            if use in idx_by_use:
+                merged[idx_by_use[use]] = {**merged[idx_by_use[use]], **ex}
+            else:
+                idx_by_use[use] = len(merged)
+                merged.append(dict(ex))
+        else:
+            merged.append(ex)
+    final: list[dict[str, Any]] = []
+    for ex in merged:
+        if isinstance(ex, dict) and ex.get("enabled") is False:
+            continue
+        if isinstance(ex, dict) and "enabled" in ex:
+            ex = {k: v for k, v in ex.items() if k != "enabled"}
+        final.append(ex)
+    return final, defaults
+
+
+def pick_seat_names(total: int, *, seed: int | None = None) -> list[str]:
+    """Return `total` memorable distinct seat names, cycling `<name>-2`, `<name>-3`, ... beyond `len(NAMES)`."""
+    if total <= 0:
+        return []
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    pool = list(NAMES)
+    rng.shuffle(pool)
+    out: list[str] = []
+    for idx in range(total):
+        base = pool[idx % len(pool)]
+        cycle = idx // len(pool) + 1
+        out.append(base if cycle == 1 else f"{base}-{cycle}")
+    return out
+
+
+def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
+    groups = {g["name"]: g for g in (design.get("group") or [])}
+    raw_seats = list(design.get("seat") or [])
+    explicit_names = {str(s["name"]).lower() for s in raw_seats if isinstance(s, dict) and s.get("name")}
+    need_auto = sum(int(s.get("count", 1)) for s in raw_seats if isinstance(s, dict) and not s.get("name") and isinstance(s.get("count", 1), int) and s.get("count", 1) > 0)
+    auto_pool = [n for n in pick_seat_names(need_auto + len(explicit_names) + 8) if n.lower() not in explicit_names]
+    auto_iter = iter(auto_pool)
+    out: list[dict[str, Any]] = []
+    for i, s in enumerate(raw_seats):
+        p = f"design.seat[{i}]"
+        _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "actions",
+                    "budget", "args", "cmd", "resume", "setup", "private_prompt"}, set(), p)
+        raw_name = s.get("name")
+        if raw_name is not None:
+            if type(raw_name) is not str or not SEAT_NAME_RE.match(raw_name) or ".." in raw_name:
+                raise ConfigError(f"{p}.name: invalid seat name {raw_name!r}")
+            if raw_name.lower() in RESERVED_SEAT_NAMES:
+                raise ConfigError(f"{p}.name: reserved seat name {raw_name!r} is not allowed")
+        count = s.get("count", 1)
+        if type(count) is not int or count <= 0:
+            raise ConfigError(f"{p}.count: expected positive int")
+        grp = s.get("group", "all")
+        if groups and grp not in groups:
+            raise ConfigError(f"{p}.group: unknown group {grp!r}")
+        branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
+        for idx in range(1, count + 1):
+            name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
+            if name.lower() in RESERVED_SEAT_NAMES:
+                raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
+            seat = {"name": name, "group": grp, "branch": branch, "actions": s.get("actions"),
+                    "budget": dict(s.get("budget") or {}), "args": dict(s.get("args") or {})}
+            for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
+                if k in s:
+                    seat[k] = s[k]
+            out.append(seat)
+    return out
+
+
+def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
+    data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    allowed = {"tick", "group", "seat", "budget", "kit", "kits", "extension", "limits",
+               "proxy_policy", "strict_budget", "embargo", "record_deliveries", "seed"}
+    _strict(data, allowed, set(), "design")
+    if "tick" in data:
+        _strict(data["tick"], {"driver", "period"}, {"driver"}, "design.tick")
+        if data["tick"]["driver"] not in ("wall", "lockstep"):
+            raise ConfigError(f"design.tick.driver: invalid driver {data['tick']['driver']!r}")
+        if "period" in data["tick"] and (type(data["tick"]["period"]) is not int or data["tick"]["period"] <= 0):
+            raise ConfigError("design.tick.period: expected positive int")
+    for i, g in enumerate(data.get("group") or []):
+        _strict(g, {"name", "branch", "budget"}, {"name"}, f"design.group[{i}]")
+    exts, kit_defaults = expand_kits(data, kits_dir)
+    for i, ex in enumerate(exts):
+        if not isinstance(ex, dict) or "use" not in ex:
+            raise ConfigError(f"design.extension[{i}]: missing 'use'")
+        use = ex["use"]
+        if type(use) is not str or not EXT_SPEC_RE.match(use) or use in RESERVED_EXTS:
+            raise ConfigError(f"design.extension[{i}].use: invalid extension spec {use!r}")
+    merged_limits = {**(kit_defaults.get("limits") or {}), **(data.get("limits") or {})}
+    limits = load_limits(merged_limits)
+    merged_policy = {**(kit_defaults.get("proxy_policy") or {}), **(data.get("proxy_policy") or {})}
+    proxy_policy = load_proxy_policy(merged_policy)
+    seats = expand_seats(data)
+    out = dict(data)
+    out["extension"] = exts
+    out["seats"] = seats
+    out["groups"] = list(data.get("group") or [{"name": "all", "branch": "main"}])
+    out["limits"] = limits.to_dict()
+    out["proxy_policy"] = proxy_policy
+    out["strict_budget"] = bool(data.get("strict_budget", kit_defaults.get("strict_budget", False)))
+    out["embargo"] = bool(data.get("embargo", kit_defaults.get("embargo", False)))
+    return out
+
+
+def parse_team_spec(team: str, kit: str = "team", *, seed: int | None = None) -> dict[str, Any]:
+    entries: list[tuple[str, str, int]] = []
+    for raw in (x.strip() for x in team.split(",") if x.strip()):
+        spec, _, cnt_s = raw.partition("=")
+        if ":" not in spec:
+            raise ConfigError(f"team entry {raw!r}: expected harness:model[=count]")
+        harness, model = (p.strip() for p in spec.split(":", 1))
+        if not harness or not model:
+            raise ConfigError(f"team entry {raw!r}: empty harness or model")
+        count = int(cnt_s) if cnt_s else 1
+        if count <= 0:
+            raise ConfigError(f"team entry {raw!r}: count must be positive")
+        entries.append((harness, model, count))
+    if not entries:
+        raise ConfigError("team spec requires at least one harness:model entry")
+    total = sum(count for _, _, count in entries)
+    names = iter(pick_seat_names(total, seed=seed))
+    seats = [
+        {"name": next(names), "group": "all", "harness": harness, "model": model}
+        for harness, model, count in entries
+        for _ in range(count)
+    ]
+    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
+    kit_field: dict[str, Any] = {"kit": kits[0]} if len(kits) == 1 else {"kits": kits}
+    return {"tick": {"driver": "wall", "period": 30}, "group": [{"name": "all", "branch": "main"}], **kit_field, "seat": seats}

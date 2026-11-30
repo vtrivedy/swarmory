@@ -1,0 +1,3 @@
+{"id":"f2_0","call":"units.f2:mul","args":[3,4],"want":12}
+{"id":"f2_1","call":"units.f2:mul","args":[-2,5],"want":-10}
+{"id":"f2_2","call":"units.f2:mul","args":[0,99],"want":0}

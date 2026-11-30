@@ -1,0 +1,14 @@
+# Controlled Benchmark Kit: git_repo + judge + embargo (strict SUTVA isolation + strict equal budget).
+strict_budget = true
+
+[[extension]]
+use = "git_repo"
+default_branch = "main"
+
+[[extension]]
+use = "judge"
+holdout_k = 3
+
+[[extension]]
+use = "embargo"
+every = 0
