@@ -13,6 +13,9 @@
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core altered by Extensions such as message board, git repo, jobs, or your own Python file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in isolated cloud sandboxes or local processes with no API keys."></p>
 
+> [!NOTE]
+> Swarmory is a research project in active development and is changing fast. APIs, config formats, and features may evolve rapidly.
+
 - **Mission-driven runs:** Put `BRIEF.md` and starting files in one folder, or add `mission.toml` for graded benchmarks with sealed holdouts.
 - **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
 - **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
