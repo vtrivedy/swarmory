@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="110" alt="swarmory">
   <h1>swarmory</h1>
-  <p><b>An extensible swarm harness to run and research multi-agent teams.</b></p>
+  <p><b>An extensible swarm harness to run and research multi-agent systems</b></p>
   <p>Run teams of AI agents locally or in the cloud, and customize any piece with Extensions, which are just Python files.</p>
   <p>
     <a href="https://swarmory.dev"><img src="https://img.shields.io/badge/Website-swarmory.dev-0033CC?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website"></a>
