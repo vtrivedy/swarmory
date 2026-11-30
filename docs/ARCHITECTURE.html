@@ -53,7 +53,7 @@
 <body>
 <header>
   <h1>Swarmory v4 (0.5.0) Architecture</h1>
-  <span class="badge">5-file sync core · &lt;= 600 LOC · 0 semicolons</span>
+  <span class="badge">Pure sync core · SQLite event log</span>
   <span class="badge">1 Modal App · 2 Disjoint Functions</span>
   <div class="flows">
     <button class="flow-btn active" data-flow="all">All Flows</button>
@@ -174,7 +174,7 @@
 
       <g class="node" data-id="core" data-flows="llm,coord,git,modal">
         <rect x="320" y="322" width="178" height="78" style="stroke:#60a5fa;"/>
-        <text class="title" x="334" y="344">core/ (5 files · &lt;= 600 LOC)</text>
+        <text class="title" x="334" y="344">core/ (sync event log &amp; runtime)</text>
         <text class="sub" x="334" y="362">event_log · auth · budgets</text>
         <text class="sub" x="334" y="378">extensions · runtime</text>
         <text class="sub" x="334" y="393">pure sync · 0 semicolons</text>
@@ -269,7 +269,7 @@
     <p id="ins-desc">Select a node in the diagram to inspect its exact modules, contracts, and security boundaries, or use the flow buttons above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li>Pure sync 5-file core: <code>&lt;= 600 LOC</code>, <code>0</code> semicolons, <code>0</code> git/judge/HTTP imports.</li>
+      <li>Pure sync core: no <code>git</code>/<code>judge</code>/HTTP imports.</li>
       <li>1 Modal App with 2 disjoint ASGI functions: <code>proxy</code> (Volume-free, LLM keys only) and <code>server</code> (<code>max_containers=1</code>, zero LLM keys).</li>
       <li><code>kits/chat.toml</code> runs git-free; <code>kits/team.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces SUTVA via <code>embargo</code>.</li>
     </ul>
@@ -329,7 +329,7 @@ const INFO = {
   },
   core: {
     title: "5-File Pure Synchronous Core",
-    tags: [["<= 600 LOC", "ok"], ["0 semicolons", "ok"], ["0 git/judge/HTTP", "sec"]],
+    tags: [["pure sync", "ok"], ["no git/judge/HTTP", "sec"]],
     desc: "Deterministic, replay-safe event-sourced core under swarmory/core/{event_log,auth,budgets,extensions,runtime}.py.",
     items: [
       "2 protocols only: pure sync Extension + optional ServiceExtension.",

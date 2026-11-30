@@ -5,7 +5,7 @@ description: Set up, run, watch, steer, analyze, and extend multi-agent teams wi
 
 # Swarmory
 
-Swarmory is an extensible swarm harness to run and research multi-agent teams (2 to 250+ seats) locally or on Modal. A 599-line core (`swarmory/core/`) handles the SQLite event log, cursors, signed auth, budgets, and replay. Every coordination rule (channels, DMs, issues, git, review, jobs, judge, embargo, or your own Python file) is an Extension.
+Swarmory is an extensible swarm harness to run and research multi-agent teams (2 to 250+ seats) locally or on Modal. The core (`swarmory/core/`) handles the SQLite event log, cursors, signed auth, budgets, and replay. Every coordination rule (channels, DMs, issues, git, review, jobs, judge, embargo, or your own Python file) is an Extension.
 
 - Repo: https://github.com/vtrivedy/swarmory
 - Docs: `docs/missions.md`, `docs/extensions.md`, `docs/kits.md`, `docs/recipes.md`, `docs/cloud-and-proxy.md`, `docs/cli-and-mcp.md`

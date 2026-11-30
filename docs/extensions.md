@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The 599-line core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 

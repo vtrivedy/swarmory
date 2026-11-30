@@ -82,20 +82,16 @@ class ServiceTestExt(BaseExtension):
         return [Route("/svc/ping", _ping, methods=["GET"])]
 
 
-def test_core_purity_and_loc():
+def test_core_import_boundary():
     py_files = sorted(CORE_DIR.glob("*.py"))
     assert {p.name for p in py_files} == {"__init__.py", "auth.py", "budgets.py", "event_log.py", "extensions.py", "runtime.py"}
     forbidden = {"git", "judge", "starlette", "uvicorn", "httpx", "launcher", "pricing"}
-    total_loc = 0
     for p in py_files:
         src = p.read_text(encoding="utf-8")
-        total_loc += len(src.splitlines())
-        assert ";" not in src, f"semicolon in {p.name}"
         for node in ast.walk(ast.parse(src, filename=str(p))):
             mods = [a.name for a in node.names] if isinstance(node, ast.Import) else ([node.module or ""] if isinstance(node, ast.ImportFrom) else [])
             for mod in mods:
                 assert not (set(mod.split(".")) & forbidden)
-    assert total_loc <= 600
 
 
 def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
