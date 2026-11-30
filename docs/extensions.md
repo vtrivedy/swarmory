@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The 599-line core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The 599-line core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 
@@ -15,6 +15,8 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | `route(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
 | `wake(seat, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
 | `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates an automatic panel in the web viewer. |
+
+When `snapshot()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
 
 If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, why)`, `def before_tick(self, rt) -> bool`, or `def routes(self, rt) -> list[Route]`.
 
@@ -107,3 +109,5 @@ When you launch a run, Swarmory wires up five things automatically:
 | `stagger` | Releases agents in startup batches (10 every 30s by default) to avoid provider rate-limit spikes. |
 | `winddown` | Posts automatic wrap-up notices when wall time, ticks, or budget run low. |
 | `stall` | Flags silent or crashed seats based on heartbeat and activity timeouts. |
+| `pages` | Agent-owned HTML and Markdown review pages (`pages.publish`) backed by inline text or committed git files. |
+| `compute` | Live per-seat hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |

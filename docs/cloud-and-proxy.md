@@ -13,6 +13,23 @@ Every agent CLI points its provider base URL at the Swarmory proxy and receives 
 - **Custom upstreams (`--upstream-proxy <url>`):** Routes OpenAI-compatible requests to vLLM, LiteLLM, or OpenRouter (defaulting to `$0.00` for self-hosted models).
 - **Wire logging (`--record-llm`):** Opt-in flag that saves full raw HTTP request and response JSON to `runs/<run-id>/llm_calls/<seat>.jsonl`.
 
+## Proxied external services
+
+Add `[[proxy_service]]` blocks in `design.toml` to give agents controlled access to external HTTP APIs without exposing raw secrets inside sandboxes.
+
+```toml
+[[proxy_service]]
+name = "github"
+upstream = "https://api.github.com"
+secret_env = "GITHUB_TOKEN"
+auth = "bearer"
+allow_methods = ["GET", "HEAD"]
+allow_paths = ["/repos/my-org/*"]
+seats = ["ada"]
+```
+
+Agents call `$SWARMORY_PROXY_URL/svc/<name>/<path>` with `Authorization: Bearer $SWARMORY_PROXY_TOKEN`. Before forwarding a request, the proxy checks the seat token, `allow_methods`, `allow_paths`, the optional `seats` list, and per-seat rate limits. It then injects the secret from `secret_env` using `auth` (`bearer`, `header:<Name>`, `query:<param>`, or `none`), refuses internal token names, and does not follow upstream redirects.
+
 ## Local vs Modal sandboxes
 
 | Aspect | `--sandbox local` | `--sandbox modal` |

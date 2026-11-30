@@ -1,7 +1,7 @@
 """Aggressive v4 extensions & kits test suite.
 
 Proves:
-- All 11 built-in O(1) extensions load cleanly with zero dead research plugins.
+- All 13 built-in O(1) extensions load cleanly with zero dead research plugins.
 - kits/chat.toml runs cleanly with NO store.git and NO mission.toml.
 - kits/team.toml lands commits onto main via git.land (fast-forward, clean merge, conflict detection,
   path/mode guards, verify_cmd, review gate) with NO judge.
@@ -95,7 +95,7 @@ def _push_commit_as_seat(rt: Runtime, git_ext: GitRepoExtension, seat: str, sha:
 # ---------------------------------------------------------------------------
 
 
-def test_registry_has_exactly_11_builtin_extensions():
+def test_registry_has_exactly_13_builtin_extensions():
     expected = {
         "channels",
         "issues",
@@ -108,6 +108,8 @@ def test_registry_has_exactly_11_builtin_extensions():
         "winddown",
         "judge",
         "embargo",
+        "pages",
+        "compute",
     }
     assert set(BUILTIN_EXTENSIONS.keys()) == expected
     assert EXTENSIONS is BUILTIN_EXTENSIONS

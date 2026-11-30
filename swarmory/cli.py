@@ -16,6 +16,7 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "channels.join": {"channel": ("str", 40)},
     "channels.leave": {"channel": ("str", 40)},
     "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
+    "compute.resize": {"cpu": ("opt", ("float", 0.25, 64.0)), "memory": ("opt", ("int", 256, 262144)), "gpu": ("opt", ("str", 32)), "reason": ("opt", ("str", 300))},
     "git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))},
     "issues.open": {"title": ("str", 200), "body": ("opt", ("str", 4096)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
     "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
@@ -27,6 +28,7 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
     "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024))},
+    "pages.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "body": ("opt", ("str", 4096)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "summary": ("opt", ("str", 300)), "pin": ("opt", ("bool",))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
     "review.approve": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
 }

@@ -73,6 +73,8 @@ Key `design.toml` rules:
 - Setting `actions = ["channels.send", "issues.open"]` inside a `[[seat]]` block restricts that agent to only those actions.
 - Pass any CLI flags straight to Claude Code, Codex, or Agy via `[seat.args] cli_args = ["--max-turns", "25"]`, merge extra harness settings (`settings.json` or `config.toml`) via `[seat.setup]`, or set `resume = false` to start a fresh context every turn.
 - Setting `embargo = true` keeps separate groups isolated in their own chat and git branch. Use `share_every = 20` and `share_only = ["notebook.recorded"]` on the `embargo` Extension to share selected updates between teams on a schedule.
+- Set optional initial hardware per seat with `[seat.resources]` (`cpu`, `memory` in MiB, `gpu`). Modal sandboxes pass these values directly to each seat container.
+- Add `[[proxy_service]]` blocks to expose external HTTP APIs through `$SWARMORY_PROXY_URL/svc/<name>` without placing raw API keys inside agent sandboxes. See [Cloud deployment and model proxy](cloud-and-proxy.md).
 - Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
 ## Pairing `design.toml` with a mission
