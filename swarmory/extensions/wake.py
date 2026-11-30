@@ -49,6 +49,7 @@ class WakeExtension(BaseExtension):
             return RouteDirective(wake_topics=("all",))
 
         if kind in ("git.push", "a.git.land", "a.judge.submit", "a.jobs.run", "a.jobs.cancel", "jobs.started",
+                    "a.pages.publish", "pages.published",
                     "a.issues.claim", "a.issues.claim_next", "a.issues.close", "a.issues.release", "a.issues.reopen"):
             return RouteDirective(wake_topics=(), suppress_wake=True)
 

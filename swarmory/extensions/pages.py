@@ -8,7 +8,7 @@ import subprocess
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, EmittedEvent, Event, RunView
+from swarmory.core.extensions import Act, BaseExtension, EmittedEvent, Event, RouteDirective, RunView
 from swarmory.extensions.view import scope_group
 from swarmory.paths import check_path
 
@@ -228,6 +228,11 @@ class PagesExtension(BaseExtension):
                 },
             )
         ]
+
+    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind in ("a.pages.publish", "pages.published"):
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+        return None
 
     def on_event(self, ev: Event) -> None:
         if ev.kind != "pages.published":

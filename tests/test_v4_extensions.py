@@ -622,3 +622,70 @@ def test_cli_act_body_plain_text_and_json_envelope():
         parse_cli(["channels.send", "--json-body", '{"channel": "general"}', "--body", '{"text": "hi"}'])
     with pytest.raises(SystemExit):
         parse_cli(["issues.open", "--json-body", "not json", "--title", "x"])
+
+
+def test_trace_audit_regressions(tmp_path: Path):
+    """Regressions from 5-agent Modal run:
+    - pages.publish / pages.published must not wake the author or peers (with/without Wake & Embargo)
+    - parse_harbor_results preserves multi-line Docker/Modal build error tail, strips ANSI/Rich borders, and never clips tail for long exception names
+    - Modal SEAT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
+    """
+    from swarmory.extensions.jobs import _format_trial_error
+    from swarmory.sandboxes.modal import SEAT_WORKDIR
+
+    assert not SEAT_WORKDIR.startswith("/tmp")
+
+    # 1. Pages never wake author or peers (standalone, with Wake, and with Embargo in both orders)
+    for label, exts in (
+        ("pages-only", [PagesExtension()]),
+        ("pages+wake", [PagesExtension(), WakeExtension()]),
+        ("pages+embargo", [PagesExtension(), EmbargoExtension()]),
+        ("embargo+pages", [EmbargoExtension(), PagesExtension()]),
+    ):
+        woken: list[tuple[set[str], set[str]]] = []
+        cfg = {
+            "embargo": "embargo" in label,
+            "groups": [{"name": "ga", "branch": "ga"}, {"name": "gb", "branch": "gb"}] if "embargo" in label else [{"name": "all", "branch": "main"}],
+            "seats": (
+                [{"name": "dee", "group": "ga"}, {"name": "eli", "group": "ga"}, {"name": "bob", "group": "gb"}]
+                if "embargo" in label else
+                [{"name": "dee", "group": "all"}, {"name": "eli", "group": "all"}]
+            ),
+        }
+        rt = Runtime(tmp_path / label, cfg, SECRETS, extensions=exts, on_commit=lambda _evs, wt, ws: woken.append((set(wt), set(ws))))
+        try:
+            woken.clear()
+            rt.act("dee", act_bytes("pages.publish", "p1", {"slug": "dash", "title": "Dash", "format": "markdown", "body": "# Hi"}))
+            assert all(not wt and not ws for wt, ws in woken), f"{label} unexpectedly woke: {woken}"
+            assert rt.deliver("dee", after=0, wake_only=True)["wake"] is False
+            assert rt.deliver("eli", after=0, wake_only=True)["wake"] is False
+            pages_ext = next(e for e in exts if isinstance(e, PagesExtension))
+            assert pages_ext.snapshot({}, rt.view(viewer_seat="eli"))["pages"][0]["slug"] == "dash"
+            if "embargo" in label:
+                assert pages_ext.snapshot({}, rt.view(viewer_seat="bob"))["pages"] == []
+        finally:
+            rt.close()
+
+    # 2. Multi-line Harbor exception_message keeps both opening summary and failing tail without clipping end
+    trial_dir = tmp_path / "harbor_out" / "circuit-switch-01__abc"
+    trial_dir.mkdir(parents=True)
+    multiline_err = (
+        "docker compose up failed: " + ("x" * 130) + "\n"
+        + "\n".join(f"#{i} building layer step {i} ..." for i in range(2, 25))
+        + "\n#25 ERROR: No matching distribution found for uvicorn==0.34.0\n"
+    )
+    (trial_dir / "result.json").write_text(json.dumps({
+        "verifier_result": None,
+        "exception_info": {"exception_type": "EnvironmentStartError", "exception_message": multiline_err},
+    }), encoding="utf-8")
+    [tr] = parse_harbor_results(tmp_path / "harbor_out")
+    assert tr["ok"] is False
+    assert tr["error"].startswith("EnvironmentStartError: docker compose up failed:")
+    assert tr["error"].endswith("No matching distribution found for uvicorn==0.34.0")
+
+    # Edge cases: None/empty, Rich box borders, ANSI escapes
+    assert _format_trial_error(None, "ignored") is None
+    assert _format_trial_error("RuntimeError", "") == "RuntimeError"
+    rich_msg = "\x1b[31m╭───────────────╮\x1b[0m\n│ \x1b[31mBuild failed\x1b[0m │\n│ Step 2 error │\n╰───────────────╯"
+    formatted = _format_trial_error("RuntimeError", rich_msg)
+    assert formatted == "RuntimeError: Build failed\nStep 2 error" and "\x1b[" not in formatted and "╭" not in formatted

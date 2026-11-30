@@ -30,7 +30,7 @@ PROXY_SECRET_NAME = "swarmory-proxy-secrets"
 SERVER_SECRET_NAME = "swarmory-server-secrets"
 DATA_DIR = "/data"
 NVME_DIR = "/tmp/swarmory-nvme"
-SEAT_WORKDIR = "/tmp/swarmory-seat"
+SEAT_WORKDIR = "/var/lib/swarmory-seat"
 CODE_DIR = "/opt/swarmory"
 CACHE_DIR = "/tmp/cache"
 MAX_SANDBOX_TIMEOUT = 24 * 3600 - 60
@@ -114,7 +114,8 @@ def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
         image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return image.run_commands(
         f"printf '#!/bin/sh\\nPYTHONPATH={CODE_DIR} exec python3 -m swarmory.cli \"$@\"\\n' "
-        "> /usr/local/bin/swarmory && chmod 755 /usr/local/bin/swarmory"
+        f"> /usr/local/bin/swarmory && chmod 755 /usr/local/bin/swarmory "
+        f"&& mkdir -p {SEAT_WORKDIR} && chmod 1777 {SEAT_WORKDIR}"
     ).env({"PYTHONPATH": CODE_DIR})
 
 
@@ -991,7 +992,7 @@ async def run_modal_swarm(
                 try:
                     st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
                 except Exception as exc:
-                    logger.warning("Modal status poll transient error: %s", exc)
+                    logger.warning("Modal status poll transient error: %s: %s", type(exc).__name__, exc)
                     continue
                 if st_r.status_code != 200:
                     continue
@@ -1006,7 +1007,7 @@ async def run_modal_swarm(
                 try:
                     ev_r = await client.get(f"{server_url}/api/events?after={seen_op_seq}&limit=200", headers=view_hdr)
                 except Exception as exc:
-                    logger.warning("Modal events poll transient error: %s", exc)
+                    logger.warning("Modal events poll transient error: %s: %s", type(exc).__name__, exc)
                     ev_r = None
                 if ev_r is not None and ev_r.status_code == 200:
                     for ev in ev_r.json().get("events") or ():
@@ -1050,7 +1051,7 @@ async def run_modal_swarm(
                 try:
                     live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
                 except Exception as exc:
-                    logger.warning("Modal list_live transient error: %s", exc)
+                    logger.warning("Modal list_live transient error: %s: %s", type(exc).__name__, exc)
                     continue
                 for sname, sid in list(sb_ids.items()):
                     if sid not in live_ids:

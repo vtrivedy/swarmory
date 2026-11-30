@@ -128,6 +128,58 @@ def validate_harbor_task_dir(target: Path, config_path: Path | None = None) -> s
     return None
 
 
+def _clean_harbor_lines(text: str) -> list[str]:
+    """Strip ANSI escapes and Rich box-drawing borders, returning non-empty lines."""
+    if not text:
+        return []
+    clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    lines: list[str] = []
+    for raw in clean.splitlines():
+        s = raw.strip()
+        if not s or all(ch in "─━╭╮╰╯│┃═╔╗╚╝║ +-=" for ch in s):
+            continue
+        s = s.strip("│┃").strip()
+        if s:
+            lines.append(s)
+    return lines
+
+
+def _summarize_harbor_error(text: str, max_chars: int = 400) -> str:
+    """Extract the actionable tail of Harbor stderr/stdout, stripping ANSI and Rich box borders."""
+    if not text:
+        return ""
+    lines = _clean_harbor_lines(text)
+    joined = "\n".join(lines[-12:]) if lines else re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).strip()
+    return joined[-max_chars:].strip()
+
+
+def _format_trial_error(err_type: Any, raw_msg: Any, max_chars: int = 520) -> str | None:
+    if not err_type:
+        return None
+    et = str(err_type)
+    msg = str(raw_msg or "").strip()
+    if not msg:
+        return et
+    lines = _clean_harbor_lines(msg)
+    if not lines:
+        return et
+    if len(lines) == 1:
+        budget = max(80, max_chars - len(et) - 2)
+        return f"{et}: {lines[0][:budget]}"
+    head = lines[0][:140]
+    joined_all = "\n".join(lines)
+    if len(et) + 2 + len(joined_all) <= max_chars:
+        return f"{et}: {joined_all}"
+    prefix = f"{et}: {head} ... "
+    tail_budget = max(120, max_chars - len(prefix))
+    tail = _summarize_harbor_error(msg, max_chars=tail_budget)
+    if not tail:
+        return f"{et}: {head}"
+    if tail.startswith(head):
+        return f"{et}: {tail}"
+    return f"{prefix}{tail}"
+
+
 def parse_harbor_results(out_dir: Path) -> list[dict[str, Any]]:
     """Parse each Harbor trial's `result.json` reward and error under `out_dir`."""
     trials: list[dict[str, Any]] = []
@@ -146,10 +198,7 @@ def parse_harbor_results(out_dir: Path) -> list[dict[str, Any]]:
         if reward is None and rewards:
             reward = next((v for v in rewards.values() if isinstance(v, (int, float)) and not isinstance(v, bool)), None)
         info = data.get("exception_info") or {}
-        err_type = info.get("exception_type")
-        err_msg = str(info.get("exception_message") or "").strip().splitlines()
-        first_line = err_msg[0][:300] if err_msg else ""
-        error = (f"{err_type}: {first_line}" if first_line else str(err_type)) if err_type else None
+        error = _format_trial_error(info.get("exception_type"), info.get("exception_message"))
         ok = (not error) and isinstance(reward, (int, float)) and not isinstance(reward, bool) and float(reward) >= 1.0
         rec: dict[str, Any] = {"trial": path.parent.name, "reward": reward, "ok": ok, "error": error}
         if rewards:
@@ -231,23 +280,6 @@ def _run_interruptible(
             _kill_proc_group(proc)
         if register_proc is not None:
             register_proc(None)
-
-
-def _summarize_harbor_error(text: str, max_chars: int = 400) -> str:
-    """Extract the actionable tail of Harbor stderr/stdout, stripping ANSI and Rich box borders."""
-    if not text:
-        return ""
-    clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
-    lines: list[str] = []
-    for raw in clean.splitlines():
-        s = raw.strip()
-        if not s or all(ch in "─━╭╮╰╯│┃═╔╗╚╝║ +-=" for ch in s):
-            continue
-        s = s.strip("│┃").strip()
-        if s:
-            lines.append(s)
-    joined = "\n".join(lines[-12:]) if lines else clean.strip()
-    return joined[-max_chars:].strip()
 
 
 def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
