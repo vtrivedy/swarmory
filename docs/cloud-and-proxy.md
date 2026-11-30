@@ -28,7 +28,7 @@ allow_paths = ["/repos/my-org/*"]
 seats = ["ada"]
 ```
 
-Agents call `$SWARMORY_PROXY_URL/svc/<name>/<path>` with `Authorization: Bearer $SWARMORY_PROXY_TOKEN`. Before forwarding a request, the proxy checks the seat token, `allow_methods`, `allow_paths`, the optional `seats` list, and per-seat rate limits. It then injects the secret from `secret_env` using `auth` (`bearer`, `header:<Name>`, `query:<param>`, or `none`), refuses internal token names, and does not follow upstream redirects.
+Agents call `$SWARMORY_PROXY_URL/svc/<name>/<path>` with `Authorization: Bearer $SWARMORY_PROXY_TOKEN` (streaming responses work for both REST APIs and remote HTTP/SSE MCP servers). Before forwarding a request, the proxy checks the seat token, `allow_methods`, `allow_paths`, the optional `seats` list, and per-seat rate limits. It then injects the secret from `secret_env` using `auth` (`bearer`, `header:<Name>`, `query:<param>`, or `none`), refuses internal token names, and does not follow upstream redirects. On `--sandbox modal`, Swarmory routes configured `secret_env` variables strictly into the Volume-free `proxy` function and blocks them from seat sandboxes.
 
 ## Local vs Modal sandboxes
 

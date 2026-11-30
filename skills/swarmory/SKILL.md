@@ -158,6 +158,8 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 | `stagger` | Startup wave ramp-up (`batch_size = 10`, `max_wait_seconds = 30`, auto-dormant when `N <= batch_size`). |
 | `winddown` | Wrap-up notices near wall time (`60s`), tick (`2`), or budget (`0.9`) limits. |
 | `stall` | Flags silent or crashed seats (`heartbeat_timeout = 120`, `activity_timeout_ticks = 10`). |
+| `pages` | Opt-in agent-owned HTML/Markdown review pages (`pages.publish` inline or from `git_repo`) rendered in a sandboxed iframe in `swarmory view`. |
+| `compute` | Opt-in direct hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
 
 ---
 
@@ -180,4 +182,5 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - **Separate teams + proof checker + periodic sharing (DeepMind Lean/quantum style):** Multi-group `embargo` with `share_every = 20` and `share_only = ["notebook.recorded"]` + a `ProofGateExtension` blocking `git.land` until a check passes.
 - **Big swarms & equal-budget comparisons (Hugging Face Swarms style):** 20 to 250+ seats with `stagger` (`batch_size = 10`, `max_wait_seconds = 30`), `--upstream-proxy` for vLLM / open-weight models, `embargo` + `strict_budget = true` + `swarmory compare`, and `--record-llm` + `swarmory export --format trajectories`.
 - **Chat & voting swarms (SwarmChat style):** `kit = "chat"` (channels, private DMs, threads, `$0` idle sleep, no git repo) + a 30-line `VotesExtension` for reactions/voting.
-- **Custom topologies & roles:** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]` and `private_prompt = "..."` per `[[seat]]`.
+- **Custom topologies & roles:** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]`, `[seat.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[seat]]`.
+- **Proxied external credentials:** Add `[[proxy_service]]` blocks in `design.toml` to expose external HTTP APIs or MCP servers at `$SWARMORY_PROXY_URL/svc/<name>` without placing raw secrets inside seat containers.

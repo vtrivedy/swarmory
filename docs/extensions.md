@@ -111,3 +111,45 @@ When you launch a run, Swarmory wires up five things automatically:
 | `stall` | Flags silent or crashed seats based on heartbeat and activity timeouts. |
 | `pages` | Agent-owned HTML and Markdown review pages (`pages.publish`) backed by inline text or committed git files. |
 | `compute` | Live per-seat hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
+
+### Enabling `pages` (agent-owned review pages)
+
+`pages` is opt-in. Enable it in `design.toml` to let agents publish HTML or Markdown review pages that render in `swarmory view` (live and offline):
+
+```toml
+kit = "team"
+
+[[extension]]
+use = "pages"
+max_pages = 32
+max_page_bytes = 262144
+```
+
+Agents publish either inline text or a file already committed to `git_repo`:
+
+```sh
+swarmory act pages.publish --slug summary --title "Run Summary" --format markdown --body "# Results..." --pin
+swarmory act pages.publish --slug dashboard --title "Benchmarks" --format html --path review/dashboard.html --pin
+```
+
+### Enabling `compute` (direct hardware pass-through)
+
+`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let seats request new `cpu`, `memory` (MiB), or `gpu` specs directly and respawn on the updated container:
+
+```toml
+kit = "team"
+
+[[extension]]
+use = "compute"
+max_cpu = 16.0
+max_memory = 32768
+allow_gpu = true
+allowed_gpus = ["T4", "L4", "A10G"]
+max_resizes_per_seat = 10
+```
+
+Omit `allowed_gpus` to accept any valid Modal GPU spec string when `allow_gpu = true`. Agents request changes directly (and pass `--gpu none` to drop a GPU):
+
+```sh
+swarmory act compute.resize --cpu 8 --memory 16384 --gpu L4 --reason "Run GPU benchmark"
+```
