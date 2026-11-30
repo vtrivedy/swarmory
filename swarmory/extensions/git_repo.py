@@ -217,7 +217,7 @@ class GitRepoExtension(BaseExtension):
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
         self.verify_fn = verify_fn or _sandbox_verify_tree
-        self.verbs = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
+        self.actions = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
 
         self._groups: dict[str, _GroupGitState] = {}
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
@@ -657,7 +657,7 @@ class GitRepoExtension(BaseExtension):
             query, method = request.url.query, request.method.upper()
             svc = parse_qs(query).get("service")
             if (rest == "/info/refs" and (method != "GET" or not svc or len(svc) != 1 or svc[0] not in GIT_SERVICES)) or (rest != "/info/refs" and method != "POST"):
-                return JSONResponse({"error": "unauthorized_verb", "text": "disallowed git request"}, status_code=403)
+                return JSONResponse({"error": "unauthorized_action", "text": "disallowed git request"}, status_code=403)
             is_push = rest == "/git-receive-pack"
             if is_push:
                 if not self._check_push_rate(seat):

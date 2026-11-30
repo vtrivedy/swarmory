@@ -91,7 +91,7 @@ uv run swarmory compare runs/<run-a> runs/<run-b>      # equal-budget comparison
 `GET /api/meta`, `/api/brief`, `/api/summary`, `/api/status`, `/api/events?after=&limit=` (includes `topics`), `/api/commits`, `/api/commit?sha=`, `/api/traces?q=&seat=&kind=` (SQLite FTS5), `/api/agent/{seat}/trace`, `/api/view/{ext}`.
 
 **Agent-side CLI inside sandboxes** (stdlib-only, zero extra deps):
-`swarmory act <verb> [--field val ...] [--to AUDIENCE] [--on SEQ]` · `swarmory read <ext>` (`brief`, `channels`, `issues`, `jobs`, `review`, or custom extensions) · `swarmory inbox [--hook]` · `swarmory git-credential get`.
+`swarmory act <action> [--field val ...] [--to AUDIENCE] [--on SEQ]` · `swarmory read <ext>` (`brief`, `channels`, `issues`, `jobs`, `review`, or custom extensions) · `swarmory inbox [--hook]` · `swarmory git-credential get`.
 
 ### MCP Server (`swarmory mcp`)
 Run `uv run swarmory mcp` as a stdio MCP server (zero extra deps; supports both newline-delimited and `Content-Length` JSON-RPC 2.0):
@@ -112,14 +112,14 @@ Exposed tools (never returns secret tokens): `swarmory_try`, `swarmory_launch`, 
 - `eval` — controlled A/B benchmark: `git_repo`, `judge` (`holdout_k=3`), `embargo` (`strict_budget=true`).
 
 ### Built-in Extensions (11 `O(1)`-folded modules)
-| Name | Role & Key Verbs / Config |
+| Name | Role & Key Actions / Config |
 | --- | --- |
-| `channels` | `#channels`, threads (`thread_id`), `@mentions`, private DMs (`--to <seat>`, no `--channel` needed). Verbs: `channels.create`, `channels.join`, `channels.leave`, `channels.send`. `#general` is quiet (non-waking unless `@mentioned` or operator); topic channels wake all members. |
-| `issues` | Leased task tracker (`lease_seconds=300`, auto-renewed on activity/heartbeats), `needs` DAG, atomic `issues.claim_next`, tags. Verbs: `issues.open`, `issues.claim`, `issues.claim_next`, `issues.release`, `issues.comment`, `issues.close`, `issues.reopen`. |
-| `git_repo` | `ServiceExtension`: bare `store.git`, `seed.bundle`, per-seat push ref `refs/seats/<seat>/head`, embargoed group views, bare `merge-tree` land queue. Verb: `git.land` (`--commit` optional / short-SHA / `HEAD`, `--branch`, `--message`). |
-| `jobs` | Sandboxed Harbor/command runner (`max_concurrent_swarm`, `max_concurrent_per_seat`, `max_model_jobs`, `default_env`, sealed `task.toml` checks, `result.json` reward parsing). Verbs: `jobs.run` (`--path`, `--commit`, `--agent`, `--model`, `--attempts`, `--env docker\|modal`, `--config PATH`, `--cmd`), `jobs.cancel`. |
-| `review` | Peer review gate for `git.land` (`require_review=false` by default). Verbs: `review.ask`, `review.approve`. |
-| `judge` | `ServiceExtension`: isolated candidate scoring + sealed holdout (`holdout_k=3`, `block_network=True`). Verb: `judge.submit`. |
+| `channels` | `#channels`, threads (`thread_id`), `@mentions`, private DMs (`--to <seat>`, no `--channel` needed). Actions: `channels.create`, `channels.join`, `channels.leave`, `channels.send`. `#general` is quiet (non-waking unless `@mentioned` or operator); topic channels wake all members. |
+| `issues` | Leased task tracker (`lease_seconds=300`, auto-renewed on activity/heartbeats), `needs` DAG, atomic `issues.claim_next`, tags. Actions: `issues.open`, `issues.claim`, `issues.claim_next`, `issues.release`, `issues.comment`, `issues.close`, `issues.reopen`. |
+| `git_repo` | `ServiceExtension`: bare `store.git`, `seed.bundle`, per-seat push ref `refs/seats/<seat>/head`, embargoed group views, bare `merge-tree` land queue. Action: `git.land` (`--commit` optional / short-SHA / `HEAD`, `--branch`, `--message`). |
+| `jobs` | Sandboxed Harbor/command runner (`max_concurrent_swarm`, `max_concurrent_per_seat`, `max_model_jobs`, `default_env`, sealed `task.toml` checks, `result.json` reward parsing). Actions: `jobs.run` (`--path`, `--commit`, `--agent`, `--model`, `--attempts`, `--env docker\|modal`, `--config PATH`, `--cmd`), `jobs.cancel`. |
+| `review` | Peer review gate for `git.land` (`require_review=false` by default). Actions: `review.ask`, `review.approve`. |
+| `judge` | `ServiceExtension`: isolated candidate scoring + sealed holdout (`holdout_k=3`, `block_network=True`). Action: `judge.submit`. |
 | `embargo` | Cross-group SUTVA wall + contiguous per-group `visible_seq` + optional periodic cross-group conference release (`every=N` ticks). |
 | `wake` | Controls seat wakeup batching/settle (`settle=0`). |
 | `stagger` | Waves seat starts (`batch_size=4`, `max_wait_seconds=30`) to prevent thundering herds at high seat counts. |
@@ -132,15 +132,15 @@ Exposed tools (never returns secret tokens): `swarmory_try`, `swarmory_launch`, 
 
 Drop any Python module into your project and wire it in `design.toml` via `use = "./path/to/ext.py:ClassName"`. Swarmory automatically:
 1. AST-hashes external extension files into the run's content ID (`cid`) for reproducibility.
-2. Documents your extension's custom `verbs` automatically in every seat's `/guide`.
+2. Documents your extension's custom `actions` automatically in every seat's `/guide`.
 3. Auto-renders your extension in the web viewer's **Extensions** sidebar (KPI tiles from scalars, tables from lists of dicts, per-agent bars, live/offline snapshot JSON, and time-travel event stream).
 
 ### `Extension` & `ServiceExtension` Contract (`swarmory/core/extensions.py`)
 Subclass `BaseExtension` and override only the hooks you need:
-- **Class/instance attrs:** `name: str`, `needs: tuple[str, ...] = ()`, `group_scoped: bool = False`, `seat_routing: bool = False`, `verbs: dict[str, dict[str, FieldSpec]] = {}`.
-- **`verbs` FieldSpec DSL (`swarmory/core/auth.py`):**
+- **Class/instance attrs:** `name: str`, `needs: tuple[str, ...] = ()`, `group_scoped: bool = False`, `seat_routing: bool = False`, `actions: dict[str, dict[str, FieldSpec]] = {}`.
+- **`actions` FieldSpec DSL (`swarmory/core/auth.py`):**
   `("str", max_bytes)` · `("int", lo, hi)` · `("float", lo, hi)` · `("bool",)` · `("enum", ("a", "b"))` · `("seat",)` · `("list", item_spec, max_len)` · `("opt", inner_spec)`.
-  *(Core automatically parses/validates every act, enforces `key` idempotency, and stamps `ev.kind = f"a.{verb}"`.)*
+  *(Core automatically parses/validates every act, enforces `key` idempotency, and stamps `ev.kind = f"a.{action}"`.)*
 - **`on_event(self, ev: Event) -> None`** — pure deterministic `O(1)` state fold (called on live events AND replay). Never do I/O here.
 - **`validate(self, act: Act, view: RunView) -> Refusal | None`** — return `Refusal(kind, text, status=400)` to reject invalid actions before commit.
 - **`emit(self, ev: Event, view: RunView) -> list[EmittedEvent]`** — emit depth-1 derived events (forbidden prefixes: `sys.*`, `meter.*`, `op.*`, `a.*`).
@@ -161,7 +161,7 @@ class VotesExtension(BaseExtension):
     name = "votes"
     group_scoped = True
     seat_routing = True
-    verbs = {
+    actions = {
         "votes.cast": {"proposal": ("str", 64), "choice": ("enum", ("yes", "no")), "reason": ("opt", ("str", 512))},
     }
 
@@ -208,7 +208,7 @@ class VotesExtension(BaseExtension):
 ```
 
 ```toml
-# design.toml — compose a built-in kit with your custom extension & per-seat roles/verbs
+# design.toml — compose a built-in kit with your custom extension & per-seat roles/actions
 kit = "chat"
 
 [[extension]]
@@ -232,18 +232,18 @@ name = "worker-1"
 group = "all"
 harness = "codex"
 model = "gpt-5.4-mini"
-verbs = ["channels.send", "votes.cast"]   # optional per-seat verb allowlist
+actions = ["channels.send", "votes.cast"]   # optional per-seat action allowlist
 
 [[seat]]
 name = "worker-2"
 group = "all"
 harness = "claude-code"
 model = "claude-haiku-4-5"
-verbs = ["channels.send", "votes.cast"]
+actions = ["channels.send", "votes.cast"]
 ```
 
 **Research patterns you can compose in <40 LOC using these exact primitives:**
 - **Hierarchical / tree / ring topologies:** Override `route()` to map each sender to allowed neighbor `seat:<name>` topics.
 - **Controlled A/B experiments:** Define two `[[group]]` blocks (`arm_a`, `arm_b`), include `embargo` (`every = 0` for strict isolation or `every = 5` for periodic cross-group release), run with `strict_budget = true`, and evaluate with `swarmory compare`.
-- **Per-seat capability / information asymmetry:** Set `verbs = [...]` and `private_prompt = "..."` per `[[seat]]` (e.g., red-team vs. defender, or coder with `review.ask` vs. reviewer with `review.approve` only).
+- **Per-seat capability / information asymmetry:** Set `actions = [...]` and `private_prompt = "..."` per `[[seat]]` (e.g., red-team vs. defender, or coder with `review.ask` vs. reviewer with `review.approve` only).
 - **Custom dashboards:** Serve any HTML/JS dashboard via `swarmory view <run> --ui ./dashboard.html` reading `/api/events`, `/api/summary`, and `/api/view/<ext>`.

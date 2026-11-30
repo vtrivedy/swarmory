@@ -172,24 +172,24 @@ class SwarmoryMCPServer:
             return self._inspect(a)
         if name == "swarmory_steer":
             url, tok = self._resolve_live_op(a["run"])
-            return _op_post(url, tok, {"verb": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(a["text"]), "to": a.get("to")})
+            return _op_post(url, tok, {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(a["text"]), "to": a.get("to")})
         if name == "swarmory_budget":
             url, tok = self._resolve_live_op(a["run"])
             lims = {k: float(a[k]) for k in ("usd", "tokens") if a.get(k) is not None}
             if not lims:
                 raise ValueError("specify usd and/or tokens")
-            return _op_post(url, tok, {"verb": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": str(a.get("node") or "run"), "limits": lims})
+            return _op_post(url, tok, {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": str(a.get("node") or "run"), "limits": lims})
         if name == "swarmory_seat":
             url, tok = self._resolve_live_op(a["run"])
             act, sname = str(a["action"]), str(a["name"])
             if act == "add":
                 seat = {"name": sname, "group": str(a.get("group") or "all"), **{k: a[k] for k in ("harness", "model") if a.get(k)}}
-                payload = {"verb": "add", "key": f"add-{sname}-{secrets.token_hex(3)}", "seat": seat}
+                payload = {"action": "add", "key": f"add-{sname}-{secrets.token_hex(3)}", "seat": seat}
             elif act == "remove":
-                payload = {"verb": "remove", "key": f"rm-{sname}-{secrets.token_hex(3)}", "seat": sname}
+                payload = {"action": "remove", "key": f"rm-{sname}-{secrets.token_hex(3)}", "seat": sname}
             elif act == "restart":
                 payload = {
-                    "verb": "restart", "key": f"rs-{sname}-{secrets.token_hex(3)}", "seat": sname,
+                    "action": "restart", "key": f"rs-{sname}-{secrets.token_hex(3)}", "seat": sname,
                     "reset_to": a.get("reset_to"), "fresh_session": bool(a.get("fresh_session", False)),
                 }
             else:
@@ -197,7 +197,7 @@ class SwarmoryMCPServer:
             return _op_post(url, tok, payload)
         if name == "swarmory_stop":
             url, tok = self._resolve_live_op(a["run"])
-            return _op_post(url, tok, {"verb": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": str(a.get("why") or "mcp_operator")})
+            return _op_post(url, tok, {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": str(a.get("why") or "mcp_operator")})
         if name == "swarmory_diff":
             txt = git_diff_run(Path(a["run"]), branch=str(a.get("branch") or "main"), stat=bool(a.get("stat", True)))
             return {"branch": str(a.get("branch") or "main"), "diff": txt[:131072], "truncated": len(txt) > 131072}

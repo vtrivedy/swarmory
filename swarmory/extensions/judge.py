@@ -81,7 +81,7 @@ class JudgeExtension(BaseExtension):
         self._queue: asyncio.Queue[tuple[str, str]] | None = None
         self._worker_task: asyncio.Task[Any] | None = None
         self._pending_aids: list[tuple[str, str]] = []
-        self.verbs = {
+        self.actions = {
             "judge.submit": {
                 "target": ("opt", ("str", 64)), "commit": ("str", 40),
                 "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024)),

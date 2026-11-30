@@ -859,10 +859,10 @@ button.drow:hover { background: var(--hover); }
         touchActive(b.seat, ev.ts, 2);
       } else if (ev.kind === "sys.refusal") {
         const seat = b.seat || ev.to;
-        refusals.push({ seq: ev.seq, ts: ev.ts, seat, verb: b.verb || "", kind: b.kind || "refusal", text: b.text || "" });
+        refusals.push({ seq: ev.seq, ts: ev.ts, seat, action: b.action || "", kind: b.kind || "refusal", text: b.text || "" });
         if (seat && seatsMap.has(seat)) {
           seatsMap.get(seat).refusals++;
-          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "err", label: `${b.verb}: ${b.kind}` });
+          seatsMap.get(seat).markers.push({ ts: ev.ts, type: "err", label: `${b.action}: ${b.kind}` });
         }
       } else if (ev.kind === "a.channels.create") {
         const cname = b.name || "channel";
@@ -1680,12 +1680,12 @@ button.drow:hover { background: var(--hover); }
         } else if (ev.kind === "git.conflict" && b.by === name) {
           items.push({ ts: ev.ts, cat: "git", kdCls: "bad", kd: "✕ conflict", html: `${esc(b.reason || "merge conflict")} on <code>${esc(b.branch || "main")}</code> (${(b.conflicts || []).length} files)` });
         } else if (ev.kind.startsWith("a.issues.") && ev.by === name) {
-          const verb = ev.kind.replace("a.issues.", "");
-          items.push({ ts: ev.ts, cat: "issues", kdCls: "", kd: `issue ${verb}`, html: `${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || b.note || (b.tags ? "tags: " + b.tags.join(", ") : ""))}` });
+          const action = ev.kind.replace("a.issues.", "");
+          items.push({ ts: ev.ts, cat: "issues", kdCls: "", kd: `issue ${action}`, html: `${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || b.note || (b.tags ? "tags: " + b.tags.join(", ") : ""))}` });
         } else if (ev.kind === "issues.claimed" && b.assignee === name) {
           items.push({ ts: ev.ts, cat: "issues", kdCls: "good", kd: "claimed", html: `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ${esc(b.title || "")}` });
         } else if (ev.kind === "sys.refusal" && (b.seat || ev.to) === name) {
-          items.push({ ts: ev.ts, cat: "refusals", kdCls: "bad", kd: `refused`, html: `<code>${esc(b.verb || "")}</code> — ${esc(b.kind || "")}: ${esc(b.text || "")}` });
+          items.push({ ts: ev.ts, cat: "refusals", kdCls: "bad", kd: `refused`, html: `<code>${esc(b.action || "")}</code> — ${esc(b.kind || "")}: ${esc(b.text || "")}` });
         }
       }
       const flt = items.filter(it => S.agentActionFilter === "all" || it.cat === S.agentActionFilter);
@@ -1728,7 +1728,7 @@ button.drow:hover { background: var(--hover); }
         else if (ev.kind.startsWith("a.issues.")) summary = `<b>${esc(ev.by)}</b> ${esc(ev.kind.replace("a.issues.", "issue "))} ${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || "")}`;
         else if (ev.kind === "issues.claimed") summary = `Assigned <button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> (${esc(b.title || "")})`;
         else if (ev.kind === "winddown.notice") summary = `<b>Winddown:</b> ${esc(b.text || "")}`;
-        else if (ev.kind === "sys.refusal") summary = `<b>Refused</b> <code>${esc(b.verb || "")}</code>: ${esc(b.text || "")}`;
+        else if (ev.kind === "sys.refusal") summary = `<b>Refused</b> <code>${esc(b.action || "")}</code>: ${esc(b.text || "")}`;
         else summary = `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 160))}`;
         return `<div class="drow ${priv && !isSelf ? "priv-row" : ""}" style="grid-template-columns:46px 145px minmax(0,1fr)"><time>${fmtRel(ev.ts)}</time><div>${visBadge}</div><div class="tx">${summary}</div></div>`;
       }).join("");

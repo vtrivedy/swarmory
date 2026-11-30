@@ -12,7 +12,7 @@ INTERNAL_KINDS = frozenset({"sys.boot", "sys.session", "sys.tick", "sys.heartbea
 @dataclass(frozen=True, slots=True)
 class Act:
     by: str
-    verb: str
+    action: str
     kind: str
     key: str
     to: str | None
@@ -39,7 +39,7 @@ class EmittedEvent:
 class Extension(Protocol):
     name: str
     needs: tuple[str, ...]
-    verbs: dict[str, dict[str, FieldSpec]]
+    actions: dict[str, dict[str, FieldSpec]]
     group_scoped: bool
     seat_routing: bool
     def on_event(self, ev: Event) -> None: ...
@@ -55,7 +55,7 @@ class ServiceExtension(Protocol):
     def before_tick(self, rt: Any) -> bool: ...
     def routes(self, rt: Any) -> list[Any]: ...
 class BaseExtension:
-    name, needs, verbs, group_scoped, seat_routing = "", (), {}, False, False
+    name, needs, actions, group_scoped, seat_routing = "", (), {}, False, False
     def on_event(self, ev: Event) -> None: return None
     def validate(self, act: Act, view: "RunView") -> Refusal | None: return None
     def route(self, ev: Event, view: "RunView") -> RouteDirective | None: return None
@@ -103,13 +103,13 @@ class RunView:
 
 class ExtensionHost:
     def __init__(self, extensions: list[Any]):
-        self.list, self.by_name, self.verbs = list(extensions), {}, {}
+        self.list, self.by_name, self.actions = list(extensions), {}, {}
         for ext in self.list:
             if not (name := getattr(ext, "name", "")) or name in self.by_name: raise ValueError(f"invalid or duplicate extension name: {name!r}")
             self.by_name[name] = ext
-            for rv, fields in (getattr(ext, "verbs", None) or {}).items():
-                if (v := rv if "." in rv else f"{name}.{rv}").startswith(RESERVED_NS) or v in self.verbs: raise ValueError(f"reserved or duplicate verb: {v!r}")
-                self.verbs[v] = dict(fields)
+            for rv, fields in (getattr(ext, "actions", None) or {}).items():
+                if (v := rv if "." in rv else f"{name}.{rv}").startswith(RESERVED_NS) or v in self.actions: raise ValueError(f"reserved or duplicate action: {v!r}")
+                self.actions[v] = dict(fields)
         for ext in self.list:
             if miss := [d for d in (getattr(ext, "needs", ()) or ()) if d not in self.by_name]: raise ValueError(f"extension {ext.name!r} requires missing {miss[0]!r}")
     def on_event(self, ev: Event) -> None:

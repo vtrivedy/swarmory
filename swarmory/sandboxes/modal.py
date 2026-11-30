@@ -939,7 +939,7 @@ async def run_modal_swarm(
                     break
 
             try:
-                await client.post(f"{server_url}/op", headers=op_hdr, json={"verb": "stop", "key": f"modal-stop-{tag}", "why": "completed"})
+                await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "why": "completed"})
                 # Poll /healthz until async stop_extensions() (incl. sealed holdout + backup_now + vol.commit) completes
                 end_wait = time.monotonic() + (180.0 if modal_mod is None else 2.0)
                 step = 2.0 if modal_mod is None else max(0.01, poll_interval)

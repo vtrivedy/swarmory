@@ -394,7 +394,7 @@ async def test_judge_extension_uses_v4_sandboxes_directly(tmp_path: Path):
         assert tip
         run_git(git_ext.store_path, "update-ref", "refs/seats/alice/head", tip)
         git_ext.record_push(rt, "alice", tip, "refs/seats/alice/head", 32)
-        rt.act("alice", json.dumps({"verb": "judge.submit", "key": "s1", "body": {"target": "t1", "commit": tip}}).encode())
+        rt.act("alice", json.dumps({"action": "judge.submit", "key": "s1", "body": {"target": "t1", "commit": tip}}).encode())
         await judge_ext.drain()
         scores = [e for e in rt.log.iter_events() if e.kind == "judge.score"]
         assert len(scores) == 1
@@ -738,13 +738,13 @@ async def test_async_launcher_waves_liveness_and_live_ops_modal_and_local(tmp_pa
         assert "s1" not in launcher_m.stale_seats
 
         # Live op.add launches new seat sandbox
-        await launcher_m.apply_op({"verb": "add", "key": "op-add-1", "seat": {"name": "s6", "group": "all", "harness": "mock"}})
+        await launcher_m.apply_op({"action": "add", "key": "op-add-1", "seat": {"name": "s6", "group": "all", "harness": "mock"}})
         assert "s6" in launcher_m.sandbox_ids
         assert len(await modal_sb.list_live({"run": "run-modal-ops"})) == 7
 
         # Live op.restart replaces sandbox with new gen=2 + fresh_session=1
         old_s0 = launcher_m.sandbox_ids["s0"]
-        await launcher_m.apply_op({"verb": "restart", "key": "op-rst-1", "seat": "s0", "fresh_session": True})
+        await launcher_m.apply_op({"action": "restart", "key": "op-rst-1", "seat": "s0", "fresh_session": True})
         new_s0 = launcher_m.sandbox_ids["s0"]
         assert new_s0 != old_s0
         assert fake_modal.sandboxes[old_s0].terminated is True
@@ -753,17 +753,17 @@ async def test_async_launcher_waves_liveness_and_live_ops_modal_and_local(tmp_pa
 
         # Live op.remove terminates sandbox cleanly
         old_s6 = launcher_m.sandbox_ids["s6"]
-        await launcher_m.apply_op({"verb": "remove", "key": "op-rm-1", "seat": "s6"})
+        await launcher_m.apply_op({"action": "remove", "key": "op-rm-1", "seat": "s6"})
         assert "s6" not in launcher_m.sandbox_ids
         assert fake_modal.sandboxes[old_s6].terminated is True
 
         # Live op.budget & op.steer
-        await launcher_m.apply_op({"verb": "budget", "key": "op-bud-1", "node": "run", "limits": {"usd": 25.0}})
+        await launcher_m.apply_op({"action": "budget", "key": "op-bud-1", "node": "run", "limits": {"usd": 25.0}})
         assert rt_m.budgets.limits["run"]["usd"] == 25.0
-        await launcher_m.apply_op({"verb": "steer", "key": "op-str-1", "text": "focus on tests"})
+        await launcher_m.apply_op({"action": "steer", "key": "op-str-1", "text": "focus on tests"})
 
         # Live op.stop ends runtime and terminates all sandboxes with 0 leaks
-        await launcher_m.apply_op({"verb": "stop", "key": "op-stop-1", "why": "operator_done"})
+        await launcher_m.apply_op({"action": "stop", "key": "op-stop-1", "why": "operator_done"})
         assert rt_m.ended is True
         assert await modal_sb.list_live({"run": "run-modal-ops"}) == []
     finally:
@@ -795,7 +795,7 @@ async def test_async_launcher_waves_liveness_and_live_ops_modal_and_local(tmp_pa
         await launcher_l.start_waves()
         assert set(launcher_l.sandbox_ids) == {"fast", "sleeper"}
         # Remove sleeper live -> terminates subprocess immediately
-        await launcher_l.apply_op({"verb": "remove", "key": "rm-sleep", "seat": "sleeper"})
+        await launcher_l.apply_op({"action": "remove", "key": "rm-sleep", "seat": "sleeper"})
         assert "sleeper" not in launcher_l.sandbox_ids
         # Wait for fast seat to exit 0 and launcher.run() to finish cleanly
         summary = await launcher_l.run(timeout_seconds=3.0)
@@ -922,20 +922,20 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
         assert set(launcher.sandbox_ids) == {"s0"}
 
         # 1. Direct rt.op (simulating POST /op -> op_callback=launcher.reconcile_op) spawns & restarts seats
-        ev_add = rt.op({"verb": "add", "key": "live-add-1", "seat": {"name": "s1", "group": "all", "harness": "mock"}})
+        ev_add = rt.op({"action": "add", "key": "live-add-1", "seat": {"name": "s1", "group": "all", "harness": "mock"}})
         await launcher.reconcile_op(ev_add)
         assert "s1" in launcher.sandbox_ids
 
         old_s0 = launcher.sandbox_ids["s0"]
-        ev_rst = rt.op({"verb": "restart", "key": "live-rst-1", "seat": "s0", "fresh_session": True})
+        ev_rst = rt.op({"action": "restart", "key": "live-rst-1", "seat": "s0", "fresh_session": True})
         await launcher.reconcile_op(ev_rst)
         assert launcher.sandbox_ids["s0"] != old_s0
         assert fake_modal.sandboxes[old_s0].terminated is True
 
         # 2. check_liveness() also catches direct rt.op add + restart (session bump) even without callback
-        rt.op({"verb": "add", "key": "live-add-2", "seat": {"name": "s2", "group": "all", "harness": "mock"}})
+        rt.op({"action": "add", "key": "live-add-2", "seat": {"name": "s2", "group": "all", "harness": "mock"}})
         prev_s1 = launcher.sandbox_ids["s1"]
-        rt.op({"verb": "restart", "key": "live-rst-2", "seat": "s1"})
+        rt.op({"action": "restart", "key": "live-rst-2", "seat": "s1"})
         res = await launcher.check_liveness()
         assert "s2" in res["restarted"] and "s2" in launcher.sandbox_ids
         assert "s1" in res["restarted"] and launcher.sandbox_ids["s1"] != prev_s1

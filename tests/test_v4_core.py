@@ -63,7 +63,7 @@ def _base_config(seats: list[dict] | None = None, **extra) -> dict:
 class PingExt(BaseExtension):
     name = "ping"
     group_scoped = True
-    verbs = {
+    actions = {
         "ping.say": {
             "text": ("str", 512),
             "score": ("opt", ("float", -1.0, 100.0)),
@@ -224,8 +224,8 @@ def test_event_log_wal_concurrency_backup_and_jsonl(tmp_path: Path):
         log.close()
 
 
-# 3. Auth tokens, float/bool/list-256 verbs, seen_cursor meta stripped on delivery, depth-1 emit
-def test_auth_verbs_meta_and_depth1_emit(tmp_path: Path):
+# 3. Auth tokens, float/bool/list-256 actions, seen_cursor meta stripped on delivery, depth-1 emit
+def test_auth_actions_meta_and_depth1_emit(tmp_path: Path):
     rt = Runtime(tmp_path, _base_config(), _make_secrets(), extensions=[PingExt(emit_chain=True)])
     try:
         # Token fencing
@@ -237,7 +237,7 @@ def test_auth_verbs_meta_and_depth1_emit(tmp_path: Path):
         # Float, bool, list up to 256, meta watermark
         tags_200 = [f"t{i}" for i in range(200)]
         ev = rt.act("a1", json.dumps({
-            "verb": "ping.say",
+            "action": "ping.say",
             "key": "k1",
             "body": {"text": "hello", "score": 98.5, "urgent": True, "tags": tags_200},
             "meta": {"turn": 1, "seen_cursor": 3, "call_id": "c-1"},
@@ -255,7 +255,7 @@ def test_auth_verbs_meta_and_depth1_emit(tmp_path: Path):
             {"text": "x", "tags": ["a"] * 257},
         ]:
             with pytest.raises(Refusal):
-                rt.act("a1", json.dumps({"verb": "ping.say", "key": f"bad-{id(bad_body)}", "body": bad_body}).encode())
+                rt.act("a1", json.dumps({"action": "ping.say", "key": f"bad-{id(bad_body)}", "body": bad_body}).encode())
 
         # Depth-1 emit: ping.alert emitted, ping.alert2 MUST NOT be emitted
         all_evs = rt.log.iter_events()
@@ -271,7 +271,7 @@ def test_auth_verbs_meta_and_depth1_emit(tmp_path: Path):
         assert not any(e.kind == "sys.deliver" for e in rt.log.iter_events())
 
         # Session bump invalidates old token
-        rt.op({"verb": "restart", "key": "op-r1", "seat": "a1"})
+        rt.op({"action": "restart", "key": "op-r1", "seat": "a1"})
         with pytest.raises(Refusal):
             rt.verify_seat_token(t1)
         assert rt.verify_seat_token(rt.seat_token("a1"))["name"] == "a1"
@@ -321,8 +321,8 @@ def test_sutva_group_scoped_embargo(tmp_path: Path):
     )
     rt = Runtime(tmp_path, cfg, _make_secrets(), extensions=[PingExt(), EmbargoTestExt()])
     try:
-        rt.act("r1", json.dumps({"verb": "ping.say", "key": "r-1", "body": {"text": "secret-red"}}).encode())
-        rt.act("b1", json.dumps({"verb": "ping.say", "key": "b-1", "body": {"text": "secret-blue"}}).encode())
+        rt.act("r1", json.dumps({"action": "ping.say", "key": "r-1", "body": {"text": "secret-red"}}).encode())
+        rt.act("b1", json.dumps({"action": "ping.say", "key": "b-1", "body": {"text": "secret-blue"}}).encode())
 
         # Delivery isolation
         red_del = rt.deliver("r1", after=0)
@@ -350,16 +350,16 @@ def test_sutva_group_scoped_embargo(tmp_path: Path):
 
         # Runtime.act() SUTVA guard: cross-group ("seat",) field and cross-group `to` rejected
         with pytest.raises(Refusal) as r_seat:
-            rt.act("r1", json.dumps({"verb": "ping.whisper", "key": "x-1", "body": {"text": "hi", "target": "b1"}}).encode())
+            rt.act("r1", json.dumps({"action": "ping.whisper", "key": "x-1", "body": {"text": "hi", "target": "b1"}}).encode())
         assert r_seat.value.kind == "bad_schema"
         with pytest.raises(Refusal) as r_to:
-            rt.act("r1", json.dumps({"verb": "ping.say", "key": "x-2", "to": "blue", "body": {"text": "hi"}}).encode())
+            rt.act("r1", json.dumps({"action": "ping.say", "key": "x-2", "to": "blue", "body": {"text": "hi"}}).encode())
         assert r_to.value.kind == "bad_schema"
         with pytest.raises(Refusal) as r_to2:
-            rt.act("r1", json.dumps({"verb": "ping.say", "key": "x-3", "to": "b1", "body": {"text": "hi"}}).encode())
+            rt.act("r1", json.dumps({"action": "ping.say", "key": "x-3", "to": "b1", "body": {"text": "hi"}}).encode())
         assert r_to2.value.kind == "bad_schema"
         # Same-group ("seat",) field still works
-        ok_w = rt.act("r1", json.dumps({"verb": "ping.whisper", "key": "x-4", "body": {"text": "self", "target": "r1"}}).encode())
+        ok_w = rt.act("r1", json.dumps({"action": "ping.whisper", "key": "x-4", "body": {"text": "self", "target": "r1"}}).encode())
         assert ok_w.body["target"] == "r1"
     finally:
         rt.close()
@@ -378,7 +378,7 @@ async def test_embargo_status_scoping_and_seat_name_validation(tmp_path: Path):
         # Unsafe seat names rejected on op.add
         for bad in ("../evil", "foo/bar", ".dot", "a..b"):
             with pytest.raises(Refusal):
-                rt.op({"verb": "add", "key": f"bad-{abs(hash(bad))}", "seat": {"name": bad, "group": "red"}})
+                rt.op({"action": "add", "key": f"bad-{abs(hash(bad))}", "seat": {"name": bad, "group": "red"}})
 
         rt.internal_charge({"call": "c-r", "seat": "r1", "usd": 0.25, "tokens": 100})
         rt.internal_charge({"call": "c-b", "seat": "b1", "usd": 0.75, "tokens": 300})
@@ -411,7 +411,7 @@ def test_external_extension_loading_config_and_paths(tmp_path: Path):
         "from swarmory.core import BaseExtension, EmittedEvent\n"
         "class Scorer(BaseExtension):\n"
         "    name = 's3'\n"
-        "    verbs = {'s3.answer': {'val': ('float', 0.0, 1.0)}}\n"
+        "    actions = {'s3.answer': {'val': ('float', 0.0, 1.0)}}\n"
         "    def __init__(self, target=0.75):\n"
         "        self.target = float(target)\n"
         "        self.scores = {}\n"
@@ -431,7 +431,7 @@ def test_external_extension_loading_config_and_paths(tmp_path: Path):
     assert inst.name == "s3" and len(h1) == 16
     rt = Runtime(tmp_path / "run", _base_config(), _make_secrets(), extensions=[inst])
     try:
-        rt.act("a1", json.dumps({"verb": "s3.answer", "key": "ans-1", "body": {"val": 0.75}}).encode())
+        rt.act("a1", json.dumps({"action": "s3.answer", "key": "ans-1", "body": {"val": 0.75}}).encode())
         assert inst.scores["a1"] == pytest.approx(0.95)
     finally:
         rt.close()
@@ -511,7 +511,7 @@ async def test_async_server_endpoints_longpoll_and_security(tmp_path: Path):
                 await asyncio.sleep(0.05)
                 t0 = time.monotonic()
                 act_r = await client.post("/act", headers=h_a1, json={
-                    "verb": "ping.say", "key": "lp-1", "body": {"text": "wake up!"}, "meta": {"seen_cursor": 0},
+                    "action": "ping.say", "key": "lp-1", "body": {"text": "wake up!"}, "meta": {"seen_cursor": 0},
                 })
                 assert act_r.status_code == 200 and act_r.json()["woke_count"] == 1
                 poll_r = await poll_task
@@ -554,14 +554,14 @@ async def test_async_server_endpoints_longpoll_and_security(tmp_path: Path):
                 # ViewToken RO enforcement: GET /api/* allowed, writes 403, /op 403, /internal/* 403
                 assert (await client.get("/api/status", headers=h_view)).status_code == 200
                 assert (await client.get("/api/events", headers=h_view)).status_code == 200
-                assert (await client.post("/api/op", headers=h_view, json={"verb": "stop", "key": "x"})).status_code == 403
-                assert (await client.post("/op", headers=h_view, json={"verb": "stop", "key": "x"})).status_code == 403
+                assert (await client.post("/api/op", headers=h_view, json={"action": "stop", "key": "x"})).status_code == 403
+                assert (await client.post("/op", headers=h_view, json={"action": "stop", "key": "x"})).status_code == 403
                 assert (await client.post("/internal/boot", headers=h_view, json={})).status_code == 403
 
                 # Operator op: add + budget + steer + remove
-                assert (await client.post("/op", headers=h_op, json={"verb": "add", "key": "op-add-1", "seat": {"name": "a3", "group": "all"}})).status_code == 200
-                assert (await client.post("/op", headers=h_op, json={"verb": "budget", "key": "op-b-1", "node": "run", "limits": {"usd": 20.0}})).status_code == 200
-                assert (await client.post("/op", headers=h_op, json={"verb": "remove", "key": "op-rm-1", "seat": "a3"})).status_code == 200
+                assert (await client.post("/op", headers=h_op, json={"action": "add", "key": "op-add-1", "seat": {"name": "a3", "group": "all"}})).status_code == 200
+                assert (await client.post("/op", headers=h_op, json={"action": "budget", "key": "op-b-1", "node": "run", "limits": {"usd": 20.0}})).status_code == 200
+                assert (await client.post("/op", headers=h_op, json={"action": "remove", "key": "op-rm-1", "seat": "a3"})).status_code == 200
                 assert rt.seat_states["a3"] == "removed"
         assert svc.stopped_why == "shutdown"
         assert (backup_dir / "events.sqlite").is_file()
@@ -588,7 +588,7 @@ async def test_250_concurrent_seats_async_stress(tmp_path: Path):
                     hb = await client.post("/heartbeat", headers=hdrs, json={})
                     assert hb.status_code == 200
                     act = await client.post("/act", headers=hdrs, json={
-                        "verb": "ping.say",
+                        "action": "ping.say",
                         "key": f"stress-{idx}",
                         "to": f"g-{idx % 5}",
                         "body": {"text": f"msg-{idx}", "score": float(idx % 10)},
@@ -623,7 +623,7 @@ def test_replay_record_deliveries_and_lockstep(tmp_path: Path):
     cfg = _base_config(tick={"driver": "lockstep", "period": 10}, budget={"usd": 10.0, "ticks": 1}, record_deliveries=True)
     rt = Runtime(tmp_path / "run", cfg, sec, extensions=[PingExt(), svc])
     try:
-        rt.act("a1", json.dumps({"verb": "ping.say", "key": "r1", "body": {"text": "persist me"}}).encode())
+        rt.act("a1", json.dumps({"action": "ping.say", "key": "r1", "body": {"text": "persist me"}}).encode())
         res = rt.deliver("a2", after=0)
         assert len(res["events"]) == 1
         assert any(e.kind == "sys.deliver" for e in rt.log.iter_events())
@@ -670,7 +670,7 @@ def test_replay_record_deliveries_and_lockstep(tmp_path: Path):
 async def test_core_routing_model_ok_unpriced_nonwaking_and_server_durability(tmp_path: Path):
     class TargetedExt(BaseExtension):
         name = "targ"
-        verbs = {"targ.ping": {"text": ("str", 200), "quiet": ("opt", ("bool",))}}
+        actions = {"targ.ping": {"text": ("str", 200), "quiet": ("opt", ("bool",))}}
 
         def route(self, ev: Event, view: RunView) -> RouteDirective | None:
             if ev.kind == "a.targ.ping":
@@ -698,7 +698,7 @@ async def test_core_routing_model_ok_unpriced_nonwaking_and_server_durability(tm
     rt = Runtime(tmp_path / "run", cfg, _make_secrets(), extensions=[TargetedExt(), FailingStopExt()])
     try:
         # 1. wake_seats with wake_topics=None wakes ONLY a2 (woke_count == 1, NOT 2!)
-        ev_t = rt.act("a1", json.dumps({"verb": "targ.ping", "key": "t1", "body": {"text": "only a2"}}).encode())
+        ev_t = rt.act("a1", json.dumps({"action": "targ.ping", "key": "t1", "body": {"text": "only a2"}}).encode())
         assert rt.woke_count(ev_t.seq) == 1
         assert rt.deliver("a2", after=0)["wake"] is True
         assert rt.deliver("a3", after=0)["wake"] is False
@@ -741,7 +741,7 @@ async def test_core_routing_model_ok_unpriced_nonwaking_and_server_durability(tm
                 h_a3 = {"Authorization": f"Bearer {rt.seat_token('a3')}"}
                 cur3 = rt.deliver("a3", after=0)["cursor"]
                 # Post a quiet (non-waking) event -> sleeping /deliver?wait=0.25 must NOT return it
-                await client.post("/act", headers=h_a1, json={"verb": "targ.ping", "key": "q1", "body": {"text": "quiet", "quiet": True}})
+                await client.post("/act", headers=h_a1, json={"action": "targ.ping", "key": "q1", "body": {"text": "quiet", "quiet": True}})
                 r_sleep = await client.get(f"/deliver?after={cur3}&wait=0.25", headers=h_a3)
                 assert r_sleep.status_code == 200
                 assert r_sleep.json()["events"] == []
@@ -779,8 +779,8 @@ async def test_deliver_pagination_past_50_quiet_events_and_instant_turn1(tmp_pat
 
                 # Post 55 quiet #general messages, then 1 waking DM to grace at #56
                 for i in range(55):
-                    rt.act("ada", json.dumps({"verb": "channels.send", "key": f"q{i}", "body": {"text": f"quiet {i}"}}).encode())
-                rt.act("ada", json.dumps({"verb": "channels.send", "key": "dm-wake", "to": "grace", "body": {"text": "wake up grace!"}}).encode())
+                    rt.act("ada", json.dumps({"action": "channels.send", "key": f"q{i}", "body": {"text": f"quiet {i}"}}).encode())
+                rt.act("ada", json.dumps({"action": "channels.send", "key": "dm-wake", "to": "grace", "body": {"text": "wake up grace!"}}).encode())
 
                 # Long-poll page 1 advances cursor past the 50 quiet events (has_more=True, wake=False) immediately
                 t1 = time.monotonic()

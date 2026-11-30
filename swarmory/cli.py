@@ -11,7 +11,7 @@ from swarmory.registry import compute_cid, load_extensions
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.traces import export_trajectories
 
-BUILTIN_VERB_SCHEMAS: dict[str, dict[str, tuple]] = {
+BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
     "channels.join": {"channel": ("str", 40)},
     "channels.leave": {"channel": ("str", 40)},
@@ -249,7 +249,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "gateway")}
         rt = Runtime(run_dir, cfg, sec, extensions=exts)
-        write_guides(run_dir, list(rt.seats.values()), extensions=exts, verbs=rt.exts.verbs, mission=cfg.get("mission"), design=cfg)
+        write_guides(run_dir, list(rt.seats.values()), extensions=exts, actions=rt.exts.actions, mission=cfg.get("mission"), design=cfg)
         server_app = create_app(rt)
         srv = uvicorn.Server(uvicorn.Config(server_app, host="127.0.0.1", port=0, log_level="warning"))
         srv_task = asyncio.create_task(srv.serve())
@@ -321,19 +321,19 @@ def _cmd_mcp(_args: argparse.Namespace) -> int:
 
 def _cmd_op_simple(args: argparse.Namespace) -> int:
     url, token = _resolve_op_target(args)
-    if args.cmd == "steer": payload = {"verb": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to}
-    elif args.cmd == "stop": payload = {"verb": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": args.why}
+    if args.cmd == "steer": payload = {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to}
+    elif args.cmd == "stop": payload = {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": args.why}
     elif args.cmd == "budget":
         if not (lims := {k: float(v) for k, v in (("usd", args.usd), ("tokens", args.tokens)) if v is not None}):
             raise SystemExit("error: specify --usd and/or --tokens")
-        payload = {"verb": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": args.node, "limits": lims}
+        payload = {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": args.node, "limits": lims}
     elif args.seat_cmd == "add":
         seat = {"name": args.name, "group": args.group, **{k: getattr(args, k) for k in ("harness", "model") if getattr(args, k)}}
-        payload = {"verb": "add", "key": f"add-{args.name}-{secrets.token_hex(3)}", "seat": seat}
-    elif args.seat_cmd == "remove": payload = {"verb": "remove", "key": f"rm-{args.name}-{secrets.token_hex(3)}", "seat": args.name}
-    else: payload = {"verb": "restart", "key": f"rs-{args.name}-{secrets.token_hex(3)}", "seat": args.name, "reset_to": args.reset_to, "fresh_session": bool(args.fresh_session)}
+        payload = {"action": "add", "key": f"add-{args.name}-{secrets.token_hex(3)}", "seat": seat}
+    elif args.seat_cmd == "remove": payload = {"action": "remove", "key": f"rm-{args.name}-{secrets.token_hex(3)}", "seat": args.name}
+    else: payload = {"action": "restart", "key": f"rs-{args.name}-{secrets.token_hex(3)}", "seat": args.name, "reset_to": args.reset_to, "fresh_session": bool(args.fresh_session)}
     ev = _post_op(url, token, payload)
-    print(json.dumps(ev) if args.json else f"{payload['verb']} seq={ev['seq']}")
+    print(json.dumps(ev) if args.json else f"{payload['action']} seq={ev['seq']}")
     return 0
 
 
@@ -415,7 +415,7 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
 
 def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
     from swarmory.client import Refused, SeatClient
-    schema = BUILTIN_VERB_SCHEMAS.get(args.verb, {})
+    schema = BUILTIN_ACTION_SCHEMAS.get(args.action, {})
     body: dict[str, Any] = json.loads(args.body) if args.body else {}
     pairs: dict[str, list[str]] = {}
     i = 0
@@ -439,7 +439,7 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
             body[fn] = items
         else:
             body[fn] = _coerce_cli_val(vals[0], sp)
-    try: print(json.dumps(SeatClient.from_env().act(args.verb, body, key=args.key, to=args.to, on=args.on)))
+    try: print(json.dumps(SeatClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.on)))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
         return 1
@@ -625,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.set_defaults(fn=_cmd_try)
 
     pa = sub.add_parser("act", help="Agent CLI: submit a coordination act")
-    pa.add_argument("verb", help="Verb name, e.g. channels.send, issues.claim_next, git.land")
+    pa.add_argument("action", help="Action name, e.g. channels.send, issues.claim_next, git.land")
     for f, kw in (
         ("--to", {"help": "Optional target seat or group"}),
         ("--on", {"type": int, "help": "Optional referenced event sequence number"}),

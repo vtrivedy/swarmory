@@ -181,7 +181,7 @@ def main(argv: list[str] | None = None) -> None:
         for idx, act in enumerate(acts):
             key = act.get("key") or f"mock-t{turn}-{idx}"
             client.act(
-                act["verb"],
+                act["action"],
                 act.get("body") or {},
                 key=key,
                 to=act.get("to"),

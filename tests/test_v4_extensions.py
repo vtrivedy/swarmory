@@ -56,8 +56,8 @@ SECRETS = {
 }
 
 
-def _act_bytes(verb: str, key: str, body: dict[str, Any], *, to: str | None = None, on: int | None = None) -> bytes:
-    payload: dict[str, Any] = {"verb": verb, "key": key, "body": body}
+def _act_bytes(action: str, key: str, body: dict[str, Any], *, to: str | None = None, on: int | None = None) -> bytes:
+    payload: dict[str, Any] = {"action": action, "key": key, "body": body}
     if to is not None:
         payload["to"] = to
     if on is not None:
@@ -473,7 +473,7 @@ def test_issues_50_concurrent_claim_next_racers_and_dag_and_leases(tmp_path: Pat
         assert issues_ext.state_for("all").issues["i11"]["assignee"] == "worker-2"
 
         # op.remove immediately releases all leases held by removed seat
-        rt.op({"verb": "remove", "key": "rm-w2", "seat": "worker-2"})
+        rt.op({"action": "remove", "key": "rm-w2", "seat": "worker-2"})
         assert issues_ext.state_for("all").issues["i11"]["assignee"] is None
         assert "i11" in issues_ext.state_for("all").ready_set
     finally:

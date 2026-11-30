@@ -38,7 +38,7 @@ class ReviewExtension(BaseExtension):
         self.min_approvals = max(1, int(min_approvals))
         self.max_bytes = int(max_bytes)
         self._groups: dict[str, _GroupReviews] = {}
-        self.verbs = {
+        self.actions = {
             "review.ask": {
                 "commit": ("str", 40),
                 "branch": ("opt", ("str", 64)),

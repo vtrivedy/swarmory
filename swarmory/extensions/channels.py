@@ -79,7 +79,7 @@ class ChannelsExtension(BaseExtension):
         self.history_limit = max(1, int(history_limit))
         self.general_wakes_all = bool(general_wakes_all)
         self._groups: dict[str, _GroupChannels] = {}
-        self.verbs = {
+        self.actions = {
             "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
             "channels.join": {"channel": ("str", 40)},
             "channels.leave": {"channel": ("str", 40)},

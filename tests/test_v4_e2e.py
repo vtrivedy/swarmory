@@ -87,8 +87,8 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
                 h_bob = {"Authorization": f"Bearer {rt.seat_token('bob')}"}
                 h_view = {"Authorization": f"Bearer {rt.view_token}"}
 
-                await client.post("/act", headers=h_alice, json={"verb": "channels.send", "key": "m1", "body": {"channel": "general", "text": "hello team"}})
-                await client.post("/act", headers=h_alice, json={"verb": "channels.send", "key": "dm1", "to": "bob", "body": {"channel": "general", "text": "private note"}})
+                await client.post("/act", headers=h_alice, json={"action": "channels.send", "key": "m1", "body": {"channel": "general", "text": "hello team"}})
+                await client.post("/act", headers=h_alice, json={"action": "channels.send", "key": "dm1", "to": "bob", "body": {"channel": "general", "text": "private note"}})
                 await client.post("/traces/append", headers=h_alice, content=b'{"turn":1,"kind":"tool","text":"running pytest on parser module"}\n{"turn":1,"kind":"msg","text":"fixed edge case"}\n')
                 await client.post("/traces/append", headers=h_bob, content=b'{"turn":1,"kind":"stderr","text":"timeout connecting to parser cache"}\n')
 
@@ -119,7 +119,7 @@ async def test_traces_fts5_viewer_ro_and_html_loc(tmp_path: Path):
                 assert len(evp["events"]) >= 5
                 dm_evs = [e for e in evp["events"] if e["kind"] == "a.channels.send" and e.get("to") == "bob"]
                 assert len(dm_evs) == 1 and sorted(dm_evs[0].get("topics") or []) == ["seat:alice", "seat:bob"]
-                assert (await client.post("/api/op", headers=h_view, json={"verb": "stop", "key": "x"})).status_code == 403
+                assert (await client.post("/api/op", headers=h_view, json={"action": "stop", "key": "x"})).status_code == 403
                 assert (await client.delete("/api/events", headers=h_view)).status_code == 403
 
         # Standalone offline viewer over exported folder
@@ -307,7 +307,7 @@ async def test_diff_apply_why_fork_compare_export_and_status(tmp_path: Path):
             seed_tip = git_ext.branch_tip("main")
 
             # dev1 chats, charges USD, pushes commit 1 & lands on main
-            msg_ev = rt.act("dev1", json.dumps({"verb": "channels.send", "key": "ch-1", "body": {"channel": "general", "text": "starting calc"}}).encode())
+            msg_ev = rt.act("dev1", json.dumps({"action": "channels.send", "key": "ch-1", "body": {"channel": "general", "text": "starting calc"}}).encode())
             rt.internal_charge({"call": "c1", "seat": "dev1", "usd": 0.15, "tokens": 500})
             work = tmp_path / "work"
             subprocess.run(["git", "clone", str(run_a / "store.git"), str(work)], check=True, capture_output=True)
@@ -319,7 +319,7 @@ async def test_diff_apply_why_fork_compare_export_and_status(tmp_path: Path):
             sha1 = _git(work, "rev-parse", "HEAD")
             _git(work, "push", "origin", "HEAD:refs/seats/dev1/head", env={"REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"})
             git_ext.record_push(rt, "dev1", sha1, "refs/seats/dev1/head", 128)
-            rt.act("dev1", json.dumps({"verb": "git.land", "key": "land-1", "body": {"commit": sha1, "branch": "main"}}).encode())
+            rt.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha1, "branch": "main"}}).encode())
             for _ in range(100):
                 if git_ext.branch_tip("main") != seed_tip:
                     break
@@ -340,7 +340,7 @@ async def test_diff_apply_why_fork_compare_export_and_status(tmp_path: Path):
             sha2 = _git(work, "rev-parse", "HEAD")
             _git(work, "push", "origin", "HEAD:refs/seats/dev1/head", env={"REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"})
             git_ext.record_push(rt, "dev1", sha2, "refs/seats/dev1/head", 128)
-            rt.act("dev1", json.dumps({"verb": "git.land", "key": "land-2", "body": {"commit": sha2, "branch": "main"}}).encode())
+            rt.act("dev1", json.dumps({"action": "git.land", "key": "land-2", "body": {"commit": sha2, "branch": "main"}}).encode())
             for _ in range(100):
                 if git_ext.branch_tip("main") != tip1:
                     break
@@ -469,7 +469,7 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
                     # Seed 100 independent issues for the 250 seats to race on
                     h0 = {"Authorization": f"Bearer {rt.seat_token('seat-000')}"}
                     for idx in range(n_issues):
-                        r = await sc.post("/act", headers=h0, json={"verb": "issues.open", "key": f"open-{idx}", "body": {"title": f"task-{idx}"}})
+                        r = await sc.post("/act", headers=h0, json={"action": "issues.open", "key": f"open-{idx}", "body": {"title": f"task-{idx}"}})
                         assert r.status_code == 200
 
                     # Pre-prepare n_lands non-conflicting commits in bare store for concurrent git.land
@@ -496,11 +496,11 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
                         sh = {"Authorization": f"Bearer {rt.seat_token(name)}"}
                         # 1. Heartbeat + channel message
                         assert (await sc.post("/heartbeat", headers=sh, json={})).status_code == 200
-                        r_ch = await sc.post("/act", headers=sh, json={"verb": "channels.send", "key": f"ch-{idx}", "body": {"channel": "general", "text": f"hello from {name}"}})
+                        r_ch = await sc.post("/act", headers=sh, json={"action": "channels.send", "key": f"ch-{idx}", "body": {"channel": "general", "text": f"hello from {name}"}})
                         assert r_ch.status_code == 200
 
                         # 2. Race on issues.claim_next
-                        r_cl = await sc.post("/act", headers=sh, json={"verb": "issues.claim_next", "key": f"cl-{idx}", "body": {}})
+                        r_cl = await sc.post("/act", headers=sh, json={"action": "issues.claim_next", "key": f"cl-{idx}", "body": {}})
                         claimed = r_cl.status_code == 200
 
                         # 3. Streaming LLM call through ProxyServer
@@ -514,7 +514,7 @@ async def test_250_agent_full_stack_scale(tmp_path: Path):
                         # 4. Concurrent git.land for first n_lands seats
                         if idx < n_lands:
                             _, sha = land_commits[idx]
-                            rl = await sc.post("/act", headers=sh, json={"verb": "git.land", "key": f"land-{idx}", "body": {"commit": sha, "branch": "main"}})
+                            rl = await sc.post("/act", headers=sh, json={"action": "git.land", "key": f"land-{idx}", "body": {"commit": sha, "branch": "main"}})
                             assert rl.status_code == 200
 
                         # 5. Live trace append + deliver
@@ -598,7 +598,7 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
     vrun = tmp_path / "view_run"
     rt_v = Runtime(vrun, {"run_id": "v-run", "budget": {"usd": 4.5}, "seats": [{"name": "a1", "group": "all"}]}, sec, extensions=[IssuesExtension()])
     (vrun / "config.json").write_text(json.dumps({"run_id": "v-run", "budget": {"usd": 4.5}}), encoding="utf-8")
-    rt_v.act("a1", json.dumps({"verb": "issues.open", "key": "o1", "body": {"title": "Real ID check", "tags": ["bug"]}}).encode())
+    rt_v.act("a1", json.dumps({"action": "issues.open", "key": "o1", "body": {"title": "Real ID check", "tags": ["bug"]}}).encode())
     rt_v.close()
     vs = ViewerState(run_dir=vrun, view_token="vtok")
     try:
@@ -653,7 +653,7 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
                 assert (await c.get("/healthz")).json()["stop_done"] is False
 
                 # Global op.steer reaches both red and blue under embargo
-                assert (await c.post("/op", headers=h_op, json={"verb": "steer", "key": "st-1", "text": "wrap up soon"})).status_code == 200
+                assert (await c.post("/op", headers=h_op, json={"action": "steer", "key": "st-1", "text": "wrap up soon"})).status_code == 200
                 assert "op.steer" in op_seen
                 dr = (await c.get("/deliver?after=0&wait=0", headers=h_r)).json()
                 db = (await c.get("/deliver?after=0&wait=0", headers=h_b)).json()
@@ -666,7 +666,7 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
                 t0 = time.monotonic()
                 wait_task = asyncio.create_task(c.get(f"/deliver?after={dr['cursor']}&wait=5", headers=h_r))
                 await asyncio.sleep(0.05)
-                assert (await c.post("/op", headers=h_op, json={"verb": "budget", "key": "bg-1", "node": "run", "limits": {"usd": 5.0}})).status_code == 200
+                assert (await c.post("/op", headers=h_op, json={"action": "budget", "key": "bg-1", "node": "run", "limits": {"usd": 5.0}})).status_code == 200
                 resumed = await wait_task
                 assert resumed.status_code == 200 and resumed.json()["status"] == "ok"
                 assert (time.monotonic() - t0) < 1.0, "embargoed seat did not wake immediately on op.budget"
@@ -675,7 +675,7 @@ async def test_stream3_run_config_viewer_embargo_steer_and_budget_resume(tmp_pat
                 t1 = time.monotonic()
                 stop_wait = asyncio.create_task(c.get(f"/deliver?after={db['cursor']}&wait=5", headers=h_b))
                 await asyncio.sleep(0.05)
-                st_r = await c.post("/op", headers=h_op, json={"verb": "stop", "key": "stop-1", "why": "done"})
+                st_r = await c.post("/op", headers=h_op, json={"action": "stop", "key": "stop-1", "why": "done"})
                 assert st_r.status_code == 200 and rt_e.ended is True
                 ended_res = await stop_wait
                 assert ended_res.json()["status"] == "ended"
@@ -715,7 +715,7 @@ def test_cli_long_goal_over_255_chars_and_plain_why(tmp_path: Path, capsys: pyte
     rt = Runtime(why_dir, {"run_id": "why-plain", "groups": [{"name": "all"}], "seats": [{"name": "s1"}]},
                  {"secret": "s" * 32, "op": "op", "view": "vw", "gateway": "gw"})
     try:
-        rt.op({"verb": "steer", "key": "st1", "text": "hello"})
+        rt.op({"action": "steer", "key": "st1", "text": "hello"})
     finally:
         rt.close()
     assert cli_main(["why", str(why_dir), "s1"]) == 0
@@ -769,14 +769,14 @@ async def test_viewer_commits_short_sha_land_and_binary_apply(tmp_path: Path):
 
             # 1. Land with short 8-char SHA
             sha1 = _push_blob("feat.py", b"y = 2\n", base, "add feat")
-            rt.act("alice", json.dumps({"verb": "git.land", "key": "l-short", "body": {"commit": sha1[:8]}}).encode())
+            rt.act("alice", json.dumps({"action": "git.land", "key": "l-short", "body": {"commit": sha1[:8]}}).encode())
             await git_ext.drain()
             assert git_ext.branch_tip("main") == sha1
 
             # 2. Land binary file with omitted --commit (defaults to latest seat head)
             bin_bytes = b"\x00\x01\x02\x89PNG\r\n\x1a\n\xff\xfe"
             sha2 = _push_blob("icon.bin", bin_bytes, sha1, "add binary icon")
-            rt.act("alice", json.dumps({"verb": "git.land", "key": "l-omit", "body": {}}).encode())
+            rt.act("alice", json.dumps({"action": "git.land", "key": "l-omit", "body": {}}).encode())
             await git_ext.drain()
             assert git_ext.branch_tip("main") == sha2
 
@@ -809,7 +809,7 @@ async def test_viewer_custom_extension_auto_panel_and_custom_ui(tmp_path: Path):
 
     class VotesExtension(BaseExtension):
         name = "votes"
-        verbs = {"votes.cast": {"choice": ("str", 32)}}
+        actions = {"votes.cast": {"choice": ("str", 32)}}
 
         def __init__(self) -> None:
             self.tallies: dict[str, int] = {}
@@ -847,8 +847,8 @@ async def test_viewer_custom_extension_auto_panel_and_custom_ui(tmp_path: Path):
                 hb = {"Authorization": f"Bearer {rt.seat_token('bob')}"}
                 hv = {"Authorization": f"Bearer {rt.view_token}"}
 
-                assert (await client.post("/act", headers=ha, json={"verb": "votes.cast", "key": "v1", "body": {"choice": "plan-a"}})).status_code == 200
-                assert (await client.post("/act", headers=hb, json={"verb": "votes.cast", "key": "v2", "body": {"choice": "plan-a"}})).status_code == 200
+                assert (await client.post("/act", headers=ha, json={"action": "votes.cast", "key": "v1", "body": {"choice": "plan-a"}})).status_code == 200
+                assert (await client.post("/act", headers=hb, json={"action": "votes.cast", "key": "v2", "body": {"choice": "plan-a"}})).status_code == 200
 
                 # Live viewer exposes custom extension snapshot in /api/summary and /api/view/votes
                 sm = (await client.get("/api/summary", headers=hv)).json()
@@ -1130,13 +1130,13 @@ async def test_idle_sleep_teammates_guide_live_pricing_and_harbor_jobs(tmp_path:
     rt_j = Runtime(tmp_path / "run_jobs", {"run_id": "jobs-s9", "groups": [{"name": "all"}], "seats": [{"name": "a1", "group": "all"}]}, sec, extensions=[jext])
     try:
         # 1st model job accepted
-        rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "mj1", "body": {"path": "tasks/t1", "agent": "claude-code", "model": "claude-opus-5-5"}}).encode())
+        rt_j.act("a1", json.dumps({"action": "jobs.run", "key": "mj1", "body": {"path": "tasks/t1", "agent": "claude-code", "model": "claude-opus-5-5"}}).encode())
         # 2nd concurrent model job refused (S9)
         with pytest.raises(Exception) as exc_mj:
-            rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "mj2", "body": {"path": "tasks/t1", "agent": "codex", "model": "gpt-6.1-sol"}}).encode())
+            rt_j.act("a1", json.dumps({"action": "jobs.run", "key": "mj2", "body": {"path": "tasks/t1", "agent": "codex", "model": "gpt-6.1-sol"}}).encode())
         assert getattr(exc_mj.value, "status", None) == 429
         # oracle job (model-free) STILL accepted despite model cap!
-        rt_j.act("a1", json.dumps({"verb": "jobs.run", "key": "or1", "body": {"path": "tasks/t1", "agent": "oracle"}}).encode())
+        rt_j.act("a1", json.dumps({"action": "jobs.run", "key": "or1", "body": {"path": "tasks/t1", "agent": "oracle"}}).encode())
     finally:
         rt_j.close()
 
@@ -1207,14 +1207,14 @@ def test_cli_budget_design_preservation_none_and_s10_seed_stripping(tmp_path: Pa
 
 
 def test_builtin_verb_schemas_exact_parity():
-    """Verify CLI BUILTIN_VERB_SCHEMAS stays 100% identical to all built-in extension verb schemas."""
-    from swarmory.cli import BUILTIN_VERB_SCHEMAS
+    """Verify CLI BUILTIN_ACTION_SCHEMAS stays 100% identical to all built-in extension action schemas."""
+    from swarmory.cli import BUILTIN_ACTION_SCHEMAS
 
     reg = get_extensions_registry()
     actual: dict[str, dict] = {}
     for cls in reg.values():
-        actual.update(cls().verbs)
-    assert BUILTIN_VERB_SCHEMAS == actual
+        actual.update(cls().actions)
+    assert BUILTIN_ACTION_SCHEMAS == actual
 
 
 def test_readonly_tracestore_offline_embargo_and_reader_folding(tmp_path: Path):
@@ -1229,7 +1229,7 @@ def test_readonly_tracestore_offline_embargo_and_reader_folding(tmp_path: Path):
     rt = Runtime(run_dir, {**design, "run_id": "ro-embargo"}, sec)
     try:
         # Simulate refusal -> subsequent successful turn (must clear stale last_error), unpriced charge, and judge land
-        rt.append("sys", "sys.refusal", {"seat": "r1", "verb": "issues.claim_next", "kind": "no_ready_issue", "text": "none"}, key="ref1", to="r1", group="red")
+        rt.append("sys", "sys.refusal", {"seat": "r1", "action": "issues.claim_next", "kind": "no_ready_issue", "text": "none"}, key="ref1", to="r1", group="red")
         rt.append("sys", "sys.turn.end", {"seat": "r1", "turn": 1, "status": "ok"}, key="te1", group="red")
         rt.append("meter", "meter.charge", {"call": "u1", "seat": "r1", "usd": None, "unpriced": True, "tokens": 200}, key="u1", group="red")
         rt.append("judge", "judge.score", {"target": "t1", "line": "red", "score": 0.95, "by": "r1", "landed": True, "tip": "a1b2c3d4" * 5}, key="js1", group="red")

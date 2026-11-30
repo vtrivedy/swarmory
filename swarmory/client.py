@@ -210,7 +210,7 @@ class SeatClient:
 
     def act(
         self,
-        verb: str,
+        action: str,
         body: dict[str, Any] | None = None,
         *,
         key: str | None = None,
@@ -225,7 +225,7 @@ class SeatClient:
         if call_id:
             eff_meta["call_id"] = call_id
         payload: dict[str, Any] = {
-            "verb": verb,
+            "action": action,
             "key": key or f"act-{secrets.token_hex(6)}",
             "body": body or {},
             "meta": eff_meta,

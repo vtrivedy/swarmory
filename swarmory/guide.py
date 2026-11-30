@@ -104,13 +104,13 @@ def _fmt_spec(spec: tuple[Any, ...]) -> str:
     return f"str(<={spec[1]}B)" if tag == "str" else str(tag)
 
 
-def _collect_verbs(extensions: Iterable[Any], verbs: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
-    if verbs is not None:
-        return dict(verbs)
+def _collect_actions(extensions: Iterable[Any], actions: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    if actions is not None:
+        return dict(actions)
     out: dict[str, dict[str, Any]] = {}
     for ext in extensions:
         ename = getattr(ext, "name", "")
-        for vname, schema in (getattr(ext, "verbs", None) or {}).items():
+        for vname, schema in (getattr(ext, "actions", None) or {}).items():
             out[vname if "." in vname else f"{ename}.{vname}"] = dict(schema)
     return out
 
@@ -136,7 +136,7 @@ def generate_guide(
     seat: dict[str, Any],
     *,
     extensions: Iterable[Any] = (),
-    verbs: dict[str, dict[str, Any]] | None = None,
+    actions: dict[str, dict[str, Any]] | None = None,
     mission: dict[str, Any] | None = None,
     design: dict[str, Any] | None = None,
     seats: Iterable[dict[str, Any] | str] | None = None,
@@ -148,9 +148,9 @@ def generate_guide(
     if design and not ext_names:
         ext_names = {str(e["use"]) for e in (design.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
 
-    all_verbs = _collect_verbs(ext_list, verbs)
-    allowed = set(seat["verbs"]) if seat.get("verbs") is not None else None
-    enabled_verbs = {v: sc for v, sc in all_verbs.items() if allowed is None or v in allowed}
+    all_actions = _collect_actions(ext_list, actions)
+    allowed = set(seat["actions"]) if seat.get("actions") is not None else None
+    enabled_verbs = {v: sc for v, sc in all_actions.items() if allowed is None or v in allowed}
     has_verb = enabled_verbs.__contains__
 
     name = str(seat["name"])
@@ -334,16 +334,16 @@ def generate_guide(
             "- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",
         ]
 
-    # Custom / external extension verbs (not covered by built-in sections above)
-    custom_verbs = [(v, sc) for v, sc in sorted(enabled_verbs.items()) if v not in BUILTIN_DOCUMENTED_VERBS]
-    if custom_verbs:
-        lines += ["", "## Additional Verbs", ""]
-        for verb, schema in custom_verbs:
+    # Custom / external extension actions (not covered by built-in sections above)
+    custom_actions = [(v, sc) for v, sc in sorted(enabled_verbs.items()) if v not in BUILTIN_DOCUMENTED_VERBS]
+    if custom_actions:
+        lines += ["", "## Additional Actions", ""]
+        for action, schema in custom_actions:
             flags = " ".join(
                 f"[--{k} <{_fmt_spec(sp)}>]" if sp[0] == "opt" else f"--{k} <{_fmt_spec(sp)}>"
                 for k, sp in schema.items()
             )
-            lines.append(f"- `swarmory act {verb}{' ' + flags if flags else ''}`")
+            lines.append(f"- `swarmory act {action}{' ' + flags if flags else ''}`")
 
     if skills_section := format_skills_section(skills or ()):
         lines += ["", skills_section]
@@ -356,7 +356,7 @@ def write_guides(
     seats: Iterable[dict[str, Any]],
     *,
     extensions: Iterable[Any] = (),
-    verbs: dict[str, dict[str, Any]] | None = None,
+    actions: dict[str, dict[str, Any]] | None = None,
     mission: dict[str, Any] | None = None,
     design: dict[str, Any] | None = None,
     skills: Iterable[tuple[str, str, str]] | None = None,
@@ -371,7 +371,7 @@ def write_guides(
         text = generate_guide(
             seat,
             extensions=ext_list,
-            verbs=verbs,
+            actions=actions,
             mission=mission,
             design=design,
             seats=seat_list,

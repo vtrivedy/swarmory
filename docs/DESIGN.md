@@ -18,7 +18,7 @@ This document specifies the implemented Swarmory v4 architecture (`swarmory-v4`,
 | --- | ---: | --- |
 | `__init__.py` | 6 | Re-exports public core symbols. |
 | `event_log.py` | 105 | Local NVMe SQLite WAL (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `temp_store=MEMORY`), `RLock`, OS `fcntl.flock` on `server.lock`. Stores `events(seq, ts, tick, by, kind, key, on_seq, to_seat, group_name, body_json, meta_json, payload_hash)` with `UNIQUE(by, kind, key)` (`KeyMismatch` on payload hash conflict) and `event_topics(topic, visible_seq, event_seq) WITHOUT ROWID`. Provides atomic `backup_to()` via `sqlite3.Connection.backup()` + `os.replace`, and `export_jsonl()` / `import_jsonl()`. |
-| `auth.py` | 59 | Session-fenced HMAC-SHA256 tokens (`seat.session.sig` with domain `"seat"` or `"proxy"`), strict `SEAT_NAME_RE` (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z`, no `..`), and generic verb schema validation (`str`, `int`, `float`, `bool`, `enum`, `seat`, `opt`, `list<=256`, bounded `meta <= 2048 B`). Reserves only `sys.`, `meter.`, `op.`. |
+| `auth.py` | 59 | Session-fenced HMAC-SHA256 tokens (`seat.session.sig` with domain `"seat"` or `"proxy"`), strict `SEAT_NAME_RE` (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z`, no `..`), and generic action schema validation (`str`, `int`, `float`, `bool`, `enum`, `seat`, `opt`, `list<=256`, bounded `meta <= 2048 B`). Reserves only `sys.`, `meter.`, `op.`. |
 | `budgets.py` | 78 | `O(1)` incremental in-memory per-call holds (`60 s` TTL sweep, `held_by_node`, `inflight_by_seat`), durable `meter.charge` on `usd`, `tokens`, and extension-registered numeric axes (`register_axis`, `check`, `charge`), and outage pauses (`meter.pause`). Hierarchy nodes: `run`, `group/<g>`, `seat/<s>`. |
 | `extensions.py` | 146 | Protocols `Extension`, `ServiceExtension`, convenience `BaseExtension`, dataclasses `Act`, `RouteDirective`, `EmittedEvent`, SUTVA-enforced `O(1)` `RunView`, and `ExtensionHost` (dependency validation, deterministic refusal sorting, topic routing including cross-group global `op.steer`, depth-1 emit validation, wake composition). |
 | `runtime.py` | 203 | Pure sync `Runtime` with constructor-injected `config` & `secrets`. Implements `append` (depth-1 emit guard), `act`, `deliver` (`O(1)` topic cursor, `budget_spent` detection + wakeup on `op.budget`, strips `meta`, opt-in `record_deliveries`), in-memory `heartbeat`, `turn_end`, `op` (`steer`, `stop`, `add`, `remove`, `restart`, `budget`), `internal_{boot,hold,charge,pause}`, `charge_axis`, `maybe_advance` (lockstep `before_tick`), `end`, `backup_to`, and post-commit wakeup callback `on_commit(events, wake_topics, wake_seats)`. |
@@ -29,7 +29,7 @@ This document specifies the implemented Swarmory v4 architecture (`swarmory-v4`,
 class Extension(Protocol):
     name: str
     needs: tuple[str, ...]
-    verbs: dict[str, dict[str, FieldSpec]]
+    actions: dict[str, dict[str, FieldSpec]]
     group_scoped: bool          # Internal fold partitioned by ev.group (SUTVA-safe)
     seat_routing: bool          # Opt-in per-seat visibility
 

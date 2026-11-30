@@ -453,7 +453,7 @@ class JobsExtension(BaseExtension):
         self._cancel_events: dict[str, threading.Event] = {}
         self._procs: dict[str, subprocess.Popen[Any]] = {}
         self._pending_jobs: list[tuple[str, str]] = []
-        self.verbs = {
+        self.actions = {
             "jobs.run": {
                 "path": ("str", 256),
                 "agent": ("opt", ("str", 64)),
@@ -566,7 +566,7 @@ class JobsExtension(BaseExtension):
             if body.get("config"):
                 check_path(body["config"])
             if body.get("cmd") and not self.allow_cmd:
-                return Refusal("unauthorized_verb", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
+                return Refusal("unauthorized_action", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
             if body.get("commit") and view.has_ext("git_repo"):
                 git_ext = view.ext("git_repo")
                 sha, err = self._resolve_job_commit(act.by, body.get("commit"), act.group, git_ext=git_ext)
@@ -589,7 +589,7 @@ class JobsExtension(BaseExtension):
         if job is None:
             return Refusal("not_found", f"unknown job {body['job_id']!r}", 404)
         if job["by"] != act.by and act.by != "operator":
-            return Refusal("unauthorized_verb", f"only {job['by']} may cancel {job['id']}", 403)
+            return Refusal("unauthorized_action", f"only {job['by']} may cancel {job['id']}", 403)
         if job["status"] not in ("queued", "running"):
             return Refusal("bad_state", f"job {job['id']} is already {job['status']}", 409)
         return None

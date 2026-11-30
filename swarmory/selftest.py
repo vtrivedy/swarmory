@@ -36,9 +36,9 @@ async def run_try_checks() -> dict[str, Any]:
         rt_chat = Runtime(chat_dir, {**chat_design, "run_id": "try-chat", "cid": compute_cid(chat_design, chat_hashes)}, sec, extensions=chat_exts)
         try:
             assert not (chat_dir / "store.git").exists()
-            rt_chat.act("alice", json.dumps({"verb": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
-            rt_chat.act("alice", json.dumps({"verb": "issues.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
-            rt_chat.act("bob", json.dumps({"verb": "issues.claim_next", "key": "i2", "body": {}}).encode())
+            rt_chat.act("alice", json.dumps({"action": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
+            rt_chat.act("alice", json.dumps({"action": "issues.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
+            rt_chat.act("bob", json.dumps({"action": "issues.claim_next", "key": "i2", "body": {}}).encode())
             assert rt_chat.exts.by_name["issues"].snapshot({}, rt_chat.view())["counts"]["claimed"] == 1
             results.append({"name": "chat_no_git", "ok": True, "events": rt_chat.log.last_seq()})
         finally:
@@ -77,7 +77,7 @@ async def run_try_checks() -> dict[str, Any]:
                     check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"},
                 )
                 git_ext.record_push(rt_team, "dev1", sha, "refs/seats/dev1/head", 128)
-                rt_team.act("dev1", json.dumps({"verb": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
+                rt_team.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
                 for _ in range(100):
                     if git_ext.branch_tip("main") != seed_tip:
                         break
@@ -97,7 +97,7 @@ async def run_try_checks() -> dict[str, Any]:
             "class S3Ext(BaseExtension):\n"
             "    name = 's3'\n"
             "    group_scoped = True\n"
-            "    verbs = {'s3.submit': {'val': ('float', 0.0, 1.0)}}\n"
+            "    actions = {'s3.submit': {'val': ('float', 0.0, 1.0)}}\n"
             "    def __init__(self, target=0.5):\n"
             "        self.target, self.by_group = float(target), {}\n"
             "    def on_event(self, ev):\n"
@@ -118,8 +118,8 @@ async def run_try_checks() -> dict[str, Any]:
             extensions=[emb_ext, s3_ext],
         )
         try:
-            rt_eval.act("r1", json.dumps({"verb": "s3.submit", "key": "s1", "body": {"val": 0.8}}).encode())
-            rt_eval.act("b1", json.dumps({"verb": "s3.submit", "key": "s2", "body": {"val": 0.3}}).encode())
+            rt_eval.act("r1", json.dumps({"action": "s3.submit", "key": "s1", "body": {"val": 0.8}}).encode())
+            rt_eval.act("b1", json.dumps({"action": "s3.submit", "key": "s2", "body": {"val": 0.3}}).encode())
             assert rt_eval.view(viewer_seat="r1").ext_state("s3") == [1.0]
             assert rt_eval.view(viewer_seat="b1").ext_state("s3") == [0.5]
             results.append({"name": "eval_embargo_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})

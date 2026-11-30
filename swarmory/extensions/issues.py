@@ -125,7 +125,7 @@ class IssuesExtension(BaseExtension):
         self.lease_seconds = float(lease_seconds)
         self.max_bytes = int(max_bytes)
         self._groups: dict[str, _GroupIssues] = {}
-        self.verbs = {
+        self.actions = {
             "issues.open": {"title": ("str", 200), "body": ("opt", ("str", self.max_bytes)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
             "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
             "issues.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
@@ -298,7 +298,7 @@ class IssuesExtension(BaseExtension):
             if iss["assignee"] is None:
                 return Refusal("bad_state", f"issue {iid} is not claimed", 409)
             if iss["assignee"] != act.by and act.by != "operator":
-                return Refusal("unauthorized_verb", f"only {iss['assignee']} may release {iid}", 403)
+                return Refusal("unauthorized_action", f"only {iss['assignee']} may release {iid}", 403)
         elif kind == "a.issues.close" and iss["status"] == "closed":
             return Refusal("bad_state", f"issue {iid} is already closed", 409)
         elif kind == "a.issues.reopen" and iss["status"] != "closed":

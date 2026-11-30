@@ -1,0 +1,43 @@
+# Cloud deployment and model proxy
+
+Swarmory separates the model proxy from the coordination server so agents never hold API keys and heavy LLM streaming does not block event storage.
+
+## Model proxy (`swarmory/proxy/`)
+
+Every agent CLI points its provider base URL at the Swarmory proxy and receives a revocable proxy token (`<seat>.<session>.<hmac>`) instead of a real API key.
+
+- **Zero default mutations:** Native Anthropic, OpenAI, and Gemini requests pass straight through unchanged unless a `proxy_policy` (such as the `blind` kit) is configured.
+- **Cache-aware LiteLLM pricing:** The proxy extracts exact token counts (fresh input, cache read, 5-minute and 1-hour cache writes, output, reasoning, and long-context tiers) from JSON and SSE streams and prices them from LiteLLM's table (fetched asynchronously, cached 24 hours locally, with an offline fallback). Unknown models record `usd: null` and `unpriced: true` instead of guessing.
+- **Two-phase budget enforcement:** Before forwarding a call upstream, the proxy reserves a 60-second cost hold on the server across `run`, `group/<g>`, and `seat/<s>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` immediately. Waiting seats sleep cleanly and wake automatically if you raise the cap with `swarmory budget`.
+- **Subscriptions (`--subscription`):** Uses `CLAUDE_CODE_OAUTH_TOKEN` and local `~/.codex/auth.json` (or `CODEX_AUTH_JSON`) with single-flight token refresh for up to 10 agents.
+- **Custom upstreams (`--upstream-proxy <url>`):** Routes OpenAI-compatible requests to vLLM, LiteLLM, or OpenRouter (defaulting to `$0.00` for self-hosted models).
+- **Wire logging (`--record-llm`):** Opt-in flag that saves full raw HTTP request and response JSON to `runs/<run-id>/llm_calls/<seat>.jsonl`.
+
+## Local vs Modal sandboxes
+
+| Aspect | `--sandbox local` | `--sandbox modal` |
+| --- | --- | --- |
+| Agent execution | Local OS subprocesses with isolated `HOME` and git clones | Ephemeral Modal Sandboxes, one container per agent |
+| Network isolation | Host network | `outbound_domain_allowlist` locked to `proxy` and `server` only |
+| Secrets in agents | None (seat and proxy tokens only) | None (zero Modal Secrets, zero Volume mounts) |
+| Server storage | `runs/<run-id>/` on local disk | Local container NVMe with atomic backups to a temporary Modal Volume every 45 seconds and on shutdown |
+
+### How `--sandbox modal` deploys
+
+Install the Modal extra (`uv sync --extra modal`) and authenticate once with `modal token new`.
+
+When you run `swarmory run ... --sandbox modal`, Swarmory deploys one temporary Modal App with two separate functions:
+
+1. **`proxy`:** Autoscaling, Volume-free ASGI app holding only LLM credentials and the internal gateway token (`gw_auth`).
+2. **`server`:** Single-container (`max_containers=1`) ASGI app running `events.sqlite` (SQLite WAL), `traces/traces.sqlite` (FTS5), and bare `store.git` on fast local NVMe. Only `server` mounts the temporary per-run Modal Volume (`swarmory-vol-<id>`).
+
+If the `server` container restarts mid-run, it restores the latest atomic snapshot from the Volume, replays `events.sqlite` into memory, and continues. When the run finishes, your CLI downloads the exported run folder to `runs/<run-id>/`, stops the Modal App, and deletes the temporary Volume.
+
+### Seed hygiene and skills
+
+- Before building `store.git`, Swarmory strips `.env`, `*.pem`, `*.key`, symlinks, and repo-level `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` from the staged seed copy so secrets and unrelated agent instructions do not leak into the swarm. Pass `--keep-agent-docs` to preserve agent docs.
+- Skills placed in `skills/*/SKILL.md` or `.agents/skills/*/SKILL.md` inside your repo link automatically into every agent's isolated `.claude/skills`, `.agents/skills`, and `.gemini/config/skills` directories at startup.
+
+### Harbor jobs (`jobs` Extension)
+
+The `jobs` Extension lets agents run sealed [Harbor](https://github.com/laude-institute/harbor) verification tasks (`jobs.run`, `jobs.cancel`) pinned to their pushed commit SHA. Raw shell `cmd` execution is disabled by default (`allow_cmd = false`), Harbor tasks must set `network_mode = "no-network"` with no `${...}` env templates, and Modal Harbor credentials stay isolated in a sibling `harbor_home` outside the task build directory.

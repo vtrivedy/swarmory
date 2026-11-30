@@ -264,7 +264,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for i, s in enumerate(raw_seats):
         p = f"design.seat[{i}]"
-        _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "verbs",
+        _strict(s, {"name", "group", "count", "harness", "model", "provider", "role", "actions",
                     "budget", "args", "cmd", "resume", "setup", "private_prompt"}, set(), p)
         raw_name = s.get("name")
         if raw_name is not None:
@@ -283,7 +283,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
             if name.lower() in RESERVED_SEAT_NAMES:
                 raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
-            seat = {"name": name, "group": grp, "branch": branch, "verbs": s.get("verbs"),
+            seat = {"name": name, "group": grp, "branch": branch, "actions": s.get("actions"),
                     "budget": dict(s.get("budget") or {}), "args": dict(s.get("args") or {})}
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
                 if k in s:

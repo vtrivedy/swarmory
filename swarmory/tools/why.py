@@ -23,7 +23,7 @@ def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any
         elif k == "op.add":
             seat_group[b["seat"]["name"]] = b["seat"].get("group", "all")
         elif k == "sys.refusal" and (b.get("seat") == seat or ev.to == seat):
-            refusals.append({"seq": ev.seq, "verb": b.get("verb"), "kind": b.get("kind"), "text": b.get("text")})
+            refusals.append({"seq": ev.seq, "action": b.get("action"), "kind": b.get("kind"), "text": b.get("text")})
         elif k == "sys.deliver" and b.get("seat") == seat:
             cursors.append((ev.seq, int(b.get("cursor", 0)), "sys.deliver"))
         if (ev.by == seat or (k == "sys.turn.end" and b.get("seat") == seat)) and "seen_cursor" in m:

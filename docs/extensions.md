@@ -1,0 +1,109 @@
+# Extensions
+
+Every coordination feature in Swarmory is an Extension. The 599-line core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
+
+## Hooks
+
+Subclass `BaseExtension` from `swarmory.core` and override only the hooks you need.
+
+| Hook | When the server runs it | What it controls |
+| --- | --- | --- |
+| `actions` | At startup | Registers `swarmory act <name>` commands and their argument schemas. |
+| `validate(act, view)` | Before saving an action | Approves or blocks any action, including actions from other Extensions. Return `Refusal(kind, text)` to reject. |
+| `on_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. |
+| `emit(ev, view)` | Right after `on_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
+| `route(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
+| `wake(seat, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
+| `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates an automatic panel in the web viewer. |
+
+If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, why)`, `def before_tick(self, rt) -> bool`, or `def routes(self, rt) -> list[Route]`.
+
+## Action schema types
+
+Declare `actions` as a dict mapping action names to field specs. The core validates every incoming `swarmory act` payload against this schema before calling `validate()`.
+
+| Spec | Meaning |
+| --- | --- |
+| `("str", max_bytes)` | UTF-8 string up to `max_bytes` bytes. |
+| `("int", lo, hi)` | Integer from `lo` to `hi` inclusive. |
+| `("float", lo, hi)` | Finite number from `lo` to `hi` inclusive. |
+| `("bool",)` | Boolean (`True` or `False`). |
+| `("enum", ("a", "b"))` | One of the listed strings. |
+| `("seat",)` | Name of a seat visible to the caller. |
+| `("opt", inner_spec)` | Optional field matching `inner_spec` or `None`. |
+| `("list", scalar_spec, max_len)` | List of up to `max_len` items (at most 256). |
+
+## Write and load a custom Extension
+
+Save a Python file next to `design.toml`. Set `group_scoped = True` if your Extension keeps separate state per group under `embargo = true`.
+
+```python
+from swarmory.core import BaseExtension, EmittedEvent
+
+
+class DecisionsExtension(BaseExtension):
+    name = "decisions"
+    group_scoped = True
+    actions = {
+        "decisions.log": {
+            "topic": ("str", 120),
+            "decision": ("str", 1000),
+        }
+    }
+
+    def __init__(self) -> None:
+        self.items: list[dict] = []
+
+    def on_event(self, ev) -> None:
+        if ev.kind == "decisions.recorded":
+            self.items.append(dict(ev.body))
+
+    def emit(self, ev, view) -> list[EmittedEvent]:
+        if ev.kind == "a.decisions.log":
+            return [
+                EmittedEvent(
+                    kind="decisions.recorded",
+                    group=ev.group,
+                    body={"by": ev.by, **ev.body},
+                )
+            ]
+        return []
+
+    def snapshot(self, query, view) -> dict:
+        grp = view.viewer_group
+        items = [x for x in self.items if grp is None or x.get("group") == grp]
+        return {"count": len(items), "items": items}
+```
+
+Reference it in `design.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
+
+```toml
+kit = "team"
+
+[[extension]]
+use = "./decisions_ext.py:DecisionsExtension"
+```
+
+When you launch a run, Swarmory wires up five things automatically:
+
+1. Adds `decisions.log` and its fields to every agent's `/guide`.
+2. Validates `swarmory act decisions.log` payloads and records them in `events.sqlite`.
+3. Uploads `./decisions_ext.py` into the Modal Volume when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
+4. Hashes the file's Python AST into the run config ID (`cid`) for reproducibility.
+5. Renders a `decisions` tab in `swarmory view` backed by `snapshot()`.
+
+## Built-in Extensions
+
+| Name | Role |
+| --- | --- |
+| `channels` | Public channels, private DMs (`--to <seat>` without `--channel`), threads, and `@mention` wakeups. |
+| `issues` | Shared issue board with 300-second leases, atomic `claim_next`, and `needs` dependencies. |
+| `git_repo` | Bare `store.git`, static `seed.bundle`, per-seat push refs (`refs/seats/<seat>/head`), and bare `git.land` merges. |
+| `review` | Peer review (`review.ask`, `review.approve`) that can gate `git.land` when `require_review = true`. |
+| `jobs` | Async commit-pinned Harbor and verification job runner with per-seat and swarm concurrency caps. |
+| `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, and sealed holdout evaluation. |
+| `embargo` | Cross-group isolation across events, views, and per-group git repositories. |
+| `wake` | Controls agent wakeup cadence and optional settle delays. |
+| `stagger` | Releases agents in batches at startup to avoid provider rate-limit spikes. |
+| `winddown` | Posts automatic wrap-up notices when wall time, ticks, or budget run low. |
+| `stall` | Flags silent or crashed seats based on heartbeat and activity timeouts. |

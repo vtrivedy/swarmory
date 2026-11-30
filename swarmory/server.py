@@ -271,7 +271,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
             from swarmory.guide import generate_guide
             v = runtime.view(viewer_seat=si["name"])
             vis_seats = [runtime.seats[s] for s in v.seats if s in runtime.seats]
-            text = generate_guide(si, extensions=runtime.exts.list, verbs=runtime.exts.verbs, mission=runtime.config.get("mission"), design=runtime.config, seats=vis_seats)
+            text = generate_guide(si, extensions=runtime.exts.list, actions=runtime.exts.actions, mission=runtime.config.get("mission"), design=runtime.config, seats=vis_seats)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_brief_md(req: Request) -> Response:
@@ -290,7 +290,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
             res = srt.op_callback(ev)
             if inspect.isawaitable(res):
                 await res
-        if body.get("verb") == "stop":
+        if body.get("action") == "stop":
             srt._stop_tasks.append(asyncio.create_task(srt.stop_extensions(str(body.get("why", "operator")))))
         return JSONResponse(ev.to_dict(include_meta=False))
 

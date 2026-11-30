@@ -105,12 +105,12 @@ class Runtime:
             info, grp = self.seats[seat], self.seats[seat]["group"]
             vis_seats = {s for s, i in self.seats.items() if i["group"] == grp} if self.embargoed else set(self.seats)
             aud = vis_seats | ({grp, "all"} if self.embargoed else (set(self.groups) | {"all"}))
-            p = parse_act(raw, seat, grp, info.get("verbs"), self.exts.verbs, vis_seats, aud, self.max_act_bytes, self.max_str_bytes)
+            p = parse_act(raw, seat, grp, info.get("actions"), self.exts.actions, vis_seats, aud, self.max_act_bytes, self.max_str_bytes)
             if prev := self.log.find_key(seat, p["kind"], p["key"]):
                 if prev[1] != payload_hash(p["to"], p["on"], p["body"]): raise KeyMismatch("key mismatch")
                 return prev[0]
-            if ref := self.exts.validate(Act(seat, p["verb"], p["kind"], p["key"], p["to"], p["on"], grp, p["body"], p["meta"]), self.view(viewer_seat=seat)):
-                self.append("core", "sys.refusal", {"seat": seat, "verb": p["verb"], "kind": ref.kind, "text": ref.text}, key=f"#refusal:{seat}:{p['key']}", to=seat, group=grp)
+            if ref := self.exts.validate(Act(seat, p["action"], p["kind"], p["key"], p["to"], p["on"], grp, p["body"], p["meta"]), self.view(viewer_seat=seat)):
+                self.append("core", "sys.refusal", {"seat": seat, "action": p["action"], "kind": ref.kind, "text": ref.text}, key=f"#refusal:{seat}:{p['key']}", to=seat, group=grp)
                 raise ref
             return self.append(seat, p["kind"], p["body"], key=p["key"], on=p["on"], to=p["to"], group=grp, meta=p["meta"])
     def deliver(self, seat: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
@@ -139,24 +139,24 @@ class Runtime:
         self.maybe_advance()
         return {"status": "ok", "tick": self.tick, "turn": tn}
     def op(self, req: dict[str, Any]) -> Event:
-        verb, key = req.get("verb"), req.get("key")
-        if verb not in ("steer", "stop", "add", "remove", "restart", "budget") or type(key) is not str or not ACT_KEY_RE.match(key): raise Refusal("bad_schema", "invalid op verb or key")
+        action, key = req.get("action"), req.get("key")
+        if action not in ("steer", "stop", "add", "remove", "restart", "budget") or type(key) is not str or not ACT_KEY_RE.match(key): raise Refusal("bad_schema", "invalid op action or key")
         with self.lock:
-            if verb == "steer": return self.append("op", "op.steer", {"text": str(req.get("text", ""))}, key=key, to=req.get("to"))
-            if verb == "stop":
+            if action == "steer": return self.append("op", "op.steer", {"text": str(req.get("text", ""))}, key=key, to=req.get("to"))
+            if action == "stop":
                 ev = self.append("op", "op.stop", {"why": str(req.get("why", "operator"))}, key=key)
                 self.end(str(req.get("why", "operator")))
                 return ev
-            if verb == "add":
+            if action == "add":
                 seat = {**dict(req.get("seat") or {}), "group": (req.get("seat") or {}).get("group", "all")}
                 if not valid_seat_name(seat.get("name")) or seat["name"] in self.seats: raise Refusal("bad_schema", "add requires valid unique seat.name")
                 ev = self.append("op", "op.add", {"seat": seat}, key=key, group=seat["group"])
                 self.append("core", "sys.session", {"seat": seat["name"], "n": 1, "state": "added"}, key=f"#session:{seat['name']}:1", group=seat["group"])
                 return ev
-            if verb in ("remove", "restart"):
+            if action in ("remove", "restart"):
                 if (name := str(req.get("seat", ""))) not in self.seats: raise Refusal("bad_schema", f"unknown seat {name!r}")
                 grp = self.seats[name]["group"]
-                if verb == "remove": return self.append("op", "op.remove", {"seat": name}, key=key, group=grp)
+                if action == "remove": return self.append("op", "op.remove", {"seat": name}, key=key, group=grp)
                 n = self.sessions.get(name, 0) + 1
                 ev = self.append("op", "op.restart", {"seat": name, "reset_to": req.get("reset_to"), "fresh_session": bool(req.get("fresh_session"))}, key=key, group=grp)
                 self.append("core", "sys.session", {"seat": name, "n": n, "state": "restarted"}, key=f"#session:{name}:{n}", group=grp)

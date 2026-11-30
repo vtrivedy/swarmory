@@ -1,4 +1,4 @@
-"""Session-fenced HMAC tokens and generic verb/schema validation."""
+"""Session-fenced HMAC tokens and generic action/schema validation."""
 import hashlib, hmac, json, math, re
 from typing import Any
 
@@ -37,23 +37,23 @@ def parse_field(val: Any, spec: tuple, seats: set[str], max_str_bytes: int) -> A
         return val
     raise Refusal("bad_schema", f"invalid {tag} field")
 
-def parse_act(raw: bytes, seat: str, group: str, seat_verbs, verbs: dict[str, dict[str, tuple]],
+def parse_act(raw: bytes, seat: str, group: str, seat_actions, actions: dict[str, dict[str, tuple]],
               seats: set[str], audiences: set[str], max_act_bytes: int, max_str_bytes: int) -> dict[str, Any]:
     if len(raw) > max_act_bytes: raise Refusal("too_large", "act payload exceeds max_act_bytes")
     try: req = json.loads(raw or b"{}")
     except ValueError: raise Refusal("bad_schema", "malformed json") from None
-    if type(req) is not dict or set(req) - {"verb", "key", "to", "on", "body", "meta"}: raise Refusal("bad_schema", "unexpected top-level field")
-    verb, key = req.get("verb"), req.get("key")
-    if type(key) is not str or not ACT_KEY_RE.match(key) or type(verb) is not str: raise Refusal("bad_schema", "invalid act key or verb")
-    if verb.startswith(RESERVED_NS): raise Refusal("reserved_namespace", f"{verb} is reserved to core", 403)
-    if verb not in verbs: raise Refusal("unknown_verb", f"unknown verb {verb}")
-    if seat_verbs is not None and verb not in seat_verbs: raise Refusal("unauthorized_verb", f"seat {seat} may not call {verb}", 403)
+    if type(req) is not dict or set(req) - {"action", "key", "to", "on", "body", "meta"}: raise Refusal("bad_schema", "unexpected top-level field")
+    action, key = req.get("action"), req.get("key")
+    if type(key) is not str or not ACT_KEY_RE.match(key) or type(action) is not str: raise Refusal("bad_schema", "invalid act key or action")
+    if action.startswith(RESERVED_NS): raise Refusal("reserved_namespace", f"{action} is reserved to core", 403)
+    if action not in actions: raise Refusal("unknown_action", f"unknown action {action}")
+    if seat_actions is not None and action not in seat_actions: raise Refusal("unauthorized_action", f"seat {seat} may not call {action}", 403)
     to, on, body, meta = req.get("to"), req.get("on"), req.get("body"), req.get("meta")
     if to is not None and (type(to) is not str or to not in audiences): raise Refusal("bad_schema", "invalid audience")
     if on is not None and (type(on) is not int or on < 1): raise Refusal("bad_schema", "invalid on sequence")
     if meta is not None and (type(meta) is not dict or len(json.dumps(meta, separators=(",", ":")).encode()) > MAX_META_BYTES): raise Refusal("bad_schema", "invalid or oversized meta")
-    schema = verbs[verb]
+    schema = actions[action]
     if type(body) is not dict or set(body) & RESERVED_FIELDS or set(body) - set(schema): raise Refusal("bad_schema", "unknown or reserved body field")
     if miss := [k for k, sp in schema.items() if k not in body and sp[0] != "opt"]: raise Refusal("bad_schema", f"missing field {miss[0]}")
-    return {"verb": verb, "kind": f"a.{verb}", "key": key, "to": to, "on": on, "group": group, "meta": meta or {},
+    return {"action": action, "kind": f"a.{action}", "key": key, "to": to, "on": on, "group": group, "meta": meta or {},
             "body": {k: (parse_field(body[k], sp, seats, max_str_bytes) if k in body else None) for k, sp in schema.items()}}

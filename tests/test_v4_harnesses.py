@@ -210,7 +210,7 @@ def test_git_free_chat_worker_live_traces_heartbeats_and_meta_cursor(tmp_path: P
         extensions=[BUILTIN_EXTENSIONS["channels"](), BUILTIN_EXTENSIONS["issues"]()],
     )
     # Seed an initial message so deliver() returns immediately on turn 1
-    rt.op({"verb": "steer", "key": "k-start", "text": "Start discussing the design."})
+    rt.op({"action": "steer", "key": "k-start", "text": "Start discussing the design."})
 
     with _LiveServer(rt) as srv:
         seat_dir = tmp_path / "seat-alice"
@@ -218,7 +218,7 @@ def test_git_free_chat_worker_live_traces_heartbeats_and_meta_cursor(tmp_path: P
             {
                 "say": "hello from chat-only worker",
                 "sleep": 0.15,
-                "act": {"verb": "channels.send", "body": {"channel": "general", "text": "hi team"}, "key": "chat-1"},
+                "act": {"action": "channels.send", "body": {"channel": "general", "text": "hi team"}, "key": "chat-1"},
                 "tokens": {"input": 120, "output": 30},
             },
             {
@@ -262,7 +262,7 @@ def test_git_free_chat_worker_live_traces_heartbeats_and_meta_cursor(tmp_path: P
 
         # Stop run via SeatClient.op()
         op_client = SeatClient(srv.url, "op-tok", "op")
-        op_client.op({"verb": "stop", "key": "k-stop", "why": "done"})
+        op_client.op({"action": "stop", "key": "k-stop", "why": "done"})
         t.join(timeout=8.0)
         assert not t.is_alive()
 
@@ -342,14 +342,14 @@ def test_smart_resume_zero_token_crash_stderr_upload_and_outage_preservation(tmp
         assert w3.started() is True
 
         # 4) Transient 429/503 outages in live() MUST NOT wipe conversation context (set_aside never called)!
-        rt.op({"verb": "steer", "key": "k-go", "text": "continue"})
+        rt.op({"action": "steer", "key": "k-go", "text": "continue"})
         outage_script = [
             {"exit": 0, "error": "HTTP 429 rate_limit_exceeded", "tokens": {}},
             {"exit": 1, "stderr": "HTTP 503 service unavailable", "tokens": {}},
             {"exit": 0, "error": "HTTP 502 upstream unreachable", "tokens": {}},
-            {"say": "recovered after 3 outages", "act": {"verb": "dummy"}, "tokens": {"input": 40, "output": 10}},
+            {"say": "recovered after 3 outages", "act": {"action": "dummy"}, "tokens": {"input": 40, "output": 10}},
         ]
-        # Note: use clean recovery turn without unregistered verb so it succeeds on turn 4
+        # Note: use clean recovery turn without unregistered action so it succeeds on turn 4
         outage_script[3] = {"say": "recovered after 3 outages", "tokens": {"input": 40, "output": 10}}
 
         call_num = 0
@@ -372,7 +372,7 @@ def test_smart_resume_zero_token_crash_stderr_upload_and_outage_preservation(tmp
             self_w.env["SWARMORY_MOCK_SCRIPT"] = json.dumps(step)
             res = orig_run(self_w, turn, prompt)
             if call_num >= 4:
-                rt.op({"verb": "stop", "key": "k-stop-2", "why": "recovered"})
+                rt.op({"action": "stop", "key": "k-stop-2", "why": "recovered"})
             return res
 
         w4.run_session = lambda turn, prompt: scripted_run(w4, turn, prompt)
@@ -462,8 +462,8 @@ def test_guide_renderer_extension_driven_and_private_prompt(tmp_path: Path):
     chat_guide = generate_guide(
         seat,
         extensions=[channels, issues],
-        verbs={
-            **channels.verbs,
+        actions={
+            **channels.actions,
             "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)},
         },
         seats=[seat, {"name": "grace", "group": "alpha", "model": "gpt-5.4-mini"}],
