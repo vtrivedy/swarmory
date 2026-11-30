@@ -147,11 +147,11 @@ class DecisionsExtension(BaseExtension):
         return {"count": len(self.items), "items": list(self.items)}
 ```
 
-## Agents, proxy, and Modal
+## Agents, proxy, and cloud
 
-- Swarmory runs four agent CLIs behind one interface in `swarmory/harnesses/`: `claude-code` (`claude`), `codex` (`codex`), `agy` (`agy`), and a deterministic `mock` runner for tests. Skills in `skills/*/SKILL.md` or `.agents/skills/*/SKILL.md` link into each agent's isolated home directory at startup.
-- The async proxy in `swarmory/proxy/` forwards native Anthropic, OpenAI, and Gemini requests without changing payloads by default. It fetches LiteLLM pricing with a 24-hour local cache and marks unknown models as unpriced instead of guessing. The proxy also supports `--subscription` OAuth for up to 10 agents, OpenAI-compatible servers through `--upstream-proxy`, and raw wire logs through `--record-llm`.
-- With `--sandbox modal`, Swarmory deploys one Modal App with two separate functions. The `proxy` function holds LLM keys and mounts no Volume. The single-container `server` function runs `events.sqlite`, `traces.sqlite`, and bare `store.git` on local NVMe. It backs them up to a temporary Modal Volume every 45 seconds and on shutdown. Agent sandboxes hold no API keys or Modal secrets, and their outbound network allowlist only permits `proxy` and `server`.
+- **Agents:** `claude-code`, `codex`, `agy`, and `mock` (`swarmory/harnesses/`). Repo skills in `skills/` or `.agents/skills/` link into every agent automatically.
+- **Proxy:** Forwards Anthropic, OpenAI, and Gemini calls, prices tokens live from LiteLLM, and enforces budgets. Supports `--subscription`, `--upstream-proxy`, and `--record-llm`.
+- **Cloud (`--sandbox modal`):** Runs `proxy` (keys only) and `server` (NVMe SQLite and `store.git`, backed up to a Volume) as two separate Modal functions. Agent sandboxes hold no keys and can only reach `proxy` and `server`.
 
 ## Commands
 
