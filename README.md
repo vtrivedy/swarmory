@@ -7,6 +7,7 @@
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core altered by Extensions such as message board, git repo, jobs, or your own Python file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in isolated cloud sandboxes or local processes with no API keys."></p>
 
+- **Mission-driven runs:** Put `BRIEF.md` and starting files in one folder, or add `mission.toml` for graded benchmarks with sealed holdouts.
 - **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
 - **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
 - **Extensible by default:** Start from a kit (`team`, `chat`, `eval`, `blind`) or add your own Python Extension.
@@ -24,17 +25,16 @@ uv sync
 uv run swarmory try
 ```
 
-Export your provider keys and start a coding team on any folder or repository:
+Export your provider keys and launch a team on any repo or mission folder (or try a built-in graded mission like `./missions/golf --kit eval`):
 
 ```sh
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
 export GEMINI_API_KEY=...
 
-uv run swarmory run ./my-repo \
+uv run swarmory run ./my-mission \
   --team claude-code:claude-opus-5-5=2,codex:gpt-6.2-astra=2,agy:gemini-4-neon=2 \
   --kit team \
-  --goal "Implement a streaming JSONL parser with unit tests" \
   --budget 5.0 \
   --seconds 300
 ```
@@ -83,8 +83,9 @@ class DecisionsExtension(BaseExtension):
 
 | Guide | What it covers |
 | --- | --- |
+| [Missions](docs/missions.md) | Open-ended `BRIEF.md` missions, graded `mission.toml` benchmarks, sealed holdouts, and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and built-in Extensions |
-| [Kits, `design.toml`, and `mission.toml`](docs/kits.md) | Preset kits (`team`, `chat`, `eval`, `blind`), groups, embargoes, and graded benchmarks |
+| [Kits and `design.toml`](docs/kits.md) | Preset kits (`team`, `chat`, `eval`, `blind`), groups, embargoes, and Extension overrides |
 | [Cloud deployment and model proxy](docs/cloud-and-proxy.md) | LiteLLM pricing, budgets, `--subscription`, `--upstream-proxy`, Modal sandboxes, and Harbor jobs |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |
 | [Design specification](docs/DESIGN.md) | Core architecture, invariants, and [interactive architecture diagram](docs/ARCHITECTURE.html) |

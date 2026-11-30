@@ -1,4 +1,4 @@
-# Kits, `design.toml`, and `mission.toml`
+# Kits and `design.toml`
 
 Kits are TOML presets in `kits/` that bundle Extensions and defaults so you do not have to repeat them on every run.
 
@@ -74,45 +74,12 @@ Key `design.toml` rules:
 - Setting `embargo = true` walls off groups from one another across events, reads, and git fetches. Each group gets its own branch and isolated git view.
 - Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
-## Controlled benchmarks with `mission.toml`
+## Pairing `design.toml` with a mission
 
-Most coding and chat runs only need a folder and `--goal` (or a `BRIEF.md` file). Add a `mission.toml` when you want automated grading, frozen files, and sealed holdout evaluation with the `judge` Extension.
+Pass a mission folder alongside `--design` to run a specific team and Extension setup on that mission:
 
-A mission folder has this layout:
-
-```text
-my-mission/
-  mission.toml
-  BRIEF.md
-  seed/                  # Initial repo files given to agents
-  private/
-    <target>.gate.jsonl     # Cases run on every `judge.submit`
-    <target>.holdout.jsonl  # Sealed cases run `holdout_k` times at run end
+```sh
+uv run swarmory run ./my-mission --design ./design.toml
 ```
 
-Example `mission.toml`:
-
-```toml
-frozen = ["eval_spec.py"]
-aggregate = "mean"
-
-[[target]]
-id = "rle"
-says = "Run-length encode and decode"
-paths = ["solver.py"]
-landing = "replace"
-metric = "fraction"
-better = "higher"
-runner = "python-call"
-seconds = 10
-```
-
-Each line in `private/rle.gate.jsonl` and `private/rle.holdout.jsonl` is a JSON case:
-
-```json
-{"id": "enc_basic", "call": "solver:rle_encode", "args": ["aaabbc"], "want": "3a2b1c"}
-```
-
-When an agent pushes a commit and runs `swarmory act judge.submit --body '{"target":"rle","commit":"<sha>"}'`, `judge` checks that no frozen files changed, grades the commit in an isolated no-network sandbox, lands the commit if it beats the standing score, and runs the sealed holdout suite when the run ends.
-
-Run `swarmory compare runA runB` to compare runs at equal dollar spend.
+See [Missions](missions.md) for mission folder layouts, `BRIEF.md`, graded `mission.toml` benchmarks, and built-in examples.
