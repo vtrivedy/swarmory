@@ -35,15 +35,20 @@ def _route_for_provider(prov: str) -> Any | None:
     return None
 
 
-def _ping_provider_key(prov: str, key: str, timeout: float = 2.0) -> None:
+def _ping_provider_key(prov: str, key: str, timeout: float = 2.0, *, env: dict[str, str] | None = None) -> None:
     """Optional fast 2s credential ping failing immediately on 401/403."""
     import urllib.error
     import urllib.request
 
+    src_env = os.environ if env is None else env
+    ant_base = (src_env.get("SWARMORY_PROXY_ANTHROPIC") or "https://api.anthropic.com").rstrip("/")
+    oai_base = (src_env.get("SWARMORY_PROXY_OPENAI") or "https://api.openai.com").rstrip("/")
+    gem_base = (src_env.get("SWARMORY_PROXY_GEMINI") or "https://generativelanguage.googleapis.com").rstrip("/").removesuffix("/v1beta")
+    oai_models = f"{oai_base}/models" if oai_base.endswith("/v1") else f"{oai_base}/v1/models"
     checks = {
-        "anthropic": ("https://api.anthropic.com/v1/models", {"x-api-key": key, "anthropic-version": "2023-06-01"}),
-        "openai": ("https://api.openai.com/v1/models", {"Authorization": f"Bearer {key}"}),
-        "google": (f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", {}),
+        "anthropic": (f"{ant_base}/v1/models", {"x-api-key": key, "anthropic-version": "2023-06-01"}),
+        "openai": (oai_models, {"Authorization": f"Bearer {key}"}),
+        "google": (f"{gem_base}/v1beta/models", {"x-goog-api-key": key}),
     }
     item = checks.get(prov)
     if item is None:
@@ -119,6 +124,36 @@ def preflight(
         raise PreflightError("design must define at least one seat")
 
     host_env = dict(os.environ) if env is None else dict(env)
+    warnings: list[str] = []
+    sandbox_cfg = design.get("sandbox")
+    if isinstance(sandbox_cfg, dict):
+        if sb_env := sandbox_cfg.get("env"):
+            if isinstance(sb_env, dict):
+                try:
+                    check_seat_env(sb_env)
+                except ValueError as exc:
+                    raise PreflightError(str(exc)) from None
+        if norm_kind == "local":
+            modal_only = [
+                k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu")
+                if sandbox_cfg.get(k) not in (None, [], {})
+            ]
+            if modal_only:
+                warnings.append(f"local sandbox ignores Modal-only [sandbox] keys: {', '.join(modal_only)}")
+
+    if norm_kind == "modal" and (env is None or verify_keys):
+        has_modal_env = bool((host_env.get("MODAL_TOKEN_ID") or "").strip() and (host_env.get("MODAL_TOKEN_SECRET") or "").strip())
+        if cfg_path := (host_env.get("MODAL_CONFIG_PATH") or "").strip():
+            modal_toml: Path | None = Path(cfg_path).expanduser()
+        elif env is None:
+            modal_toml = Path.home() / ".modal.toml"
+        elif host_home := (host_env.get("HOME") or "").strip():
+            modal_toml = Path(host_home).expanduser() / ".modal.toml"
+        else:
+            modal_toml = None
+        if not has_modal_env and not (modal_toml is not None and modal_toml.is_file()):
+            raise PreflightError("Modal sandbox requires MODAL_TOKEN_ID/MODAL_TOKEN_SECRET or ~/.modal.toml")
+
     oauth_seats = 0
     seen_names: set[str] = set()
     pinged: set[str] = set()
@@ -174,7 +209,7 @@ def preflight(
                 raise PreflightError(f"seat {sname!r}: missing API key for provider {prov!r} (set {' or '.join(env_keys)})")
             if verify_keys and prov not in pinged:
                 pinged.add(prov)
-                _ping_provider_key(prov, found)
+                _ping_provider_key(prov, found, env=host_env)
 
     if subscription and oauth_seats > MAX_OAUTH_SEATS:
         raise PreflightError(
@@ -184,7 +219,7 @@ def preflight(
     if subscription and oauth_seats > 0 and max_containers_proxy is not None and max_containers_proxy != 1:
         raise PreflightError(f"OAuth subscription mode requires proxy max_containers=1 (got {max_containers_proxy})")
 
-    return {"ok": True, "sandbox_kind": norm_kind, "seat_count": len(seats), "oauth_seats": oauth_seats}
+    return {"ok": True, "sandbox_kind": norm_kind, "seat_count": len(seats), "oauth_seats": oauth_seats, "warnings": warnings}
 
 
 class AsyncLauncher:
@@ -297,6 +332,7 @@ class AsyncLauncher:
             if isinstance(s, dict) and s.get("secret_env")
         ))
 
+        sandbox_cfg = dict(self.rt.config.get("sandbox") or {})
         if self.sandbox.kind == "modal":
             modal_env = {**common_env, "SWARMORY_GUIDE": f"{self.server_url}/guide"}
             check_seat_env(modal_env, extra_forbidden=forbidden_env)
@@ -304,6 +340,7 @@ class AsyncLauncher:
                 "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
                 "env": modal_env, "net": self._allowlist_hosts(), "tags": tags,
                 "timeout": int((self.run_timeout_seconds or 3600.0) + 300),
+                **({"sandbox": sandbox_cfg} if sandbox_cfg else {}),
             }
             if eff_res:
                 spec["resources"] = eff_res
@@ -313,6 +350,13 @@ class AsyncLauncher:
 
         sdir, tok_file, guide_file = self._write_local_seat_files(seat)
         local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
+        if sb_env := sandbox_cfg.get("env"):
+            if isinstance(sb_env, dict):
+                check_seat_env(sb_env, extra_forbidden=forbidden_env)
+                local_env.update({
+                    k: str(v) for k, v in sb_env.items()
+                    if k.upper() not in ("HOME", "PYTHONPATH", "PATH") and not k.upper().startswith("SWARMORY_")
+                })
         local_env.update(
             common_env, HOME=str(sdir / "home"), SWARMORY_DIR=str(sdir),
             SWARMORY_TOKEN_FILE=str(tok_file), SWARMORY_GUIDE=str(guide_file),

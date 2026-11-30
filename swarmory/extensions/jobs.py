@@ -7,6 +7,8 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,13 +28,27 @@ HARBOR_VERSION = "harbor[modal]==0.27.0"
 HARBOR_MODAL_APP = "__harbor__"
 HARBOR_MODAL_TAG = "swarmory.job"
 MODEL_FREE_AGENTS = frozenset({"oracle", "nop"})
-SEALED_NETWORK_MODE = "no-network"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SECRET_ENV_REF_RE = re.compile(r"\$\{?\s*(?:MODAL_|SWARMORY_)[A-Za-z0-9_]*")
+_PASSTHROUGH_ENV = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "LANG", "LC_ALL")
 HARBOR_GATEWAY_ROUTES = (
-    ("/anthropic", ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"), "ANTHROPIC_API_KEY"),
-    ("/openai/v1", ("OPENAI_BASE_URL", "OPENAI_API_BASE"), "OPENAI_API_KEY"),
-    ("/gemini", ("GOOGLE_GEMINI_BASE_URL",), "GEMINI_API_KEY"),
+    ("/anthropic", ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"), ("ANTHROPIC_API_KEY",)),
+    ("/openai/v1", ("OPENAI_BASE_URL", "OPENAI_API_BASE"), ("OPENAI_API_KEY",)),
+    ("/gemini", ("GOOGLE_GEMINI_BASE_URL",), ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
 )
+
+
+def _normalize_job_path(raw: str) -> str:
+    p = raw
+    while p.startswith("./"):
+        p = p[2:]
+    return "." if p in ("", ".") and raw.startswith(".") else p
+
+
+def _symlink_into(src: Path, dst: Path) -> None:
+    if not dst.exists() and not dst.is_symlink():
+        with contextlib.suppress(OSError):
+            dst.symlink_to(src)
 
 
 def _build_clean_env(workdir: Path) -> dict[str, str]:
@@ -40,21 +56,27 @@ def _build_clean_env(workdir: Path) -> dict[str, str]:
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(workdir), "TMPDIR": str(workdir)}
 
 
-def _build_harbor_env(workdir: Path, *, job_key: str = "") -> dict[str, str]:
-    """Minimal env strictly for the `harbor` CLI itself (preserves Modal creds for Harbor without leaking LLM keys)."""
+def _build_harbor_env(workdir: Path, *, job_key: str = "", harbor_env: str = "modal") -> dict[str, str]:
+    """Minimal env strictly for the `harbor` CLI itself (preserves backend creds without leaking LLM keys)."""
     harbor_home = workdir.parent / "harbor_home"
     harbor_home.mkdir(parents=True, exist_ok=True)
     env = _build_clean_env(harbor_home)
-    for k, v in os.environ.items():
-        if k.startswith(("MODAL_", "UV_", "XDG_CACHE_")):
-            env[k] = v
-    real_modal = Path.home() / ".modal.toml"
-    if real_modal.is_file():
-        env.setdefault("MODAL_CONFIG_PATH", str(real_modal))
-        link = harbor_home / ".modal.toml"
-        if not link.exists() and not link.is_symlink():
-            with contextlib.suppress(OSError):
-                link.symlink_to(real_modal)
+    prefixes = ("UV_", "XDG_CACHE_") + (("MODAL_",) if harbor_env == "modal" else ("DOCKER_",) if harbor_env == "docker" else ())
+    env.update({k: v for k, v in os.environ.items() if k.startswith(prefixes) or k in _PASSTHROUGH_ENV})
+    cache_dir = Path.home() / ".cache"
+    env.setdefault("XDG_CACHE_HOME", str(cache_dir))
+    env.setdefault("UV_CACHE_DIR", str(cache_dir / "uv"))
+    py_entries = [str(workdir)] + ([str(workdir / "src")] if (workdir / "src").is_dir() else [])
+    if existing_py := os.environ.get("PYTHONPATH"):
+        py_entries.append(existing_py)
+    env["PYTHONPATH"] = os.pathsep.join(py_entries)
+    if harbor_env == "modal":
+        env.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
+        if (real_modal := Path.home() / ".modal.toml").is_file():
+            env.setdefault("MODAL_CONFIG_PATH", str(real_modal))
+            _symlink_into(real_modal, harbor_home / ".modal.toml")
+    elif harbor_env == "docker" and (real_docker := Path.home() / ".docker").exists():
+        _symlink_into(real_docker, harbor_home / ".docker")
     if job_key:
         env["SWARMORY_JOB_KEY"] = job_key
     return env
@@ -62,7 +84,7 @@ def _build_harbor_env(workdir: Path, *, job_key: str = "") -> dict[str, str]:
 
 def _resolve_harbor_cmd() -> list[str] | None:
     if hb := os.environ.get("HARBOR"):
-        return hb.split()
+        return shlex.split(hb)
     if found := shutil.which("harbor"):
         return [found]
     if uvx := shutil.which("uvx"):
@@ -82,77 +104,24 @@ def _resolve_harbor_env(job: dict[str, Any], default_env: str | None = None) -> 
     return "docker"
 
 
-def _find_env_templates(doc: Any, where: str = "") -> list[tuple[str, str, str]]:
-    """Find any `${...}` expansion in an env table anywhere in a TOML document."""
-    found: list[tuple[str, str, str]] = []
-    if isinstance(doc, list):
-        for i, item in enumerate(doc):
-            found.extend(_find_env_templates(item, f"{where}[{i}]"))
-    elif isinstance(doc, dict):
-        for key, value in doc.items():
-            path = f"{where}.{key}" if where else key
-            if key == "env" and isinstance(value, dict):
-                found.extend((path, str(k), v) for k, v in value.items() if isinstance(v, str) and "${" in v)
-            found.extend(_find_env_templates(value, path))
-    return found
-
-
-def _check_sealed_task_toml(doc: dict[str, Any], name: str) -> str | None:
-    """Enforce sealed Harbor task rules: no `${...}` env templates, `network_mode = "no-network"`, no widening."""
-    if tmpls := _find_env_templates(doc):
-        table, key, val = tmpls[0]
-        return f"{name}: [{table}] sets {key}={val!r}; ${{...}} env expansion is forbidden in Harbor tasks"
-    env_tbl = doc.get("environment")
-    if not isinstance(env_tbl, dict):
-        return f"{name}: missing [environment] table with network_mode = {SEALED_NETWORK_MODE!r}"
-    if env_tbl.get("network_mode") != SEALED_NETWORK_MODE:
-        return f"{name}: [environment] must set network_mode = {SEALED_NETWORK_MODE!r}"
-    for forbidden in ("allowed_hosts", "allow_internet"):
-        if forbidden in env_tbl:
-            return f"{name}: [environment] may not set {forbidden!r}"
-    for holder in (doc, *(s for s in (doc.get("steps") or ()) if isinstance(s, dict))):
-        for phase_name in ("agent", "verifier"):
-            phase = holder.get(phase_name)
-            if not isinstance(phase, dict):
-                continue
-            for forbidden in ("network_mode", "allowed_hosts", "allow_internet"):
-                if forbidden in phase:
-                    return f"{name}: [{phase_name}] may not set {forbidden!r}"
-            if isinstance(pe := phase.get("environment"), dict):
-                if pe.get("network_mode") != SEALED_NETWORK_MODE:
-                    return f"{name}: [{phase_name}.environment] must set network_mode = {SEALED_NETWORK_MODE!r}"
-                for forbidden in ("allowed_hosts", "allow_internet"):
-                    if forbidden in pe:
-                        return f"{name}: [{phase_name}.environment] may not set {forbidden!r}"
-    return None
-
-
 def validate_harbor_task_dir(target: Path, config_path: Path | None = None) -> str | None:
     """Validate a Harbor task (or folder of tasks) before running Harbor CLI. Returns error string or None."""
-    for bad_name in ("docker-compose.yaml", "docker-compose.yml"):
-        for match in target.rglob(bad_name):
-            return f"{match.relative_to(target)}: docker-compose files are forbidden in sealed Harbor tasks"
-    task_files: list[Path] = []
-    if (target / "task.toml").is_file():
-        task_files.append(target / "task.toml")
-    elif target.is_dir():
-        for p in sorted(target.iterdir()):
-            if p.is_dir() and (p / "task.toml").is_file():
-                task_files.append(p / "task.toml")
+    task_files = sorted(p for p in target.rglob("task.toml") if p.is_file()) if target.is_dir() else []
     if not task_files:
         return "not a Harbor task folder: no task.toml found"
-    for tf in task_files:
-        rel = str(tf.relative_to(target))
-        try:
-            doc = tomllib.loads(tf.read_text(encoding="utf-8"))
-        except Exception as exc:
-            return f"{rel}: invalid TOML ({exc})"
-        if err := _check_sealed_task_toml(doc, rel):
-            return err
+    scan_files: list[tuple[str, Path, bool]] = [(str(tf.relative_to(target)), tf, True) for tf in task_files]
+    scan_files += [(str(cf.relative_to(target)), cf, False) for cf in sorted(p for p in target.rglob("docker-compose.y*ml") if p.is_file())]
     if config_path is not None:
-        raw_cfg = config_path.read_text(encoding="utf-8", errors="replace")
-        if "${" in raw_cfg:
-            return f"config {config_path.name!r} contains forbidden ${{...}} template expansion"
+        scan_files.append((f"config {config_path.name!r}", config_path, False))
+    for label, fpath, parse_toml in scan_files:
+        raw = fpath.read_text(encoding="utf-8", errors="replace")
+        if parse_toml:
+            try:
+                tomllib.loads(raw)
+            except Exception as exc:
+                return f"{label}: invalid TOML ({exc})"
+        if m := _SECRET_ENV_REF_RE.search(raw):
+            return f"{label}: forbidden host secret reference {m.group(0)!r}"
     return None
 
 
@@ -168,15 +137,21 @@ def parse_harbor_results(out_dir: Path) -> list[dict[str, Any]]:
             continue
         if not isinstance(data, dict) or ("verifier_result" not in data and "exception_info" not in data):
             continue
-        reward = ((data.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+        raw_rewards = (data.get("verifier_result") or {}).get("rewards")
+        rewards = raw_rewards if isinstance(raw_rewards, dict) else {}
+        reward = rewards.get("reward")
+        if reward is None and rewards:
+            reward = next((v for v in rewards.values() if isinstance(v, (int, float)) and not isinstance(v, bool)), None)
         info = data.get("exception_info") or {}
         err_type = info.get("exception_type")
         err_msg = str(info.get("exception_message") or "").strip().splitlines()
-        error = f"{err_type}: {err_msg[0][:300]}" if err_type else None
-        ok = False
-        if not error and isinstance(reward, (int, float)) and not isinstance(reward, bool):
-            ok = float(reward) >= 1.0
-        trials.append({"trial": path.parent.name, "reward": reward, "ok": ok, "error": error})
+        first_line = err_msg[0][:300] if err_msg else ""
+        error = (f"{err_type}: {first_line}" if first_line else str(err_type)) if err_type else None
+        ok = (not error) and isinstance(reward, (int, float)) and not isinstance(reward, bool) and float(reward) >= 1.0
+        rec: dict[str, Any] = {"trial": path.parent.name, "reward": reward, "ok": ok, "error": error}
+        if rewards:
+            rec["rewards"] = rewards
+        trials.append(rec)
     return trials
 
 
@@ -193,9 +168,13 @@ def _sweep_harbor_modal_sandboxes(tag: str) -> None:
                 sb.terminate()
 
 
-def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
+def _sigterm_proc_group(proc: subprocess.Popen[Any]) -> None:
     with contextlib.suppress(ProcessLookupError, OSError):
         os.killpg(proc.pid, signal.SIGTERM)
+
+
+def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
+    _sigterm_proc_group(proc)
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
@@ -206,37 +185,24 @@ def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
 
 
 def _run_interruptible(
-    cmd: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    timeout: float,
-    cancel_event: threading.Event | None = None,
-    register_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+    cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
+    cancel_event: threading.Event | None = None, register_proc: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> tuple[int, str, str, bool, bool]:
     """Run subprocess via Popen so cancellation or timeout terminates the whole process group cleanly."""
     proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+        cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
     )
     if register_proc is not None:
         register_proc(proc)
-    deadline = time.monotonic() + float(timeout)
-    timed_out, canceled = False, False
+    deadline, timed_out, canceled = time.monotonic() + float(timeout), False, False
     out_chunks: list[str] = []
     err_chunks: list[str] = []
 
     def _drain(stream: Any, bucket: list[str]) -> None:
-        if stream is None:
-            return
-        with contextlib.suppress(Exception):
-            bucket.append(stream.read())
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                bucket.append(stream.read())
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
@@ -265,75 +231,80 @@ def _run_interruptible(
 
 
 def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
-    """Run sealed Harbor CLI (preferred), or explicit `cmd` / `check.sh` with a secret-free clean env."""
+    """Run Harbor CLI (preferred), or explicit `cmd` / `check.sh` with a secret-free clean env."""
+    attempts = max(1, int(job.get("attempts") or 1))
     target = (workdir / job["path"]).resolve()
     if not target.is_relative_to(workdir.resolve()) or not target.exists():
-        return {"ok": False, "passed": 0, "total": job["attempts"], "error": f"path {job['path']!r} not found"}
+        return {"ok": False, "passed": 0, "total": attempts, "error": f"path {job['path']!r} not found"}
     cfg_path: Path | None = None
     if cfg_rel := job.get("config"):
         cfg_path = (workdir / cfg_rel).resolve()
         if not cfg_path.is_relative_to(workdir.resolve()) or not cfg_path.is_file():
-            return {"ok": False, "passed": 0, "total": job["attempts"], "error": f"config {cfg_rel!r} not found in repo"}
+            return {"ok": False, "passed": 0, "total": attempts, "error": f"config {cfg_rel!r} not found in repo"}
 
     cancel_event: threading.Event | None = job.get("_cancel_event")
     register_proc = job.get("_register_proc")
-    attempts = max(1, int(job.get("attempts") or 1))
     harbor_cmd = _resolve_harbor_cmd()
     harbor_env = _resolve_harbor_env(job, job.get("_default_env"))
-    is_harbor = (target / "task.toml").is_file() or any(
-        (p / "task.toml").is_file() for p in (target.iterdir() if target.is_dir() else ()) if p.is_dir()
-    )
+    is_harbor = target.is_dir() and any(p.is_file() for p in target.rglob("task.toml"))
 
-    # 1. Explicit `cmd` or `check.sh`: NEVER receives Modal tokens or LLM secrets!
-    if job.get("cmd") or (not (is_harbor and harbor_cmd and (job.get("agent") or cfg_path is not None)) and (target / "check.sh").is_file()):
-        clean_env = _build_clean_env(workdir)
-        run_argv = list(job["cmd"]) if job.get("cmd") else ["sh", "check.sh"]
-        passed, trials = 0, []
-        for idx in range(attempts):
-            rc, out, err, timed_out, canceled = _run_interruptible(
-                run_argv, cwd=target, env=clean_env, timeout=timeout,
-                cancel_event=cancel_event, register_proc=register_proc,
-            )
-            if canceled:
-                return {"ok": False, "passed": passed, "total": len(trials), "canceled": True, "error": "canceled", "trials": trials}
-            if timed_out:
-                trials.append({"attempt": idx + 1, "ok": False, "error": f"timed out after {timeout}s"})
-                continue
-            ok = rc == 0
-            rec: dict[str, Any] = {"attempt": idx + 1, "ok": ok, "rc": rc, "out": out[-1500:]}
-            if err:
-                rec["err"] = err[-2000:]
-            if not ok:
-                first_err = next((ln.strip() for ln in (err[-2000:] or out[-1500:]).splitlines() if ln.strip()), f"exit {rc}")
-                rec["error"] = first_err[:300]
-            trials.append(rec)
-            passed += int(ok)
-        res: dict[str, Any] = {"ok": bool(trials) and passed == len(trials), "passed": passed, "total": len(trials), "env": "local", "trials": trials}
-        if not res["ok"]:
-            if first_fail := next((t.get("error") for t in trials if t.get("error")), None):
-                res["error"] = first_fail
-        return res
+    # 1. Explicit `cmd` or `check.sh`: NEVER receives Modal tokens or LLM secrets, and respects allow_cmd.
+    wants_cmd = bool(job.get("cmd"))
+    wants_check = not wants_cmd and not (is_harbor and harbor_cmd and (job.get("agent") or cfg_path is not None)) and (target / "check.sh").is_file()
+    if wants_cmd or wants_check:
+        if not job.get("_allow_cmd", True):
+            if wants_cmd or not is_harbor:
+                return {"ok": False, "passed": 0, "total": attempts, "error": "raw cmd/check.sh execution is disabled (allow_cmd=False)"}
+        else:
+            clean_env = _build_clean_env(workdir)
+            run_argv = list(job["cmd"]) if wants_cmd else ["sh", "check.sh"]
+            passed, trials = 0, []
+            for idx in range(attempts):
+                rc, out, err, timed_out, canceled = _run_interruptible(
+                    run_argv, cwd=target, env=clean_env, timeout=timeout,
+                    cancel_event=cancel_event, register_proc=register_proc,
+                )
+                if canceled:
+                    return {"ok": False, "passed": passed, "total": len(trials), "canceled": True, "error": "canceled", "trials": trials}
+                if timed_out:
+                    trials.append({"attempt": idx + 1, "ok": False, "error": f"timed out after {timeout}s"})
+                    continue
+                ok = rc == 0
+                rec: dict[str, Any] = {"attempt": idx + 1, "ok": ok, "rc": rc, "out": out[-1500:]}
+                if err:
+                    rec["err"] = err[-2000:]
+                if not ok:
+                    first_err = next((ln.strip() for ln in (err[-2000:] or out[-1500:]).splitlines() if ln.strip()), f"exit {rc}")
+                    rec["error"] = first_err[:300]
+                trials.append(rec)
+                passed += int(ok)
+            res: dict[str, Any] = {"ok": bool(trials) and passed == len(trials), "passed": passed, "total": len(trials), "env": "local", "trials": trials}
+            if not res["ok"]:
+                if first_fail := next((t.get("error") for t in trials if t.get("error")), None):
+                    res["error"] = first_fail
+            return res
 
-    # 2. Harbor CLI path (sealed task.toml + proxy wiring + result.json reward parsing)
+    # 2. Harbor CLI path (host-secret validation + proxy wiring + result.json reward parsing)
     if not is_harbor:
         return {"ok": False, "passed": 0, "total": attempts, "error": "no task.toml, cmd, or check.sh found"}
     if not harbor_cmd:
         return {"ok": False, "passed": 0, "total": attempts, "error": "harbor CLI not found on PATH"}
-    if seal_err := validate_harbor_task_dir(target, cfg_path):
-        return {"ok": False, "passed": 0, "total": attempts, "error": seal_err}
+    if val_err := validate_harbor_task_dir(target, cfg_path):
+        return {"ok": False, "passed": 0, "total": attempts, "error": val_err}
 
     job_name = str(job.get("id") or f"job-{time.monotonic_ns()}")
     out_dir = workdir.parent / "harbor_out"
     job_out_dir = out_dir / job_name
     out_dir.mkdir(parents=True, exist_ok=True)
     concurrent = min(attempts, 8)
-    cmd = [
-        *harbor_cmd, "run", "-p", str(target), "--env", harbor_env,
-        "-k", str(attempts), "-n", str(concurrent),
-        "-o", str(out_dir), "--job-name", job_name, "-y",
-    ]
+    explicit_attempts = bool(job.get("_explicit_attempts")) if "_explicit_attempts" in job else (job.get("attempts") is not None)
+    cmd = [*harbor_cmd, "run", "-p", str(target), "-o", str(out_dir), "--job-name", job_name, "-y"]
     if cfg_path is not None:
         cmd += ["-c", str(cfg_path)]
+    if cfg_path is None or job.get("env"):
+        cmd += ["--env", harbor_env]
+    if cfg_path is None or explicit_attempts:
+        cmd += ["-k", str(attempts), "-n", str(concurrent)]
     if job.get("agent"):
         cmd += ["-a", str(job["agent"])]
     if job.get("model"):
@@ -344,9 +315,10 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
         cmd += ["--ek", "labels=" + json.dumps({HARBOR_MODAL_TAG: job_tag})]
 
     job_key = ""
-    if _is_model_job(job.get("agent"), job.get("model")):
+    if _is_model_job(job.get("agent"), job.get("model"), job.get("config")):
         proxy_url = str(job.get("_proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or "").strip().rstrip("/")
-        if proxy_url:
+        cand_key = str(job.get("_proxy_token") or "")
+        if proxy_url and cand_key:
             parsed = urlsplit(proxy_url)
             if harbor_env == "modal" and parsed.hostname in LOOPBACK_HOSTS:
                 return {
@@ -357,29 +329,28 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
                 netloc = "host.docker.internal" + (f":{parsed.port}" if parsed.port else "")
                 parsed = parsed._replace(netloc=netloc)
             base_url = parsed.geturl().rstrip("/")
-            for route, bases, key_var in HARBOR_GATEWAY_ROUTES:
+            for route, bases, key_vars in HARBOR_GATEWAY_ROUTES:
                 for base_var in bases:
                     cmd += ["--ae", f"{base_var}={base_url}{route}"]
-                cmd += ["--ae", f"{key_var}=${{SWARMORY_JOB_KEY}}"]
+                for key_var in key_vars:
+                    cmd += ["--ae", f"{key_var}=${{SWARMORY_JOB_KEY}}"]
             if parsed.hostname:
-                cmd += ["--allow-environment-host", parsed.hostname]
-            job_key = str(job.get("_proxy_token") or "")
+                cmd += ["--allow-environment-host", parsed.hostname, "--allow-agent-host", parsed.hostname]
+            job_key = cand_key
 
-    env = _build_harbor_env(workdir, job_key=job_key)
+    env = _build_harbor_env(workdir, job_key=job_key, harbor_env=harbor_env)
     rc, out, err, timed_out, canceled = _run_interruptible(
         cmd, cwd=workdir, env=env, timeout=timeout,
         cancel_event=cancel_event, register_proc=register_proc,
     )
-    if canceled:
+    if canceled or timed_out:
         if harbor_env == "modal" and job_tag:
             _sweep_harbor_modal_sandboxes(job_tag)
-        return {"ok": False, "passed": 0, "total": attempts, "env": harbor_env, "canceled": True, "error": "canceled"}
-    if timed_out:
-        if harbor_env == "modal" and job_tag:
-            _sweep_harbor_modal_sandboxes(job_tag)
+        if canceled:
+            return {"ok": False, "passed": 0, "total": attempts, "env": harbor_env, "canceled": True, "error": "canceled"}
         return {"ok": False, "passed": 0, "total": attempts, "env": harbor_env, "error": f"timed out after {timeout}s"}
 
-    trials = parse_harbor_results(job_out_dir if job_out_dir.is_dir() else out_dir)
+    trials = parse_harbor_results(job_out_dir)
     if not trials:
         tail = (err or out)[-1500:].strip()
         return {
@@ -388,10 +359,12 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
         }
     passed = sum(1 for t in trials if t["ok"])
     errored = sum(1 for t in trials if t.get("error"))
+    num_rewards = [float(t["reward"]) for t in trials if isinstance(t.get("reward"), (int, float)) and not isinstance(t.get("reward"), bool)]
+    mean_reward = (sum(num_rewards) / len(num_rewards)) if num_rewards else None
     ok = (passed == len(trials)) and (rc == 0)
     res_h: dict[str, Any] = {
         "ok": ok, "passed": passed, "errored": errored, "total": len(trials),
-        "env": harbor_env, "rc": rc, "trials": trials,
+        "mean_reward": mean_reward, "env": harbor_env, "rc": rc, "trials": trials,
     }
     if not ok:
         first_fail = next((t["error"] for t in trials if t.get("error")), None)
@@ -409,10 +382,12 @@ class _GroupJobs:
         self.active_model_jobs: int = 0
 
 
-def _is_model_job(agent: str | None, model: str | None) -> bool:
+def _is_model_job(agent: str | None, model: str | None, config: str | None = None) -> bool:
     if model:
         return True
-    return bool(agent and str(agent).lower() not in MODEL_FREE_AGENTS)
+    if agent:
+        return str(agent).lower() not in MODEL_FREE_AGENTS
+    return bool(config)
 
 
 class JobsExtension(BaseExtension):
@@ -429,7 +404,7 @@ class JobsExtension(BaseExtension):
         max_concurrent_per_seat: int = 2,
         max_model_jobs: int | None = None,
         default_env: str | None = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = 1800.0,
         allow_cmd: bool = False,
         runner_fn: Callable[[dict[str, Any], Path, float], dict[str, Any]] | None = None,
     ) -> None:
@@ -452,11 +427,13 @@ class JobsExtension(BaseExtension):
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._procs: dict[str, subprocess.Popen[Any]] = {}
+        self._explicit_attempts: dict[str, bool] = {}
+        self._active_modal_tags: dict[str, str] = {}
         self._pending_jobs: list[tuple[str, str]] = []
         self.actions = {
             "jobs.run": {
                 "path": ("str", 256),
-                "agent": ("opt", ("str", 64)),
+                "agent": ("opt", ("str", 256)),
                 "model": ("opt", ("str", 128)),
                 "cmd": ("opt", ("list", ("str", 256), 32)),
                 "attempts": ("opt", ("int", 1, self.max_attempts)),
@@ -515,8 +492,10 @@ class JobsExtension(BaseExtension):
             st.counter += 1
             jid = f"j{st.counter}"
             st.seq_to_jid[ev.seq] = jid
-            is_mj = _is_model_job(body.get("agent"), body.get("model"))
+            is_mj = _is_model_job(body.get("agent"), body.get("model"), body.get("config"))
             pinned_commit, _ = self._resolve_job_commit(ev.by, body.get("commit"), ev.group)
+            gkey = ev.group or "_global"
+            self._explicit_attempts[f"{gkey}:{jid}"] = body.get("attempts") is not None
             st.jobs[jid] = {
                 "id": jid, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "group": ev.group,
                 "path": body["path"], "agent": body.get("agent"), "model": body.get("model"),
@@ -532,7 +511,6 @@ class JobsExtension(BaseExtension):
             if is_mj:
                 st.active_model_jobs += 1
                 self._active_model_swarm += 1
-            gkey = ev.group or "_global"
             if self._loop is not None and not self._loop.is_closed() and self._sync_rt is not None:
                 try:
                     running = asyncio.get_running_loop()
@@ -548,7 +526,7 @@ class JobsExtension(BaseExtension):
             if ce := self._cancel_events.get(tkey):
                 ce.set()
             if proc := self._procs.get(tkey):
-                _kill_proc_group(proc)
+                _sigterm_proc_group(proc)
             if self._loop is not None and not self._loop.is_closed():
                 self._loop.call_soon_threadsafe(self._cancel_task, tkey)
         elif kind == "jobs.started" and (job := st.jobs.get(body.get("id", ""))) and job["status"] == "queued":
@@ -562,9 +540,11 @@ class JobsExtension(BaseExtension):
             return None
         st, body = self._grp(act.group), act.body
         if act.kind == "a.jobs.run":
-            check_path(body["path"])
+            norm_path = _normalize_job_path(body["path"])
+            if norm_path != ".":
+                check_path(norm_path)
             if body.get("config"):
-                check_path(body["config"])
+                check_path(_normalize_job_path(body["config"]))
             if body.get("cmd") and not self.allow_cmd:
                 return Refusal("unauthorized_action", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
             if body.get("commit") and view.has_ext("git_repo"):
@@ -580,7 +560,7 @@ class JobsExtension(BaseExtension):
                 return Refusal("too_many_jobs", f"seat {act.by!r} reached max concurrent jobs ({self.max_concurrent_per_seat})", 429)
             if (st.active_total if view.is_embargoed else self._active_swarm) >= self.max_concurrent_swarm:
                 return Refusal("too_many_jobs", f"swarm reached max concurrent jobs ({self.max_concurrent_swarm})", 429)
-            if self.max_model_jobs is not None and _is_model_job(body.get("agent"), body.get("model")):
+            if self.max_model_jobs is not None and _is_model_job(body.get("agent"), body.get("model"), body.get("config")):
                 cur_mj = st.active_model_jobs if view.is_embargoed else self._active_model_swarm
                 if cur_mj >= self.max_model_jobs:
                     return Refusal("too_many_jobs", f"reached max concurrent model jobs ({self.max_model_jobs})", 429)
@@ -598,7 +578,7 @@ class JobsExtension(BaseExtension):
         if ce := self._cancel_events.get(tkey):
             ce.set()
         if proc := self._procs.get(tkey):
-            _kill_proc_group(proc)
+            _sigterm_proc_group(proc)
         if (task := self._tasks.pop(tkey, None)) is not None and not task.done():
             task.cancel()
 
@@ -636,7 +616,11 @@ class JobsExtension(BaseExtension):
         eff_default_env = self.default_env or ("modal" if (self._sync_rt.config.get("sandbox_kind") == "modal") else None)
         run_id = str(self._sync_rt.config.get("run_id") or self._sync_rt.folder.name)
         proxy_url = self._sync_rt.config.get("proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or ""
-        proxy_tok = self._sync_rt.proxy_token(seat) if seat in self._sync_rt.sessions else ""
+        if seat in self._sync_rt.sessions:
+            proxy_tok = self._sync_rt.job_proxy_token(seat, jid) if hasattr(self._sync_rt, "job_proxy_token") else self._sync_rt.proxy_token(seat)
+        else:
+            proxy_tok = ""
+        modal_tag = f"{run_id}:{jid}"
 
         def _reg_proc(p: subprocess.Popen[Any] | None) -> None:
             if p is None:
@@ -648,6 +632,8 @@ class JobsExtension(BaseExtension):
             async with self._swarm_sem, seat_sem:
                 if job["status"] != "queued" or cancel_ev.is_set():
                     return
+                if _resolve_harbor_env(job, eff_default_env) == "modal":
+                    self._active_modal_tags[tkey] = modal_tag
                 self._sync_rt.append(
                     "jobs", "jobs.started",
                     {"id": jid, "by": seat, "path": job["path"], "commit": job.get("commit")},
@@ -658,20 +644,16 @@ class JobsExtension(BaseExtension):
                     try:
                         await asyncio.to_thread(self._prepare_workdir, job, work)
                         jpayload = {
-                            **dict(job),
-                            "_default_env": eff_default_env,
-                            "_proxy_url": proxy_url,
-                            "_proxy_token": proxy_tok,
-                            "_modal_tag": f"{run_id}:{jid}",
-                            "_cancel_event": cancel_ev,
-                            "_register_proc": _reg_proc,
+                            **dict(job), "_allow_cmd": self.allow_cmd, "_explicit_attempts": self._explicit_attempts.get(tkey, False),
+                            "_default_env": eff_default_env, "_proxy_url": proxy_url, "_proxy_token": proxy_tok,
+                            "_modal_tag": modal_tag, "_cancel_event": cancel_ev, "_register_proc": _reg_proc,
                         }
                         res = await asyncio.to_thread(self.runner_fn, jpayload, work, self.timeout_seconds)
                         status = "done" if res.get("ok") else "failed"
                     except asyncio.CancelledError:
                         cancel_ev.set()
                         if proc := self._procs.get(tkey):
-                            _kill_proc_group(proc)
+                            _sigterm_proc_group(proc)
                         raise
                     except Exception as exc:
                         res, status = {"ok": False, "passed": 0, "total": job["attempts"], "error": str(exc)}, "failed"
@@ -684,6 +666,8 @@ class JobsExtension(BaseExtension):
         finally:
             self._cancel_events.pop(tkey, None)
             self._procs.pop(tkey, None)
+            self._active_modal_tags.pop(tkey, None)
+            self._explicit_attempts.pop(tkey, None)
 
     async def on_start(self, rt: Any) -> None:
         self._sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
@@ -701,17 +685,21 @@ class JobsExtension(BaseExtension):
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
 
     async def on_stop(self, rt: Any, why: str) -> None:
+        active_tags = list(self._active_modal_tags.values())
         for ce in list(self._cancel_events.values()):
             ce.set()
         for proc in list(self._procs.values()):
-            _kill_proc_group(proc)
+            _sigterm_proc_group(proc)
         for task in list(self._tasks.values()):
             task.cancel()
         if self._tasks:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
+        for tag in active_tags:
+            await asyncio.to_thread(_sweep_harbor_modal_sandboxes, tag)
         self._tasks.clear()
         self._cancel_events.clear()
         self._procs.clear()
+        self._active_modal_tags.clear()
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_group, compact = scope_group(view, params.get("group")), bool(params.get("compact"))

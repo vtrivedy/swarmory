@@ -849,3 +849,141 @@ def test_expand_kits_merges_extension_overrides_and_disables_and_export_copies_e
     assert blind_cfg["proxy_policy"]["blind"] is True
     assert "web_search" in blind_cfg["proxy_policy"]["strip_tool_prefixes"]
     assert any(e["use"] == "judge" for e in blind_cfg["extension"])
+
+
+def test_sandbox_schema_design_keys_seat_args_limits_and_cid_determinism(tmp_path: Path):
+    """[sandbox] validation, hooks_midturn & prices in design.toml, seat.args list, zero limits, and deterministic cid."""
+    from swarmory.cli import _canonical_cid_design, _copy_seed_tree, build_parser, prepare_run_config
+    from swarmory.config import load_sandbox
+
+    # 1. [sandbox] canonical schema + strict rejections
+    sb = load_sandbox({
+        "image": "ubuntu:24.04",
+        "apt": ["ripgrep", "jq"],
+        "pip": ["numpy"],
+        "run": ["echo ok"],
+        "env": {"MY_FLAG": "1"},
+        "cpu": [0.5, 4.0],
+        "memory": [1024, 8192],
+    })
+    assert sb == {
+        "image": "ubuntu:24.04",
+        "apt": ["ripgrep", "jq"],
+        "pip": ["numpy"],
+        "run": ["echo ok"],
+        "env": {"MY_FLAG": "1"},
+        "cpu": [0.5, 4.0],
+        "memory": [1024, 8192],
+    }
+    assert load_sandbox(None) == {}
+    assert load_sandbox({"cpu": 2, "memory": 512}) == {"cpu": 2.0, "memory": 512}
+    for bad in (
+        {"unknown": 1},
+        {"image": "bad image"},
+        {"image": ""},
+        {"env": {"ANTHROPIC_API_KEY": "sk-bad"}},
+        {"env": {"SWARMORY_SECRET": "x"}},
+        {"env": {"PATH": "/tmp"}},
+        {"env": {"HOME": "/tmp"}},
+        {"env": {"PYTHONPATH": "/tmp"}},
+        {"cpu": 0},
+        {"cpu": [4.0, 1.0]},
+        {"memory": 64},
+        {"memory": [2048, 1024]},
+    ):
+        with pytest.raises(ConfigError):
+            load_sandbox(bad)
+
+    # 2. hooks_midturn, prices, sandbox, and seat.args list[str] in design.toml
+    design_toml = tmp_path / "design.toml"
+    design_toml.write_text(
+        'kit = "chat"\n'
+        'hooks_midturn = true\n'
+        '[budget]\nseconds = 420\n'
+        '[prices."custom-model"]\ninput_cost_per_token = 0.000001\n'
+        '[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n'
+        '[[seat]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose", "--fast"]\n',
+        encoding="utf-8",
+    )
+    d = load_design(design_toml)
+    assert d["hooks_midturn"] is True
+    assert d["prices"]["custom-model"]["input_cost_per_token"] == pytest.approx(1e-6)
+    assert d["sandbox"] == {"image": "python:3.12-slim", "pip": ["scipy"], "env": {"FOO": "bar"}}
+    assert d["seats"][0]["args"] == {"cli_args": ["--verbose", "--fast"]}
+    with pytest.raises(ConfigError):
+        load_design({"hooks_midturn": "yes", "seat": [{"name": "a1"}]})
+
+    # 3. Limits defaults and 0 = unlimited/disabled
+    lim_def = load_limits()
+    assert lim_def.max_tree_bytes == 0 and lim_def.max_tree_files == 0
+    assert lim_def.max_push_bytes == 128 * 1024 * 1024
+    assert lim_def.max_act_bytes == 65536 and lim_def.max_str_bytes == 16384 and lim_def.max_emit_per_fact == 64
+    lim_zero = load_limits({"max_tree_bytes": 0, "max_tree_files": 0, "max_push_bytes": 0, "sealed_k": 0})
+    assert lim_zero.sealed_k == 0 and lim_zero.max_push_bytes == 0
+
+    # 4. cid determinism across different run_ids & mission_dirs + --seconds resolution
+    parser = build_parser()
+    a1 = parser.parse_args(["run", "--design", str(design_toml), "--out", str(tmp_path / "r1")])
+    a2 = parser.parse_args(["run", "--design", str(design_toml), "--out", str(tmp_path / "r2")])
+    cfg1, *_ = prepare_run_config(a1)
+    cfg2, *_ = prepare_run_config(a2)
+    assert cfg1["run_id"] != cfg2["run_id"]
+    assert cfg1["seconds"] == 420 and cfg2["seconds"] == 420
+    cfg1["mission_dir"] = "/host-a/mission"
+    cfg2["mission_dir"] = "/host-b/mission"
+    assert compute_cid(_canonical_cid_design(cfg1), {"ch": "abc"}) == compute_cid(_canonical_cid_design(cfg2), {"ch": "abc"})
+
+    # 5. _copy_seed_tree respects .gitignore, preserves tracked runs/ and .env.example, strips .env
+    import subprocess
+    repo = tmp_path / "seed_git"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    (repo / "ignored.txt").write_text("skip\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".env.example").write_text("SECRET=placeholder\n", encoding="utf-8")
+    (repo / "runs").mkdir()
+    (repo / "runs" / "tracked.txt").write_text("keep\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", ".env.example", "runs/tracked.txt"], cwd=repo, check=True)
+    dst = tmp_path / "seed_dst"
+    _copy_seed_tree(repo, dst)
+    assert not (dst / "ignored.txt").exists()
+    assert not (dst / ".env").exists()
+    assert (dst / ".env.example").is_file()
+    assert (dst / "runs" / "tracked.txt").is_file()
+
+
+def test_server_backup_skips_unchanged_store_git_and_handles_transient_fnf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """backup_now skips re-copying unchanged store.git and survives transient FileNotFoundError."""
+    import shutil
+    import subprocess
+
+    rt = Runtime(tmp_path / "run", _base_config(), _make_secrets())
+    try:
+        store_git = rt.folder / "store.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(store_git)], check=True)
+        bkp = tmp_path / "bkp"
+        app = create_app(rt, backup_dir=bkp)
+        srt = app.state.server_runtime
+
+        calls = 0
+        real_copytree = shutil.copytree
+
+        def _counting_copytree(*a, **kw):
+            nonlocal calls
+            calls += 1
+            return real_copytree(*a, **kw)
+
+        monkeypatch.setattr(shutil, "copytree", _counting_copytree)
+        srt.backup_now()
+        first_calls = calls
+        assert first_calls >= 1 and (bkp / "store.git").is_dir()
+        srt.backup_now()
+        assert calls == first_calls  # unchanged refs -> skipped
+
+        # Transient FileNotFoundError during copytree does not raise
+        srt._last_git_refs_hash = None
+        monkeypatch.setattr(shutil, "copytree", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("vanished")))
+        assert srt.backup_now() == bkp / "events.sqlite"
+    finally:
+        rt.close()

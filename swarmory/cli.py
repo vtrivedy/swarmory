@@ -25,7 +25,7 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "issues.comment": {"id": ("str", 64), "text": ("str", 4096)},
     "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", ("done", "wontfix", "duplicate")))},
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 64)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
+    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
     "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024))},
     "pages.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "body": ("opt", ("str", 4096)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "summary": ("opt", ("str", 300)), "pin": ("opt", ("bool",))},
@@ -35,10 +35,18 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
 
 _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
+_ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
+_CID_EPHEMERAL_KEYS = frozenset({"run_id", "mission_dir", "cid", "modal_app", "proxy_url", "seed_path"})
+
+
+def _canonical_cid_design(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in cfg.items() if k not in _CID_EPHEMERAL_KEYS}
 
 
 def _is_stripped_seed_file(name: str, *, keep_agent_docs: bool = False) -> bool:
     low = name.lower()
+    if low in _ENV_SAFE_NAMES:
+        return False
     if low == ".env" or low.startswith(".env.") or low.endswith(".pem") or low.endswith(".key"):
         return True
     return (not keep_agent_docs) and (name.upper() in _AGENT_DOC_NAMES)
@@ -48,6 +56,37 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
     """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs (S10)."""
     src_resolved = src_root.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
+    if (src_resolved / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(src_resolved), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            for raw_rel in proc.stdout.split(b"\x00"):
+                if not raw_rel:
+                    continue
+                rel_p = Path(raw_rel.decode("utf-8", errors="surrogateescape"))
+                if rel_p.is_absolute() or ".." in rel_p.parts or ".git" in rel_p.parts:
+                    continue
+                if _is_stripped_seed_file(rel_p.name, keep_agent_docs=keep_agent_docs):
+                    continue
+                fp = src_resolved / rel_p
+                if not fp.exists() and not fp.is_symlink():
+                    continue
+                if fp.is_dir() and not fp.is_symlink():
+                    continue
+                dst_fp = dst_root / rel_p
+                dst_fp.parent.mkdir(parents=True, exist_ok=True)
+                if fp.is_symlink():
+                    tgt = fp.resolve(strict=False)
+                    if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
+                        continue
+                    if dst_fp.exists() or dst_fp.is_symlink():
+                        dst_fp.unlink()
+                    os.symlink(os.readlink(fp), dst_fp)
+                elif fp.is_file():
+                    shutil.copy2(fp, dst_fp)
+            return
     for cur_dir, dirs, files in os.walk(src_resolved, followlinks=False):
         cur_path = Path(cur_dir)
         rel = cur_path.relative_to(src_resolved)
@@ -123,7 +162,8 @@ def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> 
     if not store.is_dir():
         raise FileNotFoundError(f"no git store in {run_dir}")
     flags = ["--stat"] if stat else ["--full-index", "--binary"]
-    return subprocess.run(["git", "--git-dir", str(store), "diff", *flags, f"refs/seed..refs/heads/{branch}"], capture_output=True, text=True, check=True).stdout
+    proc = subprocess.run(["git", "--git-dir", str(store), "diff", *flags, f"refs/seed..refs/heads/{branch}"], capture_output=True, check=True)
+    return proc.stdout.decode("utf-8", errors="replace")
 
 
 def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> str:
@@ -212,7 +252,11 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
             (staged_seed / "BRIEF.md").write_text(brief_text, encoding="utf-8")
         eff_seed = staged_seed
 
-    cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox}
+    cli_seconds = getattr(args, "seconds", None)
+    eff_seconds = cli_seconds if cli_seconds is not None else ((design.get("budget") or {}).get("seconds") or 300)
+    cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds}
+    if cli_seconds is not None and isinstance(cfg.get("budget"), dict) and "seconds" in cfg["budget"]:
+        cfg["budget"] = {**cfg["budget"], "seconds": eff_seconds}
     if brief_text is not None: cfg["brief"] = brief_text
     if mission_data is not None and mission_dir is not None:
         cfg["mission"], cfg["mission_dir"] = mission_data, str(mission_dir)
@@ -222,10 +266,15 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
 async def _run_swarm_async(args: argparse.Namespace) -> int:
     from swarmory.launcher import PreflightError, preflight
     cfg, run_dir, seed_path, mission_dir, brief_text, staged_seed = prepare_run_config(args)
+    eff_seconds = cfg.get("seconds") or (cfg.get("budget") or {}).get("seconds") or 300
+    cfg["seconds"] = eff_seconds
     try:
-        try: preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy,
-                       check_cli=(args.sandbox == "local"), verify_keys=not bool(args.upstream_proxy))
+        try:
+            pf = preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy,
+                           check_cli=(args.sandbox == "local"), verify_keys=not bool(args.upstream_proxy))
         except PreflightError as exc: raise SystemExit(f"preflight failed: {exc}") from None
+        for warn in pf.get("warnings") or ():
+            print(f"warning: {warn}", file=sys.stderr)
         if args.sandbox == "modal":
             import importlib.util
             if importlib.util.find_spec("modal") is None:
@@ -236,13 +285,13 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             [({**e, "seed_path": str(seed_path)} if e.get("use") == "git_repo" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
             base_dir=ext_base,
         )
-        cfg["cid"] = compute_cid(cfg, hashes)
+        cfg["cid"] = compute_cid(_canonical_cid_design(cfg), hashes)
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
         if args.sandbox == "modal":
             from swarmory.sandboxes import run_modal_swarm
             res = await run_modal_swarm(cfg, run_dir=run_dir, seed_path=seed_path, mission_dir=mission_dir, brief_text=brief_text,
-                                        ext_base_dir=ext_base, subscription=args.subscription, upstream_proxy=args.upstream_proxy, seconds=args.seconds)
+                                        ext_base_dir=ext_base, subscription=args.subscription, upstream_proxy=args.upstream_proxy, seconds=eff_seconds)
             st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
             return 0
@@ -272,10 +321,10 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         rt.config["proxy_url"] = proxy_url
 
         (run_dir / "live.json").write_text(json.dumps({"run_id": cfg["run_id"], "url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2), encoding="utf-8")
-        launcher = AsyncLauncher(rt, make_sandbox("local"), server_url=server_url, proxy_url=proxy_url, run_timeout_seconds=args.seconds)
+        launcher = AsyncLauncher(rt, make_sandbox("local"), server_url=server_url, proxy_url=proxy_url, run_timeout_seconds=eff_seconds)
         server_app.state.server_runtime.op_callback = launcher.reconcile_op
         try:
-            res = await launcher.run(timeout_seconds=args.seconds)
+            res = await launcher.run(timeout_seconds=eff_seconds)
             print(f"{cfg['run_id']} ended={res['ended']} tick={res['tick']} usd=${rt.budgets.spent_of('run', 'usd'):.4f}")
             return 0
         finally:
@@ -496,15 +545,17 @@ def _cmd_git_credential(args: argparse.Namespace) -> int:
 
 def _cmd_inbox(args: argparse.Namespace) -> int:
     from swarmory.client import SeatClient
-    res = SeatClient.from_env().deliver(after=args.after, limit=args.limit, wait=0.0 if args.hook else float(args.wait))
+    client = SeatClient.from_env()
+    res = client.deliver(after=args.after, limit=args.limit, wait=0.0 if args.hook else float(args.wait))
     events = res.get("events") or []
     if args.hook:
+        events = [e for e in events if e.get("by") != client.seat]
         if not events: return 0
         text = "New swarm updates:\n" + "\n".join(f"[{e.get('seq')}] {e.get('by')} {e.get('kind')}: {json.dumps(e.get('body') or {}, separators=(',', ':'))}" for e in events)
         try:
             from swarmory.harnesses import get_harness
             out = get_harness(os.environ.get("SWARMORY_HARNESS", "claude-code")).inbox(text)
-        except Exception: out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}}
+        except Exception: out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
         print(json.dumps(out))
         return 0
     if args.json: print(json.dumps(res, indent=2))
@@ -531,7 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--team", {"help": "Quick team spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "team", "help": "Kit preset(s) when using --team, comma-separated (e.g. team, chat, eval,blind; default: team)"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped; omits clobbering design.toml)"}),
-        ("--seconds", {"type": int, "default": 300, "help": "Wall-clock run timeout in seconds (default: 300)"}),
+        ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
         ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Seat execution backend (default: local)"}),
         ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 seats)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),

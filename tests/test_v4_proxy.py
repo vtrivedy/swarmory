@@ -1762,3 +1762,89 @@ async def test_interrupted_zero_token_priced_stream_not_marked_unpriced():
     assert ch["unpriced"] is False
     assert ch["usd"] == 0.0
     await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_frontier_prices_routes_job_token_and_pause_clear(tmp_path: Path):
+    """Frontier fallback prices, /responses/compact, Gemini GET /models/<model>, job_proxy_token, and pause clear on charge."""
+    from swarmory.core import OverBudget, Refusal, Runtime
+
+    # 1. Frontier models present in FALLBACK_PRICES and priced accurately
+    assert "gpt-6.2-astra" in FALLBACK_PRICES
+    assert "gemini-4-neon" in FALLBACK_PRICES
+    assert len(FALLBACK_PRICES) <= 20
+    assert price_usage(FALLBACK_PRICES, "gpt-6.2-astra", {"input": 1_000_000, "output": 0}) > 0
+    assert price_usage(FALLBACK_PRICES, "gemini-4-neon", {"input": 1_000_000, "output": 0}) > 0
+
+    # 2. Codex /openai/v1/responses/compact and Gemini GET /v1beta/models/<model> & /v1/models/<model>
+    assert resolve_route("POST", "/openai/v1/responses/compact") is not None
+    assert resolve_route("GET", "/gemini/v1beta/models/gemini-4-neon") is not None
+    assert resolve_route("GET", "/gemini/v1/models/gemini-2.5-pro") is not None
+
+    captured_urls: list[str] = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"model": "gpt-6.2-astra", "status": "completed", "usage": {"input_tokens": 200, "output_tokens": 50}},
+        )
+
+    internal = FakeInternalServer(
+        seats=[
+            {"name": "a2", "group": "g1", "model": "openai/gpt-6.2-astra", "harness": "codex"},
+            {"name": "a4", "group": "g1", "model": "google/gemini-4-neon", "harness": "agy"},
+        ]
+    )
+    proxy, app = _make_proxy(internal, upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as client:
+        rc = await client.post(
+            "/openai/v1/responses/compact",
+            headers={"authorization": "Bearer a2.1.sig"},
+            json={"model": "gpt-6.2-astra", "input": "compact me"},
+        )
+        assert rc.status_code == 200
+        assert captured_urls[-1].endswith("/v1/responses/compact")
+        assert internal.charges[-1]["usd"] > 0
+
+        rg = await client.get("/gemini/v1beta/models/gemini-4-neon", headers={"x-goog-api-key": "a4.1.sig"})
+        assert rg.status_code == 200
+        assert rg.json()["name"] == "models/gemini-4-neon"
+        rg2 = await client.get("/gemini/v1/models/gemini-4-neon", headers={"x-goog-api-key": "a4.1.sig"})
+        assert rg2.status_code == 200
+        assert rg2.json()["name"] == "models/gemini-4-neon"
+    await proxy.aclose()
+
+    # 3. job_proxy_token bypasses cross-model model_mismatch while still enforcing budget + hold_ttl=300
+    rt = Runtime(
+        tmp_path / "rt",
+        {
+            "run_id": "job-tok-run",
+            "seats": [{"name": "a1", "group": "g1", "model": "anthropic/claude-opus-4-6"}],
+            "budget": {"usd": 0.5},
+        },
+        {"secret": "sec-job", "op": "op", "view": "view", "gateway": "gw"},
+    )
+    try:
+        assert rt.budgets.hold_ttl == 300.0
+        # Normal proxy token still rejects cross-provider model
+        with pytest.raises(Refusal) as mm:
+            rt.internal_hold({"token": rt.proxy_token("a1"), "call_id": "c-seat", "est_usd": 0.05, "model": "gpt-6.2-astra"})
+        assert mm.value.kind == "model_mismatch"
+
+        # Job proxy token allows cross-model call while enforcing budget cap
+        jtok = rt.job_proxy_token("a1", "j1")
+        h = rt.internal_hold({"token": jtok, "call_id": "c-job-ok", "est_usd": 0.1, "model": "gpt-6.2-astra"})
+        assert h["ok"] is True and h["seat"] == "a1"
+        with pytest.raises(OverBudget):
+            rt.internal_hold({"token": jtok, "call_id": "c-job-over", "est_usd": 1.0, "model": "gpt-6.2-astra"})
+
+        # 4. Lingering pause on seat is cleared when a successful meter.charge arrives
+        rt.internal_pause({"seat": "a1", "seconds": 120.0, "reason": "rate_limit"})
+        assert rt.budgets.paused_wait("a1") > 0
+        rt.internal_charge({"call_id": "c-job-ok", "seat": "a1", "model": "gpt-6.2-astra", "usd": 0.05, "tokens": 100})
+        assert rt.budgets.paused_wait("a1") == 0.0
+        assert rt.turn_end("a1", {"turn": 1, "check_model": True})["status"] == "ok"
+    finally:
+        rt.close()

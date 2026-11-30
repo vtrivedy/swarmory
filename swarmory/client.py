@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
 
 
 class Refused(Exception):
@@ -39,6 +41,11 @@ def read_seat_token(env: dict[str, str] | None = None) -> str:
         return default_file.read_text(encoding="utf-8").strip()
     if tok := (e.get("SWARMORY_SEAT_TOKEN") or e.get("SWARMORY_TOKEN") or "").strip():
         return tok
+    if sdir := (e.get("SWARMORY_DIR") or "").strip():
+        sf = Path(sdir) / ".seat_token"
+        if sf.is_file():
+            if tok := sf.read_text(encoding="utf-8").strip():
+                return tok
     raise KeyError("missing SWARMORY_SEAT_TOKEN / SWARMORY_TOKEN / SWARMORY_TOKEN_FILE")
 
 
@@ -176,11 +183,16 @@ class SeatClient:
                     parsed = json.loads(raw)
                 except ValueError:
                     parsed = {"error": raw.decode("utf-8", errors="replace")}
-                raise Refused(
+                ref = Refused(
                     err.code,
                     str(parsed.get("error") or err.reason or "refused"),
                     str(parsed.get("detail") or ""),
-                ) from None
+                )
+                if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
+                    self._alive()
+                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
+                    continue
+                raise ref from None
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
                 last_err = exc
                 self._alive()
@@ -303,24 +315,52 @@ class SeatClient:
         return self._request_json("GET", "/view/brief")
 
     def download_seed_bundle(self, dest: Path | str) -> Path:
+        self._alive()
         out = Path(dest)
         out.parent.mkdir(parents=True, exist_ok=True)
-        raw = self._request_raw("GET", "/seed.bundle", timeout=120.0)
-        fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
-        try:
-            os.write(fd, raw)
-            os.close(fd)
-            fd = -1
-            os.replace(tmp, out)
-        except Exception:
-            if fd >= 0:
-                os.close(fd)
+        hdrs = {"Authorization": f"Bearer {self.token}"}
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            req = urllib.request.Request(self.url + "/seed.bundle", method="GET", headers=hdrs)
+            fd, tmp = -1, ""
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        return out
+                with OPENER.open(req, timeout=120.0) as resp:
+                    fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        shutil.copyfileobj(resp, fh, length=65536)
+                    os.replace(tmp, out)
+                    return out
+            except urllib.error.HTTPError as err:
+                raw = err.read() or b"{}"
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = {"error": raw.decode("utf-8", errors="replace")}
+                ref = Refused(
+                    err.code,
+                    str(parsed.get("error") or err.reason or "refused"),
+                    str(parsed.get("detail") or ""),
+                )
+                if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
+                    self._alive()
+                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
+                    continue
+                raise ref from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+                last_err = exc
+                self._alive()
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+        raise ConnectionError(f"swarmory server unreachable (GET /seed.bundle): {last_err}")
 
     def status(self) -> dict[str, Any]:
         return self._request_json("GET", "/status")

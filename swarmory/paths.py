@@ -25,7 +25,7 @@ def check_path(path: str) -> None:
         or path.startswith("/")
         or "\\" in path
         or any(ord(c) < 32 or ord(c) == 127 for c in path)
-        or any(p.casefold() in ("", ".", "..", ".git", ".gitattributes", ".gitmodules") for p in path.split("/"))
+        or any(p.casefold() in ("", ".", "..", ".git") for p in path.split("/"))
     ):
         raise Refusal("bad_path", f"disallowed path: {path!r}")
 

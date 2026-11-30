@@ -12,25 +12,30 @@ In a Swarmory run with the `jobs` extension enabled, the **server** runs Harbor 
 1. **Build, commit, and push your task folder** (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`):
    - Push to your seat ref (`git push origin HEAD:refs/seats/<seat>/head`), and land onto the group branch when ready (`swarmory act git.land`).
    - `jobs.run` pins to a specific commit (`--commit <sha>`, defaulting to your latest pushed seat commit or the group branch tip) — uncommitted local edits are never picked up.
-2. **Keep tasks sealed (network & secret hygiene):**
-   - Set `network_mode = "no-network"` in `task.toml` unless the brief explicitly grants a public-network exception.
-   - Do not use `${...}` secret env expansions (like `${ANTHROPIC_API_KEY}`) in `task.toml` or include `docker-compose.yaml`; the server rejects unsealed tasks.
-   - When running model trials (`--agent claude-code|codex|...`), the server routes model calls through Swarmory's proxy automatically—never put API keys in task files.
+2. **Host-secret hygiene (what is allowed vs. blocked):**
+   - **Blocked:** host secret references (`${MODAL_*}`, `$MODAL_*`, `${SWARMORY_*}`, `$SWARMORY_*`) anywhere in `task.toml`, `docker-compose.yaml`/`docker-compose.yml`, or custom Harbor config files.
+   - **Allowed:** `docker-compose.yaml` multi-container setups, `network_mode = "public"` (or `"no-network"` / `"bridge"`), harmless env defaults like `${PORT:-8080}`, and separate verifier environments.
+   - When running model trials (`--agent claude-code|codex|...` or a custom `--config`), the server injects Swarmory's proxy routes automatically with a job-scoped token—never put raw API keys in task files.
 3. **Queue the job via `swarmory act jobs.run`:**
    ```bash
    # Oracle / nop verification (model-free; does not count against max_model_jobs)
    swarmory act jobs.run --path tasks/my-task --agent oracle --attempts 1
    swarmory act jobs.run --path tasks/my-task --agent nop --attempts 1
 
-   # Model trial or custom committed Harbor config (S8)
+   # Model trial or custom committed Harbor config
    swarmory act jobs.run --path tasks/my-task --agent claude-code --model claude-haiku-4-5 --attempts 3 --env modal
-   swarmory act jobs.run --path tasks/my-task --config configs/custom_harbor.yaml --env modal
+   swarmory act jobs.run --path tasks/my-task --config configs/custom_harbor.yaml
    ```
+   - `--path` may be a single task folder, a parent folder containing multiple tasks, or `.` for the repo root.
+   - When passing `--config`, the server preserves the config's own environment/attempt settings unless you explicitly pass `--env` or `--attempts`.
 4. **Environment selection (`--env`):**
    - On Modal runs, `jobs.run` automatically defaults to `--env modal` (using the server's Modal credentials).
    - On local runs, it uses `--env docker` when Docker is available (or `--env modal` if Modal credentials are configured and Docker is absent).
-5. **Concurrency caps (S9):** The server enforces `max_concurrent_swarm`, `max_concurrent_per_seat`, and optional `max_model_jobs` (counting model trials separately from `oracle`/`nop`). If capped, wait for an active job to complete before retrying.
-6. **Results & inspection:** When the job finishes, the server sends a `jobs.completed` event to your seat with `ok` (verified against Harbor `result.json` rewards, not just exit code), `passed`, `total`, `env`, and per-trial `out`, `err`, and `error` details. Check live or past jobs anytime with `swarmory read jobs`, or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
+5. **Concurrency caps:** The server enforces `max_concurrent_swarm`, `max_concurrent_per_seat`, and optional `max_model_jobs` (counting model trials separately from `oracle`/`nop`). If capped, wait for an active job to complete before retrying.
+6. **Results & inspection:** When the job finishes, the server sends a `jobs.completed` event to your seat (`jobs.started` does not wake you early). Each `jobs.completed` result includes:
+   - `ok`, `passed`, `errored`, `total`, `mean_reward`, `env`, `rc`, and per-trial `trials` entries.
+   - Each trial includes `trial`, `reward` (falling back to the first numeric reward if `"reward"` is absent), full `rewards` dict (when non-empty), `ok`, and `error`.
+   - Check live or past jobs anytime with `swarmory read jobs`, or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
 
 ## What You Can Check Locally Inside Your Sandbox
 

@@ -595,7 +595,7 @@ class ProxyServer:
 
         prices = self.prices_cache.setdefault(run_id, self._prices_for_run(boot))
         if not is_model_call:
-            return await self._handle_aux(run_id, server_url, auth, route, route_key, token, body, prices)
+            return await self._handle_aux(run_id, server_url, auth, route, route_key, token, body, prices, path_model=path_model)
 
         try:
             req = json.loads(body) if body else None
@@ -799,7 +799,19 @@ class ProxyServer:
             headers=_downstream_headers(resp.headers),
         )
 
-    async def _handle_aux(self, run_id: str, server_url: str, auth: str, route: Any, route_key: str, token: str, body: bytes, prices: dict[str, Any]) -> Response:
+    async def _handle_aux(
+        self,
+        run_id: str,
+        server_url: str,
+        auth: str,
+        route: Any,
+        route_key: str,
+        token: str,
+        body: bytes,
+        prices: dict[str, Any],
+        *,
+        path_model: str | None = None,
+    ) -> Response:
         try:
             code, info = await self._internal_json(
                 server_url, auth, "POST", "/internal/hold",
@@ -811,6 +823,15 @@ class ProxyServer:
             return JSONResponse(route.error_body(code, info.get("detail") or info.get("error", "unauthorized")), status_code=code)
         if not self._rate_ok(run_id, str(info.get("seat") or ""), route_key):
             return JSONResponse(route.error_body(429, "non-model route rate limit exceeded"), status_code=429)
+        if route_key.endswith("/models/*") and path_model:
+            return JSONResponse(
+                {
+                    "name": f"models/{path_model}",
+                    "displayName": path_model,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"],
+                },
+                status_code=200,
+            )
         if route_key.endswith("/models") or route_key == "models":
             models = [strip_provider(info["model"])] if info.get("model") else sorted(prices)
             return JSONResponse(route.static_models(models), status_code=200)
@@ -965,11 +986,16 @@ class ProxyServer:
                     extractor.feed(chunk)
                     yield chunk
                 eof_reached = True
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+                await _settle(disconnected=False)
             except httpx.HTTPError:
                 pass
             except asyncio.CancelledError:
-                await resp.aclose()
-                await _settle(disconnected=True)
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+                if not settled:
+                    await _settle(disconnected=True)
                 raise
             finally:
                 if not settled:

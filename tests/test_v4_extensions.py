@@ -228,7 +228,6 @@ async def test_team_kit_git_land_conflict_verify_and_review_gate(tmp_path: Path)
             assert run_git(git_ext.store_path, "config", "gc.auto") == "0"
             assert run_git(git_ext.store_path, "config", "gc.pruneExpire") == "never"
             assert run_git(git_ext.store_path, "config", "receive.unpackLimit") == "1"
-            assert run_git(git_ext.store_path, "config", "pack.threads") == "1"
 
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1353,37 +1352,52 @@ async def test_review_optional_commit_git_toctou_and_judge_replay(tmp_path: Path
 async def test_jobs_security_sealing_commit_pinning_rewards_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from swarmory.extensions.jobs import default_job_runner, parse_harbor_results, validate_harbor_task_dir
 
-    # 1. Sealed-task validator catches unsealed network, ${...} env expansion, docker-compose.yaml
+    # 1. Host-secret validator allows compose + public network + harmless ${PORT:-8080}, blocks MODAL_*/SWARMORY_*
     tdir = tmp_path / "task"
     tdir.mkdir()
-    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "bridge"\n', encoding="utf-8")
-    assert "no-network" in (validate_harbor_task_dir(tdir) or "")
-
-    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n[environment.env]\nLEAK = "${MODAL_TOKEN_ID}"\n', encoding="utf-8")
-    assert "${" in (validate_harbor_task_dir(tdir) or "")
-
-    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n', encoding="utf-8")
-    (tdir / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
-    assert "docker-compose" in (validate_harbor_task_dir(tdir) or "")
-    (tdir / "docker-compose.yaml").unlink()
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n[environment.env]\nPORT = "${PORT:-8080}"\n', encoding="utf-8")
+    (tdir / "docker-compose.yaml").write_text("services:\n  app:\n    environment:\n      - PORT=${PORT:-8080}\n", encoding="utf-8")
     assert validate_harbor_task_dir(tdir) is None
 
-    # 2. Harbor result.json reward parsing (rc=0 with reward=0 is FAIL, reward=1 is PASS)
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n[environment.env]\nLEAK = "${MODAL_TOKEN_ID}"\n', encoding="utf-8")
+    assert "MODAL_TOKEN_ID" in (validate_harbor_task_dir(tdir) or "")
+
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "no-network"\n', encoding="utf-8")
+    (tdir / "docker-compose.yaml").write_text("services:\n  app:\n    environment:\n      - X=${MODAL_TOKEN_ID}\n", encoding="utf-8")
+    assert "MODAL_TOKEN_ID" in (validate_harbor_task_dir(tdir) or "")
+
+    (tdir / "docker-compose.yaml").unlink()
+    bad_cfg = tmp_path / "bad_cfg.yaml"
+    bad_cfg.write_text("env:\n  TOKEN: ${MODAL_TOKEN_ID}\n", encoding="utf-8")
+    assert "MODAL_TOKEN_ID" in (validate_harbor_task_dir(tdir, bad_cfg) or "")
+    assert validate_harbor_task_dir(tdir) is None
+
+    # 2. Harbor result.json reward parsing (empty exception_message safe, partial rewards preserved, fallback numeric)
     hout = tmp_path / "hout"
     (hout / "t1").mkdir(parents=True)
     (hout / "t1" / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}}), encoding="utf-8")
     parsed0 = parse_harbor_results(hout)
-    assert len(parsed0) == 1 and parsed0[0]["ok"] is False and parsed0[0]["reward"] == 0.0
+    assert len(parsed0) == 1 and parsed0[0]["ok"] is False and parsed0[0]["reward"] == 0.0 and parsed0[0]["rewards"] == {"reward": 0.0}
     (hout / "t1" / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}}), encoding="utf-8")
     parsed1 = parse_harbor_results(hout)
     assert len(parsed1) == 1 and parsed1[0]["ok"] is True
+    (hout / "t2").mkdir(parents=True)
+    (hout / "t2" / "result.json").write_text(
+        json.dumps({"verifier_result": {"rewards": {"accuracy": 0.75, "format": 1.0}}, "exception_info": {"exception_type": "TimeoutError", "exception_message": ""}}),
+        encoding="utf-8",
+    )
+    parsed2 = parse_harbor_results(hout)
+    t2 = next(t for t in parsed2 if t["trial"] == "t2")
+    assert t2["reward"] == 0.75 and t2["rewards"] == {"accuracy": 0.75, "format": 1.0} and t2["error"] == "TimeoutError" and t2["ok"] is False
 
-    # 3. Clean env: check.sh & raw cmd NEVER receive MODAL_TOKEN_ID / MODAL_TOKEN_SECRET!
+    # 3. Clean env & allow_cmd=False guard: check.sh blocked when _allow_cmd=False, clean env when enabled!
     monkeypatch.setenv("MODAL_TOKEN_ID", "ak-super-secret")
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-super-secret")
     wdir = tmp_path / "wdir"
     (wdir / "t").mkdir(parents=True)
     (wdir / "t" / "check.sh").write_text('env\n', encoding="utf-8")
+    chk_blocked = default_job_runner({"id": "j0", "path": "t", "attempts": 1, "_allow_cmd": False}, wdir, timeout=10.0)
+    assert chk_blocked["ok"] is False and "disabled" in chk_blocked["error"]
     chk = default_job_runner({"id": "j1", "path": "t", "attempts": 1}, wdir, timeout=10.0)
     assert chk["ok"] is True
     assert "ak-super-secret" not in json.dumps(chk)
@@ -1530,3 +1544,93 @@ def test_embargo_share_every_and_share_only(tmp_path: Path):
         assert "private chatter" not in json.dumps(deliv_b)
     finally:
         rt.close()
+
+
+@pytest.mark.asyncio
+async def test_gitattributes_uncapped_defaults_seed_symlink_and_jobs_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Covers .gitattributes allowed, uncapped git defaults, seed symlink land, wake jobs.started, mean_reward & config."""
+    import sys
+    from swarmory.extensions.jobs import _build_harbor_env, _is_model_job, default_job_runner
+    from swarmory.paths import check_path
+
+    # 1. .gitattributes & .gitmodules allowed; .git still blocked
+    check_path(".gitattributes")
+    check_path("sub/.gitmodules")
+    with pytest.raises(Refusal):
+        check_path(".git/config")
+
+    # 2. Uncapped defaults + seed symlink does not block landing regular edits
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "base.txt").write_text("hi\n", encoding="utf-8")
+    (seed / "seed_link").symlink_to("base.txt")
+    g = GitRepoExtension(seed_path=seed)
+    assert g.max_tree_bytes == 0 and g.max_tree_files == 0 and g.max_uncompressed_bytes == 0
+    jobs_ext = JobsExtension()
+    assert jobs_ext.timeout_seconds == 1800.0
+    wake_ext = WakeExtension()
+    rt = Runtime(
+        tmp_path / "audit-run",
+        {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}]},
+        SECRETS,
+        extensions=[g, jobs_ext, wake_ext],
+    )
+    app = create_app(rt)
+    try:
+        async with app.router.lifespan_context(app):
+            tip = g.branch_tip("main")
+            assert tip
+            sha_ok = _make_commit_in_bare(g.store_path, tip, {".gitattributes": b"* text=auto\n"}, author="alice")
+            _push_commit_as_seat(rt, g, "alice", sha_ok)
+            rt.act("alice", _act_bytes("git.land", "l-attr", {"commit": sha_ok}))
+            await g.drain()
+            assert g.branch_tip("main") == sha_ok
+
+            # jobs.started does not wake alice under WakeExtension
+            ev_st = rt.append("jobs", "jobs.started", {"id": "j99", "by": "alice"}, key="js99", to="alice", group="all")
+            assert rt.woke_count(ev_st.seq) == 0
+
+            # jobs.run accepts path="." and "./t1"
+            rt.act("alice", _act_bytes("jobs.run", "dot-job", {"path": ".", "agent": "oracle"}))
+            await jobs_ext.drain()
+    finally:
+        rt.close()
+
+    # 3. _is_model_job(None, None, "cfg.yaml"), mean_reward, and -c config not clobbering --env/-k/-n
+    assert _is_model_job(None, None, "cfg.yaml") is True
+    assert _is_model_job("oracle", None, "cfg.yaml") is False
+    work = tmp_path / "hw" / "work"
+    (work / "t1").mkdir(parents=True)
+    (work / "t1" / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n', encoding="utf-8")
+    (work / "cfg.yaml").write_text("n_attempts: 2\n", encoding="utf-8")
+    seen_args = tmp_path / "seen_args.json"
+    fake_hb = tmp_path / "fake_hb2.py"
+    fake_hb.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        f"Path({str(seen_args)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('-o') + 1]) / args[args.index('--job-name') + 1]\n"
+        "for name, val in (('a', 0.5), ('b', 1.0)):\n"
+        "    d = out / name; d.mkdir(parents=True, exist_ok=True)\n"
+        "    (d / 'result.json').write_text(json.dumps({'verifier_result': {'rewards': {'score': val}}}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HARBOR", f"{sys.executable} {fake_hb}")
+    res = default_job_runner({"id": "jcfg", "path": "t1", "config": "cfg.yaml", "_explicit_attempts": False}, work, 30.0)
+    assert res["mean_reward"] == 0.75 and res["total"] == 2
+    argv = json.loads(seen_args.read_text(encoding="utf-8"))
+    assert "-c" in argv and "--env" not in argv and "-k" not in argv and "-n" not in argv
+
+    # Docker env does not leak MODAL_*; Modal env sets MODAL_IMAGE_BUILDER_VERSION
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+    denv = _build_harbor_env(work, harbor_env="docker")
+    assert "MODAL_TOKEN_ID" not in denv and denv.get("DOCKER_HOST") == "unix:///var/run/docker.sock"
+    menv = _build_harbor_env(work, harbor_env="modal")
+    assert menv.get("MODAL_TOKEN_ID") == "ak-test" and menv.get("MODAL_IMAGE_BUILDER_VERSION") == "2025.06"
+
+    # 4. missions/eval-factory/design.toml is a valid v4 design
+    ef_design = Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml"
+    loaded = load_design(ef_design)
+    assert len(loaded["seats"]) == 3 and any(e["use"] == "jobs" for e in loaded["extension"])
+

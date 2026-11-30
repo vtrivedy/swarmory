@@ -1,7 +1,7 @@
 """Unified async Starlette/Uvicorn server shell wrapping pure sync Runtime."""
 import asyncio
 from contextlib import asynccontextmanager
-import hmac, inspect, json, logging, shutil, sqlite3, time
+import hashlib, hmac, inspect, json, logging, shutil, sqlite3, subprocess, time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -69,6 +69,16 @@ def _err(st: int, k: str, d: str) -> JSONResponse:
     return JSONResponse({"error": k, "detail": d}, status_code=st)
 
 
+def _git_refs_hash(store_git: Path) -> str | None:
+    try:
+        proc = subprocess.run(["git", "--git-dir", str(store_git), "for-each-ref"], capture_output=True, timeout=10.0)
+        if proc.returncode == 0:
+            return hashlib.sha256(proc.stdout).hexdigest()
+    except Exception:
+        pass
+    return None
+
+
 class ServerRuntime:
     """Async shell context passed to ServiceExtension hooks and route handlers."""
 
@@ -82,6 +92,7 @@ class ServerRuntime:
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
         self._stopped_exts, self._stop_done, self._stop_tasks = False, False, []
+        self._last_git_refs_hash: str | None = None
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -129,10 +140,24 @@ class ServerRuntime:
                     shutil.copy2(f, dst_tr / f.name)
         if (store_git := self.folder / "store.git").is_dir():
             dst_git, tmp_git = self.backup_dir / "store.git", self.backup_dir / "store.git.tmp"
-            shutil.rmtree(tmp_git, ignore_errors=True)
-            shutil.copytree(store_git, tmp_git, ignore_dangling_symlinks=True)
-            shutil.rmtree(dst_git, ignore_errors=True)
-            tmp_git.replace(dst_git)
+            refs_hash = _git_refs_hash(store_git)
+            if refs_hash is None or refs_hash != self._last_git_refs_hash or not dst_git.is_dir():
+                def _safe_copy2(src: str, dst: str) -> str:
+                    try:
+                        return shutil.copy2(src, dst)
+                    except FileNotFoundError:
+                        return dst
+
+                shutil.rmtree(tmp_git, ignore_errors=True)
+                try:
+                    shutil.copytree(store_git, tmp_git, copy_function=_safe_copy2, ignore_dangling_symlinks=True)
+                    shutil.rmtree(dst_git, ignore_errors=True)
+                    tmp_git.replace(dst_git)
+                    if refs_hash is not None:
+                        self._last_git_refs_hash = refs_hash
+                except (FileNotFoundError, shutil.Error) as exc:
+                    logger.warning("transient store.git backup error: %s", exc)
+                    shutil.rmtree(tmp_git, ignore_errors=True)
         if self.on_backup:
             self.on_backup(self.backup_dir)
         return dest

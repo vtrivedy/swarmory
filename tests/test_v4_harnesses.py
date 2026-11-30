@@ -427,7 +427,8 @@ def test_git_enabled_worker_clones_seed_bundle_and_repoints_origin(tmp_path: Pat
         worker = SeatWorker(env=env)
         err = worker.setup_workspace()
         assert err == ""
-        assert (seat_dir / "seed.bundle").is_file()
+        assert not (seat_dir / "seed.bundle").exists()
+        assert (seat_dir / ".seat_token").read_text(encoding="utf-8").strip() == rt.seat_token("dev1")
         assert (seat_dir / "work" / ".git").is_dir()
         assert (seat_dir / "work" / "README.md").read_text() == "hello seed\n"
         origin = subprocess.run(
@@ -438,6 +439,14 @@ def test_git_enabled_worker_clones_seed_bundle_and_repoints_origin(tmp_path: Pat
             text=True,
         ).stdout.strip()
         assert origin == f"{srv.url}/git"
+        fetches = subprocess.run(
+            ["git", "config", "--local", "--get-all", "remote.origin.fetch"],
+            cwd=seat_dir / "work",
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        assert "+refs/seats/*:refs/remotes/origin/seats/*" in fetches
 
 
 # ---------------------------------------------------------------------------
@@ -914,3 +923,116 @@ def test_harness_setup_and_resume_passthrough(tmp_path: Path, monkeypatch: pytes
         client=type("_DummyClient", (), {"url": "http://127.0.0.1:9", "seat": "ada", "group": "all", "token": "t"})(),  # type: ignore[arg-type]
     )
     assert w.allow_resume is False
+
+
+def test_codex_shell_env_policy_seat_token_fallback_and_client_502_503_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Codex writes shell_environment_policy by default (respecting override), .seat_token fallback works, and client retries 502/503."""
+    import io
+    import stat
+    import tomllib
+    import urllib.error
+    from swarmory.client import OPENER, read_seat_token
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    llm = Endpoint("http://127.0.0.1:9000", "tok-codex")
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # 1. Default Codex config sets shell_environment_policy.ignore_default_excludes = true
+    CodexHarness().setup(work, llm)
+    cfg = tomllib.loads((fake_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert cfg["shell_environment_policy"] == {"ignore_default_excludes": True}
+
+    # Explicit user shell_environment_policy is preserved
+    CodexHarness().setup(work, llm, config={"shell_environment_policy": {"ignore_default_excludes": False}})
+    cfg2 = tomllib.loads((fake_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert cfg2["shell_environment_policy"] == {"ignore_default_excludes": False}
+
+    # 2. setup_workspace writes 0600 .seat_token and read_seat_token falls back to SWARMORY_DIR/.seat_token
+    seat_dir = tmp_path / "seat-codex"
+    seat_home = tmp_path / "missing-seat-home"
+    dummy_client = type(
+        "_TokClient",
+        (),
+        {"url": "http://127.0.0.1:9", "seat": "ada", "group": "all", "token": "tok-file-fallback", "_request_raw": lambda *a, **kw: b""},
+    )()
+    w = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(seat_dir), "SWARMORY_SEAT": "ada", "HOME": str(seat_home)},
+        client=dummy_client,  # type: ignore[arg-type]
+    )
+    assert w.setup_workspace() == ""
+    assert seat_home.is_dir()
+    tf = seat_dir / ".seat_token"
+    assert tf.is_file() and stat.S_IMODE(tf.stat().st_mode) == 0o600
+    assert read_seat_token({"SWARMORY_DIR": str(seat_dir)}) == "tok-file-fallback"
+
+    # 3. Review guide mentions git fetch origin for teammate seat branches
+    guide_txt = generate_guide(
+        {"name": "rev", "group": "all"},
+        extensions=[BUILTIN_EXTENSIONS["git_repo"](), BUILTIN_EXTENSIONS["review"]()],
+    )
+    assert "git fetch origin" in guide_txt and "origin/seats/<name>/head" in guide_txt
+
+    # 4. SeatClient._request_raw retries HTTP 502 and 503 before succeeding
+    calls = 0
+
+    class _OkResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+    def _fake_open(req, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b'{"error":"bad_gateway"}'))
+        if calls == 2:
+            raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, io.BytesIO(b'{"error":"unavailable"}'))
+        return _OkResp()
+
+    monkeypatch.setattr(OPENER, "open", _fake_open)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    cli = SeatClient("http://127.0.0.1:9", "tok", "ada", max_retries=4)
+    assert cli.status() == {"ok": True}
+    assert calls == 3
+
+    # 5. turn_end retries once after no_model_answer when local events had tokens > 0
+    te_calls = 0
+
+    class _RaceClient:
+        url = "http://fake"
+        seat = "ada"
+        group = "all"
+        token = "tok"
+
+        def __init__(self):
+            self.delivers = [{"status": "ok", "events": []}, {"status": "ended"}]
+
+        def heartbeat(self, _b):
+            return {"ok": True}
+
+        def deliver(self, wait: float = 25.0):
+            return self.delivers.pop(0) if self.delivers else {"status": "ended"}
+
+        def turn_end(self, _turn: int, **_kw):
+            nonlocal te_calls
+            te_calls += 1
+            return {"status": "no_model_answer"} if te_calls == 1 else {"status": "ok"}
+
+    rc = _RaceClient()
+    w2 = SeatWorker(
+        env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(tmp_path / "race"), "SWARMORY_SEAT": "ada"},
+        client=rc,  # type: ignore[arg-type]
+        check_model=True,
+    )
+    w2.nap = lambda _s: None  # type: ignore[method-assign]
+    w2.run_session = lambda _t, _p: (0, [{"kind": "usage", "input": 100, "output": 20}], None, "")  # type: ignore[method-assign]
+    w2.live()
+    assert te_calls == 2

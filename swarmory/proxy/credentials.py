@@ -34,6 +34,7 @@ OAUTH_DEFAULTS = {
 GEMINI_MODEL_RE = re.compile(
     r"^(v1(?:beta)?/models/)([^/:]+)(:(?:generateContent|streamGenerateContent|countTokens))\Z"
 )
+GEMINI_MODEL_INFO_RE = re.compile(r"^(v1(?:beta)?/models/)([^/:]+)\Z")
 
 
 class OAuthError(RuntimeError):
@@ -415,8 +416,11 @@ class GeminiRoute:
     self_hosted = False
 
     def match(self, method: str, subpath: str) -> tuple[bool, str, str | None] | None:
-        if method == "GET" and subpath in ("v1beta/models", "v1/models"):
-            return False, subpath, None
+        if method == "GET":
+            if subpath in ("v1beta/models", "v1/models"):
+                return False, subpath, None
+            if m := GEMINI_MODEL_INFO_RE.match(subpath):
+                return False, f"{m[1]}*", m[2]
         if method == "POST" and (m := GEMINI_MODEL_RE.match(subpath)):
             return m[3] != ":countTokens", f"{m[1]}*{m[3]}", m[2]
         return None
@@ -444,6 +448,8 @@ class OpenAICompatRoute:
         ("POST", "chat/completions"): (True, "v1/chat/completions"),
         ("POST", "v1/responses"): (True, "v1/responses"),
         ("POST", "responses"): (True, "v1/responses"),
+        ("POST", "v1/responses/compact"): (True, "v1/responses/compact"),
+        ("POST", "responses/compact"): (True, "v1/responses/compact"),
         ("GET", "v1/models"): (False, "v1/models"),
         ("GET", "models"): (False, "v1/models"),
     }

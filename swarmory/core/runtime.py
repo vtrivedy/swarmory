@@ -1,20 +1,18 @@
 """Pure synchronous Runtime wiring EventLog, auth, Budgets, and ExtensionHost."""
 from collections import defaultdict
-import math, threading, time
+import hmac, math, threading, time
 from pathlib import Path
 from typing import Any, Callable
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_seat_name, verify_token
 from .budgets import Budgets, nodes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
 from .extensions import Act, ExtensionHost, RunView
-
 NO_EMIT = frozenset({"sys.boot", "sys.session", "sys.end", "sys.fault", "sys.deliver", "sys.heartbeat", "sys.gap", "meter.hold", "meter.charge", "meter.pause"})
 def _mprov(m: str) -> str:
     s = m.lower().strip()
     p = s.split("/", 1)[0] if "/" in s else ""
     return ("google" if p == "gemini" else p) if p in ("anthropic", "openai", "google", "gemini") else ("anthropic" if s.startswith("claude") else "openai" if s.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex")) else "google" if s.startswith("gemini") else "")
 _model_ok = lambda cfg, asked: cfg == asked or cfg.split("/", 1)[-1] in (asked, asked.split("/", 1)[-1]) or (bool(_mprov(cfg)) and _mprov(cfg) == _mprov(asked))
-
 class Runtime:
     def __init__(self, folder: Path, config: dict[str, Any], secrets: dict[str, str], extensions: list[Any] | None = None, *, on_commit: Callable[[list[Event], set[str], set[str]], None] | None = None, view_factory: Callable[..., Any] | None = None):
         self.folder, self.config, self.lock = Path(folder), dict(config), threading.RLock()
@@ -27,7 +25,7 @@ class Runtime:
         self.seats, self.groups, self.sessions, self.seat_states, self.heartbeats, self._woke, self._wake_targets = {}, {g["name"] for g in (self.config.get("groups") or ())}, {}, {}, {}, {}, {}
         self.turns, self.last_turn_tick, self._turn_ans = defaultdict(int), {}, defaultdict(int)
         init_lim = {"run": dict(self.config.get("budget") or {}), **{f"group/{g['name']}": dict(g["budget"]) for g in (self.config.get("groups") or ()) if g.get("budget")}}
-        self.budgets = Budgets(init_lim, hold_ttl=float(lim.get("hold_ttl", 60.0)), max_inflight=int(lim.get("max_inflight", 8)))
+        self.budgets = Budgets(init_lim, hold_ttl=float(lim.get("hold_ttl", 300.0)), max_inflight=int(lim.get("max_inflight", 8)))
         self.log = EventLog(self.folder / "events.sqlite")
         self._replaying, need_topics = True, (self.log.last_seq() > 0 and not self.log.has_topics())
         for ev in self.log.iter_events():
@@ -41,8 +39,15 @@ class Runtime:
         for s in seats: self.append("core", "sys.session", {"seat": s["name"], "n": 1, "state": "started"}, key=f"#session:{s['name']}:1", group=s.get("group", "all"))
     def seat_token(self, seat: str) -> str: return make_token(self.secret, seat, self.sessions[seat], "seat")
     def proxy_token(self, seat: str) -> str: return make_token(self.secret, seat, self.sessions[seat], "proxy")
+    def job_proxy_token(self, seat: str, jid: str) -> str: return f"{seat}.{self.sessions.get(seat, 1)}.job-{jid.encode().hex()}-{make_token(self.secret, seat, self.sessions.get(seat, 1), f'job:{jid.encode().hex()}').rsplit('.', 1)[-1]}"
     def verify_seat_token(self, token: str) -> dict[str, Any]: return self.seats[verify_token(self.secret, token, "seat", self.sessions)[0]]
     def verify_proxy_token(self, token: str) -> dict[str, Any]: return self.seats[verify_token(self.secret, token, "proxy", self.sessions)[0]]
+    def _verify_hold_token(self, token: str) -> tuple[dict[str, Any], bool]:
+        p = token.rsplit(".", 2)
+        if len(p) != 3 or not p[2].startswith("job-"): return self.verify_proxy_token(token), False
+        s, n, t = p[0], p[1], p[2].split("-", 2)
+        if len(t) == 3 and n.isdigit() and s in self.sessions and int(n) > 0 and int(n) == self.sessions[s] and hmac.compare_digest(t[2], make_token(self.secret, s, int(n), f"job:{t[1]}").rsplit(".", 1)[-1]): return self.seats[s], True
+        raise Refusal("stale_token", "invalid or stale token", 403)
     def woke_count(self, seq: int) -> int: return self._woke.get(seq, 0)
     def view(self, viewer_seat: str | None = None, viewer_group: str | None = None, now: float | None = None) -> Any:
         return self._view_factory(self, viewer_seat=viewer_seat, viewer_group=(self.seats[viewer_seat]["group"] if viewer_group is None and viewer_seat is not None and self.embargoed else viewer_group), now=now)
@@ -84,9 +89,7 @@ class Runtime:
         def _commit(e: Event) -> None:
             self._apply(e)
             wt, ws = self._route_and_record(e)
-            committed.append(e)
-            w_topics.update(wt)
-            w_seats.update(ws)
+            committed.append(e), w_topics.update(wt), w_seats.update(ws)
         with self.lock:
             ev, ins = self.log.append(by, kind, body, key=key, tick=(int(body["n"]) if kind == "sys.tick" else self.tick), on=on, to=to, group=group, meta=meta)
             if not ins: return ev
@@ -166,12 +169,12 @@ class Runtime:
     def internal_boot(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"run_id": self.config.get("run_id") or self.folder.name, "cid": self.config.get("cid", ""), "seats": list(self.seats.values()), "groups": sorted(self.groups), "prices": self.config.get("prices") or {}, "proxy_policy": self.config.get("proxy_policy") or {}, "proxy_services": self.config.get("proxy_service") or [], "limits": self.config.get("limits") or {}, "strict_budget": bool(self.config.get("strict_budget", False)), "sealed": bool(self.config.get("sealed", False))}
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
-        info = self.verify_proxy_token(str(req.get("token") or req.get("proxy_token") or req.get("gw_token") or ""))
+        info, is_job = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or req.get("gw_token") or ""))
         seat, grp, pol = info["name"], info["group"], self.config.get("proxy_policy") or {}
         if req.get("check_only"): return {"ok": True, "seat": seat, "group": grp, "model": info.get("model"), "turn": self.turns[seat], "proxy_policy": pol}
         cid, est = req.get("call_id") or req.get("call"), (req.get("est_usd") if "est_usd" in req else req.get("est", 0.0))
         if type(cid) is not str or not cid or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0: raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
-        if info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]): raise Refusal("model_mismatch", f"seat {seat} may only call {info['model']}", 403)
+        if not is_job and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]): raise Refusal("model_mismatch", f"seat {seat} may only call {info['model']}", 403)
         with self.lock: self.budgets.place_hold(cid, seat, grp, float(est))
         return {"ok": True, "call_id": cid, "seat": seat, "group": grp, "model": info.get("model"), "turn": self.turns[seat], "est_usd": float(est), "proxy_policy": pol}
     def internal_charge(self, req: dict[str, Any]) -> dict[str, Any]:

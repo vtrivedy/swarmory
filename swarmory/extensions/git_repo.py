@@ -5,7 +5,6 @@ import asyncio
 import base64
 from collections import defaultdict, deque
 import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -38,7 +37,7 @@ GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 COMMIT_DATE = "1700000000 +0000"
 
 GIT_BARE_CONFIG = (
-    ("gc.auto", "0"), ("gc.pruneExpire", "never"), ("receive.unpackLimit", "1"), ("pack.threads", "1"),
+    ("gc.auto", "0"), ("gc.pruneExpire", "never"), ("receive.unpackLimit", "1"),
     ("http.receivepack", "true"), ("http.getanyfile", "false"),
     ("uploadpack.allowAnySHA1InWant", "false"), ("uploadpack.allowReachableSHA1InWant", "false"),
     ("transfer.fsckObjects", "true"), ("receive.fsckObjects", "true"),
@@ -58,15 +57,17 @@ old, new, ref = lines[0]
 qdir = os.environ.get("GIT_QUARANTINE_PATH", "")
 if not qdir:
     sys.exit("swarmory: missing GIT_QUARANTINE_PATH")
-cap = int(os.environ.get("SWARMORY_MAX_UNCOMPRESSED", str(32 * 1024 * 1024)))
+cap = int(os.environ.get("SWARMORY_MAX_UNCOMPRESSED", "0"))
 git_iso = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-qenv = {k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
-qenv.update(git_iso, GIT_OBJECT_DIRECTORY=qdir)
-out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
-                     capture_output=True, text=True, env=qenv, check=True).stdout
-total_bytes = sum(int(x) for x in out.split() if x.isdigit())
-if total_bytes > cap:
-    sys.exit("swarmory: push exceeds uncompressed byte cap")
+total_bytes = 0
+if cap > 0:
+    qenv = {k: v for k, v in os.environ.items() if k != "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+    qenv.update(git_iso, GIT_OBJECT_DIRECTORY=qdir)
+    out = subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectsize)"],
+                         capture_output=True, text=True, env=qenv, check=True).stdout
+    total_bytes = sum(int(x) for x in out.split() if x.isdigit())
+    if total_bytes > cap:
+        sys.exit("swarmory: push exceeds uncompressed byte cap")
 store = os.environ.get("SWARMORY_STORE", "")
 if os.environ.get("SWARMORY_GROUP_VIEW", "") == "1" and store:
     revs = (f"{new}\n" + (f"^{old}\n" if old != ZERO else "")).encode()
@@ -109,9 +110,9 @@ def validate_tree_entries(
     max_bytes: int,
     frozen: list[str] | tuple[str, ...] = (),
 ) -> tuple[dict[str, tuple[str, str, int]], int]:
-    """Shared pre-extraction tree validator (modes, paths, collisions, file/byte caps, non-frozen byte size)."""
+    """Shared pre-extraction tree validator (modes, paths, collisions, optional file/byte caps, non-frozen byte size)."""
     items = ls_tree_entries(repo, tree_ish)
-    if len(items) > max_files:
+    if max_files > 0 and len(items) > max_files:
         raise Refusal("too_large", f"tree exceeds max_tree_files ({max_files})")
     total, non_frozen, by_path = 0, 0, {}
     ff = [f.casefold() for f in frozen]
@@ -119,13 +120,43 @@ def validate_tree_entries(
         check_mode(mode)
         check_path(path)
         total += size
-        if total > max_bytes:
+        if max_bytes > 0 and total > max_bytes:
             raise Refusal("too_large", f"tree exceeds max_tree_bytes ({max_bytes})")
         by_path[path] = (mode, sha, size)
         if not ff or not in_paths(path.casefold(), ff):
             non_frozen += size
     check_collisions(by_path)
     return by_path, (non_frozen if ff else total)
+
+
+def _validate_land_tree(repo: Path, old_tip: str, tree_sha: str, max_files: int, max_bytes: int) -> None:
+    """Validate modes/paths on entries added or modified relative to old_tip, plus optional whole-tree caps."""
+    raw = run_git(repo, "diff-tree", "-r", "-z", "--no-renames", old_tip, tree_sha, text=False, check=True) or b""
+    parts = raw.split(b"\x00")
+    changed: list[str] = []
+    for i in range(0, len(parts) - 1, 2):
+        meta, path_b = parts[i], parts[i + 1]
+        if not meta:
+            continue
+        fields = meta.decode("ascii").lstrip(":").split()
+        if len(fields) < 5 or fields[4] == "D" or fields[1] == "000000":
+            continue
+        path = path_b.decode("utf-8", errors="surrogateescape")
+        check_mode(fields[1])
+        check_path(path)
+        changed.append(path)
+    if changed:
+        check_collisions(changed)
+    if max_files > 0 or max_bytes > 0:
+        items = ls_tree_entries(repo, tree_sha)
+        if max_files > 0 and len(items) > max_files:
+            raise Refusal("too_large", f"tree exceeds max_tree_files ({max_files})")
+        if max_bytes > 0:
+            total = 0
+            for _, _, size, _ in items:
+                total += size
+                if total > max_bytes:
+                    raise Refusal("too_large", f"tree exceeds max_tree_bytes ({max_bytes})")
 
 
 def build_tree(repo: Path, entries: dict[str, tuple[str, str, int]]) -> str:
@@ -149,9 +180,29 @@ def commit_tree(repo: Path, tree: str, parents: list[str], message: str, author:
 
 def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    archive = run_git(repo, "archive", "--format=tar", tree_ish, text=False, check=True)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
-        tf.extractall(dest, filter="data")
+    proc = subprocess.Popen(
+        ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, **GIT_ENV},
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    err_chunks: list[bytes] = []
+    t_err = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    t_err.start()
+    tar_exc: Exception | None = None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            tf.extractall(dest, filter="data")
+    except Exception as exc:
+        tar_exc = exc
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+        t_err.join(timeout=2.0)
+        proc.stderr.close()
+    if rc != 0:
+        raise RuntimeError(f"git archive {tree_ish}: {b''.join(err_chunks).decode(errors='replace').strip()}")
+    if tar_exc is not None:
+        raise tar_exc
 
 
 def _sandbox_verify_tree(
@@ -197,10 +248,10 @@ class GitRepoExtension(BaseExtension):
         seed_path: str | Path | None = None,
         default_branch: str = "main",
         max_push_bytes: int = 16 * 1024 * 1024,
-        max_uncompressed_bytes: int = 32 * 1024 * 1024,
+        max_uncompressed_bytes: int = 0,
         max_pushes_per_minute: int = 30,
-        max_tree_files: int = 4096,
-        max_tree_bytes: int = 64 * 1024 * 1024,
+        max_tree_files: int = 0,
+        max_tree_bytes: int = 0,
         http_concurrency: int = 16,
         verify_cmd: list[str] | tuple[str, ...] | None = None,
         verify_timeout: float = 60.0,
@@ -359,6 +410,7 @@ class GitRepoExtension(BaseExtension):
             else:
                 tree = str(run_git(self._store_path, "hash-object", "-t", "tree", "/dev/null"))
             run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
+            run_git(self._store_path, "repack", "-adq")
         else:
             for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
                 run_git(self._store_path, "config", k, v)
@@ -473,7 +525,7 @@ class GitRepoExtension(BaseExtension):
                 if tree_sha is None:
                     return self._emit_conflict(rt, ev, branch, commit, old_tip, "merge_conflict", conflicts)
                 try:
-                    validate_tree_entries(self.store_path, tree_sha, self.max_tree_files, self.max_tree_bytes)
+                    _validate_land_tree(self.store_path, old_tip, tree_sha, self.max_tree_files, self.max_tree_bytes)
                 except Refusal as ref:
                     return self._emit_conflict(rt, ev, branch, commit, old_tip, f"{ref.kind}: {ref.text}")
 
@@ -568,7 +620,7 @@ class GitRepoExtension(BaseExtension):
         groups_cfg = config.get("groups") or [{"name": g} for g in sorted(sync_rt.groups)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
-        self.init_store(folder, seed_path=seed, groups=groups_cfg, embargo_active=embargo)
+        await asyncio.to_thread(self.init_store, folder, seed_path=seed, groups=groups_cfg, embargo_active=embargo)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         self._land_queue = asyncio.Queue()
@@ -694,7 +746,7 @@ class GitRepoExtension(BaseExtension):
             async for chunk in request.stream():
                 if not chunk:
                     continue
-                if len(chunks) + len(chunk) > self.max_push_bytes:
+                if is_push and len(chunks) + len(chunk) > self.max_push_bytes:
                     if push_out_path:
                         Path(push_out_path).unlink(missing_ok=True)
                     return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
@@ -720,62 +772,70 @@ class GitRepoExtension(BaseExtension):
             env["HTTP_GIT_PROTOCOL"] = gp
 
         proc = await asyncio.create_subprocess_exec("git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
-        assert proc.stdin is not None and proc.stdout is not None
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stderr_task = asyncio.create_task(proc.stderr.read())
         too_large, stream_err, streamed = False, None, 0
         try:
-            if buffered_body is not None:
-                streamed = len(buffered_body)
-                if buffered_body:
-                    proc.stdin.write(buffered_body)
-                    await proc.stdin.drain()
-            else:
-                async for chunk in request.stream():
-                    if not chunk:
-                        continue
-                    streamed += len(chunk)
-                    if is_push and streamed > self.max_push_bytes:
-                        too_large = True
-                        proc.kill()
-                        break
-                    proc.stdin.write(chunk)
-                    await proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as exc:
-            stream_err = exc
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
+            try:
+                if buffered_body is not None:
+                    streamed = len(buffered_body)
+                    if buffered_body:
+                        proc.stdin.write(buffered_body)
+                        await proc.stdin.drain()
+                else:
+                    async for chunk in request.stream():
+                        if not chunk:
+                            continue
+                        streamed += len(chunk)
+                        if is_push and streamed > self.max_push_bytes:
+                            too_large = True
+                            proc.kill()
+                            break
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                stream_err = exc
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            finally:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+
+            if stream_err is not None:
+                await proc.wait()
+                if push_out_path:
+                    Path(push_out_path).unlink(missing_ok=True)
+                return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
+
+            if too_large:
+                await proc.wait()
+                if push_out_path:
+                    Path(push_out_path).unlink(missing_ok=True)
+                return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
+
+            headers: dict[str, str] = {}
+            while (line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
+                if b":" in line:
+                    k, v = line.decode("latin-1").split(":", 1)
+                    headers[k.strip()] = v.strip()
+            status = int(headers.pop("Status", "200").split()[0])
+            body = await proc.stdout.read()
+            await stderr_task
+            rc = await proc.wait()
         finally:
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-
-        if stream_err is not None:
-            await proc.wait()
-            if push_out_path:
-                Path(push_out_path).unlink(missing_ok=True)
-            return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
-
-        if too_large:
-            await proc.wait()
-            if push_out_path:
-                Path(push_out_path).unlink(missing_ok=True)
-            return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
-
-        headers: dict[str, str] = {}
-        while (line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
-            if b":" in line:
-                k, v = line.decode("latin-1").split(":", 1)
-                headers[k.strip()] = v.strip()
-        status = int(headers.pop("Status", "200").split()[0])
-        body = await proc.stdout.read()
-        rc = await proc.wait()
+            if not stderr_task.done():
+                stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await stderr_task
 
         if is_push and push_out_path:
             try:
                 pfile = Path(push_out_path)
                 if rc == 0 and pfile.exists() and pfile.stat().st_size > 0:
                     rec = json.loads(pfile.read_text(encoding="utf-8"))
-                    self.record_push(sync_rt, rec["seat"], rec["sha"], rec["ref"], rec.get("bytes", streamed))
+                    self.record_push(sync_rt, rec["seat"], rec["sha"], rec["ref"], rec.get("bytes") or streamed)
             finally:
                 Path(push_out_path).unlink(missing_ok=True)
 

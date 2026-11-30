@@ -91,12 +91,14 @@ FALLBACK_PRICES: dict[str, dict[str, float]] = {
     "gpt-5.4": _token_entry(2.5, 15.0, 0.25),
     "gpt-5.4-mini": _token_entry(0.75, 4.5, 0.075),
     "gpt-6.1-sol": _token_entry(2.0, 10.0, 0.2),
+    "gpt-6.2-astra": _token_entry(2.5, 15.0, 0.25),
     "gpt-4.1": _token_entry(2.0, 8.0, 0.5),
     "o3": _token_entry(2.0, 8.0, 0.5),
     "o4-mini": _token_entry(1.1, 4.4, 0.275),
     "gemini-2.5-pro": _token_entry(1.25, 10.0, 0.125, over_200k=(2.5, 15.0, 0.25)),
     "gemini-2.5-flash": _token_entry(0.3, 2.5, 0.03),
     "gemini-3-pro": _token_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
+    "gemini-4-neon": _token_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
 }
 
 

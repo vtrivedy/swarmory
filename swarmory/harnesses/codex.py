@@ -45,7 +45,9 @@ class CodexHarness:
     ) -> None:
         config_path = Path.home() / self.home / "config.toml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        extra_top, extra_tables = _format_codex_toml(config if isinstance(config, dict) else {})
+        cfg = dict(config) if isinstance(config, dict) else {}
+        cfg.setdefault("shell_environment_policy", {"ignore_default_excludes": True})
+        extra_top, extra_tables = _format_codex_toml(cfg)
         config_path.write_text(
             'model_provider = "swarmory"\n'
             "project_doc_max_bytes = 0\n"

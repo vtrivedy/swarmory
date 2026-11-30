@@ -59,6 +59,10 @@ class _FakeImage:
     def from_id(cls, image_id: str) -> "_FakeImage":
         return cls([f"from_id:{image_id}"])
 
+    @classmethod
+    def from_registry(cls, tag: str, add_python: str | None = None) -> "_FakeImage":
+        return cls([f"from_registry:{tag}:{add_python}"])
+
     def apt_install(self, *pkgs: str) -> "_FakeImage":
         return _FakeImage([*self.steps, f"apt:{','.join(pkgs)}"])
 
@@ -989,6 +993,13 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
 
     out_dir = tmp_path / "modal-e2e-out"
     http_c = _FakeHttpClient()
+    seen_live: list[dict[str, Any]] = []
+
+    def _capture_live(_st: dict[str, Any]) -> None:
+        lf = out_dir / "live.json"
+        if lf.is_file() and not seen_live:
+            seen_live.append(json.loads(lf.read_text(encoding="utf-8")))
+
     result = await run_modal_swarm(
         {
             "run_id": "modal-e2e-off",
@@ -1001,6 +1012,7 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
         env={"ANTHROPIC_API_KEY": "sk-test-only"},
         seconds=10.0,
         poll_interval=0.01,
+        on_status=_capture_live,
         app_name="swarmory-off-ephem",
         volume_name="swarmory-off-vol",
         modal_mod=fake_modal,
@@ -1008,8 +1020,8 @@ async def test_launcher_reconcile_op_and_run_modal_swarm_e2e_offline(tmp_path: P
     )
     assert "us-east.modal.run" in result["server_url"] and "127.0.0.1" not in result["server_url"]
     assert "us-east.modal.run" in result["proxy_url"]
-    live = json.loads((out_dir / "live.json").read_text(encoding="utf-8"))
-    assert live["app_name"] == "swarmory-off-ephem" and live["url"] == result["server_url"]
+    assert seen_live and seen_live[0]["app_name"] == "swarmory-off-ephem" and seen_live[0]["url"] == result["server_url"]
+    assert not (out_dir / "live.json").exists()  # cleaned up in finally
     assert (out_dir / "events.sqlite").read_bytes() == b"SQLITE-OK"
     # Verify SWARMORY_MODAL_APP was injected into server secret and proxy got resolved regional SWARMORY_SERVER_URL
     app_obj = fake_modal.created_apps["swarmory-off-ephem"]
@@ -1147,3 +1159,158 @@ def test_modal_uploads_external_py_extension_and_rewrites_config(tmp_path: Path)
     assert uploaded_cfg["extension"][1] == {"use": "./ext/1_decisions_ext.py:DecisionsExtension", "limit": 50}
     # Caller's original config dict is not mutated
     assert cfg["extension"][1]["use"] == "./decisions_ext.py:DecisionsExtension"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_layering_modal_parity_local_warnings_and_codex_auth(tmp_path: Path):
+    """[sandbox] image layering, cpu/memory overrides, SWARMORY_SETUP/RESUME, local warnings, Codex auth, and seed dedupe."""
+    from swarmory.sandboxes.modal import SERVER_SIZE, _upload_volume_inputs, candidate_image
+
+    fake_modal = _FakeModalModule()
+
+    # 1. agent_image & candidate_image layering order: base -> apt -> pip -> run -> env -> bake_swarmory
+    sb_cfg = {
+        "image": "ubuntu:24.04",
+        "apt": ["ffmpeg"],
+        "pip": ["numpy", "scipy"],
+        "run": ["mkdir -p /opt/data"],
+        "env": {"DATA_DIR": "/opt/data"},
+        "cpu": [1.0, 4.0],
+        "memory": [2048, 8192],
+    }
+    a_img = agent_image(modal_mod=fake_modal, sandbox=sb_cfg)
+    assert a_img.steps[0] == "from_registry:ubuntu:24.04:3.12"
+    i_apt = a_img.steps.index("apt:ffmpeg")
+    i_pip = a_img.steps.index("pip:numpy,scipy")
+    i_run = a_img.steps.index("run:mkdir -p /opt/data")
+    i_env = a_img.steps.index("env:[('DATA_DIR', '/opt/data')]")
+    i_bake = next(i for i, s in enumerate(a_img.steps) if s.startswith("dir:/opt/swarmory"))
+    assert i_apt < i_pip < i_run < i_env < i_bake
+
+    a_prebuilt = agent_image(modal_mod=fake_modal, sandbox={"image": "im-prebaked", "pip": ["torch"]})
+    assert a_prebuilt.steps[0] == "from_id:im-prebaked"
+    assert "pip:torch" in a_prebuilt.steps
+
+    c_img = candidate_image(modal_mod=fake_modal, sandbox={"image": "python:3.12-slim", "pip": ["pytest"]})
+    assert c_img.steps == ["from_registry:python:3.12-slim:3.12", "pip:pytest"]
+
+    # 2. Modal ASGI timeout=900, min_containers=1, SERVER_SIZE=(2048, 4096)
+    built = create_modal_app(app_name="sw-sizing", oauth_mode=True, modal_mod=fake_modal)
+    assert SERVER_SIZE["memory"] == (2048, 4096)
+    assert built["server"]["kwargs"]["timeout"] == 900
+    assert built["server"]["kwargs"]["min_containers"] == 1
+    assert built["server"]["kwargs"]["memory"] == (2048, 4096)
+    assert built["proxy"]["kwargs"]["timeout"] == 900
+    assert built["proxy"]["kwargs"]["min_containers"] == 1
+
+    # 3. Local preflight warning on Modal-only keys + sandbox.env applied in local build_seat_spec
+    pf = preflight(
+        {"seats": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg},
+        env={},
+        sandbox_kind="local",
+    )
+    assert pf["ok"] is True
+    assert pf["warnings"] and "image" in pf["warnings"][0] and "cpu" in pf["warnings"][0]
+
+    # Modal preflight checks credentials when verify_keys=True (but allows unit tests with env={} and verify_keys=False)
+    assert preflight({"seats": [{"name": "a1", "harness": "mock"}]}, env={}, sandbox_kind="modal")["ok"] is True
+    with pytest.raises(PreflightError, match="MODAL_TOKEN_ID"):
+        preflight({"seats": [{"name": "a1", "harness": "mock"}]}, env={}, sandbox_kind="modal", verify_keys=True)
+
+    rt = Runtime(
+        tmp_path / "local-sb-env",
+        {"run_id": "r-sb-env", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg},
+        SECRETS,
+    )
+    try:
+        launcher = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080")
+        spec = launcher.build_seat_spec(rt.seats["a1"])
+        assert spec["env"]["DATA_DIR"] == "/opt/data"
+    finally:
+        rt.close()
+
+    # 4. run_modal_swarm: SWARMORY_AGENT_IMAGE honored, cpu/memory applied, SWARMORY_SETUP/RESUME & group tag,
+    #    Codex auth file loaded into proxy secret, timeout why recorded, and seed/ deduped on upload & skipped on export
+    vol_store: dict[str, _FakeVolume] = {}
+
+    def _vol_from_name(name: str, **kw: Any) -> _FakeVolume:
+        if name not in vol_store:
+            vol_store[name] = _FakeVolume(name, {"runs/modal-parity/events.sqlite": b"SQLITE"})
+        return vol_store[name]
+
+    fake_modal2 = _FakeModalModule()
+    fake_modal2.Volume = type("V", (), {"from_name": staticmethod(_vol_from_name)})  # type: ignore[assignment]
+
+    codex_file = tmp_path / "auth.json"
+    codex_file.write_text('{"tokens":{"access_token":"tok-x","account_id":"acct-1"}}', encoding="utf-8")
+
+    seed_dir = tmp_path / "mission" / "seed"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "mission" / "mission.toml").write_text("[[target]]\nid = 't1'\n", encoding="utf-8")
+
+    stop_reasons: list[str] = []
+
+    class _Resp:
+        def __init__(self, data: dict[str, Any], status_code: int = 200) -> None:
+            self._data, self.status_code, self.text = data, status_code, json.dumps(data)
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    class _TimeoutHttp:
+        async def get(self, url: str, **kw: Any) -> _Resp:
+            if url.endswith("/healthz"):
+                return _Resp({"ok": True, "stop_done": True})
+            if "/api/status" in url:
+                return _Resp({"ended": False})
+            return _Resp({"events": []})
+
+        async def post(self, url: str, **kw: Any) -> _Resp:
+            if url.endswith("/op"):
+                stop_reasons.append(kw.get("json", {}).get("why", ""))
+            return _Resp({"ok": True})
+
+    out_dir = tmp_path / "parity-out"
+    await run_modal_swarm(
+        {
+            "run_id": "modal-parity",
+            "groups": [{"name": "red", "branch": "red"}],
+            "seats": [{"name": "a1", "group": "red", "harness": "mock", "resume": False, "setup": {"effort": "high"}}],
+            "sandbox": {"cpu": [0.5, 3.0], "memory": [1024, 6144]},
+        },
+        run_dir=out_dir,
+        seed_path=seed_dir,
+        mission_dir=tmp_path / "mission",
+        env={"SWARMORY_AGENT_IMAGE": "im-custom-agent", "CODEX_AUTH_JSON": str(codex_file)},
+        subscription=True,
+        seconds=0.05,
+        poll_interval=0.02,
+        app_name="sw-parity",
+        volume_name="sw-parity-vol",
+        modal_mod=fake_modal2,
+        http_client=_TimeoutHttp(),
+    )
+
+    # Seat sandbox got custom agent image, cpu/memory override, SWARMORY_SETUP, SWARMORY_RESUME, group tag
+    sb_handle = next(iter(fake_modal2.sandboxes.values()))
+    assert sb_handle.kwargs["image"].steps == ["from_id:im-custom-agent"]
+    assert sb_handle.kwargs["cpu"] == (0.5, 3.0)
+    assert sb_handle.kwargs["memory"] == (1024, 6144)
+    assert sb_handle.kwargs["env"]["SWARMORY_RESUME"] == "0"
+    assert json.loads(sb_handle.kwargs["env"]["SWARMORY_SETUP"]) == {"effort": "high"}
+    assert sb_handle.kwargs["tags"]["group"] == "red"
+
+    # Codex auth file contents injected into proxy secret
+    prx_sec = fake_modal2.created_apps["sw-parity"].functions["proxy_asgi_app"]["kwargs"]["secrets"][0]
+    assert json.loads(prx_sec.values["CODEX_AUTH_JSON"])["tokens"]["account_id"] == "acct-1"
+
+    # Deadline expiry sent why="timeout"
+    assert stop_reasons == ["timeout"]
+
+    # mission/seed/ was NOT duplicated in Volume, and export_run skipped seed/
+    vol_files = vol_store["sw-parity-vol"].files
+    assert "runs/modal-parity/seed/app.py" in vol_files
+    assert "runs/modal-parity/mission/mission.toml" in vol_files
+    assert "runs/modal-parity/mission/seed/app.py" not in vol_files
+    assert not (out_dir / "seed").exists()

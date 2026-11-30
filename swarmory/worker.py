@@ -304,6 +304,14 @@ class SeatWorker:
     def setup_workspace(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
+        self._seat_home().mkdir(parents=True, exist_ok=True)
+        if tok := getattr(self.client, "token", ""):
+            tf = self.dir / ".seat_token"
+            fd = os.open(str(tf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            with contextlib.suppress(OSError):
+                tf.chmod(0o600)
         if not self.has_git:
             self._fetch_brief_md()
             link_skills(self.work, home=self._seat_home())
@@ -328,6 +336,7 @@ class SeatWorker:
                 self._git("rev-parse", "-q", "--verify", "HEAD")
                 self._git("remote", "set-url", "origin", self.client.git_remote())
                 cloned = True
+                bundle.unlink(missing_ok=True)
             except (Refused, ConnectionError, RuntimeError):
                 cloned = False
             if not cloned:
@@ -350,6 +359,10 @@ class SeatWorker:
             ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"),
         ):
             self._git("config", "--local", k, v)
+        seat_refspec = "+refs/seats/*:refs/remotes/origin/seats/*"
+        existing_fetches = self._git("config", "--local", "--get-all", "remote.origin.fetch", check=False).splitlines()
+        if seat_refspec not in existing_fetches:
+            self._git("config", "--local", "--add", "remote.origin.fetch", seat_refspec)
         self._git("config", "--local", "--unset-all", "credential.helper", check=False)
         self._git("config", "--local", "credential.helper", "")
         self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
@@ -504,6 +517,24 @@ class SeatWorker:
             self._clear_empty_conversations()
         return code, all_events, term_err, err_tail
 
+    def _call_server(self, fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        backoff = 1.0
+        while True:
+            try:
+                return fn(*args, **kwargs)
+            except Refused as exc:
+                if exc.status not in (502, 503, 504) or self.left() <= 0:
+                    raise
+                self._log_diag(f"transient server HTTP {exc.status}; retrying in {backoff:.1f}s")
+            except ConnectionError as exc:
+                if self.left() <= 0:
+                    raise
+                self._log_diag(f"transient server connection error: {exc}; retrying in {backoff:.1f}s")
+            self.nap(backoff)
+            if self.left() <= 0:
+                return {"status": "ended"}
+            backoff = min(backoff * 2.0, 15.0)
+
     def _wait_budget_raise(self, blocked_budget: dict[str, Any] | None = None, extra: str = "") -> tuple[int | None, str]:
         snap = blocked_budget
         if snap is None:
@@ -513,7 +544,7 @@ class SeatWorker:
                     return None, ""
                 snap = probe.get("budget")
         while self.left() > 0:
-            nxt = self.client.deliver(wait=min(25.0, max(0.1, self.left())))
+            nxt = self._call_server(self.client.deliver, wait=min(25.0, max(0.1, self.left())))
             st = nxt.get("status")
             if st in ("ended", "removed"):
                 return None, ""
@@ -539,7 +570,15 @@ class SeatWorker:
         pending_prompt = ""
 
         stop_hb = threading.Event()
-        hb_t = threading.Thread(target=lambda: [self.client.heartbeat({"turn": self._turn_counter}) for _ in iter(lambda: stop_hb.wait(self.heartbeat_interval), True)], daemon=True)
+
+        def _hb_loop() -> None:
+            while not stop_hb.wait(self.heartbeat_interval):
+                try:
+                    self.client.heartbeat({"turn": self._turn_counter})
+                except Exception as exc:
+                    self._log_diag(f"heartbeat error: {exc}")
+
+        hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.seat}", daemon=True)
         hb_t.start()
         last_turn_at = time.monotonic()
         deferred_events: list[dict[str, Any]] = []
@@ -551,7 +590,7 @@ class SeatWorker:
             while self.left() > 0:
                 if pending_turn is None:
                     poll_wait = 0.0 if (not self.started() and not stagger_wait) else min(25.0, max(0.1, self.left()))
-                    res = self.client.deliver(wait=poll_wait)
+                    res = self._call_server(self.client.deliver, wait=poll_wait)
                     if "budget" in res:
                         last_budget = res.get("budget")
                     st = res.get("status")
@@ -596,7 +635,7 @@ class SeatWorker:
                     extra = ""
                     last_turn_at = time.monotonic()
 
-                code, _events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
+                code, events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
                 if self.left() <= 0:
                     break
 
@@ -606,8 +645,12 @@ class SeatWorker:
                     "budget_spent" if budget_hit
                     else ("paused" if transient else ("ok" if (code == 0 and term_err is None) else f"error:{term_err or f'exit:{code}'}"))
                 )
-                end = self.client.turn_end(pending_turn, status=turn_status, check_model=self.check_model)
+                end = self._call_server(self.client.turn_end, pending_turn, status=turn_status, check_model=self.check_model)
                 est = end.get("status", "ok")
+                if est == "no_model_answer" and self.harness.used_tokens(events) > 0 and self.left() > 0:
+                    self.nap(0.5)
+                    end = self._call_server(self.client.turn_end, pending_turn, status=turn_status, check_model=self.check_model)
+                    est = end.get("status", "ok")
 
                 if est == "budget_spent" or budget_hit:
                     self._log_diag(f"turn={pending_turn} budget_spent; waiting for budget raise")

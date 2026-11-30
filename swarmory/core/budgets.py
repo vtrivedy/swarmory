@@ -4,16 +4,13 @@ import time
 from typing import Any
 from .auth import Refusal
 from .event_log import Event
-
 class OverBudget(Refusal):
     def __init__(self, node: str, axis: str, limit: float):
         super().__init__("budget_exceeded", f"{node} exceeded {axis} budget ({limit:g})", 402)
         self.node, self.axis, self.limit = node, axis, limit
-
 nodes_for = lambda seat, group: ("run", f"group/{group}", f"seat/{seat}")
-
 class Budgets:
-    def __init__(self, limits: dict[str, dict[str, float]] | None = None, *, hold_ttl: float = 60.0, max_inflight: int = 8):
+    def __init__(self, limits: dict[str, dict[str, float]] | None = None, *, hold_ttl: float = 300.0, max_inflight: int = 8):
         self.limits, self.hold_ttl, self.max_inflight, self.axes = {k: dict(v) for k, v in (limits or {}).items()}, float(hold_ttl), int(max_inflight), {"usd", "tokens"}
         self.spent: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         self.holds, self.held_by_node, self.inflight_by_seat, self.pauses, self.answered_seq, self.paused_seq, self.unpriced = {}, defaultdict(float), defaultdict(int), {}, {}, {}, defaultdict(int)
@@ -59,7 +56,7 @@ class Budgets:
             if unp: self.unpriced.update({n: self.unpriced[n] + 1 for n in nds})
             for ax, val in (b.get("axes") or {}).items(): amts[ax] = amts.get(ax, 0.0) + float(val)
             self.charge(nds, amts)
-            if not b.get("incomplete") and amts["tokens"] > 0 and b.get("seat"): self.answered_seq[b["seat"]] = ev.seq
+            if not b.get("incomplete") and amts["tokens"] > 0 and b.get("seat"): self.answered_seq[b["seat"]], _ = ev.seq, self.pauses.pop(b["seat"], None)
         elif kind == "meter.pause":
             self.release_hold(b.get("release_call_id") or b.get("release_call"))
             seat = b.get("seat")

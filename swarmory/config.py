@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from swarmory.paths import norm_rel_path
-from swarmory.sandboxes.base import parse_resources
+from swarmory.sandboxes.base import check_seat_env, parse_resources
 
 IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -61,12 +61,12 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Limits:
     max_answer_bytes: int = 65536
-    max_act_bytes: int = 16384
-    max_str_bytes: int = 4096
-    max_tree_bytes: int = 32 * 1024 * 1024
-    max_tree_files: int = 1000
-    max_push_bytes: int = 16 * 1024 * 1024
-    max_emit_per_fact: int = 16
+    max_act_bytes: int = 65536
+    max_str_bytes: int = 16384
+    max_tree_bytes: int = 0
+    max_tree_files: int = 0
+    max_push_bytes: int = 128 * 1024 * 1024
+    max_emit_per_fact: int = 64
     sealed_k: int = 3
     sealed_sd_tol: float = 0.0
     hold_ttl: float = 60.0
@@ -74,6 +74,10 @@ class Limits:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes", "sealed_k"})
+_SANDBOX_FORBIDDEN_ENV = frozenset({"HOME", "PYTHONPATH", "PATH"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -95,9 +99,60 @@ def load_limits(raw: dict[str, Any] | None = None) -> Limits:
         if k in ("sealed_sd_tol", "hold_ttl"):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                 raise ConfigError(f"limits.{k}: expected non-negative number")
+        elif k in _NONNEG_INT_LIMITS:
+            if type(v) is not int or v < 0:
+                raise ConfigError(f"limits.{k}: expected non-negative int")
         elif type(v) is not int or v <= 0:
             raise ConfigError(f"limits.{k}: expected positive int")
     return Limits(**data)
+
+
+def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate optional `[sandbox]` table and return a canonical dict omitting unset keys."""
+    if raw is None:
+        return {}
+    allowed = {"image", "apt", "pip", "run", "env", "cpu", "memory", "gpu"}
+    _strict(raw, allowed, set(), "sandbox")
+    out: dict[str, Any] = {}
+    if "image" in raw:
+        img = raw["image"]
+        if type(img) is not str or not img or any(ch.isspace() for ch in img):
+            raise ConfigError("sandbox.image: expected non-empty string without whitespace")
+        out["image"] = img
+    for k in ("apt", "pip", "run"):
+        if k in raw:
+            val = raw[k]
+            if not isinstance(val, list) or not all(type(x) is str and x.strip() for x in val):
+                raise ConfigError(f"sandbox.{k}: expected list of non-empty strings")
+            if val:
+                out[k] = list(val)
+    if "env" in raw:
+        env = raw["env"]
+        if not isinstance(env, dict):
+            raise ConfigError("sandbox.env: expected table")
+        clean_env: dict[str, str] = {}
+        for ek, ev in env.items():
+            if type(ek) is not str or not ek or type(ev) is not str:
+                raise ConfigError(f"sandbox.env.{ek!r}: expected string key and string value")
+            eku = ek.upper()
+            if eku.startswith("SWARMORY_") or eku in _SANDBOX_FORBIDDEN_ENV:
+                raise ConfigError(f"sandbox.env.{ek}: variable {ek!r} is forbidden")
+            clean_env[ek] = ev
+        try:
+            check_seat_env(clean_env)
+        except ValueError as exc:
+            raise ConfigError(f"sandbox.env: {exc}") from None
+        if clean_env:
+            out["env"] = clean_env
+    res_raw = {k: raw[k] for k in ("cpu", "memory", "gpu") if k in raw}
+    if res_raw:
+        try:
+            parsed_res = parse_resources(res_raw)
+        except ValueError as exc:
+            raise ConfigError(f"sandbox: {exc}") from None
+        for k, v in parsed_res.items():
+            out[k] = list(v) if isinstance(v, tuple) else v
+    return out
 
 
 def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -408,13 +463,23 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
                 resources = parse_resources(s["resources"])
             except ValueError as exc:
                 raise ConfigError(f"{p}.resources: {exc}") from exc
+        raw_args = s.get("args")
+        if raw_args is None:
+            norm_args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            norm_args = dict(raw_args)
+        elif isinstance(raw_args, list) and all(type(x) is str for x in raw_args):
+            norm_args = {"cli_args": list(raw_args)}
+        else:
+            raise ConfigError(f"{p}.args: expected table or list[str]")
         branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
         for idx in range(1, count + 1):
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
             if name.lower() in RESERVED_SEAT_NAMES:
                 raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
+            seat_args = {"cli_args": list(norm_args["cli_args"])} if list(norm_args) == ["cli_args"] and isinstance(norm_args["cli_args"], list) else dict(norm_args)
             seat = {"name": name, "group": grp, "branch": branch, "actions": s.get("actions"),
-                    "budget": dict(s.get("budget") or {}), "args": dict(s.get("args") or {})}
+                    "budget": dict(s.get("budget") or {}), "args": seat_args}
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
                 if k in s:
                     seat[k] = s[k]
@@ -427,8 +492,14 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
 def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
     data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {"tick", "group", "seat", "budget", "kit", "kits", "extension", "limits",
-               "proxy_policy", "proxy_service", "strict_budget", "embargo", "record_deliveries", "seed"}
+               "proxy_policy", "proxy_service", "strict_budget", "embargo", "record_deliveries", "seed",
+               "sandbox", "hooks_midturn", "prices"}
     _strict(data, allowed, set(), "design")
+    if "hooks_midturn" in data and type(data["hooks_midturn"]) is not bool:
+        raise ConfigError("design.hooks_midturn: expected bool")
+    if "prices" in data and not isinstance(data["prices"], dict):
+        raise ConfigError("design.prices: expected table")
+    sandbox = load_sandbox(data["sandbox"]) if "sandbox" in data else None
     if "tick" in data:
         _strict(data["tick"], {"driver", "period"}, {"driver"}, "design.tick")
         if data["tick"]["driver"] not in ("wall", "lockstep"):
@@ -457,6 +528,8 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     out["limits"] = limits.to_dict()
     out["proxy_policy"] = proxy_policy
     out["proxy_service"] = proxy_services
+    if sandbox is not None:
+        out["sandbox"] = sandbox
     out["strict_budget"] = bool(data.get("strict_budget", kit_defaults.get("strict_budget", False)))
     out["embargo"] = bool(data.get("embargo", kit_defaults.get("embargo", False)))
     return out

@@ -320,6 +320,8 @@ def generate_guide(
     # Peer review
     if any(v.startswith("review.") for v in enabled_verbs):
         lines += ["", "## Peer Review", ""]
+        if has_git:
+            lines.append("- Fetch teammate commits before reviewing: `git fetch origin` (fetches teammate seat branches at `origin/seats/<name>/head`).")
         if has_verb("review.ask"):
             lines.append('- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`')
         if has_verb("review.approve"):
