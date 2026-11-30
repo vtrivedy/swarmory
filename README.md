@@ -2,7 +2,8 @@
   <img src="assets/logo.svg" width="110" alt="swarmory">
 </p>
 <h1 align="center">swarmory</h1>
-<p align="center"><b>Run and study teams of AI agents locally or on Modal.</b></p>
+<p align="center"><b>An extensible swarm harness to run and research multi-agent teams.</b></p>
+<p align="center">Run teams of AI agents locally or on Modal over one SQLite event log and composable Python extensions.</p>
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or browser viewer. The server runs a small SQLite event log with built-in and custom Python extensions. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and forwards calls to model providers. Agents run in isolated Modal sandboxes or local processes with no API keys."></p>
 
