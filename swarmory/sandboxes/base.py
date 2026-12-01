@@ -29,9 +29,10 @@ FORBIDDEN_SEAT_ENV: frozenset[str] = frozenset({
     "SWARMORY_OP_TOKEN",
     "SWARMORY_VIEW_TOKEN",
     "SWARMORY_GW_AUTH",
-    "SWARMORY_OPERATOR_TOKEN",
     "UV_CACHE_DIR",
 })
+
+SANDBOX_FORBIDDEN_ENV: frozenset[str] = frozenset({"HOME", "PYTHONPATH", "PATH"})
 
 ALLOWED_SEAT_TOKENS: frozenset[str] = frozenset({
     "SWARMORY_TOKEN",
@@ -76,6 +77,17 @@ def _parse_mem_num(val: Any) -> int:
     return val
 
 
+def _parse_range_or_scalar(val: Any, parse_one: Callable[[Any], Any], label: str) -> Any:
+    if isinstance(val, (list, tuple)):
+        if len(val) != 2:
+            raise ValueError(f"{label} range must have 2 items, got {val!r}")
+        req, lim = parse_one(val[0]), parse_one(val[1])
+        if req > lim:
+            raise ValueError(f"{label} request {req} exceeds limit {lim}")
+        return (req, lim)
+    return parse_one(val)
+
+
 def parse_resources(raw: Any) -> dict[str, Any]:
     """Validate direct hardware resource specs (`cpu`, `memory`, `gpu`) at system boundaries."""
     if raw is None:
@@ -87,27 +99,9 @@ def parse_resources(raw: Any) -> dict[str, Any]:
         raise ValueError(f"unknown resource keys: {sorted(unknown)}")
     out: dict[str, Any] = {}
     if "cpu" in raw:
-        v = raw["cpu"]
-        if isinstance(v, (list, tuple)):
-            if len(v) != 2:
-                raise ValueError(f"cpu range must have 2 items, got {v!r}")
-            req, lim = _parse_cpu_num(v[0]), _parse_cpu_num(v[1])
-            if req > lim:
-                raise ValueError(f"cpu request {req} exceeds limit {lim}")
-            out["cpu"] = (req, lim)
-        else:
-            out["cpu"] = _parse_cpu_num(v)
+        out["cpu"] = _parse_range_or_scalar(raw["cpu"], _parse_cpu_num, "cpu")
     if "memory" in raw:
-        v = raw["memory"]
-        if isinstance(v, (list, tuple)):
-            if len(v) != 2:
-                raise ValueError(f"memory range must have 2 items, got {v!r}")
-            req_m, lim_m = _parse_mem_num(v[0]), _parse_mem_num(v[1])
-            if req_m > lim_m:
-                raise ValueError(f"memory request {req_m} exceeds limit {lim_m}")
-            out["memory"] = (req_m, lim_m)
-        else:
-            out["memory"] = _parse_mem_num(v)
+        out["memory"] = _parse_range_or_scalar(raw["memory"], _parse_mem_num, "memory")
     if "gpu" in raw:
         v = raw["gpu"]
         if v is None or (isinstance(v, str) and v.lower() in ("", "none")):
@@ -133,6 +127,18 @@ def check_seat_env(env: dict[str, str], *, extra_forbidden: Iterable[str] = ()) 
             or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))
         ):
             raise ValueError(f"forbidden credential/variable {key!r} in seat sandbox environment")
+
+
+def filter_sandbox_env(raw_env: Any, *, extra_forbidden: Iterable[str] = ()) -> dict[str, str]:
+    """Validate `[sandbox].env` against seat secret guards and strip reserved runtime env vars."""
+    if not isinstance(raw_env, dict) or not raw_env:
+        return {}
+    env = {str(k): str(v) for k, v in raw_env.items()}
+    check_seat_env(env, extra_forbidden=extra_forbidden)
+    return {
+        k: v for k, v in env.items()
+        if k.upper() not in SANDBOX_FORBIDDEN_ENV and not k.upper().startswith("SWARMORY_")
+    }
 
 
 @runtime_checkable

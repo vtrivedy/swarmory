@@ -10,14 +10,14 @@ from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 from swarmory.core.auth import SEAT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
 from swarmory.proxy.credentials import MAX_OAUTH_SEATS, ROUTES
 from swarmory.proxy.usage import SELF_HOSTED_PROVIDERS, model_provider
-from swarmory.sandboxes.base import check_seat_env
+from swarmory.sandboxes.base import check_seat_env, filter_sandbox_env
 
 SAFE_LOCAL_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
 logger = logging.getLogger(__name__)
@@ -29,10 +29,44 @@ class PreflightError(ValueError):
 
 def _route_for_provider(prov: str) -> Any | None:
     target = "google" if prov == "gemini" else prov
-    for r in ROUTES:
-        if r.name == target or (target == "google" and r.name == "gemini"):
-            return r
-    return None
+    return next((r for r in ROUTES if r.name == target), None)
+
+
+def _env_home(host_env: dict[str, str], *, allow_default_home: bool) -> Path | None:
+    if host_home := (host_env.get("HOME") or "").strip():
+        return Path(host_home).expanduser()
+    return Path.home() if allow_default_home else None
+
+
+def resolve_codex_auth(host_env: dict[str, str], *, allow_default_home: bool = True) -> tuple[str | None, str | None]:
+    """Resolve and validate CODEX_AUTH_JSON env value or local ~/.codex/auth.json without logging secrets."""
+    raw = (host_env.get("CODEX_AUTH_JSON") or "").strip()
+    source = "CODEX_AUTH_JSON"
+    if raw:
+        if not raw.startswith("{") and (cand := Path(raw).expanduser()).is_file():
+            try:
+                raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return None, f"{cand} could not be read"
+    else:
+        codex_home = (host_env.get("CODEX_HOME") or "").strip()
+        auth_path = (Path(codex_home).expanduser() / "auth.json") if codex_home else (
+            (home / ".codex" / "auth.json") if (home := _env_home(host_env, allow_default_home=allow_default_home)) else None
+        )
+        if auth_path is None or not auth_path.is_file():
+            return None, "OAuth subscription mode requires CODEX_AUTH_JSON or a valid ~/.codex/auth.json"
+        source = str(auth_path)
+        try:
+            raw = auth_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None, f"{source} could not be read"
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None, f"{source} is not valid JSON"
+    if not isinstance(obj, dict) or not obj:
+        return None, f"{source} must be a non-empty JSON object"
+    return raw, None
 
 
 def _ping_provider_key(prov: str, key: str, timeout: float = 2.0, *, env: dict[str, str] | None = None) -> None:
@@ -63,34 +97,141 @@ def _ping_provider_key(prov: str, key: str, timeout: float = 2.0, *, env: dict[s
             raise PreflightError(f"provider {prov!r} rejected API key (HTTP {exc.code})") from None
     except Exception as exc:
         logger.warning("preflight key ping for %s failed (non-HTTP): %s", prov, exc)
-        return
 
 
-def _validate_codex_auth(host_env: dict[str, str], *, allow_default_home: bool) -> str | None:
-    """Validate CODEX_AUTH_JSON env value or local ~/.codex/auth.json without logging secrets."""
-    raw = (host_env.get("CODEX_AUTH_JSON") or "").strip()
-    if raw:
-        cand = Path(raw).expanduser()
-        if not raw.startswith("{") and cand.is_file():
-            raw = cand.read_text(encoding="utf-8", errors="replace").strip()
-        try:
-            obj = json.loads(raw)
-            if not isinstance(obj, dict) or not obj:
-                return "CODEX_AUTH_JSON must be a non-empty JSON object"
-            return None
-        except ValueError:
-            return "CODEX_AUTH_JSON is not valid JSON"
-    codex_home = (host_env.get("CODEX_HOME") or "").strip()
-    auth_path = (Path(codex_home).expanduser() / "auth.json") if codex_home else (Path.home() / ".codex" / "auth.json" if allow_default_home else None)
-    if auth_path is not None and auth_path.is_file():
-        try:
-            obj = json.loads(auth_path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict) and obj:
-                return None
-            return f"{auth_path} must contain a non-empty JSON object"
-        except (OSError, ValueError):
-            return f"{auth_path} is not valid JSON"
-    return "OAuth subscription mode requires CODEX_AUTH_JSON or a valid ~/.codex/auth.json"
+def allowlist_hosts(*urls: str) -> list[str]:
+    hosts = list(dict.fromkeys(h for u in urls if (h := urlsplit(u).hostname)))
+    return hosts or ["127.0.0.1"]
+
+
+def forbidden_proxy_env(cfg: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys(
+        str(s["secret_env"])
+        for s in (cfg.get("proxy_service") or ())
+        if isinstance(s, dict) and s.get("secret_env")
+    ))
+
+
+def merge_seat_resources(seat: dict[str, Any], overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    eff = dict(seat.get("resources") or {})
+    for rk, rv in (overrides or {}).items():
+        if rv is None:
+            eff.pop(rk, None)
+        else:
+            eff[rk] = rv
+    return {rk: rv for rk, rv in eff.items() if rv is not None}
+
+
+def build_seat_env(
+    seat: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    server_url: str,
+    proxy_url: str,
+    seat_token: str,
+    proxy_token: str,
+    guide: str,
+    deadline: float,
+    has_git: bool | None = None,
+    tick_driver: str | None = None,
+    reset_to: str | None = None,
+    fresh_session: bool = False,
+) -> dict[str, str]:
+    git_on = any(e.get("use") == "git_repo" for e in (cfg.get("extension") or ())) if has_git is None else has_git
+    driver = str((cfg.get("tick") or {}).get("driver", "wall")) if tick_driver is None else tick_driver
+    env: dict[str, str] = {
+        "SWARMORY_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
+        "SWARMORY_TOKEN": seat_token, "SWARMORY_SEAT_TOKEN": seat_token, "SWARMORY_PROXY_TOKEN": proxy_token,
+        "SWARMORY_SEAT": seat["name"], "SWARMORY_GROUP": seat.get("group", "all"),
+        "SWARMORY_BRANCH": seat.get("branch", "main"),
+        "SWARMORY_HARNESS": str(seat.get("harness") or ""), "SWARMORY_MODEL": str(seat.get("model") or ""),
+        "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
+        "SWARMORY_HAS_GIT": "1" if git_on else "0", "SWARMORY_GUIDE": guide,
+        "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
+        "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
+        "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
+        "SWARMORY_SEED": str(cfg.get("seed", "0")), "SWARMORY_TICK_DRIVER": driver,
+        "SWARMORY_DEADLINE": str(round(deadline, 1)),
+        "SWARMORY_HOOKS_MIDTURN": "1" if cfg.get("hooks_midturn") else "0",
+    }
+    if reset_to:
+        env["SWARMORY_RESET_TO"] = reset_to
+    if fresh_session:
+        env["SWARMORY_FRESH_SESSION"] = "1"
+    return env
+
+
+def build_modal_seat_spec(
+    seat: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    run_id: str,
+    gen: int,
+    server_url: str,
+    proxy_url: str,
+    seat_token: str,
+    proxy_token: str,
+    deadline: float,
+    has_git: bool | None = None,
+    tick_driver: str | None = None,
+    compute_overrides: dict[str, Any] | None = None,
+    reset_to: str | None = None,
+    fresh_session: bool = False,
+) -> dict[str, Any]:
+    """Single source of truth for Modal seat sandbox specs (shared by AsyncLauncher and run_modal_swarm)."""
+    forbidden_env = forbidden_proxy_env(cfg)
+    modal_env = build_seat_env(
+        seat, cfg, server_url=server_url, proxy_url=proxy_url, seat_token=seat_token, proxy_token=proxy_token,
+        guide=f"{server_url}/guide", deadline=deadline, has_git=has_git, tick_driver=tick_driver,
+        reset_to=reset_to, fresh_session=fresh_session,
+    )
+    check_seat_env(modal_env, extra_forbidden=forbidden_env)
+    spec: dict[str, Any] = {
+        "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
+        "env": modal_env,
+        "net": allowlist_hosts(server_url, proxy_url),
+        "tags": {"run": run_id, "role": "seat", "seat": seat["name"], "group": seat.get("group", "all"), "gen": str(gen)},
+        "timeout": max(60, int(max(0.0, deadline - time.time())) + 300),
+    }
+    if sb_cfg := dict(cfg.get("sandbox") or {}):
+        spec["sandbox"] = sb_cfg
+    if eff_res := merge_seat_resources(seat, compute_overrides):
+        spec["resources"] = eff_res
+    if forbidden_env:
+        spec["forbidden_env"] = forbidden_env
+    return spec
+
+
+async def reconcile_exits(
+    sandbox: Any,
+    sandbox_ids: dict[str, str],
+    live_ids: set[str],
+    *,
+    max_restarts: int,
+    restart_counts: dict[str, int],
+    exited_clean: set[str],
+    restart_fn: Any,
+    can_restart: Any,
+) -> tuple[list[str], list[str]]:
+    """Shared exit reconciliation for local and Modal seat supervisors: mark clean exits or restart up to max_restarts."""
+    restarted: list[str] = []
+    exited: list[str] = []
+    for name, sid in list(sandbox_ids.items()):
+        if sid in live_ids:
+            continue
+        del sandbox_ids[name]
+        rc = await asyncio.to_thread(sandbox.poll_exit, sid) if hasattr(sandbox, "poll_exit") else 0
+        if rc == 0:
+            exited_clean.add(name)
+            exited.append(name)
+        else:
+            restart_counts[name] = restart_counts.get(name, 0) + 1
+            if restart_counts[name] <= max_restarts and can_restart(name):
+                await restart_fn(name)
+                restarted.append(name)
+            else:
+                exited.append(name)
+    return restarted, exited
 
 
 def preflight(
@@ -127,30 +268,21 @@ def preflight(
     warnings: list[str] = []
     sandbox_cfg = design.get("sandbox")
     if isinstance(sandbox_cfg, dict):
-        if sb_env := sandbox_cfg.get("env"):
-            if isinstance(sb_env, dict):
-                try:
-                    check_seat_env(sb_env)
-                except ValueError as exc:
-                    raise PreflightError(str(exc)) from None
+        if isinstance(sb_env := sandbox_cfg.get("env"), dict) and sb_env:
+            try:
+                check_seat_env(sb_env)
+            except ValueError as exc:
+                raise PreflightError(str(exc)) from None
         if norm_kind == "local":
-            modal_only = [
-                k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu")
-                if sandbox_cfg.get(k) not in (None, [], {})
-            ]
+            modal_only = [k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu") if sandbox_cfg.get(k) not in (None, [], {})]
             if modal_only:
                 warnings.append(f"local sandbox ignores Modal-only [sandbox] keys: {', '.join(modal_only)}")
 
     if norm_kind == "modal" and (env is None or verify_keys):
         has_modal_env = bool((host_env.get("MODAL_TOKEN_ID") or "").strip() and (host_env.get("MODAL_TOKEN_SECRET") or "").strip())
-        if cfg_path := (host_env.get("MODAL_CONFIG_PATH") or "").strip():
-            modal_toml: Path | None = Path(cfg_path).expanduser()
-        elif env is None:
-            modal_toml = Path.home() / ".modal.toml"
-        elif host_home := (host_env.get("HOME") or "").strip():
-            modal_toml = Path(host_home).expanduser() / ".modal.toml"
-        else:
-            modal_toml = None
+        cfg_path = (host_env.get("MODAL_CONFIG_PATH") or "").strip()
+        home = _env_home(host_env, allow_default_home=(env is None))
+        modal_toml = Path(cfg_path).expanduser() if cfg_path else ((home / ".modal.toml") if home else None)
         if not has_modal_env and not (modal_toml is not None and modal_toml.is_file()):
             raise PreflightError("Modal sandbox requires MODAL_TOKEN_ID/MODAL_TOKEN_SECRET or ~/.modal.toml")
 
@@ -198,12 +330,12 @@ def preflight(
         if subscription and login_var:
             oauth_seats += 1
             if login_var == "CODEX_AUTH_JSON":
-                if err := _validate_codex_auth(host_env, allow_default_home=(env is None)):
+                if err := resolve_codex_auth(host_env, allow_default_home=(env is None))[1]:
                     raise PreflightError(f"seat {sname!r}: {err}")
             elif not (host_env.get(login_var) or "").strip():
                 raise PreflightError(f"seat {sname!r}: OAuth subscription mode requires {login_var} in proxy environment")
         elif getattr(route, "require_key", True):
-            env_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY") if (prov == "google" or route.env_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY")) else (route.env_key,)
+            env_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY") if prov == "google" else (route.env_key,)
             found = next(((host_env.get(k) or "").strip() for k in env_keys if (host_env.get(k) or "").strip()), "")
             if not found:
                 raise PreflightError(f"seat {sname!r}: missing API key for provider {prov!r} (set {' or '.join(env_keys)})")
@@ -235,12 +367,10 @@ class AsyncLauncher:
         seats_root: Path | None = None,
         wave_size: int = 16,
         wave_concurrency: int = 8,
-        wave_delay_seconds: float = 0.0,
         max_restarts: int = 5,
         heartbeat_timeout: float = 120.0,
         reconcile_interval: float = 0.25,
         run_timeout_seconds: float | None = None,
-        guide_fn: Callable[[dict[str, Any], Any], str] | None = None,
     ) -> None:
         self.rt = runtime
         self.sandbox = sandbox
@@ -249,12 +379,10 @@ class AsyncLauncher:
         self.seats_root = Path(seats_root) if seats_root else (self.rt.folder / "seats")
         self.wave_size = max(1, int(wave_size))
         self.wave_concurrency = max(1, int(wave_concurrency))
-        self.wave_delay_seconds = max(0.0, float(wave_delay_seconds))
         self.max_restarts = max(0, int(max_restarts))
         self.heartbeat_timeout = float(heartbeat_timeout)
         self.reconcile_interval = max(0.02, float(reconcile_interval))
         self.run_timeout_seconds = run_timeout_seconds
-        self.guide_fn = guide_fn
 
         self.run_id: str = str(self.rt.config.get("run_id") or self.rt.folder.name)
         self.sandbox_ids: dict[str, str] = {}
@@ -265,11 +393,7 @@ class AsyncLauncher:
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
 
-    def _allowlist_hosts(self) -> list[str]:
-        hosts = list(dict.fromkeys(h for u in (self.server_url, self.proxy_url) if (h := urlsplit(u).hostname)))
-        return hosts or ["127.0.0.1"]
-
-    def _write_local_seat_files(self, seat: dict[str, Any]) -> tuple[Path, Path, Path]:
+    def _write_local_seat_files(self, seat: dict[str, Any]) -> tuple[Path, Path, Path | None]:
         name = seat["name"]
         sdir = self.seats_root / name
         shome = sdir / "home"
@@ -280,12 +404,15 @@ class AsyncLauncher:
         with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
             fh.write(self.rt.seat_token(name))
         os.chmod(tok_file, 0o600)
-        guide_file = sdir / "guide.md"
-        if self.guide_fn is not None:
-            guide_file.write_text(self.guide_fn(seat, self.rt), encoding="utf-8")
-        elif (src := self.rt.folder / "guides" / f"{name}.md").is_file():
+        guide_file: Path | None = None
+        if (src := self.rt.folder / "guides" / f"{name}.md").is_file():
+            guide_file = sdir / "guide.md"
             shutil.copyfile(src, guide_file)
         return sdir, tok_file, guide_file
+
+    def _compute_overrides(self, name: str) -> dict[str, Any]:
+        ext = self.rt.exts.by_name.get("compute")
+        return dict(ext.resources_for(name) or {}) if ext is not None and callable(getattr(ext, "resources_for", None)) else {}
 
     def build_seat_spec(
         self,
@@ -294,78 +421,42 @@ class AsyncLauncher:
         reset_to: str | None = None,
         fresh_session: bool = False,
     ) -> dict[str, Any]:
-        name, grp = seat["name"], seat.get("group", "all")
-        gen = str(self.rt.sessions.get(name, 1))
-        seat_tok = self.rt.seat_token(name)
-        common_env: dict[str, str] = {
-            "SWARMORY_URL": self.server_url, "SWARMORY_PROXY_URL": self.proxy_url,
-            "SWARMORY_TOKEN": seat_tok, "SWARMORY_SEAT_TOKEN": seat_tok,
-            "SWARMORY_PROXY_TOKEN": self.rt.proxy_token(name),
-            "SWARMORY_SEAT": name, "SWARMORY_GROUP": grp, "SWARMORY_BRANCH": seat.get("branch", "main"),
-            "SWARMORY_HARNESS": str(seat.get("harness") or ""), "SWARMORY_MODEL": str(seat.get("model") or ""),
-            "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
-            "SWARMORY_HAS_GIT": "1" if "git_repo" in self.rt.exts.by_name else "0",
-            "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
-            "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
-            "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
-            "SWARMORY_SEED": str(self.rt.config.get("seed", "0")),
-            "SWARMORY_TICK_DRIVER": self.rt.tick_driver,
-            "SWARMORY_DEADLINE": str(round(time.time() + float(self.run_timeout_seconds or 3600.0), 1)),
-            "SWARMORY_HOOKS_MIDTURN": "1" if self.rt.config.get("hooks_midturn") else "0",
-        }
-        if reset_to:
-            common_env["SWARMORY_RESET_TO"] = reset_to
-        if fresh_session:
-            common_env["SWARMORY_FRESH_SESSION"] = "1"
-        tags = {"run": self.run_id, "role": "seat", "seat": name, "group": grp, "gen": gen}
-        eff_res: dict[str, Any] = dict(seat.get("resources") or {})
-        if (compute_ext := self.rt.exts.by_name.get("compute")) is not None and callable(getattr(compute_ext, "resources_for", None)):
-            for rk, rv in (compute_ext.resources_for(name) or {}).items():
-                if rv is None:
-                    eff_res.pop(rk, None)
-                else:
-                    eff_res[rk] = rv
-        eff_res = {rk: rv for rk, rv in eff_res.items() if rv is not None}
-        forbidden_env = list(dict.fromkeys(
-            str(s["secret_env"])
-            for s in (self.rt.config.get("proxy_service") or ())
-            if isinstance(s, dict) and s.get("secret_env")
-        ))
-
-        sandbox_cfg = dict(self.rt.config.get("sandbox") or {})
+        name = seat["name"]
+        gen = int(self.rt.sessions.get(name, 1))
+        has_git = "git_repo" in self.rt.exts.by_name
+        deadline = time.time() + float(self.run_timeout_seconds or 3600.0)
+        compute_overrides = self._compute_overrides(name)
         if self.sandbox.kind == "modal":
-            modal_env = {**common_env, "SWARMORY_GUIDE": f"{self.server_url}/guide"}
-            check_seat_env(modal_env, extra_forbidden=forbidden_env)
-            spec: dict[str, Any] = {
-                "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
-                "env": modal_env, "net": self._allowlist_hosts(), "tags": tags,
-                "timeout": int((self.run_timeout_seconds or 3600.0) + 300),
-                **({"sandbox": sandbox_cfg} if sandbox_cfg else {}),
-            }
-            if eff_res:
-                spec["resources"] = eff_res
-            if forbidden_env:
-                spec["forbidden_env"] = forbidden_env
-            return spec
+            return build_modal_seat_spec(
+                seat, self.rt.config, run_id=self.run_id, gen=gen, server_url=self.server_url, proxy_url=self.proxy_url,
+                seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name), deadline=deadline,
+                has_git=has_git, tick_driver=self.rt.tick_driver, compute_overrides=compute_overrides,
+                reset_to=reset_to, fresh_session=fresh_session,
+            )
 
+        forbidden_env = forbidden_proxy_env(self.rt.config)
         sdir, tok_file, guide_file = self._write_local_seat_files(seat)
         local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
-        if sb_env := sandbox_cfg.get("env"):
-            if isinstance(sb_env, dict):
-                check_seat_env(sb_env, extra_forbidden=forbidden_env)
-                local_env.update({
-                    k: str(v) for k, v in sb_env.items()
-                    if k.upper() not in ("HOME", "PYTHONPATH", "PATH") and not k.upper().startswith("SWARMORY_")
-                })
+        local_env.update(filter_sandbox_env((self.rt.config.get("sandbox") or {}).get("env"), extra_forbidden=forbidden_env))
         local_env.update(
-            common_env, HOME=str(sdir / "home"), SWARMORY_DIR=str(sdir),
-            SWARMORY_TOKEN_FILE=str(tok_file), SWARMORY_GUIDE=str(guide_file),
+            build_seat_env(
+                seat, self.rt.config, server_url=self.server_url, proxy_url=self.proxy_url,
+                seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name),
+                guide=str(guide_file) if guide_file else f"{self.server_url}/guide", deadline=deadline,
+                has_git=has_git, tick_driver=self.rt.tick_driver, reset_to=reset_to, fresh_session=fresh_session,
+            ),
+            HOME=str(sdir / "home"), SWARMORY_DIR=str(sdir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
         check_seat_env(local_env, extra_forbidden=forbidden_env)
         cmd = [str(c).format(python=sys.executable) for c in seat["cmd"]] if seat.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
-        spec = {"cmd": cmd, "cwd": str(sdir), "env": local_env, "net": self._allowlist_hosts(), "tags": tags, "log_path": str(sdir / "worker.log")}
-        if eff_res:
+        spec: dict[str, Any] = {
+            "cmd": cmd, "cwd": str(sdir), "env": local_env,
+            "net": allowlist_hosts(self.server_url, self.proxy_url),
+            "tags": {"run": self.run_id, "role": "seat", "seat": name, "group": seat.get("group", "all"), "gen": str(gen)},
+            "log_path": str(sdir / "worker.log"),
+        }
+        if eff_res := merge_seat_resources(seat, compute_overrides):
             spec["resources"] = eff_res
         return spec
 
@@ -413,8 +504,6 @@ class AsyncLauncher:
                 break
             res = await asyncio.gather(*(_launch(n) for n in runnable[off : off + self.wave_size]))
             started.extend(sid for sid in res if sid)
-            if self.wave_delay_seconds > 0 and off + self.wave_size < len(runnable):
-                await asyncio.sleep(self.wave_delay_seconds)
         return started
 
     async def reconcile_op(self, ev: Any) -> None:
@@ -445,12 +534,10 @@ class AsyncLauncher:
         exited: list[str] = []
         newly_stale: list[str] = []
 
-        # Reconcile seats added or session-bumped directly via Runtime.op()
         for name, seat in list(self.rt.seats.items()):
             if not self._is_runnable(seat) or self.rt.ended:
                 continue
-            state = self.rt.seat_states.get(name, "waiting")
-            if state == "removed":
+            if self.rt.seat_states.get(name, "waiting") == "removed":
                 if name in self.sandbox_ids:
                     await self.stop_seat(name)
                 continue
@@ -463,22 +550,14 @@ class AsyncLauncher:
                     await self.start_seat(name)
                     restarted.append(name)
 
-        for name, sid in list(self.sandbox_ids.items()):
-            if sid not in live_ids:
-                del self.sandbox_ids[name]
-                rc = await asyncio.to_thread(self.sandbox.poll_exit, sid) if hasattr(self.sandbox, "poll_exit") else 0
-                if rc == 0:
-                    self.exited_clean.add(name)
-                    exited.append(name)
-                else:
-                    self.restart_counts[name] = self.restart_counts.get(name, 0) + 1
-                    if self.restart_counts[name] <= self.max_restarts and not self.rt.ended:
-                        await self.start_seat(name)
-                        restarted.append(name)
-                    else:
-                        exited.append(name)
-                continue
-            if self.heartbeat_timeout > 0:
+        exit_restarted, exited = await reconcile_exits(
+            self.sandbox, self.sandbox_ids, live_ids,
+            max_restarts=self.max_restarts, restart_counts=self.restart_counts, exited_clean=self.exited_clean,
+            restart_fn=self.start_seat, can_restart=lambda _n: not self.rt.ended,
+        )
+        restarted.extend(exit_restarted)
+        if self.heartbeat_timeout > 0:
+            for name in list(self.sandbox_ids):
                 hb = self.rt.heartbeats.get(name, self.rt.started_at)
                 if (cur - hb) >= self.heartbeat_timeout:
                     if name not in self.stale_seats:
