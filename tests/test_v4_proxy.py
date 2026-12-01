@@ -16,7 +16,7 @@ from swarmory.core import Runtime
 from swarmory.proxy import (
     OAuthManager, OAuthNonRefreshableError, OAuthRefreshError, ProxyServer, UsageExtractor,
     create_app, estimate_usd, model_provider, parse_litellm, price_usage,
-    refresh_pricing_cache, split_model, strip_provider,
+    refresh_pricing_cache, resolve_codex_auth, split_model, strip_provider,
 )
 from swarmory.server import create_app as create_server_app
 
@@ -561,3 +561,59 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
         assert rt.budgets.paused_wait("a1") == 0.0
     finally:
         rt.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_op_add_refreshes_boot_cache_and_blocks_non_oauth_harness():
+    seen_hdrs: list[dict[str, str]] = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        seen_hdrs.append(dict(req.headers))
+        return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 50, "output_tokens": 10}})
+
+    seats = [{"name": f"s{i}", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
+    internal = FakeInternal(seats=seats)
+    proxy, app = _make_proxy(internal, upstream, env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-live", "ANTHROPIC_API_KEY": "sk-ant-api"}, subscription=True)
+    try:
+        async with _client(app) as c:
+            r0 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "s0.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r0.status_code == 200 and seen_hdrs[-1]["authorization"] == "Bearer sk-ant-oat01-live" and internal.charges[-1]["subscription"] is True
+
+            # Dynamically add an 11th seat with harness=None: boot_cache must refresh and harness=None must NOT get OAuth.
+            internal.seats.append({"name": "dyn-raw", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": None})
+            r_raw = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-raw.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r_raw.status_code == 200 and seen_hdrs[-1].get("x-api-key") == "sk-ant-api" and "authorization" not in seen_hdrs[-1]
+            assert internal.charges[-1]["subscription"] is False and internal.charges[-1]["asked_model"] == "anthropic/claude-sonnet-4-6"
+
+            # Dynamically add an OAuth seat pushing seat_count > 10: refreshed boot_cache must enforce MAX_OAUTH_SEATS.
+            internal.seats.append({"name": "dyn-cc", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"})
+            r_cap = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-cc.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r_cap.status_code == 403 and "<= 10" in r_cap.text
+    finally:
+        await proxy.aclose()
+
+
+def test_resolve_codex_auth_sources_and_validation(tmp_path: Path):
+    partial = json.dumps({"tokens": {"access_token": "tok-only"}})
+    full = json.dumps({"tokens": {"access_token": "tok-full", "account_id": "acct-1"}})
+
+    assert resolve_codex_auth({"CODEX_AUTH_JSON": partial}, allow_default_home=False, require_tokens=False) == (partial, None)
+    raw, err = resolve_codex_auth({"CODEX_AUTH_JSON": partial}, allow_default_home=False, require_tokens=True)
+    assert raw is None and err and "account_id" in err
+
+    auth_file = tmp_path / "custom-auth.json"
+    auth_file.write_text(full, encoding="utf-8")
+    assert resolve_codex_auth({"CODEX_AUTH_JSON": str(auth_file)}, allow_default_home=False, require_tokens=True) == (full, None)
+
+    codex_dir = tmp_path / "cxhome"
+    codex_dir.mkdir()
+    (codex_dir / "auth.json").write_text(full, encoding="utf-8")
+    assert resolve_codex_auth({"CODEX_HOME": str(codex_dir)}, allow_default_home=False, require_tokens=True) == (full, None)
+
+    fake_home = tmp_path / "fhome"
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".codex" / "auth.json").write_text(full, encoding="utf-8")
+    assert resolve_codex_auth({"HOME": str(fake_home)}, allow_default_home=False, require_tokens=True) == (full, None)
+
+    assert resolve_codex_auth({"CODEX_AUTH_JSON": "not-json"}, allow_default_home=False)[0] is None
+    assert resolve_codex_auth({}, allow_default_home=False)[0] is None
