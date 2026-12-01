@@ -360,3 +360,20 @@ def test_sandbox_local_warnings_and_env_forwarding(tmp_path: Path):
         assert spec["env"]["DATA_DIR"] == "/opt/data"
     finally:
         rt.close()
+
+
+def test_modal_server_image_honors_sandbox_pip_and_harbor_override():
+    from swarmory.sandboxes.modal import server_image
+
+    fake = _FakeModalModule()
+    default_img = server_image(modal_mod=fake)
+    default_pips = ",".join(s for s in default_img.steps if s.startswith("pip:"))
+    assert "harbor[modal]==0.27.0" in default_pips and "starlette>=0.40" in default_pips
+
+    sb = {"pip": ["harbor[modal]==0.23.0", "modal==1.6.1", "dockerfile-parse==2.0.1", "Pillow==12.3.0"]}
+    built = create_modal_app(sandbox=sb, modal_mod=fake)
+    srv_img = built["server"]["kwargs"]["image"]
+    srv_pips = ",".join(s for s in srv_img.steps if s.startswith("pip:"))
+    assert "harbor[modal]==0.23.0" in srv_pips and "harbor[modal]==0.27.0" not in srv_pips
+    assert "modal==1.6.1" in srv_pips and "modal>=1.0" not in srv_pips
+    assert "starlette>=0.40" in srv_pips and "dockerfile-parse==2.0.1" in srv_pips and "Pillow==12.3.0" in srv_pips

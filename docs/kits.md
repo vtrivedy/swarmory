@@ -94,7 +94,7 @@ memory = 4096
 PYTHONUNBUFFERED = "1"
 ```
 
-- On `--sandbox modal`, Swarmory layers `apt`, `pip`, `run`, and `env` onto the agent image (cached by Modal) and applies `cpu`, `memory`, and `gpu` as defaults that `[seat.resources]` or `compute.resize` can override per seat.
+- On `--sandbox modal`, Swarmory layers `apt`, `pip`, `run`, and `env` onto the agent image (cached by Modal) and applies `cpu`, `memory`, and `gpu` as defaults that `[seat.resources]` or `compute.resize` can override per seat. Packages in `[sandbox].pip` also install into the Modal server container (replacing the default `harbor` pin when you specify your own) so Harbor jobs and custom repo adapters use your benchmark's exact dependencies.
 - On `--sandbox local`, `[sandbox.env]` is passed to each seat process and Modal-only build keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
 

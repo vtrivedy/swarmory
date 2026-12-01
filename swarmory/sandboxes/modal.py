@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -159,12 +160,24 @@ def candidate_image(modal_mod: Any = None, *, sandbox: dict[str, Any] | None = N
     return _apply_sandbox_layers(base, sb)
 
 
-def server_image(package_dir: Path | None = None, modal_mod: Any = None) -> Any:
+_PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)")
+_SERVER_BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
+
+
+def _pkg_norm(spec: str) -> str:
+    m = _PKG_NAME_RE.match(spec)
+    return re.sub(r"[-_.]+", "-", m.group(1).lower()) if m else ""
+
+
+def server_image(package_dir: Path | None = None, modal_mod: Any = None, *, sandbox: dict[str, Any] | None = None) -> Any:
     m = _modal(modal_mod)
+    extra_pip = [str(p) for p in ((sandbox or {}).get("pip") or ()) if str(p).strip()]
+    extra_names = {_pkg_norm(p) for p in extra_pip}
+    base_pip = [spec for spec in _SERVER_BASE_PIP if _pkg_norm(spec) not in extra_names]
     base = (
         m.Image.debian_slim(python_version="3.12")
         .apt_install("git", "ca-certificates", "procps")
-        .pip_install("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
+        .pip_install(*base_pip, *extra_pip)
     )
     return _bake_swarmory(base, package_dir)
 
@@ -292,6 +305,7 @@ def create_modal_app(
     proxy_asgi_factory: Callable[[], Any] | None = None,
     server_asgi_factory: Callable[[], Any] | None = None,
     package_dir: Path | None = None,
+    sandbox: dict[str, Any] | None = None,
     modal_mod: Any = None,
 ) -> dict[str, Any]:
     """Build 1 Modal App registering the 2 disjoint @app.asgi_app functions (`proxy` and `server`)."""
@@ -319,7 +333,7 @@ def create_modal_app(
     proxy_fn = app.function(**proxy_kw)(p_asgi)
 
     server_kw: dict[str, Any] = {
-        "image": server_image(package_dir=package_dir, modal_mod=m),
+        "image": server_image(package_dir=package_dir, modal_mod=m, sandbox=sandbox),
         "secrets": [s_secret],
         "volumes": {DATA_DIR: vol},
         "max_containers": 1,
@@ -863,11 +877,12 @@ async def run_modal_swarm(
     try:
         await asyncio.to_thread(_upload_volume_inputs, vol, run_id, run_cfg, seed_path, mission_dir, brief_text, ext_base_dir)
 
+        sandbox_cfg = dict(run_cfg.get("sandbox") or {})
         p_sec = m.Secret.from_dict({**base_proxy_env, "SWARMORY_SERVER_URL": f"https://pending--{app_nm}-server.modal.run"})
         s_sec = m.Secret.from_dict(server_env)
         built = create_modal_app(
             app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec, server_secret=s_sec,
-            oauth_mode=subscription, modal_mod=m,
+            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
         )
         await built["app"].deploy.aio()
         deployed = True
@@ -879,7 +894,7 @@ async def run_modal_swarm(
         s_sec_live = m.Secret.from_dict({**server_env, "SWARMORY_PROXY_URL": proxy_url})
         built2 = create_modal_app(
             app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec_live, server_secret=s_sec_live,
-            oauth_mode=subscription, modal_mod=m,
+            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
         )
         await built2["app"].deploy.aio()
         server_url = (await built2["server"].get_web_url.aio()).rstrip("/")
@@ -897,7 +912,6 @@ async def run_modal_swarm(
         has_git = any(e.get("use") == "git_repo" for e in (run_cfg.get("extension") or ()))
         allow_hosts = list(dict.fromkeys(h for h in (urlsplit(server_url).hostname, urlsplit(proxy_url).hostname) if h))
 
-        sandbox_cfg = dict(run_cfg.get("sandbox") or {})
         env_agent_img = (host_env.get("SWARMORY_AGENT_IMAGE") or "").strip()
         if env_agent_img and not sandbox_cfg.get("image"):
             if any(sandbox_cfg.get(k) for k in ("apt", "pip", "run", "env")):
