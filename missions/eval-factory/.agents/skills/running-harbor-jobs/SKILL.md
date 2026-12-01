@@ -36,6 +36,16 @@ In a Swarmory run with the `jobs` extension enabled, the **server** runs Harbor 
    - `ok`, `passed`, `errored`, `total`, `mean_reward`, `env`, `rc`, and per-trial `trials` entries.
    - Each trial includes `trial`, `reward` (falling back to the first numeric reward if `"reward"` is absent), full `rewards` dict (when non-empty), `ok`, and `error`.
    - Check live or past jobs anytime with `swarmory read jobs`, or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
+   - Inspect saved trial transcripts, verifier logs, and `result.json` without editing the task:
+     ```bash
+     # List saved trials and files for a completed job
+     swarmory read jobs --job_id j1
+
+     # Read a verifier log or agent trajectory (omit --trial when there is only 1 trial)
+     swarmory read jobs --job_id j1 --trial <trial-name> --file verifier/test-stdout.txt --tail 8000
+     swarmory read jobs --job_id j1 --trial <trial-name> --file agent/trajectory.json --offset 0 --limit 32768
+     ```
+     Saved artifacts are scrubbed of inline base64 images and job secrets and bounded per file/job so transcripts stay compact and readable.
 
 ## What You Can Check Locally Inside Your Sandbox
 

@@ -342,6 +342,7 @@ def generate_guide(
             ]
         if has_verb("jobs.cancel"):
             lines.append("- Cancel a queued/running job: `swarmory act jobs.cancel --job_id j1`")
+        lines.append("- Inspect saved trial transcripts and verifier logs: `swarmory read jobs --job_id j1` (lists trials/files), then `swarmory read jobs --job_id j1 --trial <trial> --file <path> [--tail 8000]`")
 
     # Judge submission
     if has_verb("judge.submit"):

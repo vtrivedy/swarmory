@@ -719,3 +719,114 @@ async def test_jobs_dedicated_executor_does_not_starve_default_to_thread(tmp_pat
             assert await asyncio.wait_for(asyncio.to_thread(lambda: "fast"), timeout=1.0) == "fast"
             release.set()
             await jobs_ext.drain()
+
+
+def test_harbor_trial_artifacts_scrub_bounds_and_security(tmp_path: Path):
+    """save_harbor_artifacts scrubs base64 images & secrets, skips binaries/symlinks, enforces bounds, and read_job_artifact blocks traversal."""
+    from swarmory.extensions.jobs import list_job_artifacts, read_job_artifact, save_harbor_artifacts
+
+    job_out = tmp_path / "harbor_out" / "j1"
+    t1 = job_out / "foldpunch-01__abc1234"
+    (t1 / "verifier").mkdir(parents=True)
+    (t1 / "agent").mkdir(parents=True)
+    (t1 / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}), encoding="utf-8")
+    (t1 / "verifier" / "test-stdout.txt").write_text("HEADER\n" + ("x" * 6000) + "\nFINAL_MISMATCH: detector D7\n", encoding="utf-8")
+    b64_blob = "A" * 1200
+    secret_key = "ada.sess1.job-deadbeef-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    (t1 / "agent" / "trajectory.json").write_text(json.dumps({
+        "steps": [
+            {"tool": "view", "data": b64_blob, "uri": f"data:image/png;base64,{b64_blob}"},
+            {"note": f"key={secret_key} other=sk-ant-1234567890abcdef1234 modal=ak-1234567890abcdef1234 Authorization: Bearer tok_secret_999"},
+        ]
+    }), encoding="utf-8")
+    (t1 / "agent" / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    secret_outside = tmp_path / "outside.txt"
+    secret_outside.write_text("TOP_SECRET", encoding="utf-8")
+    (t1 / "verifier" / "leak.txt").symlink_to(secret_outside)
+
+    art_dir = tmp_path / "saved" / "j1"
+    assert save_harbor_artifacts(job_out, art_dir, job_key=secret_key, max_file_bytes=2048, max_job_bytes=8192) is True
+
+    listing = list_job_artifacts(art_dir)
+    assert list(listing.keys()) == ["foldpunch-01__abc1234"]
+    names = {f["file"] for f in listing["foldpunch-01__abc1234"]}
+    assert {"result.json", "verifier/test-stdout.txt", "agent/trajectory.json"} <= names
+    assert "agent/preview.png" not in names
+    assert "verifier/leak.txt" not in names
+
+    # Base64 images and secrets (Swarmory job token, Anthropic, Modal, Bearer header) scrubbed
+    traj = read_job_artifact(art_dir, trial=None, rel_file="agent/trajectory.json")
+    assert traj["trial"] == "foldpunch-01__abc1234"
+    assert "<omitted base64: 1200 chars>" in traj["content"]
+    assert b64_blob not in traj["content"]
+    for leaked in (secret_key, "sk-ant-1234567890abcdef1234", "ak-1234567890abcdef1234", "tok_secret_999"):
+        assert leaked not in traj["content"]
+    assert "[REDACTED]" in traj["content"]
+
+    # Per-file truncation keeps head AND tail, --tail reads end cleanly, offset past EOF clamps cleanly
+    vout = read_job_artifact(art_dir, trial=None, rel_file="verifier/test-stdout.txt")
+    assert "HEADER" in vout["content"]
+    assert "FINAL_MISMATCH: detector D7" in vout["content"]
+    assert "[truncated" in vout["content"]
+    vtail = read_job_artifact(art_dir, trial=None, rel_file="verifier/test-stdout.txt", tail=40)
+    assert vtail["content"].endswith("FINAL_MISMATCH: detector D7\n")
+    assert vtail["truncated"] is True
+    past_eof = read_job_artifact(art_dir, trial=None, rel_file="result.json", offset=999999)
+    assert past_eof["content"] == "" and past_eof["offset"] == past_eof["size"]
+
+    # Traversal, invalid trial names, and invalid limit/offset rejected
+    with pytest.raises((Refusal, ValueError)):
+        read_job_artifact(art_dir, trial=None, rel_file="../../outside.txt")
+    with pytest.raises(Refusal):
+        read_job_artifact(art_dir, trial="../saved", rel_file="result.json")
+    with pytest.raises(Refusal):
+        read_job_artifact(art_dir, trial=None, rel_file="result.json", limit=0)
+
+
+@pytest.mark.asyncio
+async def test_jobs_snapshot_artifacts_embargo_and_backup(tmp_path: Path):
+    """JobsExtension persists trial artifacts per group, serves them via snapshot(job_id/trial/file), enforces embargo, and backs them up."""
+    from swarmory.extensions.jobs import save_harbor_artifacts
+
+    def fake_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
+        harbor_out = workdir.parent / "fake_harbor"
+        tdir = harbor_out / f"task__{job['by']}"
+        (tdir / "verifier").mkdir(parents=True)
+        (tdir / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}}), encoding="utf-8")
+        (tdir / "verifier" / "test-stdout.txt").write_text(f"failure diagnostic for {job['by']}\n", encoding="utf-8")
+        saved = save_harbor_artifacts(harbor_out, Path(job["_artifacts_dir"]))
+        return {"ok": False, "passed": 0, "total": 1, "has_artifacts": saved, "trials": [{"trial": tdir.name, "reward": 0.0, "ok": False, "error": None}]}
+
+    cfg = {
+        "embargo": True,
+        "groups": [{"name": "g1", "branch": "g1"}, {"name": "g2", "branch": "g2"}],
+        "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}],
+    }
+    jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_seat=2, runner_fn=fake_runner)
+    bdir = tmp_path / "backup"
+    with open_rt(tmp_path / "run-art", cfg, [jobs_ext]) as rt:
+        app = create_app(rt, backup_dir=bdir)
+        async with app.router.lifespan_context(app):
+            rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "agent": "oracle"}))
+            rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "agent": "oracle"}))
+            await jobs_ext.drain()
+
+            v_a1 = rt.view(viewer_seat="a1")
+            v_b1 = rt.view(viewer_seat="b1")
+            snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
+            assert snap_a["group"] == "g1" and "task__a1" in snap_a["artifacts"]
+            content_a = jobs_ext.snapshot({"job_id": "j1", "file": "verifier/test-stdout.txt"}, v_a1)
+            assert "failure diagnostic for a1" in content_a["content"]
+
+            # Embargo: b1 reading j1 sees ONLY g2's j1, and requesting group="g1" raises PermissionError
+            with pytest.raises(PermissionError):
+                jobs_ext.snapshot({"job_id": "j1", "group": "g1", "file": "verifier/test-stdout.txt"}, v_b1)
+            content_b = jobs_ext.snapshot({"job_id": "j1", "file": "verifier/test-stdout.txt"}, v_b1)
+            assert content_b["group"] == "g2"
+            assert "failure diagnostic for b1" in content_b["content"]
+            assert "a1" not in content_b["content"]
+
+            # Backup copies jobs/<group>/<jid> cleanly
+            app.state.server_runtime.backup_now()
+            assert (bdir / "jobs" / "g1" / "j1" / "task__a1" / "verifier" / "test-stdout.txt").is_file()
+            assert (bdir / "jobs" / "g2" / "j1" / "task__b1" / "verifier" / "test-stdout.txt").is_file()

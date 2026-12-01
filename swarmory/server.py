@@ -1,7 +1,7 @@
 """Unified async Starlette/Uvicorn server shell wrapping pure sync Runtime."""
 import asyncio
 from contextlib import asynccontextmanager
-import hashlib, hmac, inspect, json, logging, shutil, sqlite3, subprocess, time
+import hashlib, hmac, inspect, json, logging, os, shutil, sqlite3, subprocess, time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -158,6 +158,26 @@ class ServerRuntime:
                 except (FileNotFoundError, shutil.Error) as exc:
                     logger.warning("transient store.git backup error: %s", exc)
                     shutil.rmtree(tmp_git, ignore_errors=True)
+        if (jobs_dir := self.folder / "jobs").is_dir():
+            dst_jobs = self.backup_dir / "jobs"
+            for gdir in jobs_dir.iterdir():
+                if not gdir.is_dir() or gdir.name.startswith("."):
+                    continue
+                for jdir in gdir.iterdir():
+                    if not jdir.is_dir() or jdir.name.startswith("."):
+                        continue
+                    dst_j = dst_jobs / gdir.name / jdir.name
+                    if dst_j.exists():
+                        continue
+                    tmp_j = dst_jobs / gdir.name / f".tmp-{jdir.name}-{os.getpid()}-{time.monotonic_ns()}"
+                    dst_j.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        shutil.copytree(jdir, tmp_j, ignore_dangling_symlinks=True)
+                        tmp_j.replace(dst_j)
+                    except (OSError, shutil.Error) as exc:
+                        if not dst_j.exists():
+                            logger.warning("transient jobs/%s/%s backup error: %s", gdir.name, jdir.name, exc)
+                        shutil.rmtree(tmp_j, ignore_errors=True)
         if self.on_backup:
             self.on_backup(self.backup_dir)
         return dest

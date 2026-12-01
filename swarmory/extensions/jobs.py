@@ -32,6 +32,18 @@ MODEL_FREE_AGENTS = frozenset({"oracle", "nop"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SECRET_ENV_REF_RE = re.compile(r"\$\{?\s*(?:MODAL_|SWARMORY_)[A-Za-z0-9_]*")
 _PASSTHROUGH_ENV = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "LANG", "LC_ALL")
+MAX_ARTIFACT_FILE_BYTES = 256 * 1024
+MAX_JOB_ARTIFACTS_BYTES = 2 * 1024 * 1024
+DEFAULT_READ_LIMIT = 32768
+MAX_READ_LIMIT = 65536
+_ARTIFACT_TEXT_EXTS = frozenset({".json", ".jsonl", ".txt", ".log", ".md", ".xml", ".csv", ".yaml", ".yml"})
+_DATA_URI_B64_RE = re.compile(r"(data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,)([A-Za-z0-9+/=_-]{512,})")
+_JSON_B64_RE = re.compile(r'("(?:data|b64_json|image_base64|bytes)"\s*:\s*")([A-Za-z0-9+/=_-]{512,})("?)')
+_HEADER_SECRET_RE = re.compile(r"(?i)((?:authorization\s*:\s*bearer|x-api-key\s*:)\s*)([^\s\"',;]+)")
+_TOKEN_SCRUB_RE = re.compile(
+    r"\b(?:swk_[A-Za-z0-9_-]{8,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|(?:ak|as)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.(?:job-[0-9a-f]+-)?[0-9a-f]{32,})\b"
+)
+_SAFE_TRIAL_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}\Z")
 HARBOR_GATEWAY_ROUTES = (
     ("/anthropic", ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"), ("ANTHROPIC_API_KEY",)),
     ("/openai/v1", ("OPENAI_BASE_URL", "OPENAI_API_BASE"), ("OPENAI_API_KEY",)),
@@ -206,6 +218,243 @@ def parse_harbor_results(out_dir: Path) -> list[dict[str, Any]]:
             rec["rewards"] = rewards
         trials.append(rec)
     return trials
+
+
+def _read_bounded_raw(path: Path, max_raw: int = 8 * 1024 * 1024) -> str | None:
+    """Read a regular UTF-8 text file safely without OOMing on huge logs; returns None for binaries."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+            if b"\x00" in head:
+                return None
+            if size <= max_raw:
+                rest = fh.read()
+                return (head + rest).decode("utf-8", errors="replace")
+            head_full = head + fh.read(1024 * 1024 - len(head))
+            tail_bytes = 2 * 1024 * 1024
+            fh.seek(max(0, size - tail_bytes))
+            tail = fh.read(tail_bytes)
+            omitted = max(0, size - len(head_full) - len(tail))
+            return (
+                head_full.decode("utf-8", errors="replace")
+                + f"\n... [raw file truncated: {omitted} bytes omitted] ...\n"
+                + tail.decode("utf-8", errors="replace")
+            )
+    except OSError:
+        return None
+
+
+def _scrub_and_bound_text(
+    raw: str,
+    *,
+    job_key: str = "",
+    secrets: tuple[str, ...] = (),
+    max_bytes: int = MAX_ARTIFACT_FILE_BYTES,
+) -> bytes:
+    """Scrub base64 image payloads and secrets, then bound UTF-8 byte length preserving head + tail."""
+    text = _DATA_URI_B64_RE.sub(lambda m: f"{m.group(1)}<omitted base64: {len(m.group(2))} chars>", raw)
+    text = _JSON_B64_RE.sub(lambda m: f"{m.group(1)}<omitted base64: {len(m.group(2))} chars>{m.group(3)}", text)
+    for sec in (job_key, *secrets):
+        if sec and len(sec) >= 6:
+            text = text.replace(sec, "[REDACTED]")
+    text = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _TOKEN_SCRUB_RE.sub("[REDACTED]", text)
+    enc = text.encode("utf-8", errors="replace")
+    if len(enc) <= max_bytes:
+        return enc
+    marker = f"\n... [truncated {len(enc) - max_bytes} bytes] ...\n".encode("utf-8")
+    if max_bytes <= len(marker):
+        return enc[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+    avail = max_bytes - len(marker)
+    head_budget = min(16384, avail // 4)
+    head_b = enc[:head_budget].decode("utf-8", errors="ignore").encode("utf-8") if head_budget else b""
+    tail_budget = max(0, avail - len(head_b))
+    tail_b = enc[-tail_budget:].decode("utf-8", errors="ignore").encode("utf-8") if tail_budget else b""
+    return head_b + marker + tail_b
+
+
+def _atomic_write_artifacts(tmp_dir: Path, artifacts_dir: Path) -> None:
+    artifacts_dir.parent.mkdir(parents=True, exist_ok=True)
+    if artifacts_dir.exists():
+        shutil.rmtree(artifacts_dir, ignore_errors=True)
+    tmp_dir.replace(artifacts_dir)
+
+
+def save_harbor_artifacts(
+    job_out_dir: Path,
+    artifacts_dir: Path,
+    *,
+    job_key: str = "",
+    secrets: tuple[str, ...] = (),
+    max_file_bytes: int = MAX_ARTIFACT_FILE_BYTES,
+    max_job_bytes: int = MAX_JOB_ARTIFACTS_BYTES,
+) -> bool:
+    """Persist bounded, base64- and secret-scrubbed Harbor trial diagnostics under `artifacts_dir`."""
+    if not job_out_dir.is_dir():
+        return False
+    trial_dirs: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    for rpath in sorted(job_out_dir.rglob("result.json")):
+        try:
+            data = json.loads(rpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or ("verifier_result" not in data and "exception_info" not in data):
+            continue
+        tdir = rpath.parent
+        tname = tdir.name if _SAFE_TRIAL_RE.match(tdir.name) else re.sub(r"[^A-Za-z0-9._-]", "_", tdir.name).lstrip(".")[:120] or "trial"
+        if tname in seen_names:
+            continue
+        seen_names.add(tname)
+        trial_dirs.append((tname, tdir))
+    if not trial_dirs:
+        return False
+
+    candidates: list[tuple[int, str, str, Path]] = []
+    for tname, tdir in trial_dirs:
+        troot = tdir.resolve()
+        for fpath in sorted(tdir.rglob("*")):
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                rel = fpath.resolve().relative_to(troot)
+            except (OSError, ValueError):
+                continue
+            rel_posix = rel.as_posix()
+            top = rel.parts[0] if rel.parts else ""
+            suf = fpath.suffix.lower()
+            if suf not in _ARTIFACT_TEXT_EXTS and not (suf == "" and top in ("verifier", "agent")):
+                continue
+            prio = 0 if rel_posix == "result.json" else 1 if top == "verifier" else 2 if top == "agent" else 3
+            candidates.append((prio, tname, rel_posix, fpath))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    artifacts_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = artifacts_dir.parent / f".tmp-{artifacts_dir.name}-{os.getpid()}-{time.monotonic_ns()}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    written_files, total_bytes = 0, 0
+    try:
+        for _prio, tname, rel_posix, src in candidates:
+            remaining = max_job_bytes - total_bytes
+            if remaining < 512:
+                break
+            raw = _read_bounded_raw(src)
+            if raw is None:
+                continue
+            data_b = _scrub_and_bound_text(raw, job_key=job_key, secrets=secrets, max_bytes=min(max_file_bytes, remaining))
+            dst = tmp_dir / tname / rel_posix
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data_b)
+            written_files += 1
+            total_bytes += len(data_b)
+        if written_files:
+            _atomic_write_artifacts(tmp_dir, artifacts_dir)
+            return True
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+
+
+def _save_job_log_artifact(artifacts_dir: Path, text: str, *, job_key: str = "", secrets: tuple[str, ...] = ()) -> bool:
+    if not text.strip():
+        return False
+    artifacts_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = artifacts_dir.parent / f".tmp-{artifacts_dir.name}-{os.getpid()}-{time.monotonic_ns()}"
+    try:
+        dst = tmp_dir / "_job" / "harbor-output.txt"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(_scrub_and_bound_text(text, job_key=job_key, secrets=secrets))
+        _atomic_write_artifacts(tmp_dir, artifacts_dir)
+        return True
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+
+
+def list_job_artifacts(artifacts_dir: Path | None) -> dict[str, list[dict[str, Any]]]:
+    """List saved diagnostic files per trial under `artifacts_dir`."""
+    if artifacts_dir is None or not artifacts_dir.is_dir():
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    for tdir in sorted(p for p in artifacts_dir.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")):
+        files: list[dict[str, Any]] = []
+        for fpath in sorted(tdir.rglob("*")):
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                rel = fpath.relative_to(tdir).as_posix()
+                files.append({"file": rel, "bytes": fpath.stat().st_size})
+            except OSError:
+                continue
+        if files:
+            out[tdir.name] = files
+    return out
+
+
+def read_job_artifact(
+    artifacts_dir: Path | None,
+    *,
+    trial: str | None,
+    rel_file: str,
+    offset: int = 0,
+    limit: int = DEFAULT_READ_LIMIT,
+    tail: int | None = None,
+) -> dict[str, Any]:
+    """Read a bounded slice of a saved Harbor trial diagnostic file."""
+    if artifacts_dir is None or not artifacts_dir.is_dir():
+        raise Refusal("not_found", "no saved artifacts for this job", 404)
+    trials = sorted(p.name for p in artifacts_dir.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
+    if not trials:
+        raise Refusal("not_found", "no saved artifacts for this job", 404)
+    if trial is None or not str(trial).strip():
+        if len(trials) == 1:
+            tname = trials[0]
+        else:
+            raise Refusal("bad_schema", f"multiple trials saved ({', '.join(trials[:6])}); pass --trial <name>")
+    else:
+        tname = str(trial).strip()
+        if not _SAFE_TRIAL_RE.match(tname) or tname in (".", ".."):
+            raise Refusal("bad_schema", f"invalid trial name {tname!r}")
+    norm_file = _normalize_job_path(rel_file)
+    check_path(norm_file)
+    trial_dir = (artifacts_dir / tname).resolve()
+    if not trial_dir.is_relative_to(artifacts_dir.resolve()) or not trial_dir.is_dir():
+        raise Refusal("not_found", f"unknown trial {tname!r}", 404)
+    raw_target = trial_dir / norm_file
+    if raw_target.is_symlink():
+        raise Refusal("not_found", f"artifact file {norm_file!r} not found in trial {tname!r}", 404)
+    target = raw_target.resolve()
+    if not target.is_relative_to(trial_dir) or not target.is_file():
+        raise Refusal("not_found", f"artifact file {norm_file!r} not found in trial {tname!r}", 404)
+    text = target.read_text(encoding="utf-8", errors="replace")
+    total = len(text)
+    if tail is not None:
+        if tail <= 0:
+            raise Refusal("bad_schema", "tail must be a positive integer")
+        n = min(MAX_READ_LIMIT, int(tail))
+        start = max(0, total - n)
+        chunk = text[start:]
+    else:
+        if offset < 0:
+            raise Refusal("bad_schema", "offset must be >= 0")
+        if limit <= 0:
+            raise Refusal("bad_schema", "limit must be a positive integer")
+        start = min(total, int(offset))
+        n = min(MAX_READ_LIMIT, int(limit))
+        chunk = text[start : start + n]
+    return {
+        "trial": tname,
+        "file": norm_file,
+        "size": total,
+        "offset": start,
+        "truncated": (start > 0) or (start + len(chunk) < total),
+        "content": chunk,
+    }
 
 
 def _sweep_harbor_modal_sandboxes(tag: str) -> None:
@@ -404,12 +653,19 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
         return {"ok": False, "passed": 0, "total": attempts, "env": harbor_env, "error": f"timed out after {timeout}s"}
 
     trials = parse_harbor_results(job_out_dir)
+    art_raw = job.get("_artifacts_dir")
+    art_dir = Path(art_raw) if art_raw else None
+    harbor_secrets = tuple(v for k, v in env.items() if v and (k.startswith("MODAL_TOKEN") or k.endswith(("_API_KEY", "_TOKEN", "_SECRET"))))
     if not trials:
         summary = _summarize_harbor_error(err or out, max_chars=400)
-        return {
+        res_empty: dict[str, Any] = {
             "ok": False, "passed": 0, "total": attempts, "env": harbor_env, "rc": rc,
             "trials": [], "error": f"Harbor exited {rc} with no trial results" + (f": {summary}" if summary else ""),
         }
+        if art_dir is not None and _save_job_log_artifact(art_dir, (err or "") + ("\n" + out if out else ""), job_key=job_key, secrets=harbor_secrets):
+            res_empty["has_artifacts"] = True
+        return res_empty
+    has_artifacts = bool(art_dir is not None and save_harbor_artifacts(job_out_dir, art_dir, job_key=job_key, secrets=harbor_secrets))
     passed = sum(1 for t in trials if t["ok"])
     errored = sum(1 for t in trials if t.get("error"))
     num_rewards = [float(t["reward"]) for t in trials if isinstance(t.get("reward"), (int, float)) and not isinstance(t.get("reward"), bool)]
@@ -419,6 +675,8 @@ def default_job_runner(job: dict[str, Any], workdir: Path, timeout: float) -> di
         "ok": ok, "passed": passed, "errored": errored, "total": len(trials),
         "mean_reward": mean_reward, "env": harbor_env, "rc": rc, "trials": trials,
     }
+    if has_artifacts:
+        res_h["has_artifacts"] = True
     if not ok:
         first_fail = next((t["error"] for t in trials if t.get("error")), None)
         res_h["error"] = first_fail or f"{passed}/{len(trials)} trials passed (rc={rc})"
@@ -656,6 +914,18 @@ class JobsExtension(BaseExtension):
             if ref_sha:
                 extract_tree_to_dir(git_ext.store_path, ref_sha, dest)
 
+    def _artifacts_dir_for(self, grp_key: str, jid: str, view: Any = None) -> Path | None:
+        folder = getattr(self._sync_rt, "folder", None) if self._sync_rt is not None else None
+        if not folder and view is not None:
+            folder = getattr(getattr(view, "_rt", None), "folder", None)
+        if not folder:
+            return None
+        safe_grp = re.sub(r"[^A-Za-z0-9._-]", "_", grp_key or "_global").lstrip(".") or "_global"
+        safe_jid = re.sub(r"[^A-Za-z0-9._-]", "_", jid).lstrip(".")
+        if not safe_jid:
+            return None
+        return Path(folder) / "jobs" / safe_grp / safe_jid
+
     async def _run_job(self, grp_key: str, jid: str) -> None:
         assert self._sync_rt is not None and self._swarm_sem is not None
         st = self._groups.get(grp_key)
@@ -698,10 +968,12 @@ class JobsExtension(BaseExtension):
                     try:
                         loop = self._loop or asyncio.get_running_loop()
                         await loop.run_in_executor(self._pool, self._prepare_workdir, job, work)
+                        art_dir = self._artifacts_dir_for(grp_key, jid)
                         jpayload = {
                             **dict(job), "_allow_cmd": self.allow_cmd, "_explicit_attempts": self._explicit_attempts.get(tkey, False),
                             "_default_env": eff_default_env, "_proxy_url": proxy_url, "_proxy_token": proxy_tok,
                             "_modal_tag": modal_tag, "_cancel_event": cancel_ev, "_register_proc": _reg_proc,
+                            **({"_artifacts_dir": str(art_dir)} if art_dir is not None else {}),
                         }
                         res = await loop.run_in_executor(self._pool, self.runner_fn, jpayload, work, self.timeout_seconds)
                         status = "done" if res.get("ok") else "failed"
@@ -762,12 +1034,51 @@ class JobsExtension(BaseExtension):
         self._procs.clear()
         self._active_modal_tags.clear()
 
+    def _parse_int_param(self, params: dict[str, Any], name: str, default: int | None) -> int | None:
+        raw = params.get(name)
+        if raw is None or raw == "":
+            return default
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise Refusal("bad_schema", f"{name} must be an integer") from None
+
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_group, compact = scope_group(view, params.get("group")), bool(params.get("compact"))
         if target_group is None:
             groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
             if len(groups) == 1:
                 target_group = groups[0]
+        if jid := str(params.get("job_id") or "").strip():
+            found_grp: str | None = None
+            job: dict[str, Any] | None = None
+            if target_group is not None:
+                found_grp = target_group
+                job = self._grp(target_group).jobs.get(jid)
+            else:
+                cand_groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
+                if "_global" in self._groups:
+                    cand_groups.append("_global")
+                matches = [(g, self._groups[g].jobs[jid]) for g in cand_groups if g in self._groups and jid in self._groups[g].jobs]
+                if len(matches) > 1:
+                    raise Refusal("bad_schema", f"job_id {jid!r} exists in multiple groups; pass --group <name>")
+                if len(matches) == 1:
+                    found_grp, job = matches[0]
+            if job is None or found_grp is None:
+                raise Refusal("not_found", f"unknown job {jid!r}", 404)
+            art_dir = self._artifacts_dir_for(found_grp, jid, view=view)
+            if rel_file := str(params.get("file") or "").strip():
+                off_val = self._parse_int_param(params, "offset", 0)
+                lim_val = self._parse_int_param(params, "limit", DEFAULT_READ_LIMIT)
+                tail = self._parse_int_param(params, "tail", None)
+                offset = 0 if off_val is None else off_val
+                limit = DEFAULT_READ_LIMIT if lim_val is None else lim_val
+                return {
+                    "group": found_grp,
+                    "job_id": jid,
+                    **read_job_artifact(art_dir, trial=params.get("trial"), rel_file=rel_file, offset=offset, limit=limit, tail=tail),
+                }
+            return {"group": found_grp, "job": job, "artifacts": list_job_artifacts(art_dir)}
         if target_group is not None:
             st = self._grp(target_group)
             items = [{"id": j["id"], "by": j["by"], "path": j["path"], "commit": j.get("commit"), "status": j["status"]} for j in list(st.jobs.values())[-20:]] if compact else list(st.jobs.values())

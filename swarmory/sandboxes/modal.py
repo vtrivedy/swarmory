@@ -236,6 +236,8 @@ def server_asgi_app() -> Any:
         shutil.copytree(backup_run / "store.git", nvme_run / "store.git")
     if not (nvme_run / "traces").exists() and (backup_run / "traces").is_dir():
         shutil.copytree(backup_run / "traces", nvme_run / "traces")
+    if not (nvme_run / "jobs").exists() and (backup_run / "jobs").is_dir():
+        shutil.copytree(backup_run / "jobs", nvme_run / "jobs")
 
     kits_dir = next((p for p in (Path(CODE_DIR) / "kits", Path(CODE_DIR) / "swarmory" / "kits") if p.is_dir()), None)
     config: dict[str, Any] = {"run_id": run_id}
