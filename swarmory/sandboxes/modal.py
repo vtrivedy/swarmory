@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
 import contextlib
 import io
 import json
@@ -18,12 +18,13 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable
-from urllib.parse import urlsplit
+from typing import Any, Callable, TypeVar
 
-from .base import SandboxError, check_seat_env, parse_resources, validate_net
+from .base import SandboxError, check_seat_env, filter_sandbox_env, parse_resources, validate_net
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 DEFAULT_APP_NAME = "swarmory-v4"
 DEFAULT_VOLUME_NAME = "swarmory-v4-data"
@@ -48,11 +49,9 @@ SEAT_CACHES = {
     "npm_config_cache": f"{CACHE_DIR}/npm",
 }
 
+# Non-suffix proxy keys (*_API_KEY, *_OAUTH_TOKEN, SWARMORY_PROXY_* are matched by pattern in split_disjoint_env).
 PROXY_EXACT_KEYS: frozenset[str] = frozenset({
-    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-    "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "HF_TOKEN", "VLLM_API_KEY",
-    "OPENAI_COMPAT_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON",
-    "SWARMORY_GW_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY",
+    "HF_TOKEN", "CODEX_AUTH_JSON", "SWARMORY_GW_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY",
 })
 
 SERVER_EXACT_KEYS: frozenset[str] = frozenset({
@@ -69,6 +68,9 @@ AGENT_INSTALL_CMDS = (
     "npm install -g @openai/codex@0.166.0",
     "curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin",
 )
+_SANDBOX_LAYER_KEYS = ("apt", "pip", "run", "env")
+_PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)")
+_SERVER_BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
 
 
 def _modal(mod: Any = None) -> Any:
@@ -76,16 +78,6 @@ def _modal(mod: Any = None) -> Any:
         return mod
     import modal
     return modal
-
-
-def is_proxy_secret(key: str) -> bool:
-    ku = key.upper()
-    return ku in PROXY_EXACT_KEYS or ku.endswith(("_API_KEY", "_OAUTH_TOKEN")) or ku.startswith("SWARMORY_PROXY_")
-
-
-def is_server_secret(key: str) -> bool:
-    ku = key.upper()
-    return ku in SERVER_EXACT_KEYS or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))
 
 
 def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] = ()) -> dict[str, dict[str, str]]:
@@ -96,11 +88,10 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
     for k, v in env.items():
         ku = k.upper()
         if ku == "SWARMORY_GW_AUTH":
-            proxy_env[k] = v
+            proxy_env[k] = server_env[k] = v
+        elif ku in SERVER_EXACT_KEYS or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")):
             server_env[k] = v
-        elif is_server_secret(k):
-            server_env[k] = v
-        elif is_proxy_secret(k) or ku in extra:
+        elif ku in PROXY_EXACT_KEYS or ku in extra or ku.endswith(("_API_KEY", "_OAUTH_TOKEN")) or ku.startswith("SWARMORY_PROXY_"):
             proxy_env[k] = v
     return {"proxy": proxy_env, "server": server_env}
 
@@ -108,10 +99,8 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
 def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
     pkg = Path(package_dir) if package_dir else PACKAGE_DIR
     image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__"])
-    kits = pkg.parent / "kits"
-    if not kits.is_dir():
-        kits = pkg / "kits"
-    if kits.is_dir():
+    kits = next((p for p in (pkg.parent / "kits", pkg / "kits") if p.is_dir()), None)
+    if kits is not None:
         image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return image.run_commands(
         f"printf '#!/bin/sh\\nPYTHONPATH={CODE_DIR} exec python3 -m swarmory.cli \"$@\"\\n' "
@@ -149,19 +138,32 @@ def agent_image(package_dir: Path | None = None, modal_mod: Any = None, *, sandb
     base = _sandbox_base_image(m, sb)
     if not (isinstance(img_spec, str) and img_spec.startswith("im-")):
         base = base.apt_install(*AGENT_APT).run_commands(*AGENT_INSTALL_CMDS)
-    base = _apply_sandbox_layers(base, sb)
-    return _bake_swarmory(base, package_dir)
+    return _bake_swarmory(_apply_sandbox_layers(base, sb), package_dir)
 
 
 def candidate_image(modal_mod: Any = None, *, sandbox: dict[str, Any] | None = None) -> Any:
     m = _modal(modal_mod)
-    sb = sandbox or {}
-    base = _sandbox_base_image(m, sb)
-    return _apply_sandbox_layers(base, sb)
+    return _apply_sandbox_layers(_sandbox_base_image(m, sandbox), sandbox)
 
 
-_PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)")
-_SERVER_BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
+def _resolve_sandbox_image(
+    m: Any,
+    *,
+    explicit: Any = None,
+    env_img: str = "",
+    sandbox: dict[str, Any] | None = None,
+    for_candidate: bool = False,
+) -> Any:
+    """Single Modal image resolver: prebuilt `im-*` without layers stays fast; registry images still get CLIs + swarmory."""
+    if explicit is not None and not isinstance(explicit, str):
+        return explicit
+    sb = dict(sandbox or {})
+    img_spec = explicit if isinstance(explicit, str) else (env_img.strip() if env_img and not sb.get("image") else None)
+    has_layers = any(sb.get(k) for k in _SANDBOX_LAYER_KEYS)
+    if isinstance(img_spec, str) and img_spec.startswith("im-") and not has_layers:
+        return m.Image.from_id(img_spec)
+    eff_sb = {**sb, "image": img_spec} if img_spec else (sb or None)
+    return candidate_image(modal_mod=m, sandbox=eff_sb) if for_candidate else agent_image(modal_mod=m, sandbox=eff_sb)
 
 
 def _pkg_norm(spec: str) -> str:
@@ -228,14 +230,13 @@ def server_asgi_app() -> Any:
         except Exception as exc:
             logger.warning("Modal Volume reload failed for %s: %s", vol_name, exc)
 
-    if not (nvme_run / "events.sqlite").exists() and (backup_run / "events.sqlite").is_file():
-        shutil.copy2(backup_run / "events.sqlite", nvme_run / "events.sqlite")
-    if not (nvme_run / "BRIEF.md").exists() and (backup_run / "BRIEF.md").is_file():
-        shutil.copy2(backup_run / "BRIEF.md", nvme_run / "BRIEF.md")
-    if not (nvme_run / "store.git").exists() and (backup_run / "store.git").is_dir():
-        shutil.copytree(backup_run / "store.git", nvme_run / "store.git")
-    if not (nvme_run / "traces").exists() and (backup_run / "traces").is_dir():
-        shutil.copytree(backup_run / "traces", nvme_run / "traces")
+    for rel, is_dir in (("events.sqlite", False), ("BRIEF.md", False), ("store.git", True), ("traces", True), ("ext", True)):
+        src, dst = backup_run / rel, nvme_run / rel
+        if not dst.exists():
+            if is_dir and src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            elif not is_dir and src.is_file():
+                shutil.copy2(src, dst)
 
     kits_dir = next((p for p in (Path(CODE_DIR) / "kits", Path(CODE_DIR) / "swarmory" / "kits") if p.is_dir()), None)
     config: dict[str, Any] = {"run_id": run_id}
@@ -252,8 +253,6 @@ def server_asgi_app() -> Any:
             base_dir = cand_dir
             break
 
-    if (backup_run / "ext").is_dir() and not (nvme_run / "ext").exists():
-        shutil.copytree(backup_run / "ext", nvme_run / "ext", dirs_exist_ok=True)
     if (backup_run / "seed").is_dir():
         config["seed_path"] = str(backup_run / "seed")
     if (backup_run / "mission").is_dir():
@@ -302,8 +301,6 @@ def create_modal_app(
     server_secret: Any = SERVER_SECRET_NAME,
     oauth_mode: bool = False,
     proxy_max_inputs: int = 100,
-    proxy_asgi_factory: Callable[[], Any] | None = None,
-    server_asgi_factory: Callable[[], Any] | None = None,
     package_dir: Path | None = None,
     sandbox: dict[str, Any] | None = None,
     modal_mod: Any = None,
@@ -315,23 +312,21 @@ def create_modal_app(
     p_secret = m.Secret.from_name(proxy_secret) if isinstance(proxy_secret, str) else proxy_secret
     s_secret = m.Secret.from_name(server_secret) if isinstance(server_secret, str) else server_secret
 
+    def _register(fn: Callable[[], Any], max_inputs: int, **kw: Any) -> Any:
+        wrapped = m.asgi_app()(fn)
+        if hasattr(m, "concurrent"):
+            wrapped = m.concurrent(max_inputs=max_inputs)(wrapped)
+        return app.function(**kw)(wrapped)
+
     proxy_kw: dict[str, Any] = {
         "image": proxy_image(package_dir=package_dir, modal_mod=m),
         "secrets": [p_secret],
         "volumes": {},  # Strictly Volume-FREE!
         "name": "proxy",
         "timeout": 900,
-        **({"serialized": True} if proxy_asgi_factory is not None else {}),
+        **({"max_containers": 1, "min_containers": 1} if oauth_mode else {}),
         **PROXY_SIZE,
     }
-    if oauth_mode:
-        proxy_kw["max_containers"] = 1
-        proxy_kw["min_containers"] = 1
-    p_asgi = m.asgi_app()(proxy_asgi_factory or proxy_asgi_app)
-    if hasattr(m, "concurrent"):
-        p_asgi = m.concurrent(max_inputs=proxy_max_inputs)(p_asgi)
-    proxy_fn = app.function(**proxy_kw)(p_asgi)
-
     server_kw: dict[str, Any] = {
         "image": server_image(package_dir=package_dir, modal_mod=m, sandbox=sandbox),
         "secrets": [s_secret],
@@ -340,14 +335,14 @@ def create_modal_app(
         "min_containers": 1,
         "timeout": 900,
         "name": "server",
-        **({"serialized": True} if server_asgi_factory is not None else {}),
         **SERVER_SIZE,
     }
-    s_asgi = m.asgi_app()(server_asgi_factory or server_asgi_app)
-    if hasattr(m, "concurrent"):
-        s_asgi = m.concurrent(max_inputs=1000)(s_asgi)
-    server_fn = app.function(**server_kw)(s_asgi)
-    return {"app": app, "volume": vol, "proxy": proxy_fn, "server": server_fn}
+    return {
+        "app": app,
+        "volume": vol,
+        "proxy": _register(proxy_asgi_app, proxy_max_inputs, **proxy_kw),
+        "server": _register(server_asgi_app, 1000, **server_kw),
+    }
 
 
 class _ModalStdin:
@@ -367,48 +362,27 @@ class _ModalStdin:
             self._w.drain()
 
 
-class _ModalStdout:
+class _ModalStream(io.RawIOBase):
     def __init__(self, reader: Any) -> None:
-        self._it = iter(reader)
-        self._buf = bytearray()
+        self._it, self._rem = iter(reader), b""
 
-    def _pull(self) -> bool:
-        try:
-            chunk = next(self._it)
-            self._buf.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
-            return True
-        except StopIteration:
-            return False
+    def readable(self) -> bool:
+        return True
 
-    def readline(self, limit: int = -1) -> bytes:
-        while True:
-            nl = self._buf.find(b"\n")
-            if nl != -1 and (limit < 0 or nl + 1 <= limit):
-                out = bytes(self._buf[: nl + 1])
-                del self._buf[: nl + 1]
-                return out
-            if limit >= 0 and len(self._buf) >= limit:
-                out = bytes(self._buf[:limit])
-                del self._buf[:limit]
-                return out
-            if not self._pull():
-                out = bytes(self._buf)
-                self._buf.clear()
-                return out
+    def readinto(self, b: Any) -> int:
+        while not self._rem:
+            try:
+                chunk = next(self._it)
+            except StopIteration:
+                return 0
+            self._rem = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        n = min(len(b), len(self._rem))
+        b[:n], self._rem = self._rem[:n], self._rem[n:]
+        return n
 
-    def read(self, n: int = -1) -> bytes:
-        if n == 0:
-            return b""
-        while n < 0 or len(self._buf) < n:
-            if not self._pull():
-                break
-        if n < 0 or len(self._buf) <= n:
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
+
+def _modal_stdout(reader: Any) -> io.BufferedReader:
+    return io.BufferedReader(_ModalStream(reader))
 
 
 def _ro_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -421,17 +395,28 @@ def _ro_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
 def _pack_candidate_tar(cwd: str | Path, ro_mounts: list[tuple[str, str]]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
-        root = Path(cwd)
-        for p in sorted(root.rglob("*")):
-            tf.add(p, arcname="work/" + str(p.relative_to(root)), recursive=False, filter=_ro_tarinfo)
+        def _add_dir(src: Path, arc_prefix: str) -> None:
+            for p in sorted(src.rglob("*")):
+                tf.add(p, arcname=f"{arc_prefix}/{p.relative_to(src)}", recursive=False, filter=_ro_tarinfo)
+
+        _add_dir(Path(cwd), "work")
         for host_p, cont_p in ro_mounts:
             hp, arc = Path(host_p), cont_p.lstrip("/")
             if hp.is_dir():
-                for p in sorted(hp.rglob("*")):
-                    tf.add(p, arcname=arc + "/" + str(p.relative_to(hp)), recursive=False, filter=_ro_tarinfo)
+                _add_dir(hp, arc)
             elif hp.is_file():
                 tf.add(hp, arcname=arc, recursive=False, filter=_ro_tarinfo)
     return buf.getvalue()
+
+
+async def _bounded_gather(items: Iterable[_T], fn: Callable[[_T], Awaitable[_R]], limit: int) -> list[_R]:
+    sem = asyncio.Semaphore(max(1, int(limit)))
+
+    async def _one(item: _T) -> _R:
+        async with sem:
+            return await fn(item)
+
+    return list(await asyncio.gather(*(_one(item) for item in items)))
 
 
 class ModalSandbox:
@@ -465,13 +450,14 @@ class ModalSandbox:
         return self._app_obj
 
     def _resolve_image(self, img: Any, env_var: str = "", *, for_candidate: bool = False, sandbox: dict[str, Any] | None = None) -> Any:
-        m = _modal(self._mod)
         sb_cfg = sandbox if sandbox is not None else self._sandbox
-        if img is not None:
-            return m.Image.from_id(img) if isinstance(img, str) else img
-        if env_var and os.environ.get(env_var) and not sb_cfg.get("image"):
-            return m.Image.from_id(os.environ[env_var])
-        return candidate_image(modal_mod=m, sandbox=sb_cfg or None) if for_candidate else agent_image(modal_mod=m, sandbox=sb_cfg or None)
+        return _resolve_sandbox_image(
+            _modal(self._mod),
+            explicit=img,
+            env_img=os.environ.get(env_var, "") if env_var else "",
+            sandbox=sb_cfg,
+            for_candidate=for_candidate,
+        )
 
     def poll_exit(self, sandbox_id: str) -> int | None:
         """Return integer exit code if the Modal sandbox has exited, or None if still running."""
@@ -509,7 +495,8 @@ class ModalSandbox:
             raise ValueError("seat sandbox forbids shared Modal Volume mounts (must use ephemeral NVMe)")
         net = validate_net(spec.get("net"))
         env = dict(spec.get("env") or {})
-        check_seat_env(env, extra_forbidden=spec.get("forbidden_env") or ())
+        extra_forbidden = spec.get("forbidden_env") or ()
+        check_seat_env(env, extra_forbidden=extra_forbidden)
         res = parse_resources(spec.get("resources"))
 
         tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
@@ -523,10 +510,7 @@ class ModalSandbox:
 
         m = _modal(self._mod)
         sb_cfg = {**self._sandbox, **(spec.get("sandbox") or {})}
-        sb_env = dict(sb_cfg.get("env") or {})
-        if sb_env:
-            check_seat_env(sb_env, extra_forbidden=spec.get("forbidden_env") or ())
-        safe_sb_env = {k: v for k, v in sb_env.items() if k.upper() not in ("HOME", "PYTHONPATH", "PATH") and not k.upper().startswith("SWARMORY_")}
+        safe_sb_env = filter_sandbox_env(sb_cfg.get("env"), extra_forbidden=extra_forbidden)
         sb_res = parse_resources({k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg})
         merged_res = {**sb_res, **res}
         cmd = list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))
@@ -563,27 +547,17 @@ class ModalSandbox:
         await asyncio.to_thread(self._stop_sync, sandbox_id)
 
     async def start_many(self, specs: list[dict[str, Any]], *, concurrency: int | None = None) -> list[str]:
-        sem = asyncio.Semaphore(max(1, int(concurrency or self.max_concurrency)))
-
-        async def _one(sp: dict[str, Any]) -> str:
-            async with sem:
-                return await self.start(sp)
-
-        return list(await asyncio.gather(*(_one(sp) for sp in specs)))
+        return await _bounded_gather(specs, self.start, concurrency or self.max_concurrency)
 
     async def stop_many(self, sandbox_ids: list[str], *, concurrency: int | None = None) -> None:
-        sem = asyncio.Semaphore(max(1, int(concurrency or self.max_concurrency)))
+        async def _safe_stop(sid: str) -> None:
+            with contextlib.suppress(Exception):
+                await self.stop(sid)
 
-        async def _one(sid: str) -> None:
-            async with sem:
-                with contextlib.suppress(Exception):
-                    await self.stop(sid)
-
-        await asyncio.gather(*(_one(sid) for sid in sandbox_ids))
+        await _bounded_gather(sandbox_ids, _safe_stop, concurrency or self.max_concurrency)
 
     async def stop_all_for_run(self, run_id: str, *, concurrency: int | None = None) -> int:
-        live = await self.list_live({"run": run_id})
-        ids = [item["id"] for item in live]
+        ids = [item["id"] for item in await self.list_live({"run": run_id})]
         if ids:
             await self.stop_many(ids, concurrency=concurrency)
         return len(ids)
@@ -637,15 +611,14 @@ class ModalSandbox:
             run_env = {"TMPDIR": "/tmp", "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
             unpriv_cmd = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--", *spec["cmd"])
             proc = sb.exec(*unpriv_cmd, workdir="/work", env=run_env, text=False, timeout=int(eff_timeout))
-            stdin, stdout = _ModalStdin(proc.stdin), _ModalStdout(proc.stdout)
+            stdin, stdout = _ModalStdin(proc.stdin), _modal_stdout(proc.stdout)
             result = io_handler(stdin, stdout)
             with contextlib.suppress(Exception):
                 stdin.close()
             code = proc.wait()
             if spec.get("merge_stderr") and getattr(proc, "stderr", None) is not None:
                 with contextlib.suppress(Exception):
-                    err_bytes = _ModalStdout(proc.stderr).read(max_bytes)
-                    if err_bytes:
+                    if err_bytes := _modal_stdout(proc.stderr).read(max_bytes):
                         if isinstance(result, str):
                             result = (result + "\n" + err_bytes.decode("utf-8", errors="replace")).strip()
                         elif isinstance(result, (bytes, bytearray)):
@@ -723,10 +696,7 @@ def _upload_volume_inputs(
         if isinstance(entry, dict) and ":" in str(entry.get("use", "")):
             raw_path, cls_name = str(entry["use"]).rsplit(":", 1)
             src = Path(raw_path).expanduser()
-            if not src.is_absolute() and ext_base_dir is not None:
-                src = (ext_base_dir / src).resolve()
-            else:
-                src = src.resolve()
+            src = (ext_base_dir / src).resolve() if (not src.is_absolute() and ext_base_dir is not None) else src.resolve()
             if not src.is_file():
                 raise FileNotFoundError(f"external extension file not found: {src}")
             rel_dst = f"ext/{idx}_{src.name}"
@@ -735,6 +705,14 @@ def _upload_volume_inputs(
         else:
             rewritten_exts.append(entry)
     upload_cfg = {**cfg, "extension": rewritten_exts} if ext_uploads else cfg
+
+    def _put_tree(batch: Any, root: Path, dst_sub: str, *, skip_top: str | None = None) -> None:
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and ".git" not in p.parts:
+                rel = p.relative_to(root)
+                if skip_top and rel.parts and rel.parts[0] == skip_top:
+                    continue
+                batch.put_file(str(p), f"{prefix}/{dst_sub}/{rel.as_posix()}")
 
     with tempfile.TemporaryDirectory(prefix="sw-vol-up-") as td:
         tmp = Path(td)
@@ -750,20 +728,11 @@ def _upload_volume_inputs(
                 batch.put_file(str(brief_file), f"{prefix}/BRIEF.md")
             for src, rel_dst in ext_uploads:
                 batch.put_file(str(src), f"{prefix}/{rel_dst}")
-            has_seed_upload = bool(seed_path and Path(seed_path).is_dir())
-            if has_seed_upload:
-                sroot = Path(seed_path)
-                for p in sorted(sroot.rglob("*")):
-                    if p.is_file() and ".git" not in p.parts:
-                        batch.put_file(str(p), f"{prefix}/seed/{p.relative_to(sroot).as_posix()}")
+            has_seed = bool(seed_path and Path(seed_path).is_dir())
+            if has_seed:
+                _put_tree(batch, Path(seed_path), "seed")
             if mission_dir and Path(mission_dir).is_dir():
-                mroot = Path(mission_dir)
-                for p in sorted(mroot.rglob("*")):
-                    if p.is_file() and ".git" not in p.parts:
-                        rel_parts = p.relative_to(mroot).parts
-                        if has_seed_upload and rel_parts and rel_parts[0] == "seed":
-                            continue
-                        batch.put_file(str(p), f"{prefix}/mission/{p.relative_to(mroot).as_posix()}")
+                _put_tree(batch, Path(mission_dir), "mission", skip_top="seed" if has_seed else None)
 
 
 async def _wait_healthz(client: Any, url: str, label: str, timeout: float = 120.0) -> dict[str, Any]:
@@ -779,6 +748,122 @@ async def _wait_healthz(client: Any, url: str, label: str, timeout: float = 120.
             last_err = str(exc)
         await asyncio.sleep(2.0)
     raise RuntimeError(f"{label} failed /healthz within {timeout}s: {last_err}")
+
+
+async def _supervise_modal_seats(
+    client: Any,
+    modal_sb: ModalSandbox,
+    run_cfg: dict[str, Any],
+    *,
+    run_id: str,
+    server_url: str,
+    proxy_url: str,
+    secret_bytes: bytes,
+    view_hdr: dict[str, str],
+    seconds: float,
+    poll_interval: float,
+    on_status: Callable[[dict[str, Any]], None] | None,
+) -> str:
+    """Launch initial Modal seats, reconcile live ops/resizes/exits, and return stop reason."""
+    from swarmory.core.auth import make_token
+    from swarmory.launcher import build_modal_seat_spec, reconcile_exits
+
+    wall_deadline = time.time() + float(seconds)
+    deadline = time.monotonic() + float(seconds)
+    seat_map: dict[str, dict[str, Any]] = {s["name"]: dict(s) for s in (run_cfg.get("seats") or ())}
+    seat_gens: dict[str, int] = {n: 1 for n in seat_map}
+    compute_res: dict[str, dict[str, Any]] = {}
+    sb_ids: dict[str, str] = {}
+    restarts: dict[str, int] = {}
+    exited_clean: set[str] = set()
+    seen_op_seq = 0
+    max_restarts = 5
+
+    def _spec(seat: dict[str, Any], gen: int = 1, *, fresh: bool = False, reset_to: str | None = None) -> dict[str, Any]:
+        sname = seat["name"]
+        return build_modal_seat_spec(
+            seat, run_cfg, run_id=run_id, gen=gen, server_url=server_url, proxy_url=proxy_url,
+            seat_token=make_token(secret_bytes, sname, gen, "seat"),
+            proxy_token=make_token(secret_bytes, sname, gen, "proxy"),
+            deadline=wall_deadline, compute_overrides=compute_res.get(sname),
+            reset_to=reset_to, fresh_session=fresh,
+        )
+
+    async def _start(sname: str, *, fresh: bool = False, reset_to: str | None = None) -> None:
+        if (seat := seat_map.get(sname)) and (seat.get("harness") or seat.get("cmd")):
+            sb_ids[sname] = await modal_sb.start(_spec(seat, seat_gens.get(sname, 1), fresh=fresh, reset_to=reset_to))
+
+    runnable = [s for s in seat_map.values() if s.get("harness") or s.get("cmd")]
+    if runnable:
+        for s, sid in zip(runnable, await modal_sb.start_many([_spec(s, 1) for s in runnable])):
+            sb_ids[s["name"]] = sid
+
+    while time.monotonic() < deadline:
+        await asyncio.sleep(poll_interval)
+        try:
+            st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
+        except Exception as exc:
+            logger.warning("Modal status poll transient error: %s: %s", type(exc).__name__, exc)
+            continue
+        if st_r.status_code != 200:
+            continue
+        st = st_r.json()
+        if on_status is not None:
+            on_status(st)
+        if st.get("ended"):
+            return "completed"
+
+        ev_r = None
+        try:
+            ev_r = await client.get(f"{server_url}/api/events?after={seen_op_seq}&limit=200", headers=view_hdr)
+        except Exception as exc:
+            logger.warning("Modal events poll transient error: %s: %s", type(exc).__name__, exc)
+        if ev_r is not None and ev_r.status_code == 200:
+            for ev in ev_r.json().get("events") or ():
+                seen_op_seq = max(seen_op_seq, int(ev["seq"]))
+                ek, eb = ev["kind"], ev["body"]
+                if ek == "a.compute.resize":
+                    sname = str(ev.get("by") or "")
+                    req = {k: eb[k] for k in ("cpu", "memory", "gpu") if eb.get(k) is not None}
+                    if sname and req:
+                        with contextlib.suppress(ValueError):
+                            compute_res.setdefault(sname, {}).update(parse_resources(req))
+                elif ek == "op.add":
+                    s_info = dict(eb["seat"])
+                    sname = s_info["name"]
+                    seat_map[sname], seat_gens[sname] = s_info, 1
+                    restarts.pop(sname, None)
+                    exited_clean.discard(sname)
+                    await _start(sname)
+                elif ek == "op.remove":
+                    sname = eb["seat"]
+                    seat_map.pop(sname, None)
+                    exited_clean.discard(sname)
+                    if old := sb_ids.pop(sname, None):
+                        await modal_sb.stop(old)
+                elif ek == "op.restart":
+                    sname = eb["seat"]
+                    if old := sb_ids.pop(sname, None):
+                        await modal_sb.stop(old)
+                    seat_gens[sname] = seat_gens.get(sname, 1) + 1
+                    restarts[sname] = 0
+                    exited_clean.discard(sname)
+                    await _start(sname, fresh=bool(eb.get("fresh_session")), reset_to=eb.get("reset_to"))
+
+        try:
+            live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
+        except Exception as exc:
+            logger.warning("Modal list_live transient error: %s: %s", type(exc).__name__, exc)
+            continue
+        await reconcile_exits(
+            modal_sb, sb_ids, live_ids,
+            max_restarts=max_restarts, restart_counts=restarts, exited_clean=exited_clean,
+            restart_fn=_start, can_restart=lambda n: n in seat_map,
+        )
+        active = [n for n, s in seat_map.items() if s.get("harness") or s.get("cmd")]
+        if not sb_ids and all(n in exited_clean or restarts.get(n, 0) > max_restarts for n in active):
+            return "completed"
+    return "timeout"
 
 
 async def run_modal_swarm(
@@ -803,7 +888,7 @@ async def run_modal_swarm(
 ) -> dict[str, Any]:
     """End-to-end 1-App/2-Function Modal runner wired directly into `swarmory run --sandbox modal`."""
     import httpx
-    from swarmory.core.auth import make_token
+    from swarmory.launcher import forbidden_proxy_env, resolve_codex_auth
 
     m = _modal(modal_mod)
     host_env = dict(os.environ if env is None else env)
@@ -814,6 +899,7 @@ async def run_modal_swarm(
     run_dir.mkdir(parents=True, exist_ok=True)
     run_id = str(cfg.get("run_id") or run_dir.name)
     run_cfg = {**cfg, "run_id": run_id, "modal_app": app_nm}
+    sandbox_cfg = dict(run_cfg.get("sandbox") or {})
 
     run_secrets = {
         "secret": secrets.token_hex(32),
@@ -821,8 +907,10 @@ async def run_modal_swarm(
         "view": secrets.token_hex(24),
         "gateway": secrets.token_hex(24),
     }
-    extra_proxy_keys = [s["secret_env"] for s in (cfg.get("proxy_service") or ()) if s.get("secret_env")]
-    split = split_disjoint_env({**host_env, "SWARMORY_GW_AUTH": run_secrets["gateway"]}, extra_proxy_keys=extra_proxy_keys)
+    split = split_disjoint_env(
+        {**host_env, "SWARMORY_GW_AUTH": run_secrets["gateway"]},
+        extra_proxy_keys=forbidden_proxy_env(cfg),
+    )
     server_env = {
         **split["server"],
         "SWARMORY_SECRET": run_secrets["secret"],
@@ -835,8 +923,7 @@ async def run_modal_swarm(
     }
     if modal_mod is None and "MODAL_TOKEN_ID" not in server_env:
         with contextlib.suppress(Exception):
-            tid = m.config.config.get("token_id")
-            tsec = m.config.config.get("token_secret")
+            tid, tsec = m.config.config.get("token_id"), m.config.config.get("token_secret")
             if tid and tsec:
                 server_env["MODAL_TOKEN_ID"] = str(tid)
                 server_env["MODAL_TOKEN_SECRET"] = str(tsec)
@@ -848,27 +935,18 @@ async def run_modal_swarm(
         **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}),
     }
     if subscription:
-        raw_codex = (base_proxy_env.get("CODEX_AUTH_JSON") or "").strip()
-        if raw_codex and not raw_codex.startswith("{"):
-            cand = Path(raw_codex).expanduser()
-            if cand.is_file():
-                with contextlib.suppress(OSError):
-                    base_proxy_env["CODEX_AUTH_JSON"] = cand.read_text(encoding="utf-8").strip()
-        elif not raw_codex:
-            codex_home = (host_env.get("CODEX_HOME") or "").strip()
-            if codex_home:
-                auth_path: Path | None = Path(codex_home).expanduser() / "auth.json"
-            elif env is None:
-                auth_path = Path.home() / ".codex" / "auth.json"
-            elif host_home := (host_env.get("HOME") or "").strip():
-                auth_path = Path(host_home).expanduser() / ".codex" / "auth.json"
-            else:
-                auth_path = None
-            if auth_path is not None and auth_path.is_file():
-                with contextlib.suppress(OSError):
-                    content = auth_path.read_text(encoding="utf-8").strip()
-                    if content:
-                        base_proxy_env["CODEX_AUTH_JSON"] = content
+        codex_json, _ = resolve_codex_auth(host_env, allow_default_home=(env is None))
+        if codex_json:
+            base_proxy_env["CODEX_AUTH_JSON"] = codex_json
+
+    async def _deploy_stack(p_env: dict[str, str], s_env: dict[str, str]) -> tuple[str, str]:
+        built = create_modal_app(
+            app_name=app_nm, volume_name=vol_nm,
+            proxy_secret=m.Secret.from_dict(p_env), server_secret=m.Secret.from_dict(s_env),
+            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
+        )
+        await built["app"].deploy.aio()
+        return (await built["server"].get_web_url.aio()).rstrip("/"), (await built["proxy"].get_web_url.aio()).rstrip("/")
 
     vol = m.Volume.from_name(vol_nm, create_if_missing=True, version=2)
     deployed = False
@@ -877,105 +955,20 @@ async def run_modal_swarm(
     try:
         await asyncio.to_thread(_upload_volume_inputs, vol, run_id, run_cfg, seed_path, mission_dir, brief_text, ext_base_dir)
 
-        sandbox_cfg = dict(run_cfg.get("sandbox") or {})
-        p_sec = m.Secret.from_dict({**base_proxy_env, "SWARMORY_SERVER_URL": f"https://pending--{app_nm}-server.modal.run"})
-        s_sec = m.Secret.from_dict(server_env)
-        built = create_modal_app(
-            app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec, server_secret=s_sec,
-            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
-        )
-        await built["app"].deploy.aio()
+        # Pass 1 discovers Modal regional URLs; Pass 2 injects live URLs into disjoint proxy/server secrets
+        # (proxy is intentionally denied Modal credentials so it cannot look up server_url at runtime).
+        server_url, proxy_url = await _deploy_stack({**base_proxy_env, "SWARMORY_SERVER_URL": f"https://pending--{app_nm}-server.modal.run"}, server_env)
         deployed = True
-        server_url = (await built["server"].get_web_url.aio()).rstrip("/")
-        proxy_url = (await built["proxy"].get_web_url.aio()).rstrip("/")
+        server_url, proxy_url = await _deploy_stack({**base_proxy_env, "SWARMORY_SERVER_URL": server_url}, {**server_env, "SWARMORY_PROXY_URL": proxy_url})
 
-        # Update proxy SWARMORY_SERVER_URL & server SWARMORY_PROXY_URL to resolved regional URLs (never 127.0.0.1!)
-        p_sec_live = m.Secret.from_dict({**base_proxy_env, "SWARMORY_SERVER_URL": server_url})
-        s_sec_live = m.Secret.from_dict({**server_env, "SWARMORY_PROXY_URL": proxy_url})
-        built2 = create_modal_app(
-            app_name=app_nm, volume_name=vol_nm, proxy_secret=p_sec_live, server_secret=s_sec_live,
-            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
-        )
-        await built2["app"].deploy.aio()
-        server_url = (await built2["server"].get_web_url.aio()).rstrip("/")
-        proxy_url = (await built2["proxy"].get_web_url.aio()).rstrip("/")
-
-        live_meta = {
+        (run_dir / "live.json").write_text(json.dumps({
             "run_id": run_id, "app_name": app_nm, "volume_name": vol_nm,
             "url": server_url, "proxy_url": proxy_url,
             "op_token": run_secrets["op"], "view_token": run_secrets["view"],
-        }
-        (run_dir / "live.json").write_text(json.dumps(live_meta, indent=2), encoding="utf-8")
+        }, indent=2), encoding="utf-8")
 
-        view_hdr = {"Authorization": f"Bearer {run_secrets['view']}"}
-        op_hdr = {"Authorization": f"Bearer {run_secrets['op']}"}
-        has_git = any(e.get("use") == "git_repo" for e in (run_cfg.get("extension") or ()))
-        allow_hosts = list(dict.fromkeys(h for h in (urlsplit(server_url).hostname, urlsplit(proxy_url).hostname) if h))
-
-        env_agent_img = (host_env.get("SWARMORY_AGENT_IMAGE") or "").strip()
-        if env_agent_img and not sandbox_cfg.get("image"):
-            if any(sandbox_cfg.get(k) for k in ("apt", "pip", "run", "env")):
-                a_img = agent_image(modal_mod=m, sandbox={**sandbox_cfg, "image": env_agent_img})
-            else:
-                a_img = m.Image.from_id(env_agent_img) if env_agent_img.startswith("im-") else m.Image.from_registry(env_agent_img, add_python="3.12")
-        else:
-            a_img = agent_image(modal_mod=m, sandbox=sandbox_cfg or None)
-        c_img = candidate_image(modal_mod=m, sandbox=sandbox_cfg) if any(sandbox_cfg.get(k) for k in ("image", "apt", "pip", "run", "env")) else None
-        modal_sb = ModalSandbox(app_name=app_nm, image=a_img, candidate_image=c_img, sandbox=sandbox_cfg, max_concurrency=16, modal_mod=m)
-
-        wall_deadline = time.time() + float(seconds)
-        forbidden_env = list(dict.fromkeys(
-            str(s["secret_env"])
-            for s in (run_cfg.get("proxy_service") or ())
-            if isinstance(s, dict) and s.get("secret_env")
-        ))
-        compute_res: dict[str, dict[str, Any]] = {}
-
-        def _seat_spec(seat: dict[str, Any], gen: int = 1, *, fresh: bool = False, reset_to: str | None = None) -> dict[str, Any]:
-            sname = seat["name"]
-            grp = seat.get("group", "all")
-            stok = make_token(run_secrets["secret"].encode(), sname, gen, "seat")
-            ptok = make_token(run_secrets["secret"].encode(), sname, gen, "proxy")
-            rem_seconds = max(0.0, wall_deadline - time.time())
-            senv = {
-                "SWARMORY_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
-                "SWARMORY_TOKEN": stok, "SWARMORY_SEAT_TOKEN": stok, "SWARMORY_PROXY_TOKEN": ptok,
-                "SWARMORY_SEAT": sname, "SWARMORY_GROUP": grp,
-                "SWARMORY_BRANCH": seat.get("branch", "main"),
-                "SWARMORY_HARNESS": str(seat.get("harness") or ""), "SWARMORY_MODEL": str(seat.get("model") or ""),
-                "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
-                "SWARMORY_HAS_GIT": "1" if has_git else "0",
-                "SWARMORY_GUIDE": f"{server_url}/guide",
-                "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
-                "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
-                "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
-                "SWARMORY_SEED": str(run_cfg.get("seed", "0")),
-                "SWARMORY_TICK_DRIVER": str((run_cfg.get("tick") or {}).get("driver", "wall")),
-                "SWARMORY_DEADLINE": str(round(wall_deadline, 1)),
-                "SWARMORY_HOOKS_MIDTURN": "1" if run_cfg.get("hooks_midturn") else "0",
-            }
-            if fresh:
-                senv["SWARMORY_FRESH_SESSION"] = "1"
-            if reset_to:
-                senv["SWARMORY_RESET_TO"] = reset_to
-            eff_res: dict[str, Any] = dict(seat.get("resources") or {})
-            for rk, rv in (compute_res.get(sname) or {}).items():
-                if rv is None:
-                    eff_res.pop(rk, None)
-                else:
-                    eff_res[rk] = rv
-            spec_out: dict[str, Any] = {
-                "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
-                "net": allow_hosts,
-                "env": senv,
-                "tags": {"run": run_id, "role": "seat", "seat": sname, "group": grp, "gen": str(gen)},
-                "timeout": max(60, int(rem_seconds) + 300),
-            }
-            if eff_res:
-                spec_out["resources"] = eff_res
-            if forbidden_env:
-                spec_out["forbidden_env"] = forbidden_env
-            return spec_out
+        a_img = _resolve_sandbox_image(m, env_img=host_env.get("SWARMORY_AGENT_IMAGE", ""), sandbox=sandbox_cfg)
+        modal_sb = ModalSandbox(app_name=app_nm, image=a_img, sandbox=sandbox_cfg, max_concurrency=16, modal_mod=m)
 
         async with contextlib.AsyncExitStack() as stack:
             client = http_client if http_client is not None else await stack.enter_async_context(httpx.AsyncClient(timeout=30.0))
@@ -983,109 +976,16 @@ async def run_modal_swarm(
             await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
 
-            wall_deadline = time.time() + float(seconds)
-            deadline = time.monotonic() + float(seconds)
-
-            seat_map: dict[str, dict[str, Any]] = {s["name"]: dict(s) for s in (run_cfg.get("seats") or ())}
-            seat_gens: dict[str, int] = {n: 1 for n in seat_map}
-            sb_ids: dict[str, str] = {}
-            restarts: dict[str, int] = {}
-            exited_clean: set[str] = set()
-            crashed_out: set[str] = set()
-            seen_op_seq = 0
-
-            runnable = [s for s in seat_map.values() if s.get("harness") or s.get("cmd")]
-            if runnable:
-                ids = await modal_sb.start_many([_seat_spec(s, 1) for s in runnable])
-                for s, sid in zip(runnable, ids):
-                    sb_ids[s["name"]] = sid
-
-            stop_why = "timeout"
-            while time.monotonic() < deadline:
-                await asyncio.sleep(poll_interval)
-                try:
-                    st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
-                except Exception as exc:
-                    logger.warning("Modal status poll transient error: %s: %s", type(exc).__name__, exc)
-                    continue
-                if st_r.status_code != 200:
-                    continue
-                st = st_r.json()
-                if on_status is not None:
-                    on_status(st)
-                if st.get("ended"):
-                    stop_why = "completed"
-                    break
-
-                # Reconcile live op.add / op.remove / op.restart events
-                try:
-                    ev_r = await client.get(f"{server_url}/api/events?after={seen_op_seq}&limit=200", headers=view_hdr)
-                except Exception as exc:
-                    logger.warning("Modal events poll transient error: %s: %s", type(exc).__name__, exc)
-                    ev_r = None
-                if ev_r is not None and ev_r.status_code == 200:
-                    for ev in ev_r.json().get("events") or ():
-                        seen_op_seq = max(seen_op_seq, int(ev["seq"]))
-                        ek, eb = ev["kind"], ev["body"]
-                        if ek == "a.compute.resize":
-                            sname = str(ev.get("by") or "")
-                            req = {k: eb[k] for k in ("cpu", "memory", "gpu") if eb.get(k) is not None}
-                            if sname and req:
-                                with contextlib.suppress(ValueError):
-                                    compute_res.setdefault(sname, {}).update(parse_resources(req))
-                        elif ek == "op.add":
-                            s_info = dict(eb["seat"])
-                            seat_map[s_info["name"]] = s_info
-                            seat_gens[s_info["name"]] = 1
-                            exited_clean.discard(s_info["name"])
-                            crashed_out.discard(s_info["name"])
-                            if s_info.get("harness") or s_info.get("cmd"):
-                                sb_ids[s_info["name"]] = await modal_sb.start(_seat_spec(s_info, 1))
-                        elif ek == "op.remove":
-                            sname = eb["seat"]
-                            seat_map.pop(sname, None)
-                            exited_clean.discard(sname)
-                            crashed_out.discard(sname)
-                            if old := sb_ids.pop(sname, None):
-                                await modal_sb.stop(old)
-                        elif ek == "op.restart":
-                            sname = eb["seat"]
-                            if old := sb_ids.pop(sname, None):
-                                await modal_sb.stop(old)
-                            seat_gens[sname] = seat_gens.get(sname, 1) + 1
-                            exited_clean.discard(sname)
-                            crashed_out.discard(sname)
-                            restarts[sname] = 0
-                            if sname in seat_map:
-                                sb_ids[sname] = await modal_sb.start(
-                                    _seat_spec(seat_map[sname], seat_gens[sname], fresh=bool(eb.get("fresh_session")), reset_to=eb.get("reset_to"))
-                                )
-
-                # Check live exits via poll_exit()
-                try:
-                    live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
-                except Exception as exc:
-                    logger.warning("Modal list_live transient error: %s: %s", type(exc).__name__, exc)
-                    continue
-                for sname, sid in list(sb_ids.items()):
-                    if sid not in live_ids:
-                        del sb_ids[sname]
-                        rc = await asyncio.to_thread(modal_sb.poll_exit, sid)
-                        if rc == 0:
-                            exited_clean.add(sname)
-                        elif restarts.get(sname, 0) < 5 and sname in seat_map:
-                            restarts[sname] = restarts.get(sname, 0) + 1
-                            sb_ids[sname] = await modal_sb.start(_seat_spec(seat_map[sname], seat_gens.get(sname, 1)))
-                        else:
-                            crashed_out.add(sname)
-                runnable_names = {n for n, s in seat_map.items() if s.get("harness") or s.get("cmd")}
-                if not sb_ids and (not runnable_names or runnable_names.issubset(exited_clean | crashed_out)):
-                    stop_why = "completed"
-                    break
+            stop_why = await _supervise_modal_seats(
+                client, modal_sb, run_cfg, run_id=run_id, server_url=server_url, proxy_url=proxy_url,
+                secret_bytes=run_secrets["secret"].encode(),
+                view_hdr={"Authorization": f"Bearer {run_secrets['view']}"},
+                seconds=seconds, poll_interval=poll_interval, on_status=on_status,
+            )
 
             try:
+                op_hdr = {"Authorization": f"Bearer {run_secrets['op']}"}
                 await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "why": stop_why})
-                # Poll /healthz until async stop_extensions() (incl. sealed holdout + backup_now + vol.commit) completes
                 end_wait = time.monotonic() + (180.0 if modal_mod is None else 2.0)
                 step = 2.0 if modal_mod is None else max(0.01, poll_interval)
                 while time.monotonic() < end_wait:

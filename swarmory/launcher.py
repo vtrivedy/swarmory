@@ -124,38 +124,33 @@ def merge_seat_resources(seat: dict[str, Any], overrides: dict[str, Any] | None 
 
 def build_seat_env(
     seat: dict[str, Any],
+    cfg: dict[str, Any],
     *,
     server_url: str,
     proxy_url: str,
     seat_token: str,
     proxy_token: str,
-    has_git: bool,
-    cfg: dict[str, Any],
-    tick_driver: str,
-    deadline: float,
     guide: str,
+    deadline: float,
+    has_git: bool | None = None,
+    tick_driver: str | None = None,
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, str]:
+    git_on = any(e.get("use") == "git_repo" for e in (cfg.get("extension") or ())) if has_git is None else has_git
+    driver = str((cfg.get("tick") or {}).get("driver", "wall")) if tick_driver is None else tick_driver
     env: dict[str, str] = {
-        "SWARMORY_URL": server_url,
-        "SWARMORY_PROXY_URL": proxy_url,
-        "SWARMORY_TOKEN": seat_token,
-        "SWARMORY_SEAT_TOKEN": seat_token,
-        "SWARMORY_PROXY_TOKEN": proxy_token,
-        "SWARMORY_SEAT": seat["name"],
-        "SWARMORY_GROUP": seat.get("group", "all"),
+        "SWARMORY_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
+        "SWARMORY_TOKEN": seat_token, "SWARMORY_SEAT_TOKEN": seat_token, "SWARMORY_PROXY_TOKEN": proxy_token,
+        "SWARMORY_SEAT": seat["name"], "SWARMORY_GROUP": seat.get("group", "all"),
         "SWARMORY_BRANCH": seat.get("branch", "main"),
-        "SWARMORY_HARNESS": str(seat.get("harness") or ""),
-        "SWARMORY_MODEL": str(seat.get("model") or ""),
+        "SWARMORY_HARNESS": str(seat.get("harness") or ""), "SWARMORY_MODEL": str(seat.get("model") or ""),
         "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
-        "SWARMORY_HAS_GIT": "1" if has_git else "0",
-        "SWARMORY_GUIDE": guide,
+        "SWARMORY_HAS_GIT": "1" if git_on else "0", "SWARMORY_GUIDE": guide,
         "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
         "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
         "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
-        "SWARMORY_SEED": str(cfg.get("seed", "0")),
-        "SWARMORY_TICK_DRIVER": tick_driver,
+        "SWARMORY_SEED": str(cfg.get("seed", "0")), "SWARMORY_TICK_DRIVER": driver,
         "SWARMORY_DEADLINE": str(round(deadline, 1)),
         "SWARMORY_HOOKS_MIDTURN": "1" if cfg.get("hooks_midturn") else "0",
     }
@@ -168,6 +163,7 @@ def build_seat_env(
 
 def build_modal_seat_spec(
     seat: dict[str, Any],
+    cfg: dict[str, Any],
     *,
     run_id: str,
     gen: int,
@@ -175,25 +171,21 @@ def build_modal_seat_spec(
     proxy_url: str,
     seat_token: str,
     proxy_token: str,
-    has_git: bool,
-    cfg: dict[str, Any],
-    tick_driver: str,
     deadline: float,
+    has_git: bool | None = None,
+    tick_driver: str | None = None,
     compute_overrides: dict[str, Any] | None = None,
-    sandbox_cfg: dict[str, Any] | None = None,
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for Modal seat sandbox specs (shared by AsyncLauncher and run_modal_swarm)."""
     forbidden_env = forbidden_proxy_env(cfg)
     modal_env = build_seat_env(
-        seat, server_url=server_url, proxy_url=proxy_url, seat_token=seat_token, proxy_token=proxy_token,
-        has_git=has_git, cfg=cfg, tick_driver=tick_driver, deadline=deadline, guide=f"{server_url}/guide",
+        seat, cfg, server_url=server_url, proxy_url=proxy_url, seat_token=seat_token, proxy_token=proxy_token,
+        guide=f"{server_url}/guide", deadline=deadline, has_git=has_git, tick_driver=tick_driver,
         reset_to=reset_to, fresh_session=fresh_session,
     )
     check_seat_env(modal_env, extra_forbidden=forbidden_env)
-    eff_res = merge_seat_resources(seat, compute_overrides)
-    sb_cfg = dict(sandbox_cfg if sandbox_cfg is not None else (cfg.get("sandbox") or {}))
     spec: dict[str, Any] = {
         "cmd": list(seat.get("cmd") or ("python3", "-m", "swarmory.worker")),
         "env": modal_env,
@@ -201,13 +193,45 @@ def build_modal_seat_spec(
         "tags": {"run": run_id, "role": "seat", "seat": seat["name"], "group": seat.get("group", "all"), "gen": str(gen)},
         "timeout": max(60, int(max(0.0, deadline - time.time())) + 300),
     }
-    if sb_cfg:
+    if sb_cfg := dict(cfg.get("sandbox") or {}):
         spec["sandbox"] = sb_cfg
-    if eff_res:
+    if eff_res := merge_seat_resources(seat, compute_overrides):
         spec["resources"] = eff_res
     if forbidden_env:
         spec["forbidden_env"] = forbidden_env
     return spec
+
+
+async def reconcile_exits(
+    sandbox: Any,
+    sandbox_ids: dict[str, str],
+    live_ids: set[str],
+    *,
+    max_restarts: int,
+    restart_counts: dict[str, int],
+    exited_clean: set[str],
+    restart_fn: Any,
+    can_restart: Any,
+) -> tuple[list[str], list[str]]:
+    """Shared exit reconciliation for local and Modal seat supervisors: mark clean exits or restart up to max_restarts."""
+    restarted: list[str] = []
+    exited: list[str] = []
+    for name, sid in list(sandbox_ids.items()):
+        if sid in live_ids:
+            continue
+        del sandbox_ids[name]
+        rc = await asyncio.to_thread(sandbox.poll_exit, sid) if hasattr(sandbox, "poll_exit") else 0
+        if rc == 0:
+            exited_clean.add(name)
+            exited.append(name)
+        else:
+            restart_counts[name] = restart_counts.get(name, 0) + 1
+            if restart_counts[name] <= max_restarts and can_restart(name):
+                await restart_fn(name)
+                restarted.append(name)
+            else:
+                exited.append(name)
+    return restarted, exited
 
 
 def preflight(
@@ -404,10 +428,10 @@ class AsyncLauncher:
         compute_overrides = self._compute_overrides(name)
         if self.sandbox.kind == "modal":
             return build_modal_seat_spec(
-                seat, run_id=self.run_id, gen=gen, server_url=self.server_url, proxy_url=self.proxy_url,
-                seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name),
-                has_git=has_git, cfg=self.rt.config, tick_driver=self.rt.tick_driver, deadline=deadline,
-                compute_overrides=compute_overrides, reset_to=reset_to, fresh_session=fresh_session,
+                seat, self.rt.config, run_id=self.run_id, gen=gen, server_url=self.server_url, proxy_url=self.proxy_url,
+                seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name), deadline=deadline,
+                has_git=has_git, tick_driver=self.rt.tick_driver, compute_overrides=compute_overrides,
+                reset_to=reset_to, fresh_session=fresh_session,
             )
 
         forbidden_env = forbidden_proxy_env(self.rt.config)
@@ -416,15 +440,12 @@ class AsyncLauncher:
         local_env.update(filter_sandbox_env((self.rt.config.get("sandbox") or {}).get("env"), extra_forbidden=forbidden_env))
         local_env.update(
             build_seat_env(
-                seat, server_url=self.server_url, proxy_url=self.proxy_url,
+                seat, self.rt.config, server_url=self.server_url, proxy_url=self.proxy_url,
                 seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name),
-                has_git=has_git, cfg=self.rt.config, tick_driver=self.rt.tick_driver, deadline=deadline,
-                guide=str(guide_file) if guide_file else f"{self.server_url}/guide",
-                reset_to=reset_to, fresh_session=fresh_session,
+                guide=str(guide_file) if guide_file else f"{self.server_url}/guide", deadline=deadline,
+                has_git=has_git, tick_driver=self.rt.tick_driver, reset_to=reset_to, fresh_session=fresh_session,
             ),
-            HOME=str(sdir / "home"),
-            SWARMORY_DIR=str(sdir),
-            SWARMORY_TOKEN_FILE=str(tok_file),
+            HOME=str(sdir / "home"), SWARMORY_DIR=str(sdir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
         check_seat_env(local_env, extra_forbidden=forbidden_env)
@@ -529,22 +550,14 @@ class AsyncLauncher:
                     await self.start_seat(name)
                     restarted.append(name)
 
-        for name, sid in list(self.sandbox_ids.items()):
-            if sid not in live_ids:
-                del self.sandbox_ids[name]
-                rc = await asyncio.to_thread(self.sandbox.poll_exit, sid) if hasattr(self.sandbox, "poll_exit") else 0
-                if rc == 0:
-                    self.exited_clean.add(name)
-                    exited.append(name)
-                else:
-                    self.restart_counts[name] = self.restart_counts.get(name, 0) + 1
-                    if self.restart_counts[name] <= self.max_restarts and not self.rt.ended:
-                        await self.start_seat(name)
-                        restarted.append(name)
-                    else:
-                        exited.append(name)
-                continue
-            if self.heartbeat_timeout > 0:
+        exit_restarted, exited = await reconcile_exits(
+            self.sandbox, self.sandbox_ids, live_ids,
+            max_restarts=self.max_restarts, restart_counts=self.restart_counts, exited_clean=self.exited_clean,
+            restart_fn=self.start_seat, can_restart=lambda _n: not self.rt.ended,
+        )
+        restarted.extend(exit_restarted)
+        if self.heartbeat_timeout > 0:
+            for name in list(self.sandbox_ids):
                 hb = self.rt.heartbeats.get(name, self.rt.started_at)
                 if (cur - hb) >= self.heartbeat_timeout:
                     if name not in self.stale_seats:
