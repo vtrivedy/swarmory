@@ -1,7 +1,7 @@
 """Stateless async minimal-mutation LLM proxy for Swarmory."""
 
 from swarmory.proxy.credentials import (
-    MAX_OAUTH_SEATS,
+    MAX_OAUTH_AGENTS,
     OAuthError,
     OAuthManager,
     OAuthNonRefreshableError,
@@ -34,7 +34,7 @@ __all__ = [
     "FALLBACK_PRICES",
     "KNOWN_PROVIDERS",
     "LITELLM_PRICES_URL",
-    "MAX_OAUTH_SEATS",
+    "MAX_OAUTH_AGENTS",
     "OAuthError",
     "OAuthManager",
     "OAuthNonRefreshableError",

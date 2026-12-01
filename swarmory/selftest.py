@@ -1,6 +1,5 @@
-"""Zero-credential offline self-test suite (`swarmory try`)."""
+"""Zero-credential offline self-test suite (`swarmory check`)."""
 import asyncio
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,29 +10,29 @@ from typing import Any
 
 from swarmory.config import KITS_DIR, load_design
 from swarmory.core import Runtime
-from swarmory.registry import compute_cid, load_extension, load_extensions
+from swarmory.registry import compute_config_hash, load_extension, load_extensions
 from swarmory.server import create_app
 
 
-async def run_try_checks() -> dict[str, Any]:
-    """Verify chat (no git/mission), team (git.land w/o judge), and eval (embargo + external .py ext)."""
+async def run_checks() -> dict[str, Any]:
+    """Verify chat (no git/mission), code (review.submit + git.land w/o judge), and eval (team isolation + external .py ext)."""
     results: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="swarmory-try-") as td:
+    with tempfile.TemporaryDirectory(prefix="swarmory-check-") as td:
         root = Path(td)
         sec = {
             "secret": secrets.token_hex(32), "op": secrets.token_hex(16),
-            "view": secrets.token_hex(16), "gateway": secrets.token_hex(16),
+            "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
         # 1. Chat kit: NO store.git, NO mission.toml
         chat_design = load_design({
             "kit": "chat",
-            "group": [{"name": "all", "branch": "main"}],
-            "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}],
+            "team": [{"name": "default", "branch": "main"}],
+            "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
         }, kits_dir=KITS_DIR)
         chat_exts, chat_hashes = load_extensions(chat_design["extension"])
         chat_dir = root / "chat_run"
-        rt_chat = Runtime(chat_dir, {**chat_design, "run_id": "try-chat", "cid": compute_cid(chat_design, chat_hashes)}, sec, extensions=chat_exts)
+        rt_chat = Runtime(chat_dir, {**chat_design, "run_id": "check-chat", "config_hash": compute_config_hash(chat_design, chat_hashes)}, sec, extensions=chat_exts)
         try:
             assert not (chat_dir / "store.git").exists()
             rt_chat.act("alice", json.dumps({"action": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
@@ -44,28 +43,28 @@ async def run_try_checks() -> dict[str, Any]:
         finally:
             rt_chat.close()
 
-        # 2. Team kit: git.land advances main with NO judge
+        # 2. Code kit: review.submit + git.land advances main with NO judge
         seed_dir = root / "seed_repo"
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-        team_design = load_design({
-            "kit": "team",
-            "group": [{"name": "all", "branch": "main"}],
-            "seat": [{"name": "dev1", "group": "all"}, {"name": "dev2", "group": "all"}],
+        code_design = load_design({
+            "kit": "code",
+            "team": [{"name": "default", "branch": "main"}],
+            "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}],
         }, kits_dir=KITS_DIR)
-        team_exts, team_hashes = load_extensions([
-            ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git_repo" else e)
-            for e in team_design["extension"]
+        code_exts, code_hashes = load_extensions([
+            ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git" else e)
+            for e in code_design["extension"]
         ])
-        team_dir = root / "team_run"
-        rt_team = Runtime(team_dir, {**team_design, "run_id": "try-team", "cid": compute_cid(team_design, team_hashes)}, sec, extensions=team_exts)
-        app_team = create_app(rt_team)
+        code_dir = root / "code_run"
+        rt_code = Runtime(code_dir, {**code_design, "run_id": "check-code", "config_hash": compute_config_hash(code_design, code_hashes)}, sec, extensions=code_exts)
+        app_code = create_app(rt_code)
         try:
-            async with app_team.router.lifespan_context(app_team):
-                git_ext = rt_team.exts.by_name["git_repo"]
+            async with app_code.router.lifespan_context(app_code):
+                git_ext = rt_code.exts.by_name["git"]
                 seed_tip = git_ext.branch_tip("main")
                 work = root / "work_dev1"
-                subprocess.run(["git", "clone", str(team_dir / "store.git"), str(work)], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(code_dir / "store.git"), str(work)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "config", "user.email", "dev1@test"], check=True)
                 subprocess.run(["git", "-C", str(work), "config", "user.name", "dev1"], check=True)
                 (work / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
@@ -73,58 +72,58 @@ async def run_try_checks() -> dict[str, Any]:
                 subprocess.run(["git", "-C", str(work), "commit", "-m", "update value"], check=True, capture_output=True)
                 sha = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
                 subprocess.run(
-                    ["git", "-C", str(work), "push", "origin", "HEAD:refs/seats/dev1/head"],
-                    check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_SEAT": "dev1"},
+                    ["git", "-C", str(work), "push", "origin", "HEAD:refs/agents/dev1/head"],
+                    check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_AGENT": "dev1"},
                 )
-                git_ext.record_push(rt_team, "dev1", sha, "refs/seats/dev1/head", 128)
-                rt_team.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
+                git_ext.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
+                rt_code.act("dev2", json.dumps({"action": "review.submit", "key": "rev-1", "body": {"commit": sha, "verdict": "approve", "text": "lgtm"}}).encode())
+                rt_code.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
                 for _ in range(100):
                     if git_ext.branch_tip("main") != seed_tip:
                         break
                     await asyncio.sleep(0.02)
                 new_tip = git_ext.branch_tip("main")
                 assert new_tip and new_tip != seed_tip
-                diff_txt = subprocess.run(["git", "--git-dir", str(team_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout
+                diff_txt = subprocess.run(["git", "--git-dir", str(code_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout
                 assert "VALUE = 2" in diff_txt
-                results.append({"name": "team_git_land_no_judge", "ok": True, "landed": new_tip[:8]})
+                results.append({"name": "code_git_land_no_judge", "ok": True, "landed": new_tip[:8]})
         finally:
-            rt_team.close()
+            rt_code.close()
 
-        # 3. Eval embargo SUTVA + external .py non-coding extension
+        # 3. Eval team isolation + external .py non-coding extension
         ext_file = root / "s3_ext.py"
         ext_file.write_text(
             "from swarmory.core import BaseExtension, EmittedEvent\n"
             "class S3Ext(BaseExtension):\n"
             "    name = 's3'\n"
-            "    group_scoped = True\n"
+            "    team_scoped = True\n"
             "    actions = {'s3.submit': {'val': ('float', 0.0, 1.0)}}\n"
             "    def __init__(self, target=0.5):\n"
-            "        self.target, self.by_group = float(target), {}\n"
+            "        self.target, self.by_team = float(target), {}\n"
             "    def on_event(self, ev):\n"
-            "        if ev.kind == 's3.score': self.by_group.setdefault(ev.group or 'all', []).append(ev.body['score'])\n"
+            "        if ev.kind == 's3.score': self.by_team.setdefault(ev.team or 'default', []).append(ev.body['score'])\n"
             "    def emit(self, ev, view):\n"
             "        if ev.kind == 'a.s3.submit':\n"
-            "            return [EmittedEvent(kind='s3.score', body={'seat': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, group=ev.group)]\n"
+            "            return [EmittedEvent(kind='s3.score', body={'agent': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, team=ev.team)]\n"
             "        return []\n",
             encoding="utf-8",
         )
         s3_ext, _ = load_extension({"use": "./s3_ext.py:S3Ext", "target": 0.8}, base_dir=root)
-        emb_ext, _ = load_extension({"use": "embargo"})
+        iso_ext, _ = load_extension({"use": "isolate"})
         rt_eval = Runtime(
             root / "eval_run",
-            {"run_id": "try-eval", "embargo": True, "groups": [{"name": "red"}, {"name": "blue"}],
-             "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}]},
+            {"run_id": "check-eval", "isolate": True, "teams": [{"name": "red"}, {"name": "blue"}],
+             "agents": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]},
             sec,
-            extensions=[emb_ext, s3_ext],
+            extensions=[iso_ext, s3_ext],
         )
         try:
             rt_eval.act("r1", json.dumps({"action": "s3.submit", "key": "s1", "body": {"val": 0.8}}).encode())
             rt_eval.act("b1", json.dumps({"action": "s3.submit", "key": "s2", "body": {"val": 0.3}}).encode())
-            assert rt_eval.view(viewer_seat="r1").ext_state("s3") == [1.0]
-            assert rt_eval.view(viewer_seat="b1").ext_state("s3") == [0.5]
-            results.append({"name": "eval_embargo_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})
+            assert rt_eval.view(viewer_agent="r1").ext_state("s3") == [1.0]
+            assert rt_eval.view(viewer_agent="b1").ext_state("s3") == [0.5]
+            results.append({"name": "eval_team_isolation_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})
         finally:
             rt_eval.close()
 
-    digest = hashlib.sha256(json.dumps([r["name"] for r in results]).encode()).hexdigest()[:16]
-    return {"ok": all(r["ok"] for r in results), "checks": results, "digest": digest}
+    return {"ok": all(r["ok"] for r in results), "checks": results}

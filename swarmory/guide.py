@@ -1,4 +1,4 @@
-"""Extension-driven per-seat command guide renderer and mission skill discovery."""
+"""Extension-driven per-agent command guide renderer and mission skill discovery."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ from typing import Any, Iterable
 _YAML_BLOCK_MARKERS = ("|", ">", "|-", ">-", "|+", ">+")
 SKILL_SEARCH_ROOTS = ("skills", ".agents/skills")
 _READ_DOCS: tuple[tuple[str, str], ...] = (
+    ("git", "`swarmory read git` (branch tips, agent heads, and recent lands)"),
     ("issues", "`swarmory read issues` (open, claimed, blocked, and closed issues)"),
     ("channels", "`swarmory read channels` (channels, members, and recent messages)"),
     ("jobs", "`swarmory read jobs` (queued, running, and completed verification jobs)"),
-    ("review", "`swarmory read review` (review requests and approvals)"),
+    ("review", "`swarmory read review` (review requests and verdicts)"),
     ("pages", "`swarmory read pages` (published HTML and Markdown review pages)"),
-    ("compute", "`swarmory read compute` (seat CPU, memory, and GPU allocations)"),
+    ("compute", "`swarmory read compute` (agent CPU, memory, and GPU allocations)"),
 )
 
 
@@ -103,41 +104,41 @@ def _collect_actions(extensions: Iterable[Any], actions: dict[str, dict[str, Any
     return out
 
 
-def _detect_multi_group(
-    group: str,
+def _detect_multi_team(
+    team: str,
     design: dict[str, Any] | None,
-    raw_seats: list[dict[str, Any] | str],
+    raw_agents: list[dict[str, Any] | str],
 ) -> bool:
-    groups: set[str] = {group}
-    for g in (design or {}).get("groups") or (design or {}).get("group") or ():
-        if isinstance(g, dict) and g.get("name"):
-            groups.add(str(g["name"]))
-        elif isinstance(g, str) and g:
-            groups.add(g)
-    for s in raw_seats:
-        if isinstance(s, dict) and s.get("group"):
-            groups.add(str(s["group"]))
-    return len(groups) > 1
+    teams: set[str] = {team}
+    for t in (design or {}).get("teams") or (design or {}).get("team") or ():
+        if isinstance(t, dict) and t.get("name"):
+            teams.add(str(t["name"]))
+        elif isinstance(t, str) and t:
+            teams.add(t)
+    for a in raw_agents:
+        if isinstance(a, dict) and a.get("team"):
+            teams.add(str(a["team"]))
+    return len(teams) > 1
 
 
 def generate_guide(
-    seat: dict[str, Any],
+    agent: dict[str, Any],
     *,
     extensions: Iterable[Any] = (),
     actions: dict[str, dict[str, Any]] | None = None,
     mission: dict[str, Any] | None = None,
     design: dict[str, Any] | None = None,
-    seats: Iterable[dict[str, Any] | str] | None = None,
+    agents: Iterable[dict[str, Any] | str] | None = None,
     skills: Iterable[tuple[str, str, str]] | None = None,
 ) -> str:
-    """Render a concise, plain-English Markdown guide for a seat based on active extensions and teammates."""
+    """Render a concise, plain-English Markdown guide for an agent based on active extensions and teammates."""
     ext_list = list(extensions)
     ext_names = {getattr(e, "name", str(e)) for e in ext_list}
     if design and not ext_names:
         ext_names = {str(e["use"]) for e in (design.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
 
     all_actions = _collect_actions(ext_list, actions)
-    allowed = set(seat["actions"]) if seat.get("actions") is not None else None
+    allowed = set(agent["actions"]) if agent.get("actions") is not None else None
     enabled_verbs = {v: sc for v, sc in all_actions.items() if allowed is None or v in allowed}
     documented: set[str] = set()
 
@@ -150,41 +151,41 @@ def generate_guide(
     def has_prefix(prefix: str) -> bool:
         return any(v.startswith(prefix) for v in enabled_verbs)
 
-    name = str(seat["name"])
-    group = str(seat.get("group", "all"))
-    branch = str(seat.get("branch") or ("main" if group == "all" else group))
+    name = str(agent["name"])
+    team = str(agent.get("team", "default"))
+    branch = str(agent.get("branch") or ("main" if team == "default" else team))
 
-    raw_seats = list(seats) if seats is not None else list((design or {}).get("seat") or (design or {}).get("seats") or ())
-    multi_group = _detect_multi_group(group, design, raw_seats)
+    raw_agents = list(agents) if agents is not None else list((design or {}).get("agents") or (design or {}).get("agent") or ())
+    multi_team = _detect_multi_team(team, design, raw_agents)
 
-    lines = [f"# Swarmory Seat Guide: {name}", ""]
-    if multi_group:
-        lines.append(f"- Group: `{group}`")
-    if seat.get("model"):
-        lines.append(f"- Model: `{seat['model']}`")
-    if seat.get("role"):
-        lines.append(f"- Role: {seat['role']}")
+    lines = [f"# Swarmory Agent Guide: {name}", ""]
+    if multi_team:
+        lines.append(f"- Team: `{team}`")
+    if agent.get("model"):
+        lines.append(f"- Model: `{agent['model']}`")
+    if agent.get("role"):
+        lines.append(f"- Role: {agent['role']}")
 
-    # List teammates in the same group (preserves SUTVA under embargo)
+    # List teammates in the same team (preserves team isolation)
     teammates: list[str] = []
-    for s in raw_seats:
-        if isinstance(s, str):
-            if s != name:
-                teammates.append(f"`{s}`")
-        elif isinstance(s, dict):
-            sname = str(s.get("name") or "")
-            sgrp = str(s.get("group") or "all")
-            if sname and sname != name and sgrp == group:
-                meta = [str(x) for x in (s.get("model"), s.get("role")) if x]
-                teammates.append(f"`{sname}` ({', '.join(meta)})" if meta else f"`{sname}`")
+    for a in raw_agents:
+        if isinstance(a, str):
+            if a != name:
+                teammates.append(f"`{a}`")
+        elif isinstance(a, dict):
+            aname = str(a.get("name") or "")
+            atm = str(a.get("team") or "default")
+            if aname and aname != name and atm == team:
+                meta = [str(x) for x in (a.get("model"), a.get("role")) if x]
+                teammates.append(f"`{aname}` ({', '.join(meta)})" if meta else f"`{aname}`")
     if teammates:
-        label = f"Teammates in `{group}`" if multi_group else "Teammates"
+        label = f"Teammates in `{team}`" if multi_team else "Teammates"
         lines.append(f"- {label}: {', '.join(teammates)}")
 
-    has_git = "git_repo" in ext_names
+    has_git = "git" in ext_names
     visible_services = [
         svc for svc in ((design or {}).get("proxy_service") or ())
-        if isinstance(svc, dict) and svc.get("name") and (svc.get("seats") is None or name in svc["seats"])
+        if isinstance(svc, dict) and svc.get("name") and (svc.get("agents") is None or name in svc["agents"])
     ]
     vis_actions = "`swarmory act ...` and `git push`" if has_git else "`swarmory act ...`"
     sandbox_limits = (
@@ -208,7 +209,7 @@ def generate_guide(
     if "jobs" in ext_names:
         lines.append("- **Containerized jobs:** Run Harbor or verification jobs through `swarmory act jobs.run` instead of running containers locally.")
 
-    if private_prompt := (seat.get("private_prompt") or "").strip():
+    if private_prompt := (agent.get("private_prompt") or "").strip():
         lines += ["", "## Private Instructions", "", private_prompt]
 
     if targets := (mission or {}).get("target") or ():
@@ -216,13 +217,14 @@ def generate_guide(
         for t in targets:
             paths = ", ".join(t.get("paths") or ["*"])
             needs = f" needs={','.join(t['needs'])}" if t.get("needs") else ""
+            desc = f" — {t['description']}" if t.get("description") else ""
             lines.append(
                 f"- `{t['id']}`: metric={t.get('metric', 'pass')} better={t.get('better', 'higher')} "
-                f"landing={t.get('landing', 'replace')} paths=[{paths}]{needs}"
+                f"landing={t.get('landing', 'replace')} paths=[{paths}]{needs}{desc}"
             )
 
     read_cmds = [
-        "`swarmory read brief` (run overview)",
+        "`swarmory read overview` (run overview)",
         *(desc for ext, desc in _READ_DOCS if ext in ext_names or has_prefix(f"{ext}.")),
     ]
     lines += [
@@ -230,7 +232,7 @@ def generate_guide(
         "## Reading State",
         "",
         f"- Inspect shared state anytime: {', '.join(read_cmds)}.",
-        "- Check unread events delivered to your seat: `swarmory inbox`.",
+        "- Check unread events delivered to you: `swarmory inbox`.",
     ]
 
     if has_prefix("channels."):
@@ -242,7 +244,7 @@ def generate_guide(
                 '  - Wake a teammate: `swarmory act channels.send --channel general --text "@ada ready for review?"`',
                 "- **Private 1-to-1 DMs** (always wakes the recipient; no `--channel` needed):",
                 '  - `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`',
-                "- **Focused threads:** Add `--thread_id <id>` to group replies and wake thread participants.",
+                "- **Focused threads:** Add `--thread-id <id>` to group replies and wake thread participants.",
             ]
         topic_lines = [
             ln for v, ln in (
@@ -279,7 +281,7 @@ def generate_guide(
             "",
             f"- Sync with teammates before starting and before landing: `git pull --rebase origin {branch}`",
             "- Commit focused changes (stage files by name; never commit build caches, scratch outputs, or secrets).",
-            f"- Push your work to your personal seat ref: `git push origin HEAD:refs/seats/{name}/head`",
+            f"- Push your work to your personal agent ref: `git push origin HEAD:refs/agents/{name}/head`",
         ]
         if use_verb("git.land"):
             lines.append(
@@ -291,10 +293,10 @@ def generate_guide(
     if has_prefix("review."):
         lines += ["", "## Peer Review", ""]
         if has_git:
-            lines.append("- Fetch teammate commits before reviewing: `git fetch origin` (fetches teammate seat branches at `origin/seats/<name>/head`).")
+            lines.append("- Fetch teammate commits before reviewing: `git fetch origin` (fetches teammate agent branches at `origin/agents/<name>/head`).")
         for v, ln in (
             ("review.ask", '- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`'),
-            ("review.approve", '- Submit verdict: `swarmory act review.approve --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`'),
+            ("review.submit", '- Submit verdict: `swarmory act review.submit --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`'),
         ):
             if use_verb(v):
                 lines.append(ln)
@@ -308,18 +310,18 @@ def generate_guide(
         ]
         if use_verb("jobs.run"):
             lines += [
-                "- Oracle / nop check: `swarmory act jobs.run --path tasks/my-task --agent oracle --attempts 1` (or `--agent nop`)",
-                "- Model trial or custom config: `swarmory act jobs.run --path tasks/my-task --agent claude-code --model claude-haiku-4-5 --attempts 3 [--env modal|docker]` or `--config configs/harbor.yaml`",
+                "- Oracle / nop check: `swarmory act jobs.run --path tasks/my-task --harbor-agent oracle --attempts 1` (or `--harbor-agent nop`)",
+                "- Model trial or custom config: `swarmory act jobs.run --path tasks/my-task --harbor-agent claude-code --model claude-haiku-4-5 --attempts 3 [--env modal|docker]` or `--config configs/harbor.yaml`",
             ]
         if use_verb("jobs.cancel"):
-            lines.append("- Cancel a queued/running job: `swarmory act jobs.cancel --job_id j1`")
-        lines.append("- Inspect rollouts and artifacts from `harbor serve`: `swarmory read jobs --job_id j1` (lists rollouts), `--rollout <id>` (result + artifact map), `--artifact <name> [--tail 8000]` (downloads scrubbed log/trajectory)")
+            lines.append("- Cancel a queued/running job: `swarmory act jobs.cancel --job-id j1`")
+        lines.append("- Inspect rollouts and artifacts from `harbor serve`: `swarmory read jobs --job-id j1` (lists rollouts), `--rollout <id>` (result + artifact map), `--artifact <name> [--tail 8000]` (downloads scrubbed log/trajectory)")
 
     for verb, heading, bullets in (
         ("judge.submit", "## Judge Submission", ("- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",)),
         ("pages.publish", "## Review Pages", (
             '- Publish a review page: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
-            "- Use `--body` for short inline text or `--path` for a committed repository file pushed to your seat ref.",
+            "- Use `--body` for short inline text or `--path` for a committed repository file pushed to your agent ref.",
         )),
         ("compute.resize", "## Hardware", (
             '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',
@@ -347,7 +349,7 @@ def generate_guide(
         lines += ["", "## Additional Actions", ""]
         for action, schema in custom_actions:
             flags = " ".join(
-                f"[--{k} <{_fmt_spec(sp)}>]" if sp[0] == "opt" else f"--{k} <{_fmt_spec(sp)}>"
+                f"[--{k.replace('_', '-')} <{_fmt_spec(sp)}>]" if sp[0] == "opt" else f"--{k.replace('_', '-')} <{_fmt_spec(sp)}>"
                 for k, sp in schema.items()
             )
             lines.append(f"- `swarmory act {action}{' ' + flags if flags else ''}`")

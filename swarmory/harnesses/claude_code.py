@@ -27,7 +27,7 @@ class ClaudeCodeHarness(BaseHarness):
     home = ".claude"
     conversations = "projects"
     hooks = True
-    sandboxed = {
+    sandbox_env = {
         "IS_SANDBOX": "1",
         "DISABLE_TELEMETRY": "1",
         "DISABLE_ERROR_REPORTING": "1",
@@ -46,11 +46,11 @@ class ClaudeCodeHarness(BaseHarness):
         llm: Endpoint,
         *,
         model: str | None = None,
-        hooks_midturn: bool = False,
+        midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
     ) -> None:
         payload: dict[str, Any] = dict(config) if isinstance(config, dict) else {}
-        if hooks_midturn:
+        if midturn_inbox:
             payload["hooks"] = {**(payload.get("hooks") or {}), **POST_TOOL_HOOK}
         write_json(Path.home() / self.home / "settings.json", payload)
 

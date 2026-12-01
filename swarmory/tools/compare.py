@@ -9,15 +9,15 @@ def run_metrics(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any
     """Compute equal-budget outcomes (`*.score`), spend, lands, and communication metrics for a run."""
     run = Path(run_dir).resolve()
     f = fold_run_state(run, max_usd=max_usd)
-    seats = set(f["seats"])
-    n_seats = len(seats)
-    silent_frac = round((n_seats - len(f["active_speakers"] & seats)) / n_seats, 4) if n_seats else 0.0
-    mp = f["main_pulse"]
+    agents = set(f["agents"])
+    n_agents = len(agents)
+    silent_rate = round((n_agents - len(f["active_speakers"] & agents)) / n_agents, 4) if n_agents else 0.0
+    gs = f["git_summary"]
     return {
-        "run": run.name, "path": str(run), "seats": n_seats,
+        "run": run.name, "path": str(run), "agents": n_agents,
         "usd": f["spent"]["usd"], "tokens": f["spent"]["tokens"], "unpriced": f["spent"]["unpriced"], "turns": f["turns"],
-        "messages": f["messages"], "broadcasts": f["broadcasts"], "silent_seat_frac": silent_frac,
-        "lands": mp["lands"], "conflicts": mp["conflicts"],
+        "messages": f["messages"], "broadcasts": f["broadcasts"], "silent_agent_rate": silent_rate,
+        "lands": gs["lands"], "conflicts": gs["conflicts"],
         "scores": f["scores"], "best_score": f["best_score"], "cutoff_seq": f["cutoff_seq"],
     }
 

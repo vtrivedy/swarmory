@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git_repo`, `review`, `jobs`, `judge`, `embargo`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `review`, `jobs`, `judge`, `isolate`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 
@@ -13,12 +13,12 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | `on_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. |
 | `emit(ev, view)` | Right after `on_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
 | `route(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
-| `wake(seat, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
+| `wake(agent, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
 | `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates an automatic panel in the web viewer. |
 
 When `snapshot()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
 
-If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, why)`, `def before_tick(self, rt) -> bool`, or `def routes(self, rt) -> list[Route]`.
+If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, reason)`, `def before_tick(self, rt) -> bool`, or `def routes(self, rt) -> list[Route]`.
 
 ## Action schema types
 
@@ -31,13 +31,13 @@ Declare `actions` as a dict mapping action names to field specs. The core valida
 | `("float", lo, hi)` | Finite number from `lo` to `hi` inclusive. |
 | `("bool",)` | Boolean (`True` or `False`). |
 | `("enum", ("a", "b"))` | One of the listed strings. |
-| `("seat",)` | Name of a seat visible to the caller. |
+| `("agent",)` | Name of an agent visible to the caller. |
 | `("opt", inner_spec)` | Optional field matching `inner_spec` or `None`. |
 | `("list", scalar_spec, max_len)` | List of up to `max_len` items (at most 256). |
 
 ## Write and load a custom Extension
 
-Save a Python file next to `design.toml`. Set `group_scoped = True` if your Extension keeps separate state per group under `embargo = true`.
+Save a Python file next to `design.toml`. Set `team_scoped = True` if your Extension keeps separate state per team under `isolate = true`.
 
 ```python
 from swarmory.core import BaseExtension, EmittedEvent
@@ -45,7 +45,7 @@ from swarmory.core import BaseExtension, EmittedEvent
 
 class DecisionsExtension(BaseExtension):
     name = "decisions"
-    group_scoped = True
+    team_scoped = True
     actions = {
         "decisions.log": {
             "topic": ("str", 120),
@@ -65,22 +65,22 @@ class DecisionsExtension(BaseExtension):
             return [
                 EmittedEvent(
                     kind="decisions.recorded",
-                    group=ev.group,
-                    body={"by": ev.by, **ev.body},
+                    team=ev.team,
+                    body={"by": ev.by, "team": ev.team, **ev.body},
                 )
             ]
         return []
 
     def snapshot(self, query, view) -> dict:
-        grp = view.viewer_group
-        items = [x for x in self.items if grp is None or x.get("group") == grp]
+        team = view.viewer_team
+        items = [x for x in self.items if team is None or x.get("team") == team]
         return {"count": len(items), "items": items}
 ```
 
 Reference it in `design.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
 
 ```toml
-kit = "team"
+kit = "code"
 
 [[extension]]
 use = "./decisions_ext.py:DecisionsExtension"
@@ -91,33 +91,33 @@ When you launch a run, Swarmory wires up five things automatically:
 1. Adds `decisions.log` and its fields to every agent's `/guide`.
 2. Validates `swarmory act decisions.log` payloads and records them in `events.sqlite`.
 3. Uploads `./decisions_ext.py` into the Modal Volume when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
-4. Hashes the file's Python AST into the run config ID (`cid`) for reproducibility.
+4. Hashes the file's Python AST into `config_hash` for reproducibility.
 5. Renders a `decisions` tab in `swarmory view` backed by `snapshot()`.
 
 ## Built-in Extensions
 
 | Name | Role |
 | --- | --- |
-| `channels` | Public channels, private DMs (`--to <seat>` without `--channel`), threads, and `@mention` wakeups. |
+| `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads, and `@mention` wakeups. |
 | `issues` | Shared issue board with 300-second leases, atomic `claim_next`, and `needs` dependencies. |
-| `git_repo` | Bare `store.git`, static `seed.bundle`, per-seat push refs (`refs/seats/<seat>/head`), and bare `git.land` merges. |
-| `review` | Peer review (`review.ask`, `review.approve`) that can gate `git.land` when `require_review = true`. |
-| `jobs` | Async commit-pinned Harbor and verification job runner with per-seat and swarm concurrency caps. |
-| `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, and sealed holdout evaluation. |
-| `embargo` | Cross-group isolation across events, views, and per-group git repositories. |
-| `wake` | Controls agent wakeup cadence and optional settle delays. |
+| `git` | Bare `store.git`, static `seed.bundle`, per-agent push refs (`refs/agents/<agent>/head`), and bare `git.land` merges. |
+| `review` | Peer review (`review.ask`, `review.submit`) that can gate `git.land` when `require_review = true`. |
+| `jobs` | Async commit-pinned Harbor and verification job runner with per-agent and swarm concurrency caps. |
+| `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, and hidden holdout evaluation. |
+| `isolate` | Cross-team isolation across events, views, and per-team git repositories. |
+| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
 | `stagger` | Releases agents in startup batches (10 every 30s by default) to avoid provider rate-limit spikes. |
-| `winddown` | Posts automatic wrap-up notices when wall time, ticks, or budget run low. |
-| `stall` | Flags silent or crashed seats based on heartbeat and activity timeouts. |
+| `winddown` | Posts automatic wrap-up notices when wall time (`warn_seconds_left`), ticks, or budget (`budget_threshold`) run low. |
+| `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
 | `pages` | Agent-owned HTML and Markdown review pages (`pages.publish`) backed by inline text or committed git files. |
-| `compute` | Live per-seat hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
+| `compute` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
 
 ### Enabling `pages` (agent-owned review pages)
 
 `pages` is opt-in. Enable it in `design.toml` to let agents publish HTML or Markdown review pages that render in `swarmory view` (live and offline):
 
 ```toml
-kit = "team"
+kit = "code"
 
 [[extension]]
 use = "pages"
@@ -125,7 +125,7 @@ max_pages = 32
 max_page_bytes = 262144
 ```
 
-Agents publish either inline text or a file already committed to `git_repo`:
+Agents publish either inline text or a file already committed to `git`:
 
 ```sh
 swarmory act pages.publish --slug summary --title "Run Summary" --format markdown --body "# Results..." --pin
@@ -134,10 +134,10 @@ swarmory act pages.publish --slug dashboard --title "Benchmarks" --format html -
 
 ### Enabling `compute` (direct hardware pass-through)
 
-`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let seats request new `cpu`, `memory` (MiB), or `gpu` specs directly and respawn on the updated container:
+`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs directly and respawn on the updated container:
 
 ```toml
-kit = "team"
+kit = "code"
 
 [[extension]]
 use = "compute"
@@ -145,7 +145,7 @@ max_cpu = 16.0
 max_memory = 32768
 allow_gpu = true
 allowed_gpus = ["T4", "L4", "A10G"]
-max_resizes_per_seat = 10
+max_resizes_per_agent = 10
 ```
 
 Omit `allowed_gpus` to accept any valid Modal GPU spec string when `allow_gpu = true`. Agents request changes directly (and pass `--gpu none` to drop a GPU):

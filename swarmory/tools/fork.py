@@ -10,7 +10,7 @@ from typing import Any
 from swarmory.reader import connect_sqlite_ro
 
 
-def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, group_filter: str | None = None) -> None:
+def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, team_filter: str | None = None) -> None:
     if not repo_dir.is_dir():
         return
     seed_proc = subprocess.run(
@@ -19,19 +19,19 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, grou
     )
     seed_sha = seed_proc.stdout.strip() if seed_proc.returncode == 0 else None
     branch_tips: dict[str, str] = {}
-    seat_heads: dict[str, str] = {}
+    agent_heads: dict[str, str] = {}
     for ev in kept_events:
-        if group_filter is not None and ev.get("group") != group_filter:
+        if team_filter is not None and ev.get("team") != team_filter:
             continue
         kind, b = ev["kind"], ev["body"]
         if kind == "git.push":
-            seat = b.get("seat") or ev["by"]
-            if seat and b.get("sha"):
-                seat_heads[seat] = b["sha"]
+            agent = b.get("agent") or ev["by"]
+            if agent and b.get("sha"):
+                agent_heads[agent] = b["sha"]
         elif kind == "git.landed" and b.get("tip"):
             branch_tips[b.get("branch", "main")] = b["tip"]
-        elif kind in ("judge.score", "judge.verdict") and b.get("landed") and b.get("tip"):
-            branch_tips[b.get("line") or b.get("branch") or "main"] = b["tip"]
+        elif kind == "judge.score" and b.get("landed") and b.get("tip"):
+            branch_tips[b.get("branch") or "main"] = b["tip"]
 
     existing = subprocess.run(
         ["git", "--git-dir", str(repo_dir), "for-each-ref", "--format=%(refname)"],
@@ -45,15 +45,15 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, grou
                 cmds.append(f"update {ref} {tip}")
             else:
                 cmds.append(f"delete {ref}")
-        elif ref.startswith("refs/seats/"):
+        elif ref.startswith("refs/agents/"):
             parts = ref.split("/")
-            seat = parts[2] if len(parts) >= 3 else ""
-            if len(parts) == 4 and parts[3] == "head" and seat in seat_heads:
-                cmds.append(f"update {ref} {seat_heads[seat]}")
+            agent = parts[2] if len(parts) >= 3 else ""
+            if len(parts) == 4 and parts[3] == "head" and agent in agent_heads:
+                cmds.append(f"update {ref} {agent_heads[agent]}")
             else:
                 cmds.append(f"delete {ref}")
-    for seat, sha in seat_heads.items():
-        ref = f"refs/seats/{seat}/head"
+    for agent, sha in agent_heads.items():
+        ref = f"refs/agents/{agent}/head"
         if ref not in existing:
             cmds.append(f"update {ref} {sha}")
     if cmds:
@@ -94,7 +94,7 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
                 (int(at_seq),),
             )
         rows = dst_conn.execute(
-            "SELECT seq, ts, tick, by, kind, key, on_seq, to_seat, group_name, body_json, meta_json "
+            "SELECT seq, ts, tick, by, kind, key, on_seq, to_agent, team, body_json, meta_json "
             "FROM events ORDER BY seq ASC"
         ).fetchall()
         if not rows:
@@ -102,7 +102,7 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
         kept = [
             {
                 "seq": r[0], "ts": r[1], "tick": r[2], "by": r[3], "kind": r[4], "key": r[5],
-                "on": r[6], "to": r[7], "group": r[8], "body": json.loads(r[9]), "meta": json.loads(r[10]),
+                "on": r[6], "to": r[7], "team": r[8], "body": json.loads(r[9]), "meta": json.loads(r[10]),
             }
             for r in rows
         ]
@@ -110,13 +110,13 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
         dst_conn.close()
         src_conn.close()
 
-    # Copy and rewind bare store.git + per-group embargo views
+    # Copy and rewind bare store.git + per-team isolated views
     if (src / "store.git").is_dir():
         shutil.copytree(src / "store.git", dest / "store.git")
         _rewind_bare_repo(dest / "store.git", kept)
     if (src / "views").is_dir():
         shutil.copytree(src / "views", dest / "views")
-        for gdir in (dest / "views").glob("*.git"):
-            _rewind_bare_repo(gdir, kept, group_filter=gdir.stem)
+        for tdir in (dest / "views").glob("*.git"):
+            _rewind_bare_repo(tdir, kept, team_filter=tdir.stem)
 
     return dest

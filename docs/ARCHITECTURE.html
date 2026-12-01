@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Swarmory v4 — Interactive Architecture Diagram</title>
+<title>Swarmory — Interactive Architecture Diagram</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --card: #192030; --line: #283247;
@@ -52,7 +52,7 @@
 </head>
 <body>
 <header>
-  <h1>Swarmory v4 (0.5.0) Architecture</h1>
+  <h1>Swarmory (0.5.0) Architecture</h1>
   <span class="badge">Pure sync core · SQLite event log</span>
   <span class="badge">1 Modal App · 2 Disjoint Functions</span>
   <div class="flows">
@@ -60,7 +60,7 @@
     <button class="flow-btn" data-flow="llm">LLM Proxy</button>
     <button class="flow-btn" data-flow="coord">Channels &amp; Issues</button>
     <button class="flow-btn" data-flow="git">git.land Merge Queue</button>
-    <button class="flow-btn" data-flow="traces">FTS5 Traces &amp; Viewer</button>
+    <button class="flow-btn" data-flow="traces">Traces &amp; Viewer</button>
     <button class="flow-btn" data-flow="modal">Modal Security Boundary</button>
   </div>
 </header>
@@ -79,7 +79,7 @@
 
       <!-- Zones -->
       <rect class="zone" x="16" y="16" width="238" height="446"/>
-      <text class="zone-title" x="30" y="38">Ephemeral NVMe Sandboxes (Zero Secrets)</text>
+      <text class="zone-title" x="30" y="38">Ephemeral Sandboxes (Zero Secrets)</text>
 
       <rect class="zone" x="288" y="16" width="474" height="534" style="stroke:#38bdf8;"/>
       <text class="zone-title" x="304" y="38" style="fill:#7dd3fc;">1 Modal App: swarmory (or 2 Local Processes)</text>
@@ -107,7 +107,7 @@
       <text class="edge-label" data-flows="llm,modal" x="534" y="198">/internal/{hold,charge,pause}</text>
 
       <path class="edge" data-flows="coord,git,traces,modal" d="M 238 258 L 320 258"/>
-      <text class="edge-label" data-flows="coord,git,traces,modal" x="252" y="250">seat_token</text>
+      <text class="edge-label" data-flows="coord,git,traces,modal" x="252" y="250">agent_token</text>
 
       <path class="edge" data-flows="coord,git,llm" d="M 416 292 L 416 322"/>
       <path class="edge" data-flows="coord,git" d="M 498 360 L 538 360"/>
@@ -127,12 +127,12 @@
       <text class="edge-label" data-flows="traces,modal" x="260" y="564">ViewToken (RO 403 writes)</text>
 
       <path class="edge dashed" data-flows="traces" d="M 898 400 L 898 618"/>
-      <text class="edge-label" data-flows="traces" x="906" y="544">export / why / fork</text>
+      <text class="edge-label" data-flows="traces" x="906" y="544">export / explain / fork</text>
 
       <!-- Nodes: Sandboxes -->
-      <g class="node" data-id="seats" data-flows="llm,coord,git,traces,modal">
+      <g class="node" data-id="agents" data-flows="llm,coord,git,traces,modal">
         <rect x="32" y="66" width="206" height="106"/>
-        <text class="title" x="46" y="90">Agent Seats (2..250+)</text>
+        <text class="title" x="46" y="90">Agents (2..250+)</text>
         <text class="sub" x="46" y="109">claude-code · codex · agy · mock</text>
         <text class="sub" x="46" y="126">worker.py + stdlib client.py</text>
         <text class="sub" x="46" y="143">act · read · git-credential · inbox</text>
@@ -144,14 +144,14 @@
         <text class="title" x="46" y="230">Worker Loop &amp; Traces</text>
         <text class="sub" x="46" y="249">GET /deliver?wait=25</text>
         <text class="sub" x="46" y="266">POST /act (seen_cursor meta)</text>
-        <text class="sub" x="46" y="283">live harness.parse() -> /traces</text>
+        <text class="sub" x="46" y="283">live harness.parse() -&gt; /traces</text>
         <text class="sub" x="46" y="300">flock cursor · 30s heartbeat</text>
       </g>
 
       <g class="node" data-id="candidates" data-flows="git,modal">
         <rect x="32" y="344" width="206" height="98"/>
-        <text class="title" x="46" y="368">Sealed Candidate Sandboxes</text>
-        <text class="sub" x="46" y="387">git_repo verify_cmd / judge</text>
+        <text class="title" x="46" y="368">Isolated Grading Sandboxes</text>
+        <text class="sub" x="46" y="387">git verify_cmd / judge</text>
         <text class="sub" x="46" y="404">block_network=True</text>
         <text class="sub" x="46" y="421">setpriv --reuid=65534</text>
       </g>
@@ -168,8 +168,8 @@
       <g class="node" data-id="http_shell" data-flows="llm,coord,git,traces,modal">
         <rect x="320" y="224" width="410" height="68" style="stroke:#34d399;"/>
         <text class="title" x="336" y="246">swarmory/server.py — Async Starlette + WakeupHub</text>
-        <text class="sub" x="336" y="264">/act · /deliver · /heartbeat · /turn-end · /view/{ext,brief} · /op</text>
-        <text class="sub" x="336" y="280">/internal/* (gw_auth) · /api/* (RO ViewToken) · Service routes</text>
+        <text class="sub" x="336" y="264">/act · /deliver · /heartbeat · /turn-end · /state/{ext,overview} · /op</text>
+        <text class="sub" x="336" y="280">/internal/* (proxy_auth) · /api/* (RO ViewToken) · Service routes</text>
       </g>
 
       <g class="node" data-id="core" data-flows="llm,coord,git,modal">
@@ -177,30 +177,30 @@
         <text class="title" x="334" y="344">core/ (sync event log &amp; runtime)</text>
         <text class="sub" x="334" y="362">event_log · auth · budgets</text>
         <text class="sub" x="334" y="378">extensions · runtime</text>
-        <text class="sub" x="334" y="393">pure sync · 0 semicolons</text>
+        <text class="sub" x="334" y="393">pure sync · deterministic</text>
       </g>
 
       <g class="node" data-id="extensions" data-flows="coord,git">
         <rect x="538" y="322" width="192" height="78" style="stroke:#a78bfa;"/>
-        <text class="title" x="552" y="344">11 O(1) Extensions + Ext</text>
-        <text class="sub" x="552" y="362">channels · issues · git_repo</text>
-        <text class="sub" x="552" y="378">review · jobs · judge · embargo</text>
-        <text class="sub" x="552" y="393">+ ./my_ext.py:Ext (AST cid)</text>
+        <text class="title" x="552" y="344">13 Built-in Extensions + Custom</text>
+        <text class="sub" x="552" y="362">channels · issues · git · pages</text>
+        <text class="sub" x="552" y="378">review · jobs · judge · isolate</text>
+        <text class="sub" x="552" y="393">+ ./my_ext.py:Ext (config_hash)</text>
       </g>
 
       <g class="node" data-id="sqlite_wal" data-flows="coord,git,llm,modal">
         <rect x="320" y="436" width="178" height="82"/>
-        <text class="title" x="334" y="458">NVMe events.sqlite WAL</text>
+        <text class="title" x="334" y="458">Local events.sqlite</text>
         <text class="sub" x="334" y="476">synchronous=NORMAL</text>
         <text class="sub" x="334" y="492">event_topics WITHOUT ROWID</text>
-        <text class="sub" x="334" y="508">O(1) visible_seq cursor</text>
+        <text class="sub" x="334" y="508">indexed team_seq cursor</text>
       </g>
 
-      <g class="node" data-id="traces_fts" data-flows="traces">
+      <g class="node" data-id="traces_store" data-flows="traces">
         <rect x="538" y="436" width="192" height="82"/>
-        <text class="title" x="552" y="458">traces.sqlite (FTS5)</text>
+        <text class="title" x="552" y="458">traces.sqlite (Trace Search)</text>
         <text class="sub" x="552" y="476">live normalized JSONL</text>
-        <text class="sub" x="552" y="492">O(1) (count, bytes) quota</text>
+        <text class="sub" x="552" y="492">in-memory (count, bytes) quota</text>
         <text class="sub" x="552" y="508">GET /api/traces?q=...</text>
       </g>
 
@@ -216,10 +216,10 @@
       <g class="node" data-id="git_store" data-flows="git">
         <rect x="810" y="190" width="218" height="96"/>
         <text class="title" x="824" y="212">Bare store.git + seed.bundle</text>
-        <text class="sub" x="824" y="230">1 ref/seat: refs/seats/*/head</text>
-        <text class="sub" x="824" y="246">bare merge-tree + CAS main</text>
+        <text class="sub" x="824" y="230">1 ref/agent: refs/agents/*/head</text>
+        <text class="sub" x="824" y="246">bare merge-tree + atomic main</text>
         <text class="sub" x="824" y="262">gc.auto=0 · Semaphore(16)</text>
-        <text class="sub" x="824" y="278">views/&lt;group&gt;.git under embargo</text>
+        <text class="sub" x="824" y="278">views/&lt;team&gt;.git under isolate</text>
       </g>
 
       <g class="node" data-id="volume" data-flows="modal,traces">
@@ -227,7 +227,7 @@
         <text class="title" x="824" y="336">Modal Volume / Backup Dir</text>
         <text class="sub" x="824" y="354">periodic sqlite3.backup()</text>
         <text class="sub" x="824" y="370">atomic os.replace() + on end</text>
-        <text class="sub" x="824" y="386">NOT mounted on proxy or seats</text>
+        <text class="sub" x="824" y="386">NOT mounted on proxy or agents</text>
       </g>
 
       <g class="node" data-id="launcher" data-flows="modal,git">
@@ -250,14 +250,14 @@
       <g class="node" data-id="cli" data-flows="coord,git,modal">
         <rect x="374" y="612" width="310" height="74"/>
         <text class="title" x="388" y="634">Quiet CLI &amp; Stdlib MCP (0.5.0)</text>
-        <text class="sub" x="388" y="652">run · status · view · mcp · steer · stop · seat · budget</text>
-        <text class="sub" x="388" y="668">diff · apply · export · try · act · read · inbox</text>
+        <text class="sub" x="388" y="652">run · status · view · mcp · steer · stop · agent · budget</text>
+        <text class="sub" x="388" y="668">diff · apply · export · check · act · read · inbox</text>
       </g>
 
       <g class="node" data-id="tools" data-flows="traces,git">
         <rect x="716" y="612" width="312" height="74"/>
         <text class="title" x="730" y="634">Offline Research Tools (swarmory/tools/)</text>
-        <text class="sub" x="730" y="652">why (O(1) seen_cursor) · fork (SQLite + git rewind)</text>
+        <text class="sub" x="730" y="652">explain (seen_cursor) · fork (SQLite + git rewind)</text>
         <text class="sub" x="730" y="668">compare (equal-budget *.score + comms) · trajectories</text>
       </g>
     </svg>
@@ -271,37 +271,37 @@
     <ul id="ins-list">
       <li>Pure sync core: no <code>git</code>/<code>judge</code>/HTTP imports.</li>
       <li>1 Modal App with 2 disjoint ASGI functions: <code>proxy</code> (Volume-free, LLM keys only) and <code>server</code> (<code>max_containers=1</code>, zero LLM keys).</li>
-      <li><code>kits/chat.toml</code> runs git-free; <code>kits/team.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces SUTVA via <code>embargo</code>.</li>
+      <li><code>kits/chat.toml</code> runs git-free; <code>kits/code.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces team isolation via <code>isolate</code>.</li>
     </ul>
   </aside>
 </div>
 
 <script>
 const INFO = {
-  seats: {
-    title: "Ephemeral NVMe Agent Sandboxes",
-    tags: [["zero secrets", "sec"], ["stdlib-only CLI", "ok"], ["2..250+ seats", ""]],
-    desc: "Each seat runs in an ephemeral local process or Modal NVMe sandbox with zero LLM keys and zero shared RW Volume mounts.",
+  agents: {
+    title: "Ephemeral Agent Sandboxes",
+    tags: [["zero secrets", "sec"], ["stdlib-only CLI", "ok"], ["2..250+ agents", ""]],
+    desc: "Each agent runs in an ephemeral local process or Modal sandbox with zero LLM keys and zero shared RW Volume mounts.",
     items: [
-      "Harnesses: claude-code, codex, agy, mock behind swarmory/harnesses/base.py; random memorable seat names from 96-name pool.",
+      "Harnesses: claude-code, codex, agy, mock behind swarmory/harnesses/base.py; random memorable agent names from 96-name pool.",
       "Agent CLI subcommands (act, read, git-credential, inbox --hook) run with Python stdlib only.",
       "Modal outbound_domain_allowlist restricts egress exclusively to proxy and server hosts."
     ]
   },
   agent_cli: {
-    title: "SeatWorker & Stdlib SeatClient",
+    title: "AgentWorker & Stdlib AgentClient",
     tags: [["flock cursor", "ok"], ["live traces", ""]],
-    desc: "Drives each seat turn loop, heartbeats, conditional git setup, and line-aligned normalized trace streaming.",
+    desc: "Drives each agent turn loop, heartbeats, conditional git setup, and line-aligned normalized trace streaming.",
     items: [
       "Clones from static GET /seed.bundle ONLY when SWARMORY_HAS_GIT=1 (kits/chat.toml is 100% git-free).",
-      "Stamps meta.seen_cursor and meta.turn onto POST /act and POST /turn-end for O(1) causality.",
+      "Stamps meta.seen_cursor and meta.turn onto POST /act and POST /turn-end for delivery provenance.",
       "Flushes harness.parse() JSONL every ~2s to POST /traces/append; preserves sessions on transient 429/5xx."
     ]
   },
   candidates: {
-    title: "Sealed Candidate Sandboxes",
+    title: "Isolated Grading Sandboxes",
     tags: [["block_network=True", "sec"], ["UID 65534", "sec"]],
-    desc: "Isolated execution for git_repo optional verify_cmd and judge target grading / sealed holdout (k=3).",
+    desc: "Isolated execution for git optional verify_cmd and judge target grading / hidden holdout (holdout_runs=3).",
     items: [
       "Runs unprivileged via setpriv --reuid=65534 with network completely blocked.",
       "Reads swarmory/runner.py read-only; stdout FD 1 is isolated from candidate code."
@@ -314,17 +314,17 @@ const INFO = {
     items: [
       "Zero field whitelists and zero default tool-stripping; declarative 8-key proxy_policy only when configured.",
       "Single-source async LiteLLM pricing + compact fallback table; unpriced models log usd=None without fabricating spend.",
-      "asyncio.shield(post_charge) commits before SSE EOF; --upstream-proxy override; single-flight OAuth <=10 seats."
+      "asyncio.shield(post_charge) commits before SSE EOF; --upstream-proxy override; single-flight OAuth <=10 agents."
     ]
   },
   http_shell: {
     title: "Unified Async Server Shell",
     tags: [["Starlette", "ok"], ["WakeupHub", ""], ["max_containers=1", "sec"]],
-    desc: "Wraps pure sync Runtime in async Starlette with per-topic and per-seat asyncio.Event wakeups bridged via loop.call_soon_threadsafe.",
+    desc: "Wraps pure sync Runtime in async Starlette with per-topic and per-agent asyncio.Event wakeups bridged via loop.call_soon_threadsafe.",
     items: [
       "Zero race conditions: /deliver captures Event handles before querying SQLite event_topics.",
-      "Strict auth separation: seat tokens (/act, /deliver), op token (/op), RO ViewToken (/api/*, 403 on writes), gw_auth (/internal/*).",
-      "Mounts ServiceExtension routes (/git/*, /seed.bundle, /internal/push) and periodic sqlite3.backup()."
+      "Strict auth separation: agent tokens (/act, /deliver), op token (/op), RO ViewToken (/api/*, 403 on writes), proxy_auth (/internal/*).",
+      "Mounts ServiceExtension routes (/git/*, /seed.bundle) and periodic sqlite3.backup()."
     ]
   },
   core: {
@@ -334,35 +334,35 @@ const INFO = {
     items: [
       "2 protocols only: pure sync Extension + optional ServiceExtension.",
       "Depth-1 emit guard (depth 0 -> depth 1, never recursive) and stripped meta on agent delivery.",
-      "O(1) in-memory per-call holds (60s TTL sweep) + durable multi-axis budgets + SUTVA RunView enforcement."
+      "In-memory per-call holds (300s TTL sweep) + durable multi-axis budgets + team-isolated RunView enforcement."
     ]
   },
   extensions: {
-    title: "11 O(1) Built-in Extensions + External Loader",
-    tags: [["O(1) folded", "ok"], ["AST-hashed cid", "ext"]],
+    title: "13 Built-in Extensions + External Loader",
+    tags: [["incremental state", "ok"], ["AST config_hash", "ext"]],
     desc: "All coordination, git landing, grading, and isolation live outside core in swarmory/extensions/ or external ./my_ext.py:Ext modules.",
     items: [
-      "Team: channels, issues (300s min-heap leases, atomic claim_next), git_repo, jobs, review, stall, wake, stagger, winddown.",
-      "Eval: judge (emits judge.score + sealed holdout) and embargo (SUTVA routing wall + per-group git views).",
-      "Zero dead research/ plugins; researchers load custom extensions directly from TOML."
+      "Code & chat: channels, issues (300s min-heap leases, atomic claim_next), git, jobs, review, pages, compute, stall, wake, stagger, winddown.",
+      "Eval: judge (emits judge.score + judge.holdout) and isolate (team isolation wall + per-team git views).",
+      "Researchers load custom single-file extensions directly from design.toml."
     ]
   },
   sqlite_wal: {
-    title: "Local NVMe SQLite WAL",
+    title: "Local SQLite Event Log",
     tags: [["synchronous=NORMAL", "ok"], ["WITHOUT ROWID", ""]],
-    desc: "Direct serialized NVMe SQLite WAL delivering 10k-30k commits/s without background writer threads.",
+    desc: "Direct serialized local SQLite event log delivering high commit throughput without background writer threads.",
     items: [
       "events table enforces UNIQUE(by, kind, key) idempotency with SHA-256 payload_hash KeyMismatch checks.",
-      "event_topics(topic, visible_seq, event_seq) WITHOUT ROWID powers O(1) cursor pagination.",
+      "event_topics(topic, team_seq, event_seq) WITHOUT ROWID powers indexed cursor pagination.",
       "Rebuilds event_topics automatically when replaying imported JSONL logs."
     ]
   },
-  traces_fts: {
-    title: "Live Normalized Traces & SQLite FTS5",
-    tags: [["FTS5 search", "ok"], ["path guard", "sec"]],
-    desc: "Local NVMe JSONL + SQLite FTS5 store (swarmory/traces.py) with O(1) in-memory per-seat (count, bytes) quota cache.",
+  traces_store: {
+    title: "Live Normalized Traces & Search",
+    tags: [["Trace Search", "ok"], ["path guard", "sec"]],
+    desc: "Local JSONL + SQLite full-text trace store (swarmory/traces.py) with in-memory per-agent (count, bytes) quota cache.",
     items: [
-      "Cross-seat search via GET /api/traces?q=&seat=&kind=&limit=50.",
+      "Cross-agent search via GET /api/traces?q=&agent=&kind=&limit=50.",
       "Strict ERR_FILE_RE + is_relative_to() path-traversal validation on .err uploads.",
       "export_trajectories() merges events, *.score outcomes, traces, and optional llm_calls."
     ]
@@ -378,29 +378,29 @@ const INFO = {
   },
   git_store: {
     title: "Bare store.git & Merge Queue (git.land)",
-    tags: [["bare merge-tree", "ok"], ["1 ref/seat", "sec"]],
+    tags: [["bare merge-tree", "ok"], ["1 ref/agent", "sec"]],
     desc: "Shared bare repository with static seed.bundle, gc.auto=0, Semaphore(16) on git http-backend, and millisecond bare merge-tree landing.",
     items: [
-      "Pre-receive hook enforces REMOTE_USER == SWARMORY_SEAT, refs/seats/<seat>/head only, and path/mode/collision guards.",
-      "git.land performs bare git merge-tree --write-tree + CAS update-ref with optional off-lock sandbox verify_cmd.",
-      "Isolated views/<group>.git created only when embargo is active."
+      "Pre-receive hook enforces REMOTE_USER == SWARMORY_AGENT, refs/agents/<agent>/head only, and path/mode/collision guards.",
+      "git.land performs bare git merge-tree --write-tree + atomic update-ref with optional off-lock sandbox verify_cmd.",
+      "Isolated views/<team>.git created only when isolate is active."
     ]
   },
   volume: {
     title: "Modal Volume / Backup Destination",
     tags: [["server-only mount", "sec"], ["atomic replace", "ok"]],
-    desc: "Durable persistence via 10-line sqlite3.Connection.backup() + atomic os.replace() every 30-60s and on shutdown.",
+    desc: "Durable persistence via sqlite3.Connection.backup() + atomic os.replace() every 30-60s and on shutdown.",
     items: [
-      "Never mounted on proxy function or seat sandboxes.",
-      "Cold-starting Modal server restores events.sqlite back onto fast local NVMe automatically."
+      "Never mounted on proxy function or agent sandboxes.",
+      "Cold-starting Modal server restores events.sqlite back onto fast local storage automatically."
     ]
   },
   launcher: {
     title: "AsyncLauncher & 2-Second Preflight",
     tags: [["2s preflight", "ok"], ["0-leak teardown", "ok"]],
-    desc: "Reconciles seat sandboxes across local processes and Modal with bounded wave concurrency and live operator controls.",
+    desc: "Reconciles agent sandboxes across local processes and Modal with bounded wave concurrency and live operator controls.",
     items: [
-      "Preflight checks sandbox, seats, harnesses, model routes, credentials, and OAuth <=10 seat / max_containers=1 guards.",
+      "Preflight checks sandbox, agents, harnesses, model routes, credentials, and OAuth <=10 agent / max_containers=1 guards.",
       "Handles live op.{add,remove,restart,budget,steer,stop} and tracks heartbeat liveness."
     ]
   },
@@ -409,7 +409,7 @@ const INFO = {
     tags: [["zero-build HTML", "ok"], ["true RO offline", "ok"], ["RO ViewToken 403", "sec"]],
     desc: "Single-file zero-build UI served from swarmory/viewer/view.html (or custom --ui path) over an async non-blocking 2.5s cached ViewerState.",
     items: [
-      "Patterns & comms heatmaps, public vs. private DM separation, time-travel replay, per-agent Did/Saw/Session Trace, commit diffs, FTS5 search, and auto-rendered plugin panels.",
+      "Activity & comms heatmaps, public vs. private DM separation, time-travel replay, per-agent Did/Saw/Session Trace, commit diffs, Trace Search, and auto-rendered extension panels.",
       "Offline ViewerState opens TraceStore(read_only=True) without mutating disk; all POST/PUT/PATCH/DELETE on /api/* return 403 read_only."
     ]
   },
@@ -418,8 +418,8 @@ const INFO = {
     tags: [["stdlib agent CLI", "ok"], ["stdio MCP", "ok"]],
     desc: "Direct operator CLI and stdlib JSON-RPC 2.0 MCP server with lazy imports so agent-side commands stay 100% stdlib-only.",
     items: [
-      "Operator: run (--budget <usd|none>, S10 seed stripping), status, view (--ui), mcp, steer, stop, seat {add,remove,restart}, budget, diff, apply, export, why, fork, compare, try.",
-      "Agent (stdlib-only): act, read <ext|brief>, git-credential, inbox [--hook]."
+      "Operator: run (--budget <usd|none>, seed secret stripping), status, view (--ui), mcp, steer, stop, agent {add,remove,restart}, budget, diff, apply, export, explain, fork, compare, check.",
+      "Agent (stdlib-only): act, read <ext|overview>, git-credential, inbox [--hook]."
     ]
   },
   tools: {
@@ -427,9 +427,9 @@ const INFO = {
     tags: [["zero core weight", "ext"]],
     desc: "Post-run analysis directly over exported events.sqlite, traces, and store.git.",
     items: [
-      "why.py proves causal delivery via O(1) meta.seen_cursor watermarks and event_topics.",
-      "fork.py truncates events.sqlite at at_seq and rewinds refs/seats/*/head and refs/heads/*.",
-      "compare.py computes equal-budget *.score outcomes, messages, broadcasts, and silent_seat_frac."
+      "explain.py explains event visibility via meta.seen_cursor checkpoints and event_topics.",
+      "fork.py truncates events.sqlite at at_seq and rewinds refs/agents/*/head and refs/heads/*.",
+      "compare.py computes equal-budget *.score outcomes, messages, broadcasts, and silent_agent_rate."
     ]
   }
 };

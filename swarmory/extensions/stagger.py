@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from swarmory.core.extensions import BaseExtension, Event, RunView
-from swarmory.extensions.view import group_seats, snapshot_groups
+from swarmory.extensions.view import agents_in_team, snapshot_teams
 
 
 class StaggerExtension(BaseExtension):
@@ -12,7 +12,7 @@ class StaggerExtension(BaseExtension):
 
     name = "stagger"
     needs: tuple[str, ...] = ()
-    group_scoped = True
+    team_scoped = True
 
     def __init__(
         self,
@@ -27,21 +27,21 @@ class StaggerExtension(BaseExtension):
         self.lead = lead
         self._released_waves: dict[str, int] = {}
 
-    def _ordered_seats(self, seats: tuple[str, ...]) -> tuple[str, ...]:
-        if self.lead and self.lead in seats:
-            return (self.lead, *(s for s in seats if s != self.lead))
-        return seats
+    def _ordered_agents(self, agents: tuple[str, ...]) -> tuple[str, ...]:
+        if self.lead and self.lead in agents:
+            return (self.lead, *(a for a in agents if a != self.lead))
+        return agents
 
-    def _ready_issues_count(self, group: str, view: RunView) -> int:
+    def _ready_issues_count(self, team: str, view: RunView) -> int:
         iss_ext = view.ext("issues")
-        return int(iss_ext.ready_count(group, view.now)) if iss_ext is not None and hasattr(iss_ext, "ready_count") else 0
+        return int(iss_ext.ready_count(team, view.now)) if iss_ext is not None and hasattr(iss_ext, "ready_count") else 0
 
-    def _waves_open(self, group: str, total_seats: int, view: RunView) -> int:
-        if total_seats <= self.batch_size:
+    def _waves_open(self, team: str, total_agents: int, view: RunView) -> int:
+        if total_agents <= self.batch_size:
             return 1
-        max_waves = (total_seats + self.batch_size - 1) // self.batch_size
-        open_waves = self._released_waves.get(group, 1)
-        if self._ready_issues_count(group, view) >= 1:
+        max_waves = (total_agents + self.batch_size - 1) // self.batch_size
+        open_waves = self._released_waves.get(team, 1)
+        if self._ready_issues_count(team, view) >= 1:
             open_waves = max_waves
         else:
             elapsed = max(0.0, view.now - view.started_at)
@@ -50,33 +50,33 @@ class StaggerExtension(BaseExtension):
             if self.max_wait_ticks > 0:
                 open_waves = max(open_waves, 1 + int(view.tick // self.max_wait_ticks))
         open_waves = min(open_waves, max_waves)
-        self._released_waves[group] = open_waves
+        self._released_waves[team] = open_waves
         return open_waves
 
     def on_event(self, ev: Event) -> None:
-        if ev.kind in ("a.issues.open", "issues.unblocked") and ev.group is not None:
-            self._released_waves[ev.group] = max(self._released_waves.get(ev.group, 1), 2)
+        if ev.kind in ("a.issues.open", "issues.unblocked") and ev.team is not None:
+            self._released_waves[ev.team] = max(self._released_waves.get(ev.team, 1), 2)
 
-    def wake(self, seat: str, pending_count: int, view: RunView) -> int | None:
-        grp = view.group(seat)
-        seats = self._ordered_seats(group_seats(view, grp))
-        if len(seats) <= self.batch_size or seat not in seats:
+    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None:
+        team = view.team(agent)
+        agents = self._ordered_agents(agents_in_team(view, team))
+        if len(agents) <= self.batch_size or agent not in agents:
             return view.tick
-        seat_wave = seats.index(seat) // self.batch_size
-        if seat_wave == 0 or seat_wave < self._waves_open(grp, len(seats), view):
+        agent_wave = agents.index(agent) // self.batch_size
+        if agent_wave == 0 or agent_wave < self._waves_open(team, len(agents), view):
             return view.tick
         return view.tick + 1
 
-    def _snapshot_group(self, grp: str, view: RunView) -> dict[str, Any]:
-        seats = self._ordered_seats(group_seats(view, grp))
-        dormant = len(seats) <= self.batch_size
+    def _snapshot_team(self, team: str, view: RunView) -> dict[str, Any]:
+        agents = self._ordered_agents(agents_in_team(view, team))
+        dormant = len(agents) <= self.batch_size
         return {
-            "group": grp, "dormant": dormant, "batch_size": self.batch_size,
-            "seats_in_group": len(seats), "waves_released": 1 if dormant else self._waves_open(grp, len(seats), view),
+            "team": team, "dormant": dormant, "batch_size": self.batch_size,
+            "agents_in_team": len(agents), "waves_released": 1 if dormant else self._waves_open(team, len(agents), view),
         }
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = snapshot_groups(view, params.get("group"))
-        if target_group is not None:
-            return self._snapshot_group(target_group, view)
-        return {"batch_size": self.batch_size, "groups": {g: self._snapshot_group(g, view) for g in groups}}
+        target_team, teams = snapshot_teams(view, params.get("team"))
+        if target_team is not None:
+            return self._snapshot_team(target_team, view)
+        return {"batch_size": self.batch_size, "teams": {t: self._snapshot_team(t, view) for t in teams}}

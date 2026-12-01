@@ -1,9 +1,9 @@
-"""Swarmory v4 execution sandboxes (local subprocess + 1-App/2-Function Modal)."""
+"""Swarmory execution sandboxes (local subprocess + 1-App/2-Function Modal)."""
 from __future__ import annotations
 
 from typing import Any
 
-from .base import ALLOWED_SEAT_TOKENS, FORBIDDEN_SEAT_ENV, Sandbox, SandboxError, check_seat_env, parse_resources, validate_net
+from .base import ALLOWED_AGENT_TOKENS, FORBIDDEN_AGENT_ENV, Sandbox, SandboxError, check_agent_env, parse_resources, validate_net
 from .local import LocalSandbox, build_runner_spec, extract_tree, grade_tree, json_eq, run_sandbox_cases, verify_tree_cmd
 from .modal import (
     DEFAULT_APP_NAME,
@@ -41,11 +41,11 @@ __all__ = [
     "LocalSandbox",
     "ModalSandbox",
     "make_sandbox",
-    "check_seat_env",
+    "check_agent_env",
     "parse_resources",
     "validate_net",
-    "FORBIDDEN_SEAT_ENV",
-    "ALLOWED_SEAT_TOKENS",
+    "FORBIDDEN_AGENT_ENV",
+    "ALLOWED_AGENT_TOKENS",
     "extract_tree",
     "build_runner_spec",
     "run_sandbox_cases",

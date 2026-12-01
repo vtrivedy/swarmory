@@ -35,7 +35,7 @@ class CodexHarness(BaseHarness):
         llm: Endpoint,
         *,
         model: str | None = None,
-        hooks_midturn: bool = False,
+        midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
     ) -> None:
         home = Path.home() / self.home
@@ -56,7 +56,7 @@ class CodexHarness(BaseHarness):
             f"{extra_tables}",
             encoding="utf-8",
         )
-        write_json(home / "hooks.json", {"hooks": POST_TOOL_HOOK} if hooks_midturn else {})
+        write_json(home / "hooks.json", {"hooks": POST_TOOL_HOOK} if midturn_inbox else {})
 
     def cmd(
         self,

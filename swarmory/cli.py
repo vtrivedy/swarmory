@@ -1,15 +1,15 @@
-"""Plain, quiet Swarmory v4 CLI (top-level stdlib-only for sandboxed agent commands)."""
+"""Plain, quiet Swarmory CLI (top-level stdlib-only for sandboxed agent commands)."""
 import argparse, asyncio, json, os, secrets, shutil, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from swarmory.client import Refused, SeatClient, build_op_payload, post_op, read_seat_token, resolve_op_target
-from swarmory.config import KITS_DIR, load_design, load_mission, parse_team_spec
+from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_agent_token, resolve_op_target
+from swarmory.config import KITS_DIR, load_design, load_mission, parse_agents_spec
 from swarmory.core import Runtime
-from swarmory.reader import connect_sqlite_ro, effective_seat_state, fold_run_state
-from swarmory.registry import compute_cid, load_extensions
-from swarmory.tools import compare_runs, fork_run, why_event
+from swarmory.reader import connect_sqlite_ro, effective_agent_state, fold_run_state
+from swarmory.registry import compute_config_hash, load_extensions
+from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.traces import export_trajectories
 
 BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
@@ -26,22 +26,22 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "issues.comment": {"id": ("str", 64), "text": ("str", 4096)},
     "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", ("done", "wontfix", "duplicate")))},
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "jobs.run": {"path": ("str", 256), "agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
+    "jobs.run": {"path": ("str", 256), "harbor_agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
-    "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024))},
+    "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "note": ("opt", ("str", 1024))},
     "pages.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "body": ("opt", ("str", 4096)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "summary": ("opt", ("str", 300)), "pin": ("opt", ("bool",))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
-    "review.approve": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
+    "review.submit": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
 }
 
 _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
-_CID_EPHEMERAL_KEYS = frozenset({"run_id", "mission_dir", "cid", "modal_app", "proxy_url", "seed_path"})
+_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "mission_dir", "config_hash", "modal_app", "proxy_url", "seed_path"})
 
 
-def _canonical_cid_design(cfg: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in cfg.items() if k not in _CID_EPHEMERAL_KEYS}
+def _canonical_hash_design(cfg: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in cfg.items() if k not in _CONFIG_HASH_EPHEMERAL_KEYS}
 
 
 def _is_stripped_seed_file(name: str, *, keep_agent_docs: bool = False) -> bool:
@@ -68,7 +68,7 @@ def _copy_seed_entry(fp: Path, dst_fp: Path, src_resolved: Path, *, keep_agent_d
 
 
 def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = False) -> None:
-    """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs (S10)."""
+    """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs."""
     src_resolved = src_root.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
     if (src_resolved / ".git").exists():
@@ -110,22 +110,22 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
 
 def build_status_report(run_dir: Path) -> dict[str, Any]:
     f, now = fold_run_state(run_dir), time.time()
-    seats, mp = f["seats"], f["main_pulse"]
-    seat_views = {s: (i, *effective_seat_state(i, now)) for s, i in sorted(seats.items())}
-    paused = [s for s, (_i, st, _w) in seat_views.items() if st == "paused"]
-    errs = [s for s, (i, st, _w) in seat_views.items() if i["last_error"] and st != "removed"]
-    if f["ended"]: health, reasons = "ended", [f"run ended ({f['end_why']})"]
-    elif paused: health, reasons = "paused", [f"{len(paused)} seat(s) paused on upstream backoff"]
-    elif errs: health, reasons = "degraded", [f"{len(errs)} seat(s) reported refusals/errors"]
-    else: health, reasons = "healthy", [f"{sum(st != 'removed' for _i, st, _w in seat_views.values())} active seat(s)"]
-    if mp["lands"]: reasons.append(f"{mp['lands']} landed commit(s) on main")
-    if mp["conflicts"]: reasons.append(f"{mp['conflicts']} merge conflict(s)")
+    agents, gs = f["agents"], f["git_summary"]
+    agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
+    paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
+    errs = [a for a, (i, st, _w) in agent_views.items() if i["last_error"] and st != "removed"]
+    if f["ended"]: status, summary = "ended", [f"run ended ({f['end_reason']})"]
+    elif paused: status, summary = "paused", [f"{len(paused)} agent(s) paused on upstream backoff"]
+    elif errs: status, summary = "degraded", [f"{len(errs)} agent(s) reported refusals/errors"]
+    else: status, summary = "healthy", [f"{sum(st != 'removed' for _i, st, _w in agent_views.values())} active agent(s)"]
+    if gs["lands"]: summary.append(f"{gs['lands']} landed commit(s) on main")
+    if gs["conflicts"]: summary.append(f"{gs['conflicts']} merge conflict(s)")
     return {
-        "run_id": f["run_id"], "health": health, "reasons": reasons, "tick": f["tick"], "ended": f["ended"],
-        "end_why": f["end_why"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"], "main_pulse": mp,
-        "seats": {s: {"group": i["group"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
-                      "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
-                  for s, (i, st, wait_s) in seat_views.items()},
+        "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],
+        "end_reason": f["end_reason"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"], "git_summary": gs,
+        "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                       "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
+                   for a, (i, st, wait_s) in agent_views.items()},
     }
 
 
@@ -173,7 +173,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 
 def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path | None, Path | None, str | None, Path | None]:
-    if not args.design and not args.team:
+    if not args.design and not args.agents:
         for raw_dir in (getattr(args, "mission", None), getattr(args, "path", None)):
             if raw_dir:
                 cand = Path(raw_dir).resolve()
@@ -182,8 +182,8 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
                     args.design = str(cand_dir / "design.toml")
                     break
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
-    elif args.team: design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
-    else: raise SystemExit("error: specify --design <path> or --team harness:model[=count]")
+    elif args.agents: design = load_design(parse_agents_spec(args.agents, kit=args.kit), kits_dir=KITS_DIR)
+    else: raise SystemExit("error: specify --design <path> or --agents harness:model[=count]")
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
@@ -228,7 +228,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         (run_dir / "BRIEF.md").write_text(brief_text, encoding="utf-8")
 
     staged_seed, eff_seed = None, seed_src
-    if any(e.get("use") == "git_repo" for e in design.get("extension") or ()) and (seed_src is not None or brief_text is not None):
+    if any(e.get("use") == "git" for e in design.get("extension") or ()) and (seed_src is not None or brief_text is not None):
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
         if seed_src is not None and seed_src.is_dir():
             _copy_seed_tree(seed_src, staged_seed, keep_agent_docs=bool(getattr(args, "keep_agent_docs", False)))
@@ -274,10 +274,10 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
         ext_base = Path(args.design).resolve().parent if args.design else None
         exts, hashes = load_extensions(
-            [({**e, "seed_path": str(seed_path)} if e.get("use") == "git_repo" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
+            [({**e, "seed_path": str(seed_path)} if e.get("use") == "git" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
             base_dir=ext_base,
         )
-        cfg["cid"] = compute_cid(_canonical_cid_design(cfg), hashes)
+        cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
         (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
         if args.sandbox == "modal":
@@ -293,17 +293,17 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         from swarmory.sandboxes import make_sandbox
         from swarmory.server import create_app
 
-        sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "gateway")}
+        sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
         rt = Runtime(run_dir, cfg, sec, extensions=exts)
         server_app = create_app(rt)
         srv, srv_task, server_url = await _start_local_uvicorn(server_app)
 
-        proxy = ProxyServer(runs={cfg["run_id"]: (server_url, rt.gw_auth)}, default_run=cfg["run_id"], subscription=args.subscription,
+        proxy = ProxyServer(runs={cfg["run_id"]: (server_url, rt.proxy_auth)}, default_run=cfg["run_id"], subscription=args.subscription,
                             upstream_proxy=args.upstream_proxy, record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None)
         px_srv, px_task, proxy_url = await _start_local_uvicorn(create_proxy_app(proxy))
         rt.config["proxy_url"] = proxy_url
 
-        (run_dir / "live.json").write_text(json.dumps({"run_id": cfg["run_id"], "url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2), encoding="utf-8")
+        (run_dir / "live.json").write_text(json.dumps({"run_id": cfg["run_id"], "server_url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2), encoding="utf-8")
         launcher = AsyncLauncher(rt, make_sandbox("local"), server_url=server_url, proxy_url=proxy_url, run_timeout_seconds=eff_seconds)
         server_app.state.server_runtime.op_callback = launcher.reconcile_op
         try:
@@ -328,17 +328,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(r, indent=2))
         return 0
-    mp = r["main_pulse"]
+    gs = r["git_summary"]
     unp = int(r["spent"].get("unpriced") or 0)
     unp_s = f"  unpriced={unp}" if unp else ""
-    print(f"{r['run_id']}  health={r['health']}  tick={r['tick']}  usd=${r['spent']['usd']:.4f}  tokens={r['spent']['tokens']}{unp_s}")
-    print(f"  why: {'; '.join(r['reasons'])}")
-    print(f"  main: {mp['lands']} lands, {mp['pushes']} pushes, {mp['conflicts']} conflicts ({' '.join(f'{b}:{s[:8]}' for b, s in mp['tips'].items()) or 'none'})")
-    groups = {info["group"] for info in r["seats"].values()}
-    show_group = len(groups) > 1 or any(g != "all" for g in groups)
-    for seat, info in r["seats"].items():
-        grp_col = f"{info['group']:8s} " if show_group else ""
-        print(f"  {seat:16s} {grp_col}{info['state']:8s} turn={info['turn']:<3d} ${info['usd']:.4f}" + (f"  err={info['last_error']}" if info["last_error"] else ""))
+    print(f"{r['run_id']}  status={r['status']}  tick={r['tick']}  usd=${r['spent']['usd']:.4f}  tokens={r['spent']['tokens']}{unp_s}")
+    print(f"  summary: {'; '.join(r['summary'])}")
+    print(f"  git: {gs['lands']} lands, {gs['pushes']} pushes, {gs['conflicts']} conflicts ({' '.join(f'{b}:{s[:8]}' for b, s in gs['tips'].items()) or 'none'})")
+    teams = {info["team"] for info in r["agents"].values()}
+    show_team = len(teams) > 1 or any(t != "default" for t in teams)
+    for agent, info in r["agents"].items():
+        team_col = f"{info['team']:8s} " if show_team else ""
+        print(f"  {agent:16s} {team_col}{info['state']:8s} turn={info['turn']:<3d} ${info['usd']:.4f}" + (f"  err={info['last_error']}" if info["last_error"] else ""))
     return 0
 
 
@@ -366,7 +366,7 @@ def _cmd_op_simple(args: argparse.Namespace) -> int:
             token=getattr(args, "token", None),
             use_env=True,
         )
-        action = args.seat_cmd if args.cmd == "seat" else args.cmd
+        action = args.agent_cmd if args.cmd == "agent" else args.cmd
         payload = build_op_payload(action, **vars(args))
         ev = post_op(url, token, payload)
     except ValueError as exc:
@@ -390,15 +390,15 @@ def _cmd_diff_or_apply(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_why(args: argparse.Namespace) -> int:
-    res = why_event(Path(args.run), args.seat, seq=args.seq)
+def _cmd_explain(args: argparse.Namespace) -> int:
+    res = explain_event(Path(args.run), args.agent, seq=args.seq)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
-        groups = res.get("groups") or [res.get("group", "all")]
-        show_group = len(groups) > 1 or res.get("group") != "all"
-        grp_part = f" group={res['group']}" if show_group else ""
-        print(f"why run={res['run']} seat={res['seat']}{grp_part} max_seen_cursor={res['max_seen_cursor']}")
+        teams = res.get("teams") or [res.get("team", "default")]
+        show_team = len(teams) > 1 or res.get("team") != "default"
+        team_part = f" team={res['team']}" if show_team else ""
+        print(f"explain run={res['run']} agent={res['agent']}{team_part} seen_up_to={res['seen_up_to']}")
         for e in res["events"]:
             print(f"  #{e['seq']} {e['kind']} -> {e['verdict']} ({e['reason']})")
     return 0
@@ -412,17 +412,17 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     cap_s = f"${res['budget_usd']:.4f}" if res["budget_usd"] is not None else "uncapped"
     print(f"compare (budget={cap_s})")
     for r in res["runs"]:
-        print(f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_seat_frac']:.0%} lands={r['lands']} scores={r['best_score']}")
+        print(f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_agent_rate']:.0%} lands={r['lands']} scores={r['best_score']}")
     return 0
 
 
-def _cmd_try(args: argparse.Namespace) -> int:
-    from swarmory.selftest import run_try_checks
-    res = asyncio.run(run_try_checks())
+def _cmd_check(args: argparse.Namespace) -> int:
+    from swarmory.selftest import run_checks
+    res = asyncio.run(run_checks())
     if args.json: print(json.dumps(res, indent=2))
     else:
         for c in res["checks"]: print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['name']}")
-        print(f"{sum(c['ok'] for c in res['checks'])}/{len(res['checks'])} PASS  Digest: {res['digest']}")
+        print(f"{sum(c['ok'] for c in res['checks'])}/{len(res['checks'])} PASS")
     return 0 if res["ok"] else 1
 
 
@@ -444,7 +444,7 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
     if spec is not None:
         tag = spec[0]
         if tag == "opt": return _coerce_cli_val(raw, spec[1])
-        if tag in ("str", "enum", "seat"): return raw
+        if tag in ("str", "enum", "agent"): return raw
         if tag == "int": return int(raw)
         if tag == "float": return float(raw)
         if tag == "bool":
@@ -465,40 +465,20 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
     return raw
 
 
-def _parse_act_body(action: str, raw_json_body: str | None, raw_body: str | None, extra: list[str]) -> dict[str, Any]:
+def _parse_act_body(action: str, raw_json: str | None, raw_body: str | None, extra: list[str]) -> dict[str, Any]:
     schema = BUILTIN_ACTION_SCHEMAS.get(action, {})
     body: dict[str, Any] = {}
-    if raw_json_body is not None:
+    if raw_json is not None:
         try:
-            parsed = json.loads(raw_json_body)
+            parsed = json.loads(raw_json)
         except ValueError as exc:
-            raise SystemExit(f"error: --json-body must be a valid JSON object ({exc})") from None
+            raise SystemExit(f"error: --json must be a valid JSON object ({exc})") from None
         if not isinstance(parsed, dict):
-            raise SystemExit("error: --json-body must be a JSON object")
+            raise SystemExit("error: --json must be a JSON object")
         body.update(parsed)
     pairs = _parse_extra_flags(extra, "act")
     if raw_body is not None:
-        if raw_json_body is not None:
-            if "body" in schema or not schema:
-                pairs.setdefault("body", []).append(raw_body)
-            else:
-                raise SystemExit("error: cannot pass both --json-body and --body for this action")
-        else:
-            has_body_field = "body" in schema or (not schema and bool(pairs))
-            used_as_envelope = False
-            if not has_body_field or not pairs:
-                try:
-                    parsed_b = json.loads(raw_body)
-                except ValueError:
-                    parsed_b = None
-                if isinstance(parsed_b, dict) and (not has_body_field or not schema or any(k in schema for k in parsed_b)):
-                    body.update(parsed_b)
-                    used_as_envelope = True
-            if not used_as_envelope:
-                if has_body_field:
-                    pairs.setdefault("body", []).append(raw_body)
-                else:
-                    raise SystemExit("error: --body must be a JSON object for this action (or use --json-body)")
+        pairs.setdefault("body", []).append(raw_body)
     for fn, vals in pairs.items():
         sp = schema.get(fn)
         is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
@@ -516,8 +496,8 @@ def _parse_act_body(action: str, raw_json_body: str | None, raw_body: str | None
 
 
 def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
-    body = _parse_act_body(args.action, getattr(args, "json_body", None), args.body, extra)
-    try: print(json.dumps(SeatClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.on)))
+    body = _parse_act_body(args.action, getattr(args, "json_payload", None), args.body, extra)
+    try: print(json.dumps(AgentClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.reply_to)))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
         return 1
@@ -530,7 +510,7 @@ def _cmd_read(args: argparse.Namespace, extra: list[str]) -> int:
         raise SystemExit(f"error: invalid extension name {ext!r}")
     params = {k: vals[-1] for k, vals in _parse_extra_flags(extra, "read").items()}
     try:
-        print(json.dumps(SeatClient.from_env().view(ext, params or None), indent=2))
+        print(json.dumps(AgentClient.from_env().state(ext, params or None), indent=2))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
         return 1
@@ -540,21 +520,21 @@ def _cmd_read(args: argparse.Namespace, extra: list[str]) -> int:
 def _cmd_git_credential(args: argparse.Namespace) -> int:
     if (args.op or "get").strip().lower() != "get": return 0
     attrs = {k.strip(): v.strip() for ln in sys.stdin.read().splitlines() if "=" in ln for k, v in (ln.split("=", 1),)}
-    if (surl := os.environ.get("SWARMORY_URL", "")) and attrs.get("host"):
+    if (surl := os.environ.get("SWARMORY_SERVER_URL", "")) and attrs.get("host"):
         exp = urlsplit(surl)
         if attrs["host"] not in (exp.netloc or exp.hostname or "", exp.hostname or ""): return 0
-    seat, token = os.environ.get("SWARMORY_SEAT", ""), read_seat_token()
-    if not seat or not token: return 1
-    sys.stdout.write(f"username={seat}\npassword={token}\n")
+    agent, token = os.environ.get("SWARMORY_AGENT", ""), read_agent_token()
+    if not agent or not token: return 1
+    sys.stdout.write(f"username={agent}\npassword={token}\n")
     return 0
 
 
 def _cmd_inbox(args: argparse.Namespace) -> int:
-    client = SeatClient.from_env()
+    client = AgentClient.from_env()
     res = client.deliver(after=args.after, limit=args.limit, wait=0.0 if args.hook else float(args.wait))
     events = res.get("events") or []
     if args.hook:
-        events = [e for e in events if e.get("by") != client.seat]
+        events = [e for e in events if e.get("by") != client.agent]
         if not events: return 0
         text = "New swarm updates:\n" + "\n".join(f"[{e.get('seq')}] {e.get('by')} {e.get('kind')}: {json.dumps(e.get('body') or {}, separators=(',', ':'))}" for e in events)
         try:
@@ -570,11 +550,11 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="swarmory", description="Swarmory v4 CLI")
+    ap = argparse.ArgumentParser(prog="swarmory", description="Swarmory CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
     def _op_flags(p: argparse.ArgumentParser) -> None:
         p.add_argument("--run", help="Path to active run directory containing live.json")
-        p.add_argument("--url", help="Override live server URL (or SWARMORY_URL)")
+        p.add_argument("--url", help="Override live server URL (or SWARMORY_SERVER_URL)")
         p.add_argument("--token", help="Override operator bearer token (or SWARMORY_OP_TOKEN)")
         p.add_argument("--json", action="store_true", help="Output raw JSON")
 
@@ -584,12 +564,12 @@ def build_parser() -> argparse.ArgumentParser:
         ("--goal", {"help": "Inline mission goal text or path to a BRIEF.md file"}),
         ("--mission", {"help": "Path to a mission directory or mission.toml"}),
         ("--design", {"help": "Path to a design.toml file"}),
-        ("--team", {"help": "Quick team spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "team", "help": "Kit preset(s) when using --team, comma-separated (e.g. team, chat, eval,blind; default: team)"}),
+        ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
+        ("--kit", {"default": "code", "help": "Kit preset(s) when using --agents, comma-separated (e.g. code, chat, eval,no-web; default: code)"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped; omits clobbering design.toml)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
-        ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Seat execution backend (default: local)"}),
-        ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 seats)"}),
+        ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Agent execution backend (default: local)"}),
+        ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 agents)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
         ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
         ("--keep-agent-docs", {"action": "store_true", "help": "Keep target repo AGENTS.md/CLAUDE.md/GEMINI.md in staged seed copy"}),
@@ -616,23 +596,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     pst = sub.add_parser("steer", help="Send operator steer")
     pst.add_argument("text", help="Steer message text")
-    pst.add_argument("--to", default=None, help="Target seat or group name (default: broadcast)")
+    pst.add_argument("--to", default=None, help="Target agent or team name (default: broadcast)")
     _op_flags(pst)
     pst.set_defaults(fn=_cmd_op_simple)
 
     psp = sub.add_parser("stop", help="Stop live run")
-    psp.add_argument("--why", default="operator", help="Stop reason recorded in sys.end")
+    psp.add_argument("--reason", default="operator", help="Stop reason")
     _op_flags(psp)
     psp.set_defaults(fn=_cmd_op_simple)
 
-    pseat = sub.add_parser("seat", help="Manage live seats")
-    ssub = pseat.add_subparsers(dest="seat_cmd", required=True)
-    for sc, shelp in (("add", "Add a seat to a live run"), ("remove", "Remove a seat from a live run"), ("restart", "Restart a seat in a live run")):
-        p = ssub.add_parser(sc, help=shelp)
-        p.add_argument("name", help="Seat name")
+    pagent = sub.add_parser("agent", help="Manage live agents")
+    asub = pagent.add_subparsers(dest="agent_cmd", required=True)
+    for sc, shelp in (("add", "Add an agent to a live run"), ("remove", "Remove an agent from a live run"), ("restart", "Restart an agent in a live run")):
+        p = asub.add_parser(sc, help=shelp)
+        p.add_argument("name", help="Agent name")
         _op_flags(p)
         if sc == "add":
-            p.add_argument("--group", default="all", help="Seat group name (default: all)")
+            p.add_argument("--team", default="default", help="Team name (default: default)")
             p.add_argument("--harness", help="Harness name (claude-code, codex, agy, mock)")
             p.add_argument("--model", help="Model identifier")
         elif sc == "restart":
@@ -641,7 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(fn=_cmd_op_simple)
 
     pb = sub.add_parser("budget", help="Update live budget limits")
-    pb.add_argument("node", help="Budget node: 'run', 'group/<g>', or 'seat/<s>'")
+    pb.add_argument("scope", help="Budget scope: 'run', 'team/<t>', or 'agent/<a>'")
     pb.add_argument("--usd", type=float, help="New USD budget cap")
     pb.add_argument("--tokens", type=int, help="New token budget cap")
     _op_flags(pb)
@@ -663,12 +643,12 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--format", choices=("bundle", "trajectories"), default="bundle", help="Export format (default: bundle)")
     pe.set_defaults(fn=lambda a: (print(json.dumps(export_run_bundle(Path(a.run), Path(a.out), fmt=a.format), indent=2)), 0)[1])
 
-    pw = sub.add_parser("why", help="Explain event visibility and refusals")
-    pw.add_argument("run", help="Path to run directory")
-    pw.add_argument("seat", help="Seat name to inspect")
-    pw.add_argument("--seq", type=int, default=None, help="Specific event sequence number to explain")
-    pw.add_argument("--json", action="store_true", help="Output raw JSON")
-    pw.set_defaults(fn=_cmd_why)
+    px = sub.add_parser("explain", help="Explain event visibility and refusals for an agent")
+    px.add_argument("run", help="Path to run directory")
+    px.add_argument("agent", help="Agent name to inspect")
+    px.add_argument("--seq", type=int, default=None, help="Specific event sequence number to explain")
+    px.add_argument("--json", action="store_true", help="Output raw JSON")
+    px.set_defaults(fn=_cmd_explain)
 
     pf = sub.add_parser("fork", help="Fork a run at sequence number")
     pf.add_argument("run", help="Path to source run directory")
@@ -683,25 +663,24 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--json", action="store_true", help="Output raw JSON")
     pc.set_defaults(fn=_cmd_compare)
 
-    pt = sub.add_parser("try", help="Run zero-credential offline smoke verification")
+    pt = sub.add_parser("check", help="Run zero-credential offline smoke verification")
     pt.add_argument("--json", action="store_true", help="Output raw JSON")
-    pt.set_defaults(fn=_cmd_try)
+    pt.set_defaults(fn=_cmd_check)
 
-    pa = sub.add_parser("act", help="Agent CLI: submit a coordination act")
+    pa = sub.add_parser("act", help="Agent CLI: submit a coordination action")
     pa.add_argument("action", help="Action name, e.g. channels.send, issues.claim_next, git.land")
     for f, kw in (
-        ("--to", {"help": "Optional target seat or group"}),
-        ("--on", {"type": int, "help": "Optional referenced event sequence number"}),
+        ("--to", {"help": "Optional target agent or team"}),
+        ("--reply-to", {"type": int, "dest": "reply_to", "help": "Optional referenced event sequence number"}),
         ("--key", {"help": "Optional idempotency key"}),
-        ("--json-body", {"help": "Optional raw JSON object body (merged with extra --field flags)"}),
-        ("--body", {"help": "Action body field (plain text for issues.open/pages.publish) or JSON object body"}),
-        ("--json", {"action": "store_true", "help": "Output raw JSON"}),
+        ("--json", {"dest": "json_payload", "help": "Optional raw JSON object payload (merged with extra --field flags)"}),
+        ("--body", {"help": "Action body text field (e.g. for issues.open, pages.publish)"}),
     ):
         pa.add_argument(f, **kw)
     pa.set_defaults(fn=_cmd_act, accept_extra=True)
 
-    prd = sub.add_parser("read", help="Agent CLI: read extension snapshot (GET /view/<ext> or /view/brief)")
-    prd.add_argument("ext", help="Extension name (issues, channels, jobs, git_repo, brief, or custom)")
+    prd = sub.add_parser("read", help="Agent CLI: read extension state (GET /state/<ext> or /state/overview)")
+    prd.add_argument("ext", help="Extension name (issues, channels, jobs, git, overview, or custom)")
     prd.set_defaults(fn=_cmd_read, accept_extra=True)
 
     pgc = sub.add_parser("git-credential", help="Agent CLI: git credential helper")

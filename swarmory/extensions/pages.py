@@ -1,4 +1,4 @@
-"""Pages extension: agent-owned HTML/Markdown review pages with inline or git-backed content and SUTVA isolation."""
+"""Pages extension: agent-owned HTML/Markdown review pages with inline or git-backed content and team isolation."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,8 +7,8 @@ from typing import Any
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, EmittedEvent, Event, RouteDirective, RunView
-from swarmory.extensions.git_repo import commit_error_refusal, run_git
-from swarmory.extensions.view import GroupScopedExtension, scope_group
+from swarmory.extensions.git import commit_error_refusal, run_git
+from swarmory.extensions.view import TeamScopedExtension, scope_team
 from swarmory.paths import check_path
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -56,13 +56,13 @@ def _attach_active_render(out: dict[str, Any], active_entry: dict[str, Any] | No
         out["_html" if active_entry["format"] == "html" else "_markdown"] = active_entry["content"]
 
 
-class _GroupPages:
+class _TeamPages:
     def __init__(self) -> None:
         self.pages: dict[str, dict[str, Any]] = {}
         self.pinned: str | None = None
 
 
-class PagesExtension(GroupScopedExtension[_GroupPages]):
+class PagesExtension(TeamScopedExtension[_TeamPages]):
     """Agent-owned review pages (HTML/Markdown) backed by inline body or committed git blobs."""
 
     name = "pages"
@@ -74,7 +74,7 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         max_page_bytes: int = 262144,
         store_path: str | Path | None = None,
     ) -> None:
-        super().__init__(_GroupPages)
+        super().__init__(_TeamPages)
         self.max_pages = max(1, int(max_pages))
         self.max_page_bytes = max(1, int(max_page_bytes))
         self._store_path: Path | None = Path(store_path) if store_path else None
@@ -100,20 +100,20 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
             return Refusal("bad_schema", f"invalid page slug {slug!r}; use lowercase [a-z0-9][a-z0-9_-]*")
         if bool(body.get("body")) == bool(body.get("path")):
             return Refusal("bad_schema", "provide exactly one of body or path")
-        st = self._grp(act.group)
+        st = self._team(act.team)
         if slug not in st.pages and len(st.pages) >= self.max_pages:
-            return Refusal("too_many_pages", f"group reached max pages ({self.max_pages})", 429)
+            return Refusal("too_many_pages", f"team reached max pages ({self.max_pages})", 429)
         if body.get("path"):
-            if not view.has_ext("git_repo"):
-                return Refusal("no_git_repo", "path requires git_repo extension")
+            if not view.has_ext("git"):
+                return Refusal("no_git", "path requires git extension")
             try:
                 check_path(body["path"])
             except Refusal as ref:
                 return ref
-            git_ext = view.ext("git_repo")
+            git_ext = view.ext("git")
             if getattr(git_ext, "_store_path", None) is None or not git_ext.store_path.is_dir():
-                return Refusal("no_git_repo", "git_repo store is not initialized")
-            sha, err = git_ext.resolve_seat_commit(act.by, body.get("commit"), group=act.group, fallback_to_branch=True)
+                return Refusal("no_git", "git store is not initialized")
+            sha, err = git_ext.resolve_agent_commit(act.by, body.get("commit"), team=act.team, fallback_to_branch=True)
             if sha is None:
                 return commit_error_refusal(err, body.get("commit"), act.by)
             _, blob_err = _read_git_blob_checked(git_ext.store_path, sha, body["path"], self.max_page_bytes)
@@ -126,19 +126,19 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
             return []
         body = ev.body
         commit: str | None = None
-        if view.has_ext("git_repo"):
-            git_ext = view.ext("git_repo")
+        if view.has_ext("git"):
+            git_ext = view.ext("git")
             if getattr(git_ext, "_store_path", None) is not None:
                 self._store_path = git_ext.store_path
             if body.get("path"):
-                commit, _ = git_ext.resolve_seat_commit(ev.by, body.get("commit"), group=ev.group, fallback_to_branch=True)
+                commit, _ = git_ext.resolve_agent_commit(ev.by, body.get("commit"), team=ev.team, fallback_to_branch=True)
         elif body.get("path"):
             commit = body.get("commit")
         return [
             EmittedEvent(
                 kind="pages.published",
                 key=f"page:{ev.seq}",
-                group=ev.group,
+                team=ev.team,
                 on=ev.seq,
                 body={
                     "slug": body["slug"], "title": body["title"], "format": body["format"],
@@ -156,7 +156,7 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
     def on_event(self, ev: Event) -> None:
         if ev.kind != "pages.published" or not (slug := ev.body.get("slug")):
             return
-        b, st = ev.body, self._grp(ev.group)
+        b, st = ev.body, self._team(ev.team)
         prev = st.pages.get(slug)
         st.pages[slug] = {
             "slug": slug,
@@ -174,15 +174,15 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         if b.get("pin") is True or st.pinned is None:
             st.pinned = slug
 
-    def _snapshot_group(self, grp: str, store_path: Path | None, compact: bool) -> dict[str, Any]:
-        st = self._grp(grp)
+    def _snapshot_team(self, team: str, store_path: Path | None, compact: bool) -> dict[str, Any]:
+        st = self._team(team)
         ordered = sorted(st.pages.values(), key=lambda p: (0 if p["slug"] == st.pinned else 1, -int(p["seq"]), p["slug"]))
         active_slug = st.pinned if st.pinned in st.pages else (ordered[0]["slug"] if ordered else None)
         meta_pages = [
             {k: p.get(k) for k in ("slug", "title", "format", "version", "by", "seq", "summary", "path", "commit")}
             for p in ordered
         ]
-        out: dict[str, Any] = {"group": grp, "count": len(meta_pages), "pinned": active_slug, "pages": meta_pages}
+        out: dict[str, Any] = {"team": team, "count": len(meta_pages), "pinned": active_slug, "pages": meta_pages}
         if compact:
             return out
         full_pages: list[dict[str, Any]] = []
@@ -200,45 +200,45 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         return out
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
+        target_team = scope_team(view, params.get("team"))
         compact = bool(params.get("compact"))
         eff_store = self._store_path
-        if eff_store is None and view.has_ext("git_repo"):
-            git_ext = view.ext("git_repo")
+        if eff_store is None and view.has_ext("git"):
+            git_ext = view.ext("git")
             if getattr(git_ext, "_store_path", None) is not None:
                 eff_store = self._store_path = git_ext.store_path
-        populated = sorted(g for g, st in self._groups.items() if g != "_global" and st.pages)
-        all_groups = sorted((set(self._groups) | set(view.groups)) - {"_global"})
-        if target_group is None:
+        populated = sorted(t for t, st in self._teams.items() if t != "_global" and st.pages)
+        all_teams = sorted((set(self._teams) | set(view.teams)) - {"_global"})
+        if target_team is None:
             if len(populated) == 1:
-                target_group = populated[0]
+                target_team = populated[0]
             elif not populated:
-                if "_global" in self._groups and self._groups["_global"].pages:
-                    target_group = "_global"
-                elif len(all_groups) == 1:
-                    target_group = all_groups[0]
-        if target_group is not None:
-            return self._snapshot_group(target_group, eff_store, compact)
+                if "_global" in self._teams and self._teams["_global"].pages:
+                    target_team = "_global"
+                elif len(all_teams) == 1:
+                    target_team = all_teams[0]
+        if target_team is not None:
+            return self._snapshot_team(target_team, eff_store, compact)
         if not populated:
             return {"count": 0, "pinned": None, "pages": [], **({} if compact else {"_pages": []})}
 
-        by_group = {g: self._snapshot_group(g, eff_store, compact) for g in populated}
+        by_team = {t: self._snapshot_team(t, eff_store, compact) for t in populated}
         combined_meta = sorted(
-            ({"group": g, **pm} for g in populated for pm in by_group[g]["pages"]),
-            key=lambda p: (-int(p["seq"]), p["group"], p["slug"]),
+            ({"team": t, **pm} for t in populated for pm in by_team[t]["pages"]),
+            key=lambda p: (-int(p["seq"]), p["team"], p["slug"]),
         )
         if compact:
-            return {"count": len(combined_meta), "pinned": combined_meta[0]["slug"] if combined_meta else None, "pages": combined_meta, "groups": by_group}
+            return {"count": len(combined_meta), "pinned": combined_meta[0]["slug"] if combined_meta else None, "pages": combined_meta, "teams": by_team}
 
         combined_full: list[dict[str, Any]] = []
         pinned_candidates: list[tuple[int, str, dict[str, Any]]] = []
-        for g in populated:
-            gs = by_group[g]
-            for pf in gs.get("_pages") or ():
-                scoped_slug = f"{g}/{pf['slug']}"
-                entry = {**pf, "slug": scoped_slug, "group": g}
+        for t in populated:
+            ts = by_team[t]
+            for pf in ts.get("_pages") or ():
+                scoped_slug = f"{t}/{pf['slug']}"
+                entry = {**pf, "slug": scoped_slug, "team": t}
                 combined_full.append(entry)
-                if pf["slug"] == gs.get("pinned"):
+                if pf["slug"] == ts.get("pinned"):
                     pinned_candidates.append((int(pf["seq"]), scoped_slug, entry))
         pinned_candidates.sort(key=lambda item: (-item[0], item[1]))
         active_entry = pinned_candidates[0][2] if pinned_candidates else (combined_full[0] if combined_full else None)
@@ -246,7 +246,7 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         combined_full.sort(key=lambda p: (0 if p["slug"] == active_slug else 1, -int(p["seq"]), p["slug"]))
         out: dict[str, Any] = {
             "count": len(combined_meta), "pinned": active_slug,
-            "pages": combined_meta, "_pages": combined_full, "groups": by_group,
+            "pages": combined_meta, "_pages": combined_full, "teams": by_team,
         }
         _attach_active_render(out, active_entry)
         return out

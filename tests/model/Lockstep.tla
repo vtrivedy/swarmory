@@ -1,81 +1,81 @@
 ---------------------------- MODULE Lockstep ----------------------------
-(* Rev 3 BSP Lockstep driver: non-blocking submit, active/waiting/restarting seat
+(* BSP Lockstep driver: non-blocking submit, active/waiting/restarting agent
    states, paused turn retry without burning ticks, deterministic verdict flush
    at tick boundary, and strict quiescent exit (only when no future deliveries,
    WAIT entries, or emit hooks exist). *)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Seats, MaxTick, HasEmit
+CONSTANTS Agents, MaxTick, HasEmit
 
 VARIABLES
     tick,        \* logical tick
-    seatState,   \* [Seats -> {"waiting", "active", "restarting"}]
-    paused,      \* [Seats -> BOOLEAN]
-    buffered,    \* subset of Seats with pending verdicts to flush at tick boundary
+    agentState,  \* [Agents -> {"waiting", "active", "restarting"}]
+    paused,      \* [Agents -> BOOLEAN]
+    buffered,    \* subset of Agents with pending verdicts to flush at tick boundary
     hasFuture,   \* BOOLEAN: future heap (deliver_tick > tick) or WAIT entries exist
     ended        \* "none" | "ticks" | "quiescent"
 
-vars == <<tick, seatState, paused, buffered, hasFuture, ended>>
+vars == <<tick, agentState, paused, buffered, hasFuture, ended>>
 
-AllWaiting == \A s \in Seats : seatState[s] = "waiting"
+AllWaiting == \A a \in Agents : agentState[a] = "waiting"
 
 Init ==
     /\ tick = 0
-    /\ seatState = [s \in Seats |-> "waiting"]
-    /\ paused = [s \in Seats |-> FALSE]
+    /\ agentState = [a \in Agents |-> "waiting"]
+    /\ paused = [a \in Agents |-> FALSE]
     /\ buffered = {}
     /\ hasFuture = FALSE
     /\ ended = "none"
 
-StartTurn(s) ==
+StartTurn(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "waiting"
-    /\ seatState' = [seatState EXCEPT ![s] = "active"]
+    /\ agentState[a] = "waiting"
+    /\ agentState' = [agentState EXCEPT ![a] = "active"]
     /\ UNCHANGED <<tick, paused, buffered, hasFuture, ended>>
 
-Submit(s) ==
+Submit(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "active"
-    /\ buffered' = buffered \cup {s}
-    /\ UNCHANGED <<tick, seatState, paused, hasFuture, ended>>
+    /\ agentState[a] = "active"
+    /\ buffered' = buffered \cup {a}
+    /\ UNCHANGED <<tick, agentState, paused, hasFuture, ended>>
 
-ScheduleFuture(s) ==
+ScheduleFuture(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "active"
+    /\ agentState[a] = "active"
     /\ hasFuture' = TRUE
-    /\ UNCHANGED <<tick, seatState, paused, buffered, ended>>
+    /\ UNCHANGED <<tick, agentState, paused, buffered, ended>>
 
-PauseTurn(s) ==
+PauseTurn(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "active"
-    /\ ~paused[s]
-    /\ paused' = [paused EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<tick, seatState, buffered, hasFuture, ended>>
+    /\ agentState[a] = "active"
+    /\ ~paused[a]
+    /\ paused' = [paused EXCEPT ![a] = TRUE]
+    /\ UNCHANGED <<tick, agentState, buffered, hasFuture, ended>>
 
-ResumeTurn(s) ==
+ResumeTurn(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "active"
-    /\ paused[s]
-    /\ paused' = [paused EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<tick, seatState, buffered, hasFuture, ended>>
+    /\ agentState[a] = "active"
+    /\ paused[a]
+    /\ paused' = [paused EXCEPT ![a] = FALSE]
+    /\ UNCHANGED <<tick, agentState, buffered, hasFuture, ended>>
 
-EndTurn(s) ==
+EndTurn(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "active"
-    /\ ~paused[s]
-    /\ seatState' = [seatState EXCEPT ![s] = "waiting"]
+    /\ agentState[a] = "active"
+    /\ ~paused[a]
+    /\ agentState' = [agentState EXCEPT ![a] = "waiting"]
     /\ UNCHANGED <<tick, paused, buffered, hasFuture, ended>>
 
-RestartSeat(s) ==
+RestartAgent(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "waiting"
-    /\ seatState' = [seatState EXCEPT ![s] = "restarting"]
+    /\ agentState[a] = "waiting"
+    /\ agentState' = [agentState EXCEPT ![a] = "restarting"]
     /\ UNCHANGED <<tick, paused, buffered, hasFuture, ended>>
 
-CompleteRestart(s) ==
+CompleteRestart(a) ==
     /\ ended = "none"
-    /\ seatState[s] = "restarting"
-    /\ seatState' = [seatState EXCEPT ![s] = "waiting"]
+    /\ agentState[a] = "restarting"
+    /\ agentState' = [agentState EXCEPT ![a] = "waiting"]
     /\ UNCHANGED <<tick, paused, buffered, hasFuture, ended>>
 
 AdvanceTick ==
@@ -84,22 +84,22 @@ AdvanceTick ==
     /\ buffered' = {}
     /\ IF ~hasFuture /\ ~HasEmit /\ tick > 0
        THEN /\ ended' = "quiescent"
-            /\ UNCHANGED <<tick, seatState, paused, hasFuture>>
+            /\ UNCHANGED <<tick, agentState, paused, hasFuture>>
        ELSE IF tick >= MaxTick
        THEN /\ ended' = "ticks"
-            /\ UNCHANGED <<tick, seatState, paused, hasFuture>>
+            /\ UNCHANGED <<tick, agentState, paused, hasFuture>>
        ELSE /\ tick' = tick + 1
             /\ hasFuture' \in {FALSE, hasFuture}
-            /\ UNCHANGED <<seatState, paused, ended>>
+            /\ UNCHANGED <<agentState, paused, ended>>
 
 Terminated ==
     /\ ended # "none"
     /\ UNCHANGED vars
 
 Next ==
-    \/ (\E s \in Seats : StartTurn(s) \/ Submit(s) \/ ScheduleFuture(s)
-                         \/ PauseTurn(s) \/ ResumeTurn(s) \/ EndTurn(s)
-                         \/ RestartSeat(s) \/ CompleteRestart(s))
+    \/ (\E a \in Agents : StartTurn(a) \/ Submit(a) \/ ScheduleFuture(a)
+                          \/ PauseTurn(a) \/ ResumeTurn(a) \/ EndTurn(a)
+                          \/ RestartAgent(a) \/ CompleteRestart(a))
     \/ AdvanceTick
     \/ Terminated
 
@@ -109,7 +109,7 @@ NoPrematureQuiescence ==
     (ended = "quiescent") => (~hasFuture /\ ~HasEmit /\ AllWaiting)
 
 NoVacuousTickBurn ==
-    [][(\E s \in Seats : paused[s]) => (tick' = tick)]_vars
+    [][(\E a \in Agents : paused[a]) => (tick' = tick)]_vars
 
 DeterministicVerdictOrder ==
     (ended # "none") => (buffered = {})

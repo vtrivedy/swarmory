@@ -1,4 +1,4 @@
-"""Modal v4 sandbox: 1-App/2-Function disjoint ASGI stack, ephemeral NVMe seats, setpriv candidates, and run_modal_swarm()."""
+"""Modal sandbox: 1-App/2-Function disjoint ASGI stack, ephemeral agents, setpriv candidates, and run_modal_swarm()."""
 from __future__ import annotations
 
 import asyncio
@@ -20,19 +20,19 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
-from .base import SandboxError, check_seat_env, filter_sandbox_env, parse_resources, validate_net
+from .base import SandboxError, check_agent_env, filter_sandbox_env, parse_resources, validate_net
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 _R = TypeVar("_R")
 
-DEFAULT_APP_NAME = "swarmory-v4"
-DEFAULT_VOLUME_NAME = "swarmory-v4-data"
+DEFAULT_APP_NAME = "swarmory"
+DEFAULT_VOLUME_NAME = "swarmory-data"
 PROXY_SECRET_NAME = "swarmory-proxy-secrets"
 SERVER_SECRET_NAME = "swarmory-server-secrets"
-DATA_DIR = "/data"
-NVME_DIR = "/tmp/swarmory-nvme"
-SEAT_WORKDIR = "/var/lib/swarmory-seat"
+BACKUP_DIR = "/data"
+WORK_DIR = "/tmp/swarmory-work"
+AGENT_WORKDIR = "/var/lib/swarmory-agent"
 CODE_DIR = "/opt/swarmory"
 CACHE_DIR = "/tmp/cache"
 MAX_SANDBOX_TIMEOUT = 24 * 3600 - 60
@@ -42,7 +42,7 @@ CANDIDATE_SIZE = {"cpu": (0.25, 1.0), "memory": (256, 512)}
 SERVER_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}
 PROXY_SIZE = {"cpu": (0.5, 2.0), "memory": (512, 1024)}
 
-SEAT_CACHES = {
+AGENT_CACHES = {
     "XDG_CACHE_HOME": CACHE_DIR, "PIP_CACHE_DIR": f"{CACHE_DIR}/pip",
     "UV_CACHE_DIR": f"{CACHE_DIR}/uv", "UV_TOOL_DIR": f"{CACHE_DIR}/uv-tools",
     "UV_TOOL_BIN_DIR": f"{CACHE_DIR}/bin", "UV_PYTHON_INSTALL_DIR": f"{CACHE_DIR}/uv-python",
@@ -51,11 +51,12 @@ SEAT_CACHES = {
 
 # Non-suffix proxy keys (*_API_KEY, *_OAUTH_TOKEN, SWARMORY_PROXY_* are matched by pattern in split_disjoint_env).
 PROXY_EXACT_KEYS: frozenset[str] = frozenset({
-    "HF_TOKEN", "CODEX_AUTH_JSON", "SWARMORY_GW_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY",
+    "HF_TOKEN", "CODEX_AUTH_JSON", "SWARMORY_PROXY_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY",
+    "SWARMORY_ANTHROPIC_URL", "SWARMORY_OPENAI_URL", "SWARMORY_GEMINI_URL", "SWARMORY_PRICING_URL",
 })
 
 SERVER_EXACT_KEYS: frozenset[str] = frozenset({
-    "SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_GW_AUTH",
+    "SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_PROXY_AUTH",
     "MODAL_ENVIRONMENT", "SWARMORY_MODAL_APP", "SWARMORY_AGENT_IMAGE", "SWARMORY_CANDIDATE_IMAGE",
 })
 
@@ -81,13 +82,13 @@ def _modal(mod: Any = None) -> Any:
 
 
 def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] = ()) -> dict[str, dict[str, str]]:
-    """Partition environment into disjoint `proxy` (LLM + service keys + gw_auth) and `server` (master/Modal + gw_auth)."""
+    """Partition environment into disjoint `proxy` (LLM + service keys + proxy_auth) and `server` (master/Modal + proxy_auth)."""
     extra = {k.upper() for k in extra_proxy_keys}
     proxy_env: dict[str, str] = {}
     server_env: dict[str, str] = {}
     for k, v in env.items():
         ku = k.upper()
-        if ku == "SWARMORY_GW_AUTH":
+        if ku == "SWARMORY_PROXY_AUTH":
             proxy_env[k] = server_env[k] = v
         elif ku in SERVER_EXACT_KEYS or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")):
             server_env[k] = v
@@ -105,7 +106,7 @@ def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
     return image.run_commands(
         f"printf '#!/bin/sh\\nPYTHONPATH={CODE_DIR} exec python3 -m swarmory.cli \"$@\"\\n' "
         f"> /usr/local/bin/swarmory && chmod 755 /usr/local/bin/swarmory "
-        f"&& mkdir -p {SEAT_WORKDIR} && chmod 1777 {SEAT_WORKDIR}"
+        f"&& mkdir -p {AGENT_WORKDIR} && chmod 1777 {AGENT_WORKDIR}"
     ).env({"PYTHONPATH": CODE_DIR})
 
 
@@ -210,28 +211,28 @@ def proxy_asgi_app() -> Any:
 
     run_id = os.environ.get("SWARMORY_RUN_ID", "default")
     proxy = ProxyServer(
-        runs={run_id: (os.environ["SWARMORY_SERVER_URL"], os.environ["SWARMORY_GW_AUTH"])},
+        runs={run_id: (os.environ["SWARMORY_SERVER_URL"], os.environ["SWARMORY_PROXY_AUTH"])},
         default_run=run_id,
-        subscription=os.environ.get("SWARMORY_OAUTH_MODE", "0") in ("1", "true", "True"),
+        subscription=os.environ.get("SWARMORY_SUBSCRIPTION", "0") in ("1", "true", "True"),
         upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None,
     )
     return create_proxy_asgi(proxy)
 
 
 def server_asgi_app() -> Any:
-    """Module-level Modal `@app.asgi_app` entrypoint for the max_containers=1 NVMe WAL server."""
+    """Module-level Modal `@app.asgi_app` entrypoint for the max_containers=1 server."""
     from swarmory.config import load_design, load_mission
     from swarmory.core import Runtime
     from swarmory.registry import load_extensions
     from swarmory.server import create_app
 
     run_id = os.environ.get("SWARMORY_RUN_ID", "default")
-    nvme_run = Path(os.environ.get("SWARMORY_NVME_DIR", NVME_DIR)) / "runs" / run_id
-    backup_run = Path(os.environ.get("SWARMORY_DATA_DIR", DATA_DIR)) / "runs" / run_id
-    nvme_run.mkdir(parents=True, exist_ok=True)
+    work_run = Path(os.environ.get("SWARMORY_WORK_DIR", WORK_DIR)) / "runs" / run_id
+    backup_run = Path(os.environ.get("SWARMORY_BACKUP_DIR", BACKUP_DIR)) / "runs" / run_id
+    work_run.mkdir(parents=True, exist_ok=True)
 
     vol_obj = None
-    if vol_name := os.environ.get("SWARMORY_VOL_NAME", "").strip():
+    if vol_name := os.environ.get("SWARMORY_VOLUME_NAME", "").strip():
         try:
             import modal as _m
 
@@ -241,7 +242,7 @@ def server_asgi_app() -> Any:
             logger.warning("Modal Volume reload failed for %s: %s", vol_name, exc)
 
     for rel, is_dir in (("events.sqlite", False), ("BRIEF.md", False), ("store.git", True), ("traces", True), ("ext", True)):
-        src, dst = backup_run / rel, nvme_run / rel
+        src, dst = backup_run / rel, work_run / rel
         if not dst.exists():
             if is_dir and src.is_dir():
                 shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -251,7 +252,7 @@ def server_asgi_app() -> Any:
     kits_dir = next((p for p in (Path(CODE_DIR) / "kits", Path(CODE_DIR) / "swarmory" / "kits") if p.is_dir()), None)
     config: dict[str, Any] = {"run_id": run_id}
     base_dir: Path | None = None
-    for cand_dir in (nvme_run, backup_run):
+    for cand_dir in (work_run, backup_run):
         if (cand_dir / "config.json").is_file():
             config = json.loads((cand_dir / "config.json").read_text(encoding="utf-8"))
             config.setdefault("run_id", run_id)
@@ -277,13 +278,13 @@ def server_asgi_app() -> Any:
 
     exts, _ = load_extensions(config.get("extension") or [], base_dir=base_dir)
     rt = Runtime(
-        nvme_run,
+        work_run,
         config,
         {
             "secret": os.environ["SWARMORY_SECRET"],
             "op": os.environ["SWARMORY_OP_TOKEN"],
             "view": os.environ["SWARMORY_VIEW_TOKEN"],
-            "gateway": os.environ["SWARMORY_GW_AUTH"],
+            "proxy": os.environ["SWARMORY_PROXY_AUTH"],
         },
         extensions=exts,
     )
@@ -309,7 +310,7 @@ def create_modal_app(
     volume_name: str = DEFAULT_VOLUME_NAME,
     proxy_secret: Any = PROXY_SECRET_NAME,
     server_secret: Any = SERVER_SECRET_NAME,
-    oauth_mode: bool = False,
+    subscription: bool = False,
     proxy_max_inputs: int = 100,
     package_dir: Path | None = None,
     sandbox: dict[str, Any] | None = None,
@@ -335,13 +336,13 @@ def create_modal_app(
         "volumes": {},  # Strictly Volume-FREE!
         "name": "proxy",
         "timeout": 900,
-        **({"max_containers": 1, "min_containers": 1} if oauth_mode else {}),
+        **({"max_containers": 1, "min_containers": 1} if subscription else {}),
         **PROXY_SIZE,
     }
     server_kw: dict[str, Any] = {
         "image": server_image(package_dir=package_dir, modal_mod=m, sandbox=sandbox, include_harbor=include_harbor),
         "secrets": [s_secret],
-        "volumes": {DATA_DIR: vol},
+        "volumes": {BACKUP_DIR: vol},
         "max_containers": 1,
         "min_containers": 1,
         "timeout": 900,
@@ -431,10 +432,9 @@ async def _bounded_gather(items: Iterable[_T], fn: Callable[[_T], Awaitable[_R]]
 
 
 class ModalSandbox:
-    """Sealed Modal Sandbox: ephemeral NVMe seats (zero Volume/Secrets) + setpriv 65534 candidates."""
+    """Isolated Modal Sandbox: ephemeral agents (zero Volume/Secrets) + setpriv 65534 candidates."""
 
     kind = "modal"
-    sealed = True
 
     def __init__(
         self,
@@ -501,18 +501,18 @@ class ModalSandbox:
 
     def _start_sync(self, spec: dict[str, Any]) -> str:
         if spec.get("secrets") or spec.get("grants"):
-            raise ValueError("seat sandbox forbids Modal Secrets")
+            raise ValueError("agent sandbox forbids Modal Secrets")
         if spec.get("volumes"):
-            raise ValueError("seat sandbox forbids shared Modal Volume mounts (must use ephemeral NVMe)")
+            raise ValueError("agent sandbox forbids shared Modal Volume mounts (must use ephemeral storage)")
         net = validate_net(spec.get("net"))
         env = dict(spec.get("env") or {})
         extra_forbidden = spec.get("forbidden_env") or ()
-        check_seat_env(env, extra_forbidden=extra_forbidden)
+        check_agent_env(env, extra_forbidden=extra_forbidden)
         res = parse_resources(spec.get("resources"))
 
         tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
         req_gen = int(tags["gen"]) if tags.get("gen", "").isdigit() else 0
-        match_tags = {k: tags[k] for k in ("run", "role", "seat") if k in tags}
+        match_tags = {k: tags[k] for k in ("run", "role", "agent") if k in tags}
         if match_tags:
             for existing in self._list_live_sync(match_tags):
                 eg = existing["tags"].get("gen", "")
@@ -525,12 +525,12 @@ class ModalSandbox:
         sb_res = parse_resources({k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg})
         merged_res = {**sb_res, **res}
         cmd = list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))
-        seat_env = {**SEAT_CACHES, **safe_sb_env, "SWARMORY_DIR": SEAT_WORKDIR, "HOME": f"{SEAT_WORKDIR}/home", "PYTHONPATH": CODE_DIR, **env}
+        agent_env = {**AGENT_CACHES, **safe_sb_env, "SWARMORY_DIR": AGENT_WORKDIR, "HOME": f"{AGENT_WORKDIR}/home", "PYTHONPATH": CODE_DIR, **env}
         size = {**AGENT_SIZE, **{k: merged_res[k] for k in ("cpu", "memory") if k in merged_res}}
         kw: dict[str, Any] = {
             "app": self._app(),
             "image": self._resolve_image(spec.get("image", self._image), "SWARMORY_AGENT_IMAGE", sandbox=sb_cfg),
-            "env": seat_env, "secrets": [], "tags": tags,
+            "env": agent_env, "secrets": [], "tags": tags,
             "timeout": min(MAX_SANDBOX_TIMEOUT, max(60, int(spec.get("timeout", 3600)))),
             **size,
         }
@@ -585,7 +585,7 @@ class ModalSandbox:
         if validate_net(spec.get("net", "none")) != "none":
             raise ValueError("candidate run requires net='none'")
         extra_env = dict(spec.get("env") or {})
-        check_seat_env(extra_env)
+        check_agent_env(extra_env)
 
         m = _modal(self._mod)
         eff_timeout = max(float(timeout), 30.0)
@@ -761,7 +761,7 @@ async def _wait_healthz(client: Any, url: str, label: str, timeout: float = 120.
     raise RuntimeError(f"{label} failed /healthz within {timeout}s: {last_err}")
 
 
-async def _supervise_modal_seats(
+async def _supervise_modal_agents(
     client: Any,
     modal_sb: ModalSandbox,
     run_cfg: dict[str, Any],
@@ -775,14 +775,14 @@ async def _supervise_modal_seats(
     poll_interval: float,
     on_status: Callable[[dict[str, Any]], None] | None,
 ) -> str:
-    """Launch initial Modal seats, reconcile live ops/resizes/exits, and return stop reason."""
+    """Launch initial Modal agents, reconcile live ops/resizes/exits, and return stop reason."""
     from swarmory.core.auth import make_token
-    from swarmory.launcher import build_modal_seat_spec, reconcile_exits
+    from swarmory.launcher import build_modal_agent_spec, reconcile_exits
 
     wall_deadline = time.time() + float(seconds)
     deadline = time.monotonic() + float(seconds)
-    seat_map: dict[str, dict[str, Any]] = {s["name"]: dict(s) for s in (run_cfg.get("seats") or ())}
-    seat_gens: dict[str, int] = {n: 1 for n in seat_map}
+    agent_map: dict[str, dict[str, Any]] = {a["name"]: dict(a) for a in (run_cfg.get("agents") or ())}
+    agent_gens: dict[str, int] = {n: 1 for n in agent_map}
     compute_res: dict[str, dict[str, Any]] = {}
     sb_ids: dict[str, str] = {}
     restarts: dict[str, int] = {}
@@ -790,24 +790,24 @@ async def _supervise_modal_seats(
     seen_op_seq = 0
     max_restarts = 5
 
-    def _spec(seat: dict[str, Any], gen: int = 1, *, fresh: bool = False, reset_to: str | None = None) -> dict[str, Any]:
-        sname = seat["name"]
-        return build_modal_seat_spec(
-            seat, run_cfg, run_id=run_id, gen=gen, server_url=server_url, proxy_url=proxy_url,
-            seat_token=make_token(secret_bytes, sname, gen, "seat"),
-            proxy_token=make_token(secret_bytes, sname, gen, "proxy"),
-            deadline=wall_deadline, compute_overrides=compute_res.get(sname),
+    def _spec(agent: dict[str, Any], gen: int = 1, *, fresh: bool = False, reset_to: str | None = None) -> dict[str, Any]:
+        aname = agent["name"]
+        return build_modal_agent_spec(
+            agent, run_cfg, run_id=run_id, gen=gen, server_url=server_url, proxy_url=proxy_url,
+            agent_token=make_token(secret_bytes, aname, gen, "agent"),
+            proxy_token=make_token(secret_bytes, aname, gen, "proxy"),
+            deadline=wall_deadline, compute_overrides=compute_res.get(aname),
             reset_to=reset_to, fresh_session=fresh,
         )
 
-    async def _start(sname: str, *, fresh: bool = False, reset_to: str | None = None) -> None:
-        if (seat := seat_map.get(sname)) and (seat.get("harness") or seat.get("cmd")):
-            sb_ids[sname] = await modal_sb.start(_spec(seat, seat_gens.get(sname, 1), fresh=fresh, reset_to=reset_to))
+    async def _start(aname: str, *, fresh: bool = False, reset_to: str | None = None) -> None:
+        if (agent := agent_map.get(aname)) and (agent.get("harness") or agent.get("cmd")):
+            sb_ids[aname] = await modal_sb.start(_spec(agent, agent_gens.get(aname, 1), fresh=fresh, reset_to=reset_to))
 
-    runnable = [s for s in seat_map.values() if s.get("harness") or s.get("cmd")]
+    runnable = [a for a in agent_map.values() if a.get("harness") or a.get("cmd")]
     if runnable:
-        for s, sid in zip(runnable, await modal_sb.start_many([_spec(s, 1) for s in runnable])):
-            sb_ids[s["name"]] = sid
+        for a, sid in zip(runnable, await modal_sb.start_many([_spec(a, 1) for a in runnable])):
+            sb_ids[a["name"]] = sid
 
     while time.monotonic() < deadline:
         await asyncio.sleep(poll_interval)
@@ -834,44 +834,44 @@ async def _supervise_modal_seats(
                 seen_op_seq = max(seen_op_seq, int(ev["seq"]))
                 ek, eb = ev["kind"], ev["body"]
                 if ek == "a.compute.resize":
-                    sname = str(ev.get("by") or "")
+                    aname = str(ev.get("by") or "")
                     req = {k: eb[k] for k in ("cpu", "memory", "gpu") if eb.get(k) is not None}
-                    if sname and req:
+                    if aname and req:
                         with contextlib.suppress(ValueError):
-                            compute_res.setdefault(sname, {}).update(parse_resources(req))
+                            compute_res.setdefault(aname, {}).update(parse_resources(req))
                 elif ek == "op.add":
-                    s_info = dict(eb["seat"])
-                    sname = s_info["name"]
-                    seat_map[sname], seat_gens[sname] = s_info, 1
-                    restarts.pop(sname, None)
-                    exited_clean.discard(sname)
-                    await _start(sname)
+                    a_info = dict(eb["agent"])
+                    aname = a_info["name"]
+                    agent_map[aname], agent_gens[aname] = a_info, 1
+                    restarts.pop(aname, None)
+                    exited_clean.discard(aname)
+                    await _start(aname)
                 elif ek == "op.remove":
-                    sname = eb["seat"]
-                    seat_map.pop(sname, None)
-                    exited_clean.discard(sname)
-                    if old := sb_ids.pop(sname, None):
+                    aname = eb["agent"]
+                    agent_map.pop(aname, None)
+                    exited_clean.discard(aname)
+                    if old := sb_ids.pop(aname, None):
                         await modal_sb.stop(old)
                 elif ek == "op.restart":
-                    sname = eb["seat"]
-                    if old := sb_ids.pop(sname, None):
+                    aname = eb["agent"]
+                    if old := sb_ids.pop(aname, None):
                         await modal_sb.stop(old)
-                    seat_gens[sname] = seat_gens.get(sname, 1) + 1
-                    restarts[sname] = 0
-                    exited_clean.discard(sname)
-                    await _start(sname, fresh=bool(eb.get("fresh_session")), reset_to=eb.get("reset_to"))
+                    agent_gens[aname] = agent_gens.get(aname, 1) + 1
+                    restarts[aname] = 0
+                    exited_clean.discard(aname)
+                    await _start(aname, fresh=bool(eb.get("fresh_session")), reset_to=eb.get("reset_to"))
 
         try:
-            live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "seat"})}
+            live_ids = {item["id"] for item in await modal_sb.list_live({"run": run_id, "role": "agent"})}
         except Exception as exc:
             logger.warning("Modal list_live transient error: %s: %s", type(exc).__name__, exc)
             continue
         await reconcile_exits(
             modal_sb, sb_ids, live_ids,
             max_restarts=max_restarts, restart_counts=restarts, exited_clean=exited_clean,
-            restart_fn=_start, can_restart=lambda n: n in seat_map,
+            restart_fn=_start, can_restart=lambda n: n in agent_map,
         )
-        active = [n for n, s in seat_map.items() if s.get("harness") or s.get("cmd")]
+        active = [n for n, a in agent_map.items() if a.get("harness") or a.get("cmd")]
         if not sb_ids and all(n in exited_clean or restarts.get(n, 0) > max_restarts for n in active):
             return "completed"
     return "timeout"
@@ -917,10 +917,10 @@ async def run_modal_swarm(
         "secret": secrets.token_hex(32),
         "op": secrets.token_hex(24),
         "view": secrets.token_hex(24),
-        "gateway": secrets.token_hex(24),
+        "proxy": secrets.token_hex(24),
     }
     split = split_disjoint_env(
-        {**host_env, "SWARMORY_GW_AUTH": run_secrets["gateway"]},
+        {**host_env, "SWARMORY_PROXY_AUTH": run_secrets["proxy"]},
         extra_proxy_keys=forbidden_proxy_env(cfg),
     )
     server_env = {
@@ -928,9 +928,9 @@ async def run_modal_swarm(
         "SWARMORY_SECRET": run_secrets["secret"],
         "SWARMORY_OP_TOKEN": run_secrets["op"],
         "SWARMORY_VIEW_TOKEN": run_secrets["view"],
-        "SWARMORY_GW_AUTH": run_secrets["gateway"],
+        "SWARMORY_PROXY_AUTH": run_secrets["proxy"],
         "SWARMORY_RUN_ID": run_id,
-        "SWARMORY_VOL_NAME": vol_nm,
+        "SWARMORY_VOLUME_NAME": vol_nm,
         "SWARMORY_MODAL_APP": app_nm,
     }
     if modal_mod is None and "MODAL_TOKEN_ID" not in server_env:
@@ -941,9 +941,9 @@ async def run_modal_swarm(
                 server_env["MODAL_TOKEN_SECRET"] = str(tsec)
     base_proxy_env = {
         **split["proxy"],
-        "SWARMORY_GW_AUTH": run_secrets["gateway"],
+        "SWARMORY_PROXY_AUTH": run_secrets["proxy"],
         "SWARMORY_RUN_ID": run_id,
-        "SWARMORY_OAUTH_MODE": "1" if subscription else "0",
+        "SWARMORY_SUBSCRIPTION": "1" if subscription else "0",
         **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}),
     }
     if subscription:
@@ -957,7 +957,7 @@ async def run_modal_swarm(
         built = create_modal_app(
             app_name=app_nm, volume_name=vol_nm,
             proxy_secret=m.Secret.from_dict(p_env), server_secret=m.Secret.from_dict(s_env),
-            oauth_mode=subscription, sandbox=sandbox_cfg or None, include_harbor=has_jobs, modal_mod=m,
+            subscription=subscription, sandbox=sandbox_cfg or None, include_harbor=has_jobs, modal_mod=m,
         )
         await built["app"].deploy.aio()
         return (await built["server"].get_web_url.aio()).rstrip("/"), (await built["proxy"].get_web_url.aio()).rstrip("/")
@@ -977,7 +977,7 @@ async def run_modal_swarm(
 
         (run_dir / "live.json").write_text(json.dumps({
             "run_id": run_id, "app_name": app_nm, "volume_name": vol_nm,
-            "url": server_url, "proxy_url": proxy_url,
+            "server_url": server_url, "proxy_url": proxy_url,
             "op_token": run_secrets["op"], "view_token": run_secrets["view"],
         }, indent=2), encoding="utf-8")
 
@@ -990,7 +990,7 @@ async def run_modal_swarm(
             await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
 
-            stop_why = await _supervise_modal_seats(
+            stop_reason = await _supervise_modal_agents(
                 client, modal_sb, run_cfg, run_id=run_id, server_url=server_url, proxy_url=proxy_url,
                 secret_bytes=run_secrets["secret"].encode(),
                 view_hdr={"Authorization": f"Bearer {run_secrets['view']}"},
@@ -999,7 +999,7 @@ async def run_modal_swarm(
 
             try:
                 op_hdr = {"Authorization": f"Bearer {run_secrets['op']}"}
-                await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "why": stop_why})
+                await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "reason": stop_reason})
                 end_wait = time.monotonic() + (180.0 if modal_mod is None else 2.0)
                 step = 2.0 if modal_mod is None else max(0.01, poll_interval)
                 while time.monotonic() < end_wait:

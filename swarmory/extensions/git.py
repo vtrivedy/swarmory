@@ -1,4 +1,4 @@
-"""GitRepo ServiceExtension: shared bare store.git, seed.bundle, 1 ref/seat, embargo views, bare merge-tree git.land."""
+"""Git ServiceExtension: shared bare store.git, seed.bundle, 1 ref/agent, isolated team views, bare merge-tree git.land."""
 from __future__ import annotations
 
 import asyncio
@@ -26,7 +26,7 @@ from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RunView
-from swarmory.extensions.view import GroupScopedExtension, schedule_on_loop, unwrap_runtime
+from swarmory.extensions.view import TeamScopedExtension, schedule_on_loop, unwrap_runtime
 from swarmory.paths import check_collisions, check_mode, check_path, in_paths
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -47,11 +47,11 @@ GIT_BARE_CONFIG = (
 HOOK_SCRIPT = r"""
 import json, os, subprocess, sys
 ZERO = "0" * 40
-user, expected = os.environ.get("REMOTE_USER", ""), os.environ.get("SWARMORY_SEAT", "")
+user, expected = os.environ.get("REMOTE_USER", ""), os.environ.get("SWARMORY_AGENT", "")
 if not user or user != expected:
     sys.exit("swarmory: missing or mismatched REMOTE_USER")
 lines = [ln.split() for ln in sys.stdin.read().splitlines() if ln.strip()]
-allowed_ref = f"refs/seats/{user}/head"
+allowed_ref = f"refs/agents/{user}/head"
 if len(lines) != 1 or lines[0][2] != allowed_ref or lines[0][1] == ZERO:
     sys.exit(f"swarmory: only non-delete pushes to {allowed_ref} are allowed")
 old, new, ref = lines[0]
@@ -70,7 +70,7 @@ if cap > 0:
     if total_bytes > cap:
         sys.exit("swarmory: push exceeds uncompressed byte cap")
 store = os.environ.get("SWARMORY_STORE", "")
-if os.environ.get("SWARMORY_GROUP_VIEW", "") == "1" and store:
+if os.environ.get("SWARMORY_TEAM_VIEW", "") == "1" and store:
     revs = (f"{new}\n" + (f"^{old}\n" if old != ZERO else "")).encode()
     pk = subprocess.run(["git", "pack-objects", "--revs", "--stdout"], input=revs,
                         env={**os.environ, **git_iso}, capture_output=True, check=True).stdout
@@ -80,7 +80,7 @@ if os.environ.get("SWARMORY_GROUP_VIEW", "") == "1" and store:
 out_file = os.environ.get("SWARMORY_PUSH_OUT", "")
 if out_file:
     with open(out_file, "w", encoding="utf-8") as fh:
-        json.dump({"seat": user, "ref": ref, "sha": new, "old_sha": old, "bytes": total_bytes}, fh)
+        json.dump({"agent": user, "ref": ref, "sha": new, "old_sha": old, "bytes": total_bytes}, fh)
 """
 
 
@@ -103,14 +103,14 @@ def run_git(
     return (p.stdout.strip() if text else p.stdout) if p.returncode == 0 else None
 
 
-def commit_error_refusal(err: str | None, raw_commit: str | None, seat: str) -> Refusal:
-    """Translate `resolve_seat_commit` error codes into standard Refusals."""
+def commit_error_refusal(err: str | None, raw_commit: str | None, agent: str) -> Refusal:
+    """Translate `resolve_agent_commit` error codes into standard Refusals."""
     if err == "bad_schema":
         return Refusal("bad_schema", "commit must be a 7-40 char hex SHA, HEAD, or omitted")
     if err == "ambiguous":
         return Refusal("bad_schema", f"short commit {raw_commit!r} is ambiguous; pass full 40-char SHA")
     label = str(raw_commit)[:12] if raw_commit else "HEAD"
-    return Refusal("not_pushed", f"commit {label} was not pushed by seat {seat!r}")
+    return Refusal("not_pushed", f"commit {label} was not pushed by agent {agent!r}")
 
 
 def ls_tree_entries(repo: Path, tree_ish: str) -> list[tuple[str, str, int, str]]:
@@ -252,11 +252,11 @@ def _sandbox_verify_tree(
     return verify_tree_cmd(sb, repo, tree_sha, cmd, timeout=timeout)
 
 
-class _GroupGitState:
+class _TeamGitState:
     def __init__(self) -> None:
-        self.pushed_by_seat: dict[str, set[str]] = defaultdict(set)
+        self.pushed_by_agent: dict[str, set[str]] = defaultdict(set)
         self.commit_author: dict[str, str] = {}
-        self.latest_seat_head: dict[str, str] = {}
+        self.latest_agent_head: dict[str, str] = {}
         self.branch_tips: dict[str, str] = {}
         self.lands: deque[dict[str, Any]] = deque(maxlen=100)
         self.conflicts: deque[dict[str, Any]] = deque(maxlen=50)
@@ -264,10 +264,10 @@ class _GroupGitState:
         self.total_lands: int = 0
 
 
-class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
-    """ServiceExtension owning bare store.git, seed.bundle, embargo group views, HTTP routes, and bare merge-tree git.land."""
+class GitExtension(TeamScopedExtension[_TeamGitState]):
+    """ServiceExtension owning bare store.git, seed.bundle, isolated team views, HTTP routes, and bare merge-tree git.land."""
 
-    name = "git_repo"
+    name = "git"
     needs: tuple[str, ...] = ()
 
     def __init__(
@@ -284,7 +284,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         verify_timeout: float = 60.0,
         verify_fn: Callable[[Path, str, list[str], float], tuple[bool, str]] | None = None,
     ) -> None:
-        super().__init__(_GroupGitState)
+        super().__init__(_TeamGitState)
         self.seed_path = Path(seed_path) if seed_path else None
         self.default_branch = str(default_branch)
         self.max_push_bytes = int(max_push_bytes)
@@ -306,8 +306,8 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         self._store_path: Path | None = None
         self._views_dir: Path | None = None
         self._seed_bundle: Path | None = None
-        self._embargo_active: bool = False
-        self._group_lines: dict[str, str] = {}
+        self._isolated: bool = False
+        self._team_branches: dict[str, str] = {}
         self._http_sem: asyncio.Semaphore | None = None
         self._land_queue: asyncio.Queue[Event] | None = None
         self._land_worker_task: asyncio.Task[Any] | None = None
@@ -322,17 +322,17 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
     @property
     def store_path(self) -> Path:
         if self._store_path is None:
-            raise RuntimeError("git_repo store has not been initialized yet")
+            raise RuntimeError("git store has not been initialized yet")
         return self._store_path
 
     @property
-    def embargo_active(self) -> bool:
-        return self._embargo_active
+    def isolated(self) -> bool:
+        return self._isolated
 
-    def group_branch(self, group: str | None) -> str:
-        if group and group in self._group_lines:
-            return self._group_lines[group]
-        return group if (self._embargo_active and group) else self.default_branch
+    def team_branch(self, team: str | None) -> str:
+        if team and team in self._team_branches:
+            return self._team_branches[team]
+        return team if (self._isolated and team and team != "default") else self.default_branch
 
     def _rev_parse(self, ref: str) -> str | None:
         if self._store_path is None or not self._store_path.exists():
@@ -345,56 +345,56 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
     def seed_sha(self) -> str | None:
         return self._rev_parse("refs/seed")
 
-    def _seat_head(self, seat: str) -> str | None:
-        return self._rev_parse(f"refs/seats/{seat}/head")
+    def _agent_head(self, agent: str) -> str | None:
+        return self._rev_parse(f"refs/agents/{agent}/head")
 
-    def has_push(self, seat: str, sha: str, group: str | None = None) -> bool:
-        if any(sha in st.pushed_by_seat.get(seat, ()) for st in self._group_states(group)):
+    def has_push(self, agent: str, sha: str, team: str | None = None) -> bool:
+        if any(sha in st.pushed_by_agent.get(agent, ()) for st in self._team_states(team)):
             return True
-        return self._seat_head(seat) == sha
+        return self._agent_head(agent) == sha
 
-    def resolve_seat_commit(
+    def resolve_agent_commit(
         self,
-        seat: str,
+        agent: str,
         raw_commit: str | None,
-        group: str | None = None,
+        team: str | None = None,
         *,
         fallback_to_branch: bool = False,
     ) -> tuple[str | None, str | None]:
-        """Resolve omitted/HEAD/short-SHA commit pushed by seat (or branch/seed if `fallback_to_branch`)."""
-        states = self._group_states(group)
+        """Resolve omitted/HEAD/short-SHA commit pushed by agent (or branch/seed if `fallback_to_branch`)."""
+        states = self._team_states(team)
         c = (raw_commit or "").strip()
         if not c or c.upper() == "HEAD":
             for st in states:
-                if head := st.latest_seat_head.get(seat):
+                if head := st.latest_agent_head.get(agent):
                     return head, None
-            if head := self._seat_head(seat):
+            if head := self._agent_head(agent):
                 return head, None
-            if fallback_to_branch and (fb := self.branch_tip(self.group_branch(group)) or self.seed_sha()):
+            if fallback_to_branch and (fb := self.branch_tip(self.team_branch(team)) or self.seed_sha()):
                 return fb, None
             return None, "not_pushed"
         cl = c.lower()
         if not SHORT_SHA_RE.match(cl):
             return None, "bad_schema"
         if len(cl) == 40:
-            if self.has_push(seat, cl, group=group):
+            if self.has_push(agent, cl, team=team):
                 return cl, None
         else:
-            matches = {s for st in states for s in st.pushed_by_seat.get(seat, ()) if s.startswith(cl)}
-            if (head := self._seat_head(seat)) and head.startswith(cl):
+            matches = {s for st in states for s in st.pushed_by_agent.get(agent, ()) if s.startswith(cl)}
+            if (head := self._agent_head(agent)) and head.startswith(cl):
                 matches.add(head)
             if len(matches) == 1:
                 return next(iter(matches)), None
             if len(matches) > 1:
                 return None, "ambiguous"
         if fallback_to_branch:
-            for cand in (self.branch_tip(self.group_branch(group)), self.seed_sha()):
+            for cand in (self.branch_tip(self.team_branch(team)), self.seed_sha()):
                 if cand and (cand == cl or cand.startswith(cl)):
                     return cand, None
         return None, "not_pushed"
 
-    def author_of_commit(self, sha: str, group: str | None = None) -> str | None:
-        for st in self._group_states(group):
+    def author_of_commit(self, sha: str, team: str | None = None) -> str | None:
+        for st in self._team_states(team):
             if sha in st.commit_author:
                 return st.commit_author[sha]
         return None
@@ -417,24 +417,24 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         folder: Path,
         *,
         seed_path: Path | None = None,
-        groups: list[dict[str, Any]] | tuple[str, ...] = (),
-        embargo_active: bool = False,
+        teams: list[dict[str, Any]] | tuple[str, ...] = (),
+        isolated: bool = False,
     ) -> str:
         self._folder = Path(folder)
         self._store_path = self._folder / "store.git"
         self._views_dir = self._folder / "views"
         self._seed_bundle = self._folder / "seed.bundle"
-        self._embargo_active = bool(embargo_active)
+        self._isolated = bool(isolated)
 
         branches = [self.default_branch]
-        for g in groups:
-            gname = g["name"] if isinstance(g, dict) else str(g)
-            line = ((g.get("branch") or g.get("line")) if isinstance(g, dict) else None) or (
-                gname if self._embargo_active else self.default_branch
+        for t in teams:
+            tname = t["name"] if isinstance(t, dict) else str(t)
+            branch = (t.get("branch") if isinstance(t, dict) else None) or (
+                tname if (self._isolated and tname != "default") else self.default_branch
             )
-            self._group_lines[gname] = line
-            if line not in branches:
-                branches.append(line)
+            self._team_branches[tname] = branch
+            if branch not in branches:
+                branches.append(branch)
 
         if not self._store_path.exists():
             self._init_bare_repo(self._store_path)
@@ -461,33 +461,33 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         run_git(self._store_path, "symbolic-ref", "HEAD", f"refs/heads/{self.default_branch}")
         if not self._seed_bundle.exists():
             run_git(self._store_path, "bundle", "create", str(self._seed_bundle), "HEAD", *(f"refs/heads/{br}" for br in branches))
-        for gname, br in self._group_lines.items():
+        for tname, br in self._team_branches.items():
             if tip := self.branch_tip(br):
-                self._grp(gname).branch_tips[br] = tip
-            if self._embargo_active:
-                self.sync_group_view(gname)
+                self._team(tname).branch_tips[br] = tip
+            if self._isolated:
+                self.sync_team_view(tname)
         return seed_commit
 
-    def group_view_path(self, group: str) -> Path:
+    def team_view_path(self, team: str) -> Path:
         assert self._views_dir is not None
-        return self._views_dir / f"{group}.git"
+        return self._views_dir / f"{team}.git"
 
-    def sync_group_view(self, group: str) -> Path:
+    def sync_team_view(self, team: str) -> Path:
         assert self._views_dir is not None and self._store_path is not None
-        vp, line = self.group_view_path(group), self.group_branch(group)
-        with self._view_locks[group]:
+        vp, branch = self.team_view_path(team), self.team_branch(team)
+        with self._view_locks[team]:
             if not vp.exists():
                 self._init_bare_repo(vp)
-                self._synced_views[group].clear()
+                self._synced_views[team].clear()
             visible_refs: dict[str, str] = {}
-            if tip := self.branch_tip(line):
-                visible_refs[f"refs/heads/{line}"] = tip
-                if line != self.default_branch:
+            if tip := self.branch_tip(branch):
+                visible_refs[f"refs/heads/{branch}"] = tip
+                if branch != self.default_branch:
                     visible_refs[f"refs/heads/{self.default_branch}"] = tip
-            for seat, sha in self._grp(group).latest_seat_head.items():
-                visible_refs[f"refs/seats/{seat}/head"] = sha
+            for agent, sha in self._team(team).latest_agent_head.items():
+                visible_refs[f"refs/agents/{agent}/head"] = sha
 
-            synced = self._synced_views[group]
+            synced = self._synced_views[team]
             if missing := [s for s in dict.fromkeys(visible_refs.values()) if s and s not in synced]:
                 revs = ("\n".join(missing + [f"^{h}" for h in synced]) + "\n").encode("utf-8")
                 pack = run_git(self._store_path, "pack-objects", "--revs", "--stdout", input=revs, text=False)
@@ -504,26 +504,26 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
             ]
             if cmds:
                 run_git(vp, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
-            head_ref = f"refs/heads/{line}" if f"refs/heads/{line}" in visible_refs else f"refs/heads/{self.default_branch}"
+            head_ref = f"refs/heads/{branch}" if f"refs/heads/{branch}" in visible_refs else f"refs/heads/{self.default_branch}"
             run_git(vp, "symbolic-ref", "HEAD", head_ref)
         return vp
 
-    def advance_branch(self, branch: str, new_sha: str, old_sha: str | None = None, group: str | None = None) -> str:
+    def advance_branch(self, branch: str, new_sha: str, old_sha: str | None = None, team: str | None = None) -> str:
         with self._branch_locks[branch]:
             run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha, *([old_sha] if old_sha is not None else ()))
-        if group:
-            self._grp(group).branch_tips[branch] = new_sha
-        if self._embargo_active and group:
-            self.sync_group_view(group)
+        if team:
+            self._team(team).branch_tips[branch] = new_sha
+        if self._isolated and team:
+            self.sync_team_view(team)
         return new_sha
 
-    def record_push(self, rt: Any, seat: str, sha: str, ref: str, nbytes: int = 0) -> Event:
-        grp = rt.seats.get(seat, {}).get("group", "all")
-        return rt.append("git_repo", "git.push", {"seat": seat, "sha": sha, "ref": ref, "bytes": int(nbytes)}, key=f"#push:{seat}:{sha}", group=grp)
+    def record_push(self, rt: Any, agent: str, sha: str, ref: str, nbytes: int = 0) -> Event:
+        team = rt.agents.get(agent, {}).get("team", "default")
+        return rt.append("git", "git.push", {"agent": agent, "sha": sha, "ref": ref, "bytes": int(nbytes)}, key=f"#push:{agent}:{sha}", team=team)
 
     def _emit_conflict(self, rt: Any, ev: Event, branch: str, commit: str, tip: str | None, reason: str, conflicts: list[str] = (), **extra: Any) -> Event:
         body = {"branch": branch, "commit": commit, "tip": tip, "by": ev.by, "conflicts": list(conflicts), "reason": reason, **extra}
-        return rt.append("git_repo", "git.conflict", body, key=f"#land:{ev.seq}", on=ev.seq, group=ev.group)
+        return rt.append("git", "git.conflict", body, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
 
     def _merge_tree_with_conflicts(self, old_tip: str, commit: str) -> tuple[str | None, list[str]]:
         p = subprocess.run(
@@ -537,8 +537,8 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
 
     def land_commit_sync(self, rt: Any, ev: Event) -> Event:
         raw_commit = ev.body.get("commit")
-        commit = self._pinned_land_commits.pop(ev.seq, None) or self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)[0] or str(raw_commit or "")
-        branch = ev.body.get("branch") or self.group_branch(ev.group)
+        commit = self._pinned_land_commits.pop(ev.seq, None) or self.resolve_agent_commit(ev.by, raw_commit, team=ev.team)[0] or str(raw_commit or "")
+        branch = ev.body.get("branch") or self.team_branch(ev.team)
         message = ev.body.get("message") or f"land {commit[:12]} by {ev.by}"
         if not SHA_RE.match(commit):
             return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), f"unresolved commit {raw_commit!r}")
@@ -549,7 +549,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 if old_tip is None:
                     return self._emit_conflict(rt, ev, branch, commit, None, f"unknown branch {branch!r}")
                 if old_tip == commit:
-                    return rt.append("git_repo", "git.landed", {"branch": branch, "commit": commit, "tip": old_tip, "old_tip": old_tip, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, group=ev.group)
+                    return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": old_tip, "old_tip": old_tip, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
                 base = run_git(self.store_path, "merge-base", old_tip, commit, check=False)
                 if base is None:
                     return self._emit_conflict(rt, ev, branch, commit, old_tip, "no common history with branch")
@@ -580,20 +580,20 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 if run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha, old_tip, check=False) is None:
                     continue
 
-            if self._embargo_active and ev.group:
-                self.sync_group_view(ev.group)
-            return rt.append("git_repo", "git.landed", {"branch": branch, "commit": commit, "tip": new_sha, "old_tip": old_tip, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, group=ev.group)
+            if self._isolated and ev.team:
+                self.sync_team_view(ev.team)
+            return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": new_sha, "old_tip": old_tip, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
 
         return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
     def on_event(self, ev: Event) -> None:
-        kind, st, body = ev.kind, self._grp(ev.group), ev.body
+        kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "git.push":
-            seat, sha = body.get("seat") or ev.by, body.get("sha")
-            if seat and sha:
-                st.pushed_by_seat[seat].add(sha)
-                st.commit_author.setdefault(sha, seat)
-                st.latest_seat_head[seat] = sha
+            agent, sha = body.get("agent") or ev.by, body.get("sha")
+            if agent and sha:
+                st.pushed_by_agent[agent].add(sha)
+                st.commit_author.setdefault(sha, agent)
+                st.latest_agent_head[agent] = sha
                 st.total_pushes += 1
         elif kind == "git.landed":
             if ev.on is not None:
@@ -608,7 +608,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 self._settled_land_seqs.add(ev.on)
             st.conflicts.append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "branch": body.get("branch"), "commit": body.get("commit"), "by": body.get("by"), "conflicts": list(body.get("conflicts") or ()), "reason": body.get("reason")})
         elif kind == "a.git.land":
-            if pinned := self.resolve_seat_commit(ev.by, body.get("commit"), group=ev.group)[0]:
+            if pinned := self.resolve_agent_commit(ev.by, body.get("commit"), team=ev.team)[0]:
                 self._pinned_land_commits[ev.seq] = pinned
             if not (self._land_queue is not None and schedule_on_loop(self._loop, self._land_queue.put_nowait, ev)):
                 self._pending_lands.append(ev)
@@ -617,14 +617,14 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         if act.kind != "a.git.land":
             return None
         raw_commit, branch = act.body.get("commit"), act.body.get("branch")
-        resolved, err = self.resolve_seat_commit(act.by, raw_commit, group=act.group)
+        resolved, err = self.resolve_agent_commit(act.by, raw_commit, team=act.team)
         if err in ("bad_schema", "ambiguous"):
             return commit_error_refusal(err, raw_commit, act.by)
         if branch is not None:
             if not BRANCH_RE.match(branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
                 return Refusal("bad_schema", f"invalid branch name {branch!r}")
-            if self._embargo_active and branch != self.group_branch(act.group):
-                return Refusal("embargoed", f"group {act.group!r} may only land on its own branch", 403)
+            if self._isolated and branch != self.team_branch(act.team):
+                return Refusal("cross_team_blocked", f"team {act.team!r} may only land on its own branch", 403)
         if resolved is None:
             return commit_error_refusal(err, raw_commit, act.by)
         return None
@@ -634,12 +634,12 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         folder = Path(getattr(rt, "folder", sync_rt.folder))
         config = getattr(rt, "config", sync_rt.config) or {}
         seed = self.seed_path or (Path(config["seed_path"]) if config.get("seed_path") else None)
-        embargo = bool(getattr(sync_rt, "embargoed", False)) or "embargo" in sync_rt.exts.by_name
-        groups_cfg = config.get("groups") or [{"name": g} for g in sorted(sync_rt.groups)]
+        isolated = bool(getattr(sync_rt, "isolated", False)) or "isolate" in sync_rt.exts.by_name
+        teams_cfg = config.get("teams") or [{"name": t} for t in sorted(sync_rt.teams)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
-        await asyncio.to_thread(self.init_store, folder, seed_path=seed, groups=groups_cfg, embargo_active=embargo)
+        await asyncio.to_thread(self.init_store, folder, seed_path=seed, teams=teams_cfg, isolated=isolated)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         self._land_queue = asyncio.Queue()
@@ -657,7 +657,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 if ev.seq not in self._settled_land_seqs:
                     await asyncio.to_thread(self.land_commit_sync, sync_rt, ev)
             except Exception as exc:
-                self._emit_conflict(sync_rt, ev, ev.body.get("branch") or self.group_branch(ev.group), ev.body.get("commit", ""), None, f"merge_error: {exc}")
+                self._emit_conflict(sync_rt, ev, ev.body.get("branch") or self.team_branch(ev.team), ev.body.get("commit", ""), None, f"merge_error: {exc}")
             finally:
                 self._land_queue.task_done()
 
@@ -665,7 +665,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         if self._land_queue is not None:
             await self._land_queue.join()
 
-    async def on_stop(self, rt: Any, why: str) -> None:
+    async def on_stop(self, rt: Any, reason: str) -> None:
         if self._land_queue is not None:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._land_queue.join(), timeout=10.0)
@@ -675,8 +675,8 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 await self._land_worker_task
             self._land_worker_task = None
 
-    def _check_push_rate(self, seat: str) -> bool:
-        now, dq = time.monotonic(), self._push_times[seat]
+    def _check_push_rate(self, agent: str) -> bool:
+        now, dq = time.monotonic(), self._push_times[agent]
         while dq and now - dq[0] > 60.0:
             dq.popleft()
         if len(dq) >= self.max_pushes_per_minute:
@@ -687,7 +687,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
     def routes(self, rt: Any) -> list[Route]:
         sync_rt = unwrap_runtime(rt)
 
-        def _auth_git_seat(request: Request) -> dict[str, Any]:
+        def _auth_git_agent(request: Request) -> dict[str, Any]:
             auth = request.headers.get("authorization") or ""
             if not auth:
                 raise Refusal("auth_required", "authentication required", 401)
@@ -696,11 +696,11 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                     user, _, token = base64.b64decode(auth[6:].strip()).decode("utf-8").partition(":")
                 except Exception as exc:
                     raise Refusal("stale_token", "invalid basic auth", 403) from exc
-                info = sync_rt.verify_seat_token(token)
+                info = sync_rt.verify_agent_token(token)
                 if user and user != info["name"]:
                     raise Refusal("stale_token", "mismatched basic auth user", 403)
                 return info
-            return rt.auth_seat(request)
+            return rt.auth_agent(request)
 
         def _auth_err(ref: Refusal) -> Response:
             hdrs = {"WWW-Authenticate": 'Basic realm="swarmory"'} if ref.status == 401 else None
@@ -708,7 +708,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
 
         async def handle_seed_bundle(request: Request) -> Response:
             try:
-                _auth_git_seat(request)
+                _auth_git_agent(request)
             except Refusal as ref:
                 return _auth_err(ref)
             if self._seed_bundle is None or not self._seed_bundle.exists():
@@ -717,10 +717,10 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
 
         async def handle_git_http(request: Request) -> Response:
             try:
-                seat_info = _auth_git_seat(request)
+                agent_info = _auth_git_agent(request)
             except Refusal as ref:
                 return _auth_err(ref)
-            seat, grp = seat_info["name"], seat_info["group"]
+            agent, team = agent_info["name"], agent_info["team"]
             rest = "/" + request.path_params["path"].lstrip("/")
             if rest not in GIT_PATHS:
                 return JSONResponse({"error": "not_found", "text": f"disallowed git path {rest}"}, status_code=404)
@@ -730,14 +730,14 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 return JSONResponse({"error": "unauthorized_action", "text": "disallowed git request"}, status_code=403)
             is_push = rest == "/git-receive-pack"
             if is_push:
-                if not self._check_push_rate(seat):
+                if not self._check_push_rate(agent):
                     return JSONResponse({"error": "rate_limited", "text": "push rate limit exceeded"}, status_code=429)
                 cl_hdr = request.headers.get("content-length")
                 if self.max_push_bytes > 0 and cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > self.max_push_bytes:
                     return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
             sem = self._http_sem or asyncio.Semaphore(self.http_concurrency)
             async with sem:
-                return await self._serve_git_backend(request, sync_rt, seat, grp, rest, query, is_push)
+                return await self._serve_git_backend(request, sync_rt, agent, team, rest, query, is_push)
 
         return [
             Route("/seed.bundle", handle_seed_bundle, methods=["GET"]),
@@ -745,18 +745,18 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
         ]
 
     async def _serve_git_backend(
-        self, request: Request, sync_rt: Any, seat: str, grp: str, rest: str, query: str, is_push: bool,
+        self, request: Request, sync_rt: Any, agent: str, team: str, rest: str, query: str, is_push: bool,
     ) -> Response:
-        if self._embargo_active:
-            repo_dir = await asyncio.to_thread(self.sync_group_view, grp)
-            project_root, path_info = repo_dir.parent, f"/{grp}.git{rest}"
+        if self._isolated:
+            repo_dir = await asyncio.to_thread(self.sync_team_view, team)
+            project_root, path_info = repo_dir.parent, f"/{team}.git{rest}"
         else:
             repo_dir = self.store_path
             project_root, path_info = repo_dir.parent, f"/{repo_dir.name}{rest}"
 
         push_out_path = ""
         if is_push:
-            fd, push_out_path = tempfile.mkstemp(prefix=f"sw-push-{seat}-", suffix=".json")
+            fd, push_out_path = tempfile.mkstemp(prefix=f"sw-push-{agent}-", suffix=".json")
             os.close(fd)
 
         try:
@@ -778,9 +778,9 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 "GIT_PROJECT_ROOT": str(project_root), "GIT_HTTP_EXPORT_ALL": "1",
                 "PATH_INFO": path_info, "REQUEST_METHOD": request.method.upper(),
                 "QUERY_STRING": query, "CONTENT_TYPE": request.headers.get("content-type", ""),
-                "REMOTE_USER": seat, "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_PARAMETERS": cfg_params,
-                "SWARMORY_SEAT": seat, "SWARMORY_STORE": str(self.store_path),
-                "SWARMORY_GROUP_VIEW": "1" if self._embargo_active else "0",
+                "REMOTE_USER": agent, "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_PARAMETERS": cfg_params,
+                "SWARMORY_AGENT": agent, "SWARMORY_STORE": str(self.store_path),
+                "SWARMORY_TEAM_VIEW": "1" if self._isolated else "0",
                 "SWARMORY_MAX_UNCOMPRESSED": str(self.max_uncompressed_bytes), "SWARMORY_PUSH_OUT": push_out_path,
             }
             if cl:
@@ -831,9 +831,9 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                     return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
 
                 headers: dict[str, str] = {}
-                while (line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
-                    if b":" in line:
-                        k, v = line.decode("latin-1").split(":", 1)
+                while (raw_line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
+                    if b":" in raw_line:
+                        k, v = raw_line.decode("latin-1").split(":", 1)
                         headers[k.strip()] = v.strip()
                 status = int(headers.pop("Status", "200").split()[0])
                 body = await proc.stdout.read()
@@ -849,7 +849,7 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 pfile = Path(push_out_path)
                 if pfile.exists() and pfile.stat().st_size > 0:
                     rec = json.loads(pfile.read_text(encoding="utf-8"))
-                    self.record_push(sync_rt, rec["seat"], rec["sha"], rec["ref"], rec.get("bytes") or streamed)
+                    self.record_push(sync_rt, rec["agent"], rec["sha"], rec["ref"], rec.get("bytes") or streamed)
 
             return Response(content=body, status_code=(500 if not headers and rc != 0 else status), headers=headers)
         finally:
@@ -857,20 +857,20 @@ class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
                 Path(push_out_path).unlink(missing_ok=True)
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = self._snapshot_groups(params, view)
+        target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
-        if target_group is not None:
-            return self._snapshot_group(target_group, compact)
-        return {"embargo_views": self._embargo_active, "groups": {g: self._snapshot_group(g, compact) for g in groups}}
+        if target_team is not None:
+            return self._snapshot_team(target_team, compact)
+        return {"isolated_views": self._isolated, "teams": {t: self._snapshot_team(t, compact) for t in teams}}
 
-    def _snapshot_group(self, grp: str, compact: bool) -> dict[str, Any]:
-        st, br = self._grp(grp), self.group_branch(grp)
+    def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
+        st, br = self._team(team), self.team_branch(team)
         out: dict[str, Any] = {
-            "group": grp, "branch": br, "tip": st.branch_tips.get(br) or self.branch_tip(br),
+            "team": team, "branch": br, "tip": st.branch_tips.get(br) or self.branch_tip(br),
             "total_pushes": st.total_pushes, "total_lands": st.total_lands,
             "recent_lands": list(st.lands)[-5 if compact else -20:],
         }
         if not compact:
-            out["seat_heads"] = dict(st.latest_seat_head)
+            out["agent_heads"] = dict(st.latest_agent_head)
             out["recent_conflicts"] = list(st.conflicts)[-20:]
         return out

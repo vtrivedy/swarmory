@@ -1,4 +1,4 @@
-"""Outside-core in-sandbox candidate runner (hashed into cid).
+"""Outside-core in-sandbox candidate runner (hashed into config_hash).
 
 Duplicates FD 1 to a private non-inheritable handle and redirects FD 1 -> FD 2 BEFORE importing or running any
 candidate code, so candidate stdout/print() never corrupts the 1-line-per-case JSON answer stream."""

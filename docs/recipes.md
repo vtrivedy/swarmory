@@ -8,7 +8,7 @@ Inspired by [DeepMind's quantum algorithms + Lean verification teams](https://de
 
 What you use:
 
-- **Separate teams (`[[group]]` + `embargo`):** Each team gets its own chat and git branch so they work independently.
+- **Separate teams (`[[team]]` + `isolate`):** Each team gets its own chat and git branch so they work independently.
 - **Periodic selective sharing (`share_every` + `share_only`):** Every 20 ticks, share only verified notebook entries across teams instead of dumping all internal chat.
 - **Custom check before merge (`ProofGateExtension`):** Blocks `git.land` unless a passing verifier job (`lake build`, `pytest`, etc.) succeeded on that commit, and adds a shared `notebook` tab to `swarmory view`.
 
@@ -19,7 +19,7 @@ from swarmory.core import BaseExtension, EmittedEvent, Refusal
 
 class ProofGateExtension(BaseExtension):
     name = "proof_gate"
-    group_scoped = True
+    team_scoped = True
     actions = {
         "notebook.add": {"claim": ("str", 200), "commit": ("str", 40), "metric": ("str", 120)},
     }
@@ -29,7 +29,7 @@ class ProofGateExtension(BaseExtension):
         self.notes: list[dict] = []
 
     def on_event(self, ev) -> None:
-        if ev.kind == "jobs.finished" and ev.body.get("ok") and ev.body.get("commit"):
+        if ev.kind == "jobs.completed" and ev.body.get("ok") and ev.body.get("commit"):
             self.verified_commits.add(str(ev.body["commit"]))
         elif ev.kind == "notebook.recorded":
             self.notes.append(dict(ev.body))
@@ -43,7 +43,7 @@ class ProofGateExtension(BaseExtension):
 
     def emit(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.notebook.add":
-            return [EmittedEvent(kind="notebook.recorded", group=ev.group, body={"by": ev.by, **ev.body})]
+            return [EmittedEvent(kind="notebook.recorded", team=ev.team, body={"by": ev.by, **ev.body})]
         return []
 
     def snapshot(self, params, view) -> dict:
@@ -52,35 +52,35 @@ class ProofGateExtension(BaseExtension):
 
 ```toml
 # design.toml
-kits = ["team"]
-embargo = true
+kit = "code"
+isolate = true
 
 [tick]
-driver = "wall"
-period = 30
+driver = "timer"
+interval_seconds = 30
 
-[[group]]
+[[team]]
 name = "team_a"
 branch = "team_a"
 
-[[group]]
+[[team]]
 name = "team_b"
 branch = "team_b"
 
-[[seat]]
+[[agent]]
 harness = "agy"
 model = "gemini-4-neon"
-group = "team_a"
+team = "team_a"
 count = 4
 
-[[seat]]
+[[agent]]
 harness = "claude-code"
 model = "claude-opus-5-5"
-group = "team_b"
+team = "team_b"
 count = 4
 
 [[extension]]
-use = "embargo"
+use = "isolate"
 share_every = 20
 share_only = ["notebook.recorded"]
 
@@ -95,42 +95,41 @@ Inspired by [Hugging Face's Scaling Swarms experiments](https://huggingface.co/s
 What you use:
 
 - **Waves of 10 (`stagger`):** Starts 10 agents every 30 seconds by default so large teams ramp up smoothly.
-- **Server-side merges (`git_repo`):** Agents push to their own branch and the server merges onto `main`, so agents do not fight over git.
-- **Equal-budget comparison (`swarmory compare`):** Run a 1-agent group and a 20-agent group on the same mission with the same dollar cap, then compare scores at equal spend.
-- **Pass any harness settings through:** Use `args.cli_args`, `setup`, and `resume = false` on any `[[seat]]` to control Claude Code, Codex, or Agy directly (like `--max-turns`, effort level, or fresh context per turn).
+- **Server-side merges (`git`):** Agents push to their own branch and the server merges onto `main`, so agents do not fight over git.
+- **Equal-budget comparison (`swarmory compare`):** Run a 1-agent team and a 20-agent team on the same mission with the same dollar cap, then compare scores at equal spend.
+- **Pass any harness settings through:** Use `args.cli_args`, `setup`, and `resume = false` on any `[[agent]]` to control Claude Code, Codex, or Agy directly (like `--max-turns`, effort level, or fresh context per turn).
 
 ```toml
 # design.toml
-kits = ["team", "eval", "blind"]
-embargo = true
-strict_budget = true
+kit = ["code", "eval", "no-web"]
+isolate = true
 
-[[group]]
+[[team]]
 name = "solo"
 branch = "solo"
-[group.budget]
+[team.budget]
 usd = 2.0
 
-[[group]]
+[[team]]
 name = "swarm"
 branch = "swarm"
-[group.budget]
+[team.budget]
 usd = 2.0
 
-[[seat]]
+[[agent]]
 harness = "codex"
 model = "gpt-6-astra"
-group = "solo"
+team = "solo"
 count = 1
 
-[[seat]]
+[[agent]]
 harness = "codex"
 model = "gpt-6-astra"
-group = "swarm"
+team = "swarm"
 count = 20
-[seat.args]
+[agent.args]
 cli_args = ["--full-auto"]
-[seat.setup]
+[agent.setup]
 model_reasoning_effort = "medium"
 ```
 
@@ -175,9 +174,9 @@ class VotesExtension(BaseExtension):
 
     def snapshot(self, params, view) -> dict:
         rows = [
-            {"seq": seq, "emoji": emoji, "count": len(seats), "by": sorted(seats)}
+            {"seq": seq, "emoji": emoji, "count": len(agents), "by": sorted(agents)}
             for seq, emojis in sorted(self.by_seq.items())
-            for emoji, seats in sorted(emojis.items())
+            for emoji, agents in sorted(emojis.items())
         ]
         return {"total_reactions": sum(r["count"] for r in rows), "reactions": rows}
 ```
@@ -189,21 +188,21 @@ kit = "chat"
 [[extension]]
 use = "./votes_ext.py:VotesExtension"
 
-[[seat]]
+[[agent]]
 harness = "claude-code"
 model = "claude-opus-5-5"
 count = 2
-[seat.args]
+[agent.args]
 cli_args = ["--max-turns", "20"]
-[seat.setup]
+[agent.setup]
 effortLevel = "high"
 
-[[seat]]
+[[agent]]
 harness = "codex"
 model = "gpt-6-astra"
 count = 2
 
-[[seat]]
+[[agent]]
 harness = "agy"
 model = "gemini-4-neon"
 count = 2
@@ -211,4 +210,4 @@ count = 2
 
 ## Custom who-can-talk-to-whom rules
 
-To build trees, rings, manager-only relays, or random gossip, override `route(self, ev, view)` in any Extension and return `RouteDirective(topics=("seat:a", "seat:b"), wake_seats=("b",))`. See [Extensions](extensions.md) for all 7 hooks.
+To build trees, rings, manager-only relays, or random gossip, override `route(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all 7 hooks.

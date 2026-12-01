@@ -71,7 +71,7 @@
 
   <rect class="part" x="293" y="136" width="98" height="56" rx="6"/>
   <text class="title" x="342" y="155" text-anchor="middle">git repo</text>
-  <text class="small" x="342" y="171" text-anchor="middle">seat branches,</text>
+  <text class="small" x="342" y="171" text-anchor="middle">agent branches,</text>
   <text class="small" x="342" y="184" text-anchor="middle">merge queue</text>
 
   <rect class="part" x="400" y="136" width="98" height="56" rx="6"/>
@@ -115,12 +115,12 @@
 
   <line class="key" x1="723" y1="215" x2="723" y2="292" marker-start="url(#k)" marker-end="url(#k)"/>
   <text class="small" x="731" y="250">model calls</text>
-  <text class="small" x="731" y="264">(no keys in seat)</text>
+  <text class="small" x="731" y="264">(no keys in agent)</text>
 
   <!-- Agents band -->
   <rect class="band" x="158" y="296" width="636" height="128" rx="10"/>
   <text class="title" x="176" y="320">agents</text>
-  <text class="small" x="776" y="320" text-anchor="end">isolated cloud sandboxes or local processes · 2 to 250+ seats</text>
+  <text class="small" x="776" y="320" text-anchor="end">isolated cloud sandboxes or local processes · 2 to 250+ agents</text>
 
   <rect class="box" x="176" y="334" width="138" height="76" rx="8"/>
   <text class="title" x="245" y="360" text-anchor="middle">ada</text>

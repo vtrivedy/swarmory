@@ -15,7 +15,7 @@ class SandboxError(RuntimeError):
     """Raised when starting or staging a sandbox fails."""
 
 
-FORBIDDEN_SEAT_ENV: frozenset[str] = frozenset({
+FORBIDDEN_AGENT_ENV: frozenset[str] = frozenset({
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
@@ -28,13 +28,13 @@ FORBIDDEN_SEAT_ENV: frozenset[str] = frozenset({
     "SWARMORY_SECRET",
     "SWARMORY_OP_TOKEN",
     "SWARMORY_VIEW_TOKEN",
-    "SWARMORY_GW_AUTH",
+    "SWARMORY_PROXY_AUTH",
     "UV_CACHE_DIR",
 })
 
 SANDBOX_FORBIDDEN_ENV: frozenset[str] = frozenset({"HOME", "PYTHONPATH", "PATH"})
 
-ALLOWED_SEAT_TOKENS: frozenset[str] = frozenset({
+ALLOWED_AGENT_TOKENS: frozenset[str] = frozenset({
     "SWARMORY_TOKEN",
     "SWARMORY_PROXY_TOKEN",
 })
@@ -112,28 +112,28 @@ def parse_resources(raw: Any) -> dict[str, Any]:
     return out
 
 
-def check_seat_env(env: dict[str, str], *, extra_forbidden: Iterable[str] = ()) -> None:
-    """Refuse LLM keys, OAuth secrets, server master secrets, Modal tokens, shared UV_CACHE_DIR, or extra forbidden keys in seat env."""
+def check_agent_env(env: dict[str, str], *, extra_forbidden: Iterable[str] = ()) -> None:
+    """Refuse LLM keys, OAuth secrets, server master secrets, Modal tokens, shared UV_CACHE_DIR, or extra forbidden keys in agent env."""
     extra = {k.upper() for k in extra_forbidden}
     for key in env:
         ku = key.upper()
-        if ku in ALLOWED_SEAT_TOKENS:
+        if ku in ALLOWED_AGENT_TOKENS:
             continue
         if (
-            ku in FORBIDDEN_SEAT_ENV
+            ku in FORBIDDEN_AGENT_ENV
             or ku in extra
             or ku.endswith(("_API_KEY", "_OAUTH_TOKEN", "_SECRET_KEY"))
             or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_"))
         ):
-            raise ValueError(f"forbidden credential/variable {key!r} in seat sandbox environment")
+            raise ValueError(f"forbidden credential/variable {key!r} in agent sandbox environment")
 
 
 def filter_sandbox_env(raw_env: Any, *, extra_forbidden: Iterable[str] = ()) -> dict[str, str]:
-    """Validate `[sandbox].env` against seat secret guards and strip reserved runtime env vars."""
+    """Validate `[sandbox].env` against agent secret guards and strip reserved runtime env vars."""
     if not isinstance(raw_env, dict) or not raw_env:
         return {}
     env = {str(k): str(v) for k, v in raw_env.items()}
-    check_seat_env(env, extra_forbidden=extra_forbidden)
+    check_agent_env(env, extra_forbidden=extra_forbidden)
     return {
         k: v for k, v in env.items()
         if k.upper() not in SANDBOX_FORBIDDEN_ENV and not k.upper().startswith("SWARMORY_")
@@ -145,7 +145,6 @@ class Sandbox(Protocol):
     """Unified async sandbox protocol implemented by LocalSandbox and ModalSandbox."""
 
     kind: str
-    sealed: bool
 
     async def start(self, spec: dict[str, Any]) -> str: ...
 

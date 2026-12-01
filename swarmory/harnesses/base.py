@@ -22,7 +22,7 @@ POST_TOOL_HOOK = {
 
 @dataclass(frozen=True, slots=True)
 class Endpoint:
-    """Proxy endpoint and per-seat proxy token for model calls."""
+    """Proxy endpoint and per-agent proxy token for model calls."""
 
     url: str
     token: str
@@ -36,7 +36,7 @@ class Harness(Protocol):
     conversations: str | None
     can_resume: bool
     hooks: bool
-    sandboxed: dict[str, str]
+    sandbox_env: dict[str, str]
 
     def setup(
         self,
@@ -44,7 +44,7 @@ class Harness(Protocol):
         llm: Endpoint,
         *,
         model: str | None = None,
-        hooks_midturn: bool = False,
+        midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
     ) -> None: ...
 
@@ -80,7 +80,7 @@ class BaseHarness:
     conversations: str | None = None
     can_resume: bool = True
     hooks: bool = False
-    sandboxed: dict[str, str] = {}
+    sandbox_env: dict[str, str] = {}
 
     def setup(
         self,
@@ -88,7 +88,7 @@ class BaseHarness:
         llm: Endpoint,
         *,
         model: str | None = None,
-        hooks_midturn: bool = False,
+        midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
     ) -> None:
         return None

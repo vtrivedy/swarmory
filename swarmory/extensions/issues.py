@@ -1,4 +1,4 @@
-"""Issues extension: O(1) leased claims (300s TTL auto-expire), atomic claim_next, needs DAG, tags, /view/issues."""
+"""Issues extension: O(1) leased claims (300s TTL auto-expire), atomic claim_next, needs DAG, tags, /state/issues."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -7,19 +7,19 @@ from typing import Any
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, EmittedEvent, Event, RunView
-from swarmory.extensions.view import GroupScopedExtension
+from swarmory.extensions.view import TeamScopedExtension
 
 RESOLUTIONS = ("done", "wontfix", "duplicate")
 
 
-class _GroupIssues:
+class _TeamIssues:
     def __init__(self) -> None:
         self.counter: int = 0
         self.issues: dict[str, dict[str, Any]] = {}
         self.dependents: dict[str, set[str]] = defaultdict(set)
         self.unmet_count: dict[str, int] = {}
         self.ready_set: set[str] = set()
-        self.seat_claims: dict[str, set[str]] = defaultdict(set)
+        self.agent_claims: dict[str, set[str]] = defaultdict(set)
         self.lease_heap: list[tuple[float, str, int]] = []
         self.claim_next_by_seq: dict[int, str] = {}
         self.unblocked_by_seq: dict[int, list[str]] = {}
@@ -60,7 +60,7 @@ class _GroupIssues:
         if iss is None or iss["assignee"] is None:
             return None
         prev = iss["assignee"]
-        self.seat_claims[prev].discard(iid)
+        self.agent_claims[prev].discard(iid)
         iss["assignee"], iss["lease_until"] = None, None
         iss["lease_gen"] += 1
         if iss["status"] == "open" and self.unmet_count.get(iid, 0) == 0:
@@ -77,22 +77,22 @@ class _GroupIssues:
                     expired.append((iid, prev))
         return expired
 
-    def release_seat(self, seat: str) -> list[str]:
-        return [iid for iid in list(self.seat_claims.pop(seat, ())) if self._clear_assignee(iid) is not None]
+    def release_agent(self, agent: str) -> list[str]:
+        return [iid for iid in list(self.agent_claims.pop(agent, ())) if self._clear_assignee(iid) is not None]
 
-    def renew_seat(self, seat: str, now: float) -> None:
-        for iid in list(self.seat_claims.get(seat, ())):
+    def renew_agent(self, agent: str, now: float) -> None:
+        for iid in list(self.agent_claims.get(agent, ())):
             iss = self.issues.get(iid)
-            if iss is not None and iss["assignee"] == seat and iss["status"] == "open" and not self.is_lease_expired(iss, now):
+            if iss is not None and iss["assignee"] == agent and iss["status"] == "open" and not self.is_lease_expired(iss, now):
                 self._push_lease(iid, iss, now + iss["lease_ttl"])
 
-    def assign_lease(self, iid: str, seat: str, now: float, ttl: float) -> None:
+    def assign_lease(self, iid: str, agent: str, now: float, ttl: float) -> None:
         iss = self.issues[iid]
-        if iss["assignee"] and iss["assignee"] != seat:
-            self.seat_claims[iss["assignee"]].discard(iid)
-        iss.update(assignee=seat, claimed_at=now, lease_ttl=ttl)
+        if iss["assignee"] and iss["assignee"] != agent:
+            self.agent_claims[iss["assignee"]].discard(iid)
+        iss.update(assignee=agent, claimed_at=now, lease_ttl=ttl)
         self.ready_set.discard(iid)
-        self.seat_claims[seat].add(iid)
+        self.agent_claims[agent].add(iid)
         self._push_lease(iid, iss, now + ttl)
 
     def pick_next_ready(self, tags: tuple[str, ...], now: float) -> str | None:
@@ -115,14 +115,14 @@ class _GroupIssues:
         return len(self.ready_set) + sum(1 for iid in self._iter_expired_heap(now) if iid not in self.ready_set)
 
 
-class IssuesExtension(GroupScopedExtension[_GroupIssues]):
+class IssuesExtension(TeamScopedExtension[_TeamIssues]):
     """Leased issue tracker with 300s auto-expiring leases, atomic claim_next, needs DAG, and tags."""
 
     name = "issues"
     needs: tuple[str, ...] = ()
 
     def __init__(self, lease_seconds: float = 300.0, max_bytes: int = 4096) -> None:
-        super().__init__(_GroupIssues)
+        super().__init__(_TeamIssues)
         self.lease_seconds = float(lease_seconds)
         self.max_bytes = int(max_bytes)
         self.actions = {
@@ -135,34 +135,34 @@ class IssuesExtension(GroupScopedExtension[_GroupIssues]):
             "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
         }
 
-    def ready_count(self, group: str | None, now: float | None = None) -> int:
-        return self._grp(group).ready_count(now)
+    def ready_count(self, team: str | None, now: float | None = None) -> int:
+        return self._team(team).ready_count(now)
 
-    def claimed_issue_for_seq(self, seq: int, group: str | None = None) -> str | None:
-        for st in self._group_states(group):
+    def claimed_issue_for_seq(self, seq: int, team: str | None = None) -> str | None:
+        for st in self._team_states(team):
             if seq in st.claim_next_by_seq:
                 return st.claim_next_by_seq[seq]
         return None
 
-    def _sweep_and_renew(self, st: _GroupIssues, ev: Event, seat: str | None) -> None:
+    def _sweep_and_renew(self, st: _TeamIssues, ev: Event, agent: str | None) -> None:
         if exp := st.expire_leases(ev.ts):
             st.expired_by_seq[ev.seq] = exp
-        if seat:
-            st.renew_seat(seat, ev.ts)
+        if agent:
+            st.renew_agent(agent, ev.ts)
 
-    def _sync_heartbeats(self, st: _GroupIssues, view: RunView) -> None:
-        for seat, iids in list(st.seat_claims.items()):
+    def _sync_heartbeats(self, st: _TeamIssues, view: RunView) -> None:
+        for agent, iids in list(st.agent_claims.items()):
             if not iids:
                 continue
             try:
-                hb = view.last_heartbeat(seat)
+                hb = view.last_heartbeat(agent)
             except (KeyError, PermissionError):
                 continue
             if hb is None:
                 continue
             for iid in list(iids):
                 iss = st.issues.get(iid)
-                if iss is not None and iss["assignee"] == seat and iss["status"] == "open":
+                if iss is not None and iss["assignee"] == agent and iss["status"] == "open":
                     new_until = hb + iss["lease_ttl"]
                     if new_until > (iss["lease_until"] or 0.0):
                         st._push_lease(iid, iss, new_until)
@@ -172,28 +172,28 @@ class IssuesExtension(GroupScopedExtension[_GroupIssues]):
         if kind == "sys.tick":
             return
         if kind == "issues.lease_expired":
-            st = self._grp(ev.group)
+            st = self._team(ev.team)
             iid, prev = ev.body.get("id"), ev.body.get("previous_assignee")
             if iid and (iss := st.issues.get(iid)) and (prev is None or iss["assignee"] == prev):
                 st._clear_assignee(iid)
             return
         if kind in ("sys.heartbeat", "sys.turn.end"):
-            seat = ev.body.get("seat") or ev.by
-            for st in self._group_states(ev.group):
-                self._sweep_and_renew(st, ev, seat if (ev.group is not None or (seat and seat in st.seat_claims)) else None)
+            agent = ev.body.get("agent") or ev.by
+            for st in self._team_states(ev.team):
+                self._sweep_and_renew(st, ev, agent if (ev.team is not None or (agent and agent in st.agent_claims)) else None)
             return
         if kind == "op.remove":
-            if removed := (ev.body.get("seat") or ev.body.get("name") or ev.to):
-                for st in self._groups.values():
-                    if rel := st.release_seat(removed):
+            if removed := (ev.body.get("agent") or ev.body.get("name") or ev.to):
+                for st in self._teams.values():
+                    if rel := st.release_agent(removed):
                         st.expired_by_seq[ev.seq] = [(iid, removed) for iid in rel]
             return
         if not kind.startswith("a.issues."):
-            if kind.startswith("a.") and ev.by and ev.group is not None:
-                self._sweep_and_renew(self._grp(ev.group), ev, ev.by)
+            if kind.startswith("a.") and ev.by and ev.team is not None:
+                self._sweep_and_renew(self._team(ev.team), ev, ev.by)
             return
 
-        st, body, by = self._grp(ev.group), ev.body, ev.by
+        st, body, by = self._team(ev.team), ev.body, ev.by
         self._sweep_and_renew(st, ev, by)
 
         if kind == "a.issues.open":
@@ -259,7 +259,7 @@ class IssuesExtension(GroupScopedExtension[_GroupIssues]):
         kind = act.kind
         if not kind.startswith("a.issues."):
             return None
-        st, body = self._grp(act.group), act.body
+        st, body = self._team(act.team), act.body
         self._sync_heartbeats(st, view)
         if kind == "a.issues.open":
             for dep in body.get("needs") or ():
@@ -295,45 +295,45 @@ class IssuesExtension(GroupScopedExtension[_GroupIssues]):
     def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         out: list[EmittedEvent] = []
         if ev.kind == "a.issues.claim_next":
-            st = self._grp(ev.group)
+            st = self._team(ev.team)
             if (iid := st.claim_next_by_seq.get(ev.seq)) and iid in st.issues:
                 iss = st.issues[iid]
-                out.append(EmittedEvent(kind="issues.claimed", key=f"claim_next:{ev.seq}", to=ev.by, group=ev.group, on=ev.seq, body={"id": iid, "title": iss["title"], "assignee": ev.by, "lease_until": iss["lease_until"], "tags": list(iss["tags"])}))
+                out.append(EmittedEvent(kind="issues.claimed", key=f"claim_next:{ev.seq}", to=ev.by, team=ev.team, on=ev.seq, body={"id": iid, "title": iss["title"], "assignee": ev.by, "lease_until": iss["lease_until"], "tags": list(iss["tags"])}))
         elif ev.kind == "a.issues.close":
-            if unblocked := self._grp(ev.group).unblocked_by_seq.pop(ev.seq, None):
-                out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.group or "all", group=ev.group, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
+            if unblocked := self._team(ev.team).unblocked_by_seq.pop(ev.seq, None):
+                out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.team or "all", team=ev.team, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
 
-        def _append_expired(grp_key: str, expired: list[tuple[str, str]]) -> None:
-            gv = None if grp_key == "_global" else grp_key
+        def _append_expired(team_key: str, expired: list[tuple[str, str]]) -> None:
+            tv = None if team_key == "_global" else team_key
             for iid, prev in expired:
-                out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=gv or "all", group=gv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+                out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=tv or "all", team=tv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
 
         if ev.kind == "sys.tick":
-            for grp_key, st in list(self._groups.items()):
+            for team_key, st in list(self._teams.items()):
                 self._sync_heartbeats(st, view)
                 if exp := st.expire_leases(ev.ts):
-                    _append_expired(grp_key, exp)
+                    _append_expired(team_key, exp)
             return out
-        groups = [(ev.group or "_global", self._grp(ev.group))] if ev.group else list(self._groups.items())
-        for grp_key, st in groups:
+        teams = [(ev.team or "_global", self._team(ev.team))] if ev.team else list(self._teams.items())
+        for team_key, st in teams:
             if expired := st.expired_by_seq.pop(ev.seq, None):
-                _append_expired(grp_key, expired)
+                _append_expired(team_key, expired)
         return out
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = self._snapshot_groups(params, view)
+        target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
-        if target_group is not None:
-            self._sync_heartbeats(self._grp(target_group), view)
-            return self._snapshot_group(target_group, view.now, compact, params)
-        out_groups: dict[str, Any] = {}
-        for g in groups:
-            self._sync_heartbeats(self._grp(g), view)
-            out_groups[g] = self._snapshot_group(g, view.now, compact, params)
-        return {"groups": out_groups}
+        if target_team is not None:
+            self._sync_heartbeats(self._team(target_team), view)
+            return self._snapshot_team(target_team, view.now, compact, params)
+        out_teams: dict[str, Any] = {}
+        for t in teams:
+            self._sync_heartbeats(self._team(t), view)
+            out_teams[t] = self._snapshot_team(t, view.now, compact, params)
+        return {"teams": out_teams}
 
-    def _snapshot_group(self, grp: str, now: float, compact: bool, params: dict[str, Any]) -> dict[str, Any]:
-        st = self._grp(grp)
+    def _snapshot_team(self, team: str, now: float, compact: bool, params: dict[str, Any]) -> dict[str, Any]:
+        st = self._team(team)
         counts = {"total": len(st.issues), "open": 0, "ready": 0, "claimed": 0, "blocked": 0, "closed": 0}
         items: list[dict[str, Any]] = []
         s_flt, t_flt, a_flt, r_only = params.get("status"), params.get("tag"), params.get("assignee"), bool(params.get("ready_only"))
@@ -353,4 +353,4 @@ class IssuesExtension(GroupScopedExtension[_GroupIssues]):
             if not compact:
                 entry.update(seq=iss["seq"], tick=iss["tick"], body=iss["body"], resolution=iss["resolution"], author=iss["author"], lease_until=None if expired else iss["lease_until"], needs=list(iss["needs"]), unmet_needs=unmet, comments=list(iss["comments"]))
             items.append(entry)
-        return {"group": grp, "counts": counts, "issues": items[:20] if compact else items}
+        return {"team": team, "counts": counts, "issues": items[:20] if compact else items}

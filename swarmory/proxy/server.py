@@ -47,7 +47,7 @@ from swarmory.proxy.usage import (
 )
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
-SAFE_SEAT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+SAFE_AGENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 DAY_S, MAX_BODY_BYTES, ERROR_SNIPPET_BYTES = 24 * 3600, 32 << 20, 4096
 RATE_WINDOW_S, RATE_LIMIT = 60.0, 30
 DEFAULT_PRICING_REFRESH_S = 3600.0
@@ -73,7 +73,7 @@ class _CallCtx:
     route: Route
     signed: SignedRequest
     use_sub: bool
-    seat_count: int
+    agent_count: int
     method: str
     subpath: str
     clean_q: str
@@ -81,8 +81,8 @@ class _CallCtx:
     out_body: bytes
     req_dict: dict[str, Any]
     call_id: str
-    seat: str
-    group: str | None
+    agent: str
+    team: str | None
     turn: int | None
     hold_model: str
     prices: dict[str, dict[str, Any]]
@@ -260,10 +260,10 @@ def _missing_cred_label(route: Route, *, use_sub: bool) -> str:
     return " or ".join(route.env_keys)
 
 
-def _seat_info(boot: dict[str, Any], name: str) -> dict[str, Any] | None:
+def _agent_info(boot: dict[str, Any], name: str) -> dict[str, Any] | None:
     if not name:
         return None
-    return next((s for s in (boot.get("seats") or ()) if isinstance(s, dict) and s.get("name") == name), None)
+    return next((a for a in (boot.get("agents") or ()) if isinstance(a, dict) and a.get("name") == name), None)
 
 
 async def _read_bounded(resp: httpx.Response, limit: int) -> bytes:
@@ -342,7 +342,7 @@ class ProxyServer:
     def _should_refresh_prices(self) -> bool:
         if self.env.get("SWARMORY_PRICING_OFFLINE", "").lower() in ("1", "true"):
             return False
-        if self._pricing_transport is not None or (self.env.get("SWARMORY_PROXY_PRICES") or "").strip():
+        if self._pricing_transport is not None or (self.env.get("SWARMORY_PRICING_URL") or "").strip():
             return True
         return "PYTEST_CURRENT_TEST" not in os.environ
 
@@ -356,7 +356,7 @@ class ProxyServer:
         fetched = await refresh_pricing_cache(
             client=self._pricing_client,
             cache_path=self._pricing_cache_path,
-            url=(self.env.get("SWARMORY_PROXY_PRICES") or "").strip() or None,
+            url=(self.env.get("SWARMORY_PRICING_URL") or "").strip() or None,
             ttl_seconds=self.pricing_refresh_s,
             force=force,
         )
@@ -414,9 +414,9 @@ class ProxyServer:
         self.prices_cache[run_id] = self._prices_for_run(data)
         return data
 
-    def _rate_ok(self, run_id: str, seat: str, route_key: str) -> bool:
+    def _rate_ok(self, run_id: str, agent: str, route_key: str) -> bool:
         now = time.monotonic()
-        q = self.rate_hist.setdefault((run_id, seat, route_key), deque())
+        q = self.rate_hist.setdefault((run_id, agent, route_key), deque())
         while q and now - q[0] > RATE_WINDOW_S:
             q.popleft()
         if len(q) >= RATE_LIMIT:
@@ -440,30 +440,30 @@ class ProxyServer:
         return False
 
     async def _post_aborted(
-        self, server_url: str, auth: str, *, call_id: str, seat: str, model: str, status: int, run_id: str, ms: int = 0, use_sub: bool = False
+        self, server_url: str, auth: str, *, call_id: str, agent: str, model: str, status: int, run_id: str, ms: int = 0, use_sub: bool = False
     ) -> None:
         payload = {
-            "call_id": call_id, "seat": seat, "model": model, "asked_model": model,
+            "call_id": call_id, "agent": agent, "model": model, "asked_model": model,
             "usd": 0.0, "unpriced": False, "subscription": use_sub, "tokens": 0, "usage": {},
             "aborted": True, "incomplete": False, "status": status, "ms": ms,
         }
         await asyncio.shield(self._post_charge(server_url, auth, payload, run_id=run_id))
 
-    async def _post_pause(self, server_url: str, auth: str, seat: str, reason: str, wait_s: float, call_id: str) -> None:
+    async def _post_pause(self, server_url: str, auth: str, agent: str, reason: str, wait_s: float, call_id: str) -> None:
         with contextlib.suppress(httpx.HTTPError):
             await self._internal_json(
                 server_url, auth, "POST", "/internal/pause",
-                {"seat": seat, "reason": reason, "seconds": round(wait_s, 3), "until_wall": round(time.time() + wait_s, 3), "release_call_id": call_id},
+                {"agent": agent, "reason": reason, "seconds": round(wait_s, 3), "until_wall": round(time.time() + wait_s, 3), "release_call_id": call_id},
             )
 
-    def _canonical_model(self, boot: dict[str, Any], seat_hint: str, route_name: str, asked: str) -> str:
-        if (info := _seat_info(boot, seat_hint)) and (cfg := info.get("model")):
+    def _canonical_model(self, boot: dict[str, Any], agent_hint: str, route_name: str, asked: str) -> str:
+        if (info := _agent_info(boot, agent_hint)) and (cfg := info.get("model")):
             if cfg in (asked, f"{route_name}/{asked}", f"gemini/{asked}") or is_model_snapshot(asked, cfg):
                 return str(cfg)
         return asked
 
-    def _uses_sub(self, seat_info: dict[str, Any] | None) -> bool:
-        return bool(self.subscription and seat_info and seat_info.get("harness") in OAUTH_HARNESSES)
+    def _uses_sub(self, agent_info: dict[str, Any] | None) -> bool:
+        return bool(self.subscription and agent_info and agent_info.get("harness") in OAUTH_HARNESSES)
 
     def _is_self_hosted(self, route: Route, *, use_sub: bool) -> bool:
         if use_sub and route.login_var:
@@ -478,37 +478,37 @@ class ProxyServer:
         auth: str,
         run_id: str,
         call_id: str,
-        seat: str,
+        agent: str,
         model: str,
         use_sub: bool,
-        seat_count: int,
+        agent_count: int,
         force_refresh: bool = False,
         failed_token: str | None = None,
         ms: int = 0,
     ) -> tuple[SignedRequest | None, Response | None]:
         try:
             signed = (
-                await self.oauth.get_signed(route.name, seat_count=seat_count, force_refresh=force_refresh, failed_token=failed_token)
+                await self.oauth.get_signed(route.name, agent_count=agent_count, force_refresh=force_refresh, failed_token=failed_token)
                 if (use_sub and route.login_var)
                 else route.sign_api_key(self.env, upstream_proxy=self.upstream_proxy)
             )
         except OAuthNonRefreshableError as exc:
-            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=model, status=401, run_id=run_id, ms=ms, use_sub=use_sub)
+            await self._post_aborted(server_url, auth, call_id=call_id, agent=agent, model=model, status=401, run_id=run_id, ms=ms, use_sub=use_sub)
             return None, JSONResponse(route.error_body(401, str(exc), error_type="authentication_error"), status_code=401)
         except OAuthRefreshError as exc:
-            await asyncio.shield(self._post_pause(server_url, auth, seat, "auth_error", 300.0, call_id))
+            await asyncio.shield(self._post_pause(server_url, auth, agent, "auth_error", 300.0, call_id))
             return None, JSONResponse(route.error_body(503, str(exc)), status_code=503)
         except OAuthError as exc:
             if force_refresh:
-                await asyncio.shield(self._post_pause(server_url, auth, seat, "auth_error", 300.0, call_id))
+                await asyncio.shield(self._post_pause(server_url, auth, agent, "auth_error", 300.0, call_id))
                 return None, JSONResponse(route.error_body(503, str(exc)), status_code=503)
-            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=model, status=403, run_id=run_id, ms=ms, use_sub=use_sub)
+            await self._post_aborted(server_url, auth, call_id=call_id, agent=agent, model=model, status=403, run_id=run_id, ms=ms, use_sub=use_sub)
             return None, JSONResponse(route.error_body(403, str(exc)), status_code=403)
         if signed is None:
             if force_refresh:
-                await asyncio.shield(self._post_pause(server_url, auth, seat, "auth_error", 300.0, call_id))
+                await asyncio.shield(self._post_pause(server_url, auth, agent, "auth_error", 300.0, call_id))
                 return None, JSONResponse(route.error_body(503, "OAuth credentials unavailable"), status_code=503)
-            await self._post_aborted(server_url, auth, call_id=call_id, seat=seat, model=model, status=503, run_id=run_id, ms=ms, use_sub=use_sub)
+            await self._post_aborted(server_url, auth, call_id=call_id, agent=agent, model=model, status=503, run_id=run_id, ms=ms, use_sub=use_sub)
             msg = f"proxy holds no {route.name} credential ({_missing_cred_label(route, use_sub=use_sub)})"
             return None, JSONResponse(route.error_body(503, msg), status_code=503)
         return signed, None
@@ -538,9 +538,9 @@ class ProxyServer:
         err_fn: Callable[[int, str], dict[str, Any]],
         *,
         prefix: str = "chk",
-        allowed_seats: list[str] | None = None,
+        allowed_agents: list[str] | None = None,
         rate_msg: str = "non-model route rate limit exceeded",
-        seat_msg: str = "seat not allowed",
+        agent_msg: str = "agent not allowed",
         hide_exc_msg: bool = False,
     ) -> tuple[dict[str, Any] | None, Response | None]:
         try:
@@ -553,10 +553,10 @@ class ProxyServer:
             return None, JSONResponse(err_fn(503, f"server check failed: {detail}"), status_code=503)
         if code != 200:
             return None, JSONResponse(err_fn(code, info.get("detail") or info.get("error", "unauthorized")), status_code=code)
-        seat = str(info.get("seat") or "")
-        if allowed_seats is not None and seat not in allowed_seats:
-            return None, JSONResponse(err_fn(403, seat_msg.format(seat=seat)), status_code=403)
-        if not self._rate_ok(run_id, seat, rate_key):
+        agent = str(info.get("agent") or "")
+        if allowed_agents is not None and agent not in allowed_agents:
+            return None, JSONResponse(err_fn(403, agent_msg.format(agent=agent)), status_code=403)
+        if not self._rate_ok(run_id, agent, rate_key):
             return None, JSONResponse(err_fn(429, rate_msg), status_code=429)
         return info, None
 
@@ -565,9 +565,9 @@ class ProxyServer:
     ) -> None:
         if self.record_llm_dir is None:
             return
-        safe = SAFE_SEAT_RE.sub("_", ctx.seat).strip(".") or "unknown"
+        safe = SAFE_AGENT_RE.sub("_", ctx.agent).strip(".") or "unknown"
         line = json.dumps({
-            "call_id": ctx.call_id, "seat": ctx.seat, "group": ctx.group, "turn": ctx.turn,
+            "call_id": ctx.call_id, "agent": ctx.agent, "team": ctx.team, "turn": ctx.turn,
             "model": model, "request": ctx.req_dict, "response": resp_body,
             "usage": usage, "usd": usd, "finish_reason": finish_reason,
         }, ensure_ascii=False) + "\n"
@@ -611,14 +611,14 @@ class ProxyServer:
         if not asked:
             return JSONResponse(route.error_body(400, "model is required"), status_code=400)
 
-        seat_hint = token.rsplit(".", 2)[0] if "." in token else ""
-        hint_sub = self._uses_sub(_seat_info(boot, seat_hint))
-        hold_model = self._canonical_model(boot, seat_hint, route.name, asked)
+        agent_hint = token.rsplit(".", 2)[0] if "." in token else ""
+        hint_sub = self._uses_sub(_agent_info(boot, agent_hint))
+        hold_model = self._canonical_model(boot, agent_hint, route.name, asked)
         call_id = f"c-{secrets.token_hex(8)}"
         u, n = self.avg_usd.get(run_id, (0.0, 0))
         est = estimate_usd(prices, hold_model, len(body), (u / n) if n else 0.0, self_hosted=self._is_self_hosted(route, use_sub=hint_sub))
 
-        # Authenticate token & reserve hold BEFORE refreshing boot_cache, touching OAuth, or pausing seats!
+        # Authenticate token & reserve hold BEFORE refreshing boot_cache, touching OAuth, or pausing agents!
         try:
             code, hold = await self._internal_json(
                 server_url, auth, "POST", "/internal/hold",
@@ -636,23 +636,23 @@ class ProxyServer:
                 )
             return JSONResponse(route.error_body(code, msg), status_code=code)
 
-        seat = str(hold.get("seat") or seat_hint)
-        seat_info = _seat_info(boot, seat)
-        if seat_info is None:
-            # Refresh cached boot metadata when a seat was added dynamically via op.add.
+        agent = str(hold.get("agent") or agent_hint)
+        agent_info = _agent_info(boot, agent)
+        if agent_info is None:
+            # Refresh cached boot metadata when an agent was added dynamically via op.add.
             with contextlib.suppress(Exception):
                 boot = await self.boot_run(run_id)
                 prices = self.prices_cache[run_id]
-                seat_info = _seat_info(boot, seat)
-        seats = boot.get("seats") or ()
-        seat_count = len(seats) if isinstance(seats, list) else 1
-        use_sub = self._uses_sub(seat_info)
-        hold_model = self._canonical_model(boot, seat, route.name, asked)
+                agent_info = _agent_info(boot, agent)
+        agents = boot.get("agents") or ()
+        agent_count = len(agents) if isinstance(agents, list) else 1
+        use_sub = self._uses_sub(agent_info)
+        hold_model = self._canonical_model(boot, agent, route.name, asked)
         policy = hold.get("proxy_policy") if isinstance(hold.get("proxy_policy"), dict) else (boot.get("proxy_policy") if isinstance(boot.get("proxy_policy"), dict) else {})
 
         signed, sign_err = await self._sign_or_error(
             route, server_url=server_url, auth=auth, run_id=run_id, call_id=call_id,
-            seat=seat, model=hold_model, use_sub=use_sub, seat_count=seat_count,
+            agent=agent, model=hold_model, use_sub=use_sub, agent_count=agent_count,
         )
         if sign_err is not None or signed is None:
             return sign_err or JSONResponse(route.error_body(503, "credentials unavailable"), status_code=503)
@@ -672,10 +672,10 @@ class ProxyServer:
 
         ctx = _CallCtx(
             run_id=run_id, server_url=server_url, auth=auth, route=route, signed=signed, use_sub=use_sub,
-            seat_count=seat_count, method=request.method, subpath=subpath,
+            agent_count=agent_count, method=request.method, subpath=subpath,
             clean_q=_clean_query(request.url.query, strip_key=(route.protocol == "gemini")),
-            base_headers=base_headers, out_body=out_body, req_dict=req, call_id=call_id, seat=seat,
-            group=hold.get("group") or (seat_info or {}).get("group"), turn=hold.get("turn"),
+            base_headers=base_headers, out_body=out_body, req_dict=req, call_id=call_id, agent=agent,
+            team=hold.get("team") or (agent_info or {}).get("team"), turn=hold.get("turn"),
             hold_model=hold_model, prices=prices,
         )
         return await self._forward_upstream(ctx)
@@ -702,9 +702,9 @@ class ProxyServer:
 
         _info, auth_resp = await self._check_auth(
             server_url, auth, token, run_id, f"svc:{svc_name}", svc_err,
-            prefix="svc", allowed_seats=svc.get("seats"),
+            prefix="svc", allowed_agents=svc.get("agents"),
             rate_msg=f"rate limit exceeded for service {svc_name!r}",
-            seat_msg=f"seat {{seat!r}} not allowed for service {svc_name!r}",
+            agent_msg=f"agent {{agent!r}} not allowed for service {svc_name!r}",
             hide_exc_msg=True,
         )
         if auth_resp is not None:
@@ -777,9 +777,9 @@ class ProxyServer:
             usd = 0.0 if (incomplete and not unpriced) else None
 
         if not incomplete:
-            self.streak[(ctx.run_id, ctx.seat)] = 0
+            self.streak[(ctx.run_id, ctx.agent)] = 0
         payload = {
-            "call_id": ctx.call_id, "seat": ctx.seat, "model": resp_model, "asked_model": ctx.hold_model,
+            "call_id": ctx.call_id, "agent": ctx.agent, "model": resp_model, "asked_model": ctx.hold_model,
             "usd": usd, "unpriced": unpriced, "subscription": ctx.use_sub, "tokens": toks, "usage": used,
             "aborted": False, "incomplete": incomplete, "status": status, "ms": int((time.monotonic() - t0) * 1000),
         }
@@ -788,13 +788,13 @@ class ProxyServer:
             await asyncio.shield(self._record_llm_call(ctx, resp_model, extractor.recorded_response(), used, usd, summary.finish_reason))
 
     async def _forward_upstream(self, ctx: _CallCtx) -> Response:
-        t0, skey = time.monotonic(), (ctx.run_id, ctx.seat)
+        t0, skey = time.monotonic(), (ctx.run_id, ctx.agent)
         try:
             resp = await self._open_upstream(ctx)
         except httpx.HTTPError as exc:
             streak = self.streak.get(skey, 0)
             self.streak[skey] = streak + 1
-            await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "outage", min(self.outage_base_s * (2 ** streak), 3600.0), ctx.call_id))
+            await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.agent, "outage", min(self.outage_base_s * (2 ** streak), 3600.0), ctx.call_id))
             return JSONResponse(ctx.route.error_body(502, f"upstream unreachable: {exc}"), status_code=502)
 
         # Single-flight OAuth refresh + 1 retry on 401 (non-refreshable tokens fail cleanly with 401!)
@@ -802,7 +802,7 @@ class ProxyServer:
             await resp.aclose()
             refreshed, sign_err = await self._sign_or_error(
                 ctx.route, server_url=ctx.server_url, auth=ctx.auth, run_id=ctx.run_id, call_id=ctx.call_id,
-                seat=ctx.seat, model=ctx.hold_model, use_sub=ctx.use_sub, seat_count=ctx.seat_count,
+                agent=ctx.agent, model=ctx.hold_model, use_sub=ctx.use_sub, agent_count=ctx.agent_count,
                 force_refresh=True, failed_token=ctx.signed.token_snapshot, ms=int((time.monotonic() - t0) * 1000),
             )
             if sign_err is not None or refreshed is None:
@@ -811,7 +811,7 @@ class ProxyServer:
             try:
                 resp = await self._open_upstream(ctx)
             except httpx.HTTPError as exc:
-                await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "outage", self.outage_base_s, ctx.call_id))
+                await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.agent, "outage", self.outage_base_s, ctx.call_id))
                 return JSONResponse(ctx.route.error_body(502, f"upstream unreachable: {exc}"), status_code=502)
 
         status, resp_headers = resp.status_code, _downstream_headers(resp.headers)
@@ -821,13 +821,13 @@ class ProxyServer:
             self.streak[skey] = streak + 1
             explicit = _explicit_retry_delay(resp.headers, err_body)
             wait_s = explicit if explicit is not None else min(self.outage_base_s * (2 ** streak), 3600.0)
-            await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.seat, "rate_limit" if status == 429 else "outage", wait_s, ctx.call_id))
+            await asyncio.shield(self._post_pause(ctx.server_url, ctx.auth, ctx.agent, "rate_limit" if status == 429 else "outage", wait_s, ctx.call_id))
             return Response(content=err_body, status_code=status, headers=resp_headers)
 
         if not 200 <= status < 300:
             err_body = await _read_bounded(resp, MAX_BODY_BYTES)
             await self._post_aborted(
-                ctx.server_url, ctx.auth, call_id=ctx.call_id, seat=ctx.seat, model=ctx.hold_model,
+                ctx.server_url, ctx.auth, call_id=ctx.call_id, agent=ctx.agent, model=ctx.hold_model,
                 status=status, run_id=ctx.run_id, ms=int((time.monotonic() - t0) * 1000), use_sub=ctx.use_sub,
             )
             return Response(content=err_body, status_code=status, headers=resp_headers)
