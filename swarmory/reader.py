@@ -5,12 +5,13 @@ import sqlite3
 from typing import Any
 import urllib.request
 
+from swarmory.client import read_live_meta
 from swarmory.core.event_log import Event
 
 
 def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
     """Fetch events from a live remote server described by `live.json` (e.g. Modal run before final export)."""
-    meta = json.loads((run_dir / "live.json").read_text(encoding="utf-8"))
+    meta = read_live_meta(run_dir)
     base = str(meta.get("url") or meta.get("server_url") or "").rstrip("/")
     tok = str(meta.get("view_token") or meta.get("op_token") or "")
     if not base or not tok:

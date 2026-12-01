@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from swarmory.config import KITS_DIR, load_design, load_mission, load_proxy_policy, parse_team_spec
+from swarmory.client import Refused, SeatClient, build_op_payload, post_op, read_seat_token, resolve_op_target
+from swarmory.config import KITS_DIR, load_design, load_mission, parse_team_spec
 from swarmory.core import Runtime
-from swarmory.reader import fold_run_state
+from swarmory.reader import connect_sqlite_ro, fold_run_state
 from swarmory.registry import compute_cid, load_extensions
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.traces import export_trajectories
@@ -116,25 +117,6 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
                 os.symlink(os.readlink(fp), dst_fp)
             else:
                 shutil.copy2(fp, dst_fp)
-
-
-def _resolve_op_target(args: argparse.Namespace) -> tuple[str, str]:
-    url, token = getattr(args, "url", None) or os.environ.get("SWARMORY_URL", ""), getattr(args, "token", None) or os.environ.get("SWARMORY_OP_TOKEN", "")
-    if getattr(args, "run", None) and (lf := Path(args.run) / "live.json").is_file():
-        d = json.loads(lf.read_text(encoding="utf-8"))
-        url, token = url or str(d.get("url") or d.get("server_url") or ""), token or str(d.get("op_token") or "")
-    if not url or not token:
-        raise SystemExit("error: specify --run <dir> with live.json or --url and --token")
-    return url.rstrip("/"), token
-
-
-def _post_op(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
-    import httpx
-    with httpx.Client(timeout=30.0) as client:
-        r = client.post(f"{url}/op", headers={"Authorization": f"Bearer {token}"}, json=payload)
-        if r.status_code >= 400:
-            raise SystemExit(f"op refused ({r.status_code}): {r.text}")
-        return r.json()
 
 
 def build_status_report(run_dir: Path) -> dict[str, Any]:
@@ -386,19 +368,22 @@ def _cmd_mcp(_args: argparse.Namespace) -> int:
 
 
 def _cmd_op_simple(args: argparse.Namespace) -> int:
-    url, token = _resolve_op_target(args)
-    if args.cmd == "steer": payload = {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to}
-    elif args.cmd == "stop": payload = {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": args.why}
-    elif args.cmd == "budget":
-        if not (lims := {k: float(v) for k, v in (("usd", args.usd), ("tokens", args.tokens)) if v is not None}):
-            raise SystemExit("error: specify --usd and/or --tokens")
-        payload = {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": args.node, "limits": lims}
-    elif args.seat_cmd == "add":
-        seat = {"name": args.name, "group": args.group, **{k: getattr(args, k) for k in ("harness", "model") if getattr(args, k)}}
-        payload = {"action": "add", "key": f"add-{args.name}-{secrets.token_hex(3)}", "seat": seat}
-    elif args.seat_cmd == "remove": payload = {"action": "remove", "key": f"rm-{args.name}-{secrets.token_hex(3)}", "seat": args.name}
-    else: payload = {"action": "restart", "key": f"rs-{args.name}-{secrets.token_hex(3)}", "seat": args.name, "reset_to": args.reset_to, "fresh_session": bool(args.fresh_session)}
-    ev = _post_op(url, token, payload)
+    try:
+        url, token = resolve_op_target(
+            run=getattr(args, "run", None),
+            url=getattr(args, "url", None),
+            token=getattr(args, "token", None),
+            use_env=True,
+        )
+        action = args.seat_cmd if args.cmd == "seat" else args.cmd
+        payload = build_op_payload(action, **vars(args))
+        ev = post_op(url, token, payload)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
+    except Refused as exc:
+        raise SystemExit(f"op refused ({exc.status}): {exc.error}" + (f" ({exc.detail})" if exc.detail else "")) from None
+    except ConnectionError as exc:
+        raise SystemExit(f"error: {exc}") from None
     print(json.dumps(ev) if args.json else f"{payload['action']} seq={ev['seq']}")
     return 0
 

@@ -12,48 +12,26 @@ import subprocess
 import sys
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request as UrlRequest, urlopen
 
-from swarmory.cli import (
-    build_status_report,
-    git_apply_run,
-    git_diff_run,
-)
+from swarmory.cli import build_status_report, git_apply_run, git_diff_run
+from swarmory.client import build_op_payload, post_op, read_live_meta, resolve_op_target
 from swarmory.selftest import run_try_checks
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.viewer.server import ViewerState
 
-
-def _read_live(run_dir: Path) -> dict[str, Any]:
-    lf = Path(run_dir) / "live.json"
-    if not lf.is_file():
-        return {}
-    try:
-        return json.loads(lf.read_text(encoding="utf-8"))
-    except ValueError:
-        return {}
-
-
-def _op_post(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
-    req = UrlRequest(
-        f"{url.rstrip('/')}/op",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urlopen(req, timeout=30.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"op refused ({exc.code}): {body}") from None
-    except (URLError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise RuntimeError(f"op server unreachable ({url}): {reason}") from None
-
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "swarmory", "version": "0.5.0"}
+
+_LAUNCH_VALUE_FLAGS = (
+    ("design", "--design"),
+    ("team", "--team"),
+    ("kit", "--kit"),
+    ("goal", "--goal"),
+    ("mission", "--mission"),
+    ("sandbox", "--sandbox"),
+    ("upstream_proxy", "--upstream-proxy"),
+)
+_LAUNCH_BOOL_FLAGS = (("record_llm", "--record-llm"), ("subscription", "--subscription"))
 
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
@@ -97,6 +75,7 @@ TOOLS: list[dict[str, Any]] = [
             "seat": {"type": "string"},
             "kind": {"type": "string"},
             "ext": {"type": "string"},
+            "params": {"type": "object", "description": "Optional query parameters for what='ext' (e.g. job_id, rollout, artifact, tail)."},
         }, ["run"]),
     },
     {"name": "swarmory_steer", "description": "Send a live operator steer message to a running swarm.", "inputSchema": _schema({"run": {"type": "string"}, "text": {"type": "string"}, "to": {"type": "string"}}, ["run", "text"])},
@@ -118,45 +97,31 @@ class SwarmoryMCPServer:
         self._procs: list[subprocess.Popen[Any]] = []
 
     def _reap_finished(self) -> None:
-        alive: list[subprocess.Popen[Any]] = []
-        for p in self._procs:
-            if p.poll() is None:
-                alive.append(p)
-        self._procs = alive
+        self._procs = [p for p in self._procs if p.poll() is None]
 
     def shutdown(self, timeout: float = 2.5) -> None:
         """Terminate and reap all child subprocesses launched by this MCP server."""
-        procs = list(self._procs)
-        self._procs.clear()
-        running: list[subprocess.Popen[Any]] = []
-        for p in procs:
-            if p.poll() is None:
-                try:
-                    p.terminate()
-                except OSError:
-                    pass
-                running.append(p)
+        procs, self._procs = list(self._procs), []
+        running = [p for p in procs if p.poll() is None]
+        for p in running:
+            try:
+                p.terminate()
+            except OSError:
+                pass
         deadline = time.monotonic() + max(0.2, float(timeout))
         for p in running:
-            rem = max(0.0, deadline - time.monotonic())
             try:
-                p.wait(timeout=rem)
+                p.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 try:
                     p.kill()
-                except OSError:
-                    pass
-                try:
                     p.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
+                except (OSError, subprocess.TimeoutExpired):
                     pass
 
-    def _resolve_live_op(self, run: str) -> tuple[str, str]:
-        live = _read_live(Path(run))
-        url, token = str(live.get("url") or live.get("server_url") or "").strip(), str(live.get("op_token") or "").strip()
-        if not url or not token:
-            raise ValueError(f"no live server metadata in {Path(run) / 'live.json'}")
-        return url, token
+    def _post_live_op(self, run: str, action: str, **kwargs: Any) -> dict[str, Any]:
+        url, tok = resolve_op_target(run=run)
+        return post_op(url, tok, build_op_payload(action, **kwargs))
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         a = dict(args or {})
@@ -171,39 +136,28 @@ class SwarmoryMCPServer:
         if name == "swarmory_inspect":
             return self._inspect(a)
         if name == "swarmory_steer":
-            url, tok = self._resolve_live_op(a["run"])
-            return _op_post(url, tok, {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(a["text"]), "to": a.get("to")})
+            return self._post_live_op(a["run"], "steer", text=a["text"], to=a.get("to"))
         if name == "swarmory_budget":
-            url, tok = self._resolve_live_op(a["run"])
-            lims = {k: float(a[k]) for k in ("usd", "tokens") if a.get(k) is not None}
-            if not lims:
-                raise ValueError("specify usd and/or tokens")
-            return _op_post(url, tok, {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": str(a.get("node") or "run"), "limits": lims})
+            return self._post_live_op(a["run"], "budget", node=a.get("node") or "run", usd=a.get("usd"), tokens=a.get("tokens"))
         if name == "swarmory_seat":
-            url, tok = self._resolve_live_op(a["run"])
-            act, sname = str(a["action"]), str(a["name"])
-            if act == "add":
-                seat = {"name": sname, "group": str(a.get("group") or "all"), **{k: a[k] for k in ("harness", "model") if a.get(k)}}
-                payload = {"action": "add", "key": f"add-{sname}-{secrets.token_hex(3)}", "seat": seat}
-            elif act == "remove":
-                payload = {"action": "remove", "key": f"rm-{sname}-{secrets.token_hex(3)}", "seat": sname}
-            elif act == "restart":
-                payload = {
-                    "action": "restart", "key": f"rs-{sname}-{secrets.token_hex(3)}", "seat": sname,
-                    "reset_to": a.get("reset_to"), "fresh_session": bool(a.get("fresh_session", False)),
-                }
-            else:
+            act = str(a["action"])
+            if act not in ("add", "remove", "restart"):
                 raise ValueError(f"unknown seat action: {act!r}")
-            return _op_post(url, tok, payload)
+            return self._post_live_op(
+                a["run"], act, name=a["name"], group=a.get("group") or "all",
+                harness=a.get("harness"), model=a.get("model"),
+                reset_to=a.get("reset_to"), fresh_session=bool(a.get("fresh_session", False)),
+            )
         if name == "swarmory_stop":
-            url, tok = self._resolve_live_op(a["run"])
-            return _op_post(url, tok, {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": str(a.get("why") or "mcp_operator")})
+            return self._post_live_op(a["run"], "stop", why=a.get("why") or "mcp_operator")
         if name == "swarmory_diff":
-            txt = git_diff_run(Path(a["run"]), branch=str(a.get("branch") or "main"), stat=bool(a.get("stat", True)))
-            return {"branch": str(a.get("branch") or "main"), "diff": txt[:131072], "truncated": len(txt) > 131072}
+            branch = str(a.get("branch") or "main")
+            txt = git_diff_run(Path(a["run"]), branch=branch, stat=bool(a.get("stat", True)))
+            return {"branch": branch, "diff": txt[:131072], "truncated": len(txt) > 131072}
         if name == "swarmory_apply":
-            patch = git_apply_run(Path(a["run"]), Path(a["to"]), branch=str(a.get("branch") or "main"), check_only=bool(a.get("check_only", False)))
-            return {"ok": True, "applied_bytes": len(patch.encode("utf-8")), "check_only": bool(a.get("check_only", False))}
+            check_only = bool(a.get("check_only", False))
+            patch = git_apply_run(Path(a["run"]), Path(a["to"]), branch=str(a.get("branch") or "main"), check_only=check_only)
+            return {"ok": True, "applied_bytes": len(patch.encode("utf-8")), "check_only": check_only}
         if name == "swarmory_why":
             return why_event(Path(a["run"]), str(a["seat"]), seq=(int(a["seq"]) if a.get("seq") is not None else None))
         if name == "swarmory_fork":
@@ -216,35 +170,23 @@ class SwarmoryMCPServer:
     def _launch(self, a: dict[str, Any]) -> dict[str, Any]:
         if not a.get("team") and not a.get("design"):
             raise ValueError("specify either 'team' or 'design'")
+        self._reap_finished()
         out_dir = Path(a.get("out") or "./runs").expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         before = {p.name for p in out_dir.iterdir() if p.is_dir()}
         cmd = [sys.executable, "-m", "swarmory.cli", "run"]
         if a.get("repo"):
             cmd.append(str(a["repo"]))
-        if a.get("design"):
-            cmd += ["--design", str(a["design"])]
-        if a.get("team"):
-            cmd += ["--team", str(a["team"])]
-        if a.get("kit"):
-            cmd += ["--kit", str(a["kit"])]
-        if a.get("goal"):
-            cmd += ["--goal", str(a["goal"])]
-        if a.get("mission"):
-            cmd += ["--mission", str(a["mission"])]
-        if a.get("sandbox"):
-            cmd += ["--sandbox", str(a["sandbox"])]
-        self._reap_finished()
+        for key, flag in _LAUNCH_VALUE_FLAGS:
+            if a.get(key):
+                cmd += [flag, str(a[key])]
         if a.get("budget") is not None:
             cmd += ["--budget", str(a["budget"])]
         if a.get("seconds") is not None:
             cmd += ["--seconds", str(int(round(float(a["seconds"]))))]
-        if a.get("record_llm"):
-            cmd.append("--record-llm")
-        if a.get("subscription"):
-            cmd.append("--subscription")
-        if a.get("upstream_proxy"):
-            cmd += ["--upstream-proxy", str(a["upstream_proxy"])]
+        for key, flag in _LAUNCH_BOOL_FLAGS:
+            if a.get(key):
+                cmd.append(flag)
         cmd += ["--out", str(out_dir)]
 
         log_path = out_dir / f"mcp-launch-{secrets.token_hex(4)}.log"
@@ -264,11 +206,9 @@ class SwarmoryMCPServer:
                 )
                 if added:
                     run_dir = added[-1]
-            if run_dir is not None and (run_dir / "live.json").is_file():
-                live = _read_live(run_dir)
-                if u := (live.get("url") or live.get("server_url")):
-                    live_url = str(u)
-                    break
+            if run_dir is not None and (u := (live := read_live_meta(run_dir)).get("url") or live.get("server_url")):
+                live_url = str(u)
+                break
             if proc.poll() is not None:
                 break
             time.sleep(0.1)
@@ -290,7 +230,11 @@ class SwarmoryMCPServer:
         root = out_dir.expanduser().resolve()
         if not root.is_dir():
             return {"out": str(root), "runs": []}
-        dirs = sorted((p for p in root.iterdir() if p.is_dir() and (p / "events.sqlite").is_file()), key=lambda p: p.stat().st_mtime, reverse=True)[:max(1, min(100, limit))]
+        dirs = sorted(
+            (p for p in root.iterdir() if p.is_dir() and ((p / "events.sqlite").is_file() or (p / "live.json").is_file())),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:max(1, min(100, limit))]
         items = []
         for d in dirs:
             try:
@@ -328,7 +272,9 @@ class SwarmoryMCPServer:
                 return vs.traces.seat_trace(str(a["seat"]), after=int(a.get("after") or 0), limit=int(a.get("limit") or 200))
             if what == "ext":
                 ext_name = str(a.get("ext") or "")
-                snap = vs.view_ext(ext_name, {})
+                raw_params = a.get("params")
+                params = {str(k): str(v) for k, v in raw_params.items()} if isinstance(raw_params, dict) else {}
+                snap = vs.view_ext(ext_name, params)
                 if snap is None:
                     raise ValueError(f"extension not found: {ext_name!r}")
                 return snap
