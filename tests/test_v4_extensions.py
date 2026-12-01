@@ -716,7 +716,8 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                 state["counter"] += 1
                 hid = f"hj{state['counter']}"
                 is_held = agent_name == "slow"
-                state["jobs"][hid] = {"id": hid, "state": "running" if is_held else "finished", "config": body.get("config")}
+                j_state = "running" if is_held else ("failed" if agent_name == "failparent" else "finished")
+                state["jobs"][hid] = {"id": hid, "state": j_state, "config": body.get("config")}
                 rid = f"r_{agent_name}_{state['counter']}"
                 if agent_name == "claude-code":
                     state["rollouts"][rid] = {
@@ -863,9 +864,13 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
 
                 # HTTP 409 with non-JSON body returns structured error instead of UnboundLocalError
                 rt.act("a1", act_bytes("jobs.run", "k409", {"path": "t1", "agent": "conflict409", "env": "modal"}))
+                rt.act("a1", act_bytes("jobs.run", "kfp", {"path": "t1", "agent": "failparent", "env": "modal"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
                 c409 = [e for e in rt.log.iter_events() if e.kind == "jobs.completed" and e.body.get("id") == "j3"]
                 assert len(c409) == 1 and c409[0].body["ok"] is False and "409" in c409[0].body["result"]["error"]
+                # R06: failed Harbor parent job must NEVER report ok=True even when 1/1 listed trial passed
+                cfp = [e for e in rt.log.iter_events() if e.kind == "jobs.completed" and e.body.get("id") == "j4"]
+                assert len(cfp) == 1 and cfp[0].body["ok"] is False and cfp[0].body["result"]["job_state"] == "failed"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -892,3 +897,56 @@ def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, mo
     j_ext._get_sandbox()
     _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="modal", modal_app="test-app", sandbox_cfg=sb_cfg)
     assert seen_calls == [("modal", {"app_name": "test-app", "sandbox": sb_cfg})] * 2
+
+
+def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path: Path):
+    """Regressions for R01 (atomic batch), R02 (lower-is-better), R03 (missing cases + cyclic needs), R04 (embargoed global steer), R08 (duplicate restart), R09 (unpriced compare)."""
+    from swarmory.config import ConfigError, load_mission
+    from swarmory.sandboxes.local import LocalSandbox, grade_tree
+    from swarmory.tools.compare import compare_runs
+    from swarmory.tools.why import why_event
+
+    # R03: cyclic target.needs rejected + missing case file is unscored (never 1.0)
+    with pytest.raises(ConfigError, match="cycle"):
+        load_mission({"target": [{"id": "a", "needs": ["b"]}, {"id": "b", "needs": ["a"]}]})
+    assert "unscored" in grade_tree(LocalSandbox(), tmp_path, "deadbeef", tmp_path / "r.py", {"runner": "python-call"}, tmp_path / "missing.jsonl", 10, 1024, tmp_path, "deadbeef")
+
+    # R04 + R08 + R01: embargoed global steer uses per-group ordinal; duplicate op.restart is idempotent; batch rolls back on mid-emit failure
+    cfg = {"embargo": True, "record_deliveries": True, "groups": [{"name": "red"}, {"name": "blue"}], "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}]}
+    with open_rt(tmp_path / "run-emb", cfg, [EmbargoExtension(), ChannelsExtension()]) as rt:
+        rt.act("r1", act_bytes("channels.send", "m1", {"channel": "general", "text": "one"}))
+        d1 = rt.deliver("r1", after=0)
+        rt.op({"action": "steer", "key": "st1", "text": "global note"})
+        d2 = rt.deliver("r1", after=d1["cursor"])
+        assert len(d2["events"]) == 1 and d2["events"][0]["kind"] == "op.steer"
+        m2 = rt.act("r1", act_bytes("channels.send", "m2", {"channel": "general", "text": "two"}))
+        d3 = rt.deliver("r1", after=d2["cursor"])
+        assert [e["seq"] for e in d3["events"]] == [m2.seq]
+        w = why_event(tmp_path / "run-emb", "r1", m2.seq)["events"][0]
+        assert w["verdict"] == "seen" and w["first_seen"]["at_seq"] >= m2.seq
+
+        # R08: duplicate op.restart with same key does not double-increment session
+        rt.op({"action": "restart", "key": "rs1", "seat": "r1"})
+        rt.op({"action": "restart", "key": "rs1", "seat": "r1"})
+        assert rt.sessions["r1"] == 2
+
+        # R01: failed mid-batch write rolls back parent event atomically
+        prev_seq = rt.log.last_seq()
+        with pytest.raises(RuntimeError):
+            with rt.log.batch():
+                rt.log.append("r1", "a.channels.send", {"channel": "general", "text": "aborted"}, key="ab1", group="red")
+                raise RuntimeError("boom")
+        assert rt.log.last_seq() == prev_seq and rt.log.find_key("r1", "a.channels.send", "ab1") is None
+
+    # R02 + R09: lower-is-better offline best_score picks 25 over 54 (landed only); compare surfaces unpriced spend
+    r_a, r_b = tmp_path / "cmp_a", tmp_path / "cmp_b"
+    for rdir, usd, unp in ((r_a, 0.5, False), (r_b, None, True)):
+        with open_rt(rdir, {"groups": [{"name": "all"}], "seats": [{"name": "a", "group": "all"}]}, []) as rt:
+            rt.append("judge", "judge.score", {"target": "golf", "score": 54.0, "better": "lower", "landed": True, "by": "a"}, key="s1")
+            rt.append("judge", "judge.score", {"target": "golf", "score": 25.0, "better": "lower", "landed": True, "by": "a"}, key="s2")
+            rt.append("judge", "judge.score", {"target": "golf", "score": 10.0, "better": "lower", "landed": False, "by": "a"}, key="s3")
+            rt.internal_charge({"call_id": "c1", "seat": "a", "model": "m", "usd": usd, "unpriced": unp, "tokens": 100})
+    assert fold_run_state(r_a)["best_score"]["golf"] == 25.0
+    cmp_res = compare_runs([r_a, r_b])
+    assert cmp_res["unpriced_warning"] is True and cmp_res["budget_indeterminate"] is True
+    assert {r["run"]: r["unpriced"] for r in cmp_res["runs"]} == {"cmp_a": 0, "cmp_b": 1}

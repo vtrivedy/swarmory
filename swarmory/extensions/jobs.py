@@ -619,7 +619,7 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
             if ref_sha:
                 extract_tree_to_dir(git_ext.store_path, ref_sha, dest)
 
-    async def _list_rollouts_async(self, base: str, harbor_job_id: str) -> list[dict[str, Any]]:
+    async def _list_rollouts_async(self, base: str, harbor_job_id: str) -> tuple[list[dict[str, Any]], bool]:
         assert self._http is not None
         rollouts: list[dict[str, Any]] = []
         page_token: str | None = None
@@ -627,14 +627,16 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
             params: dict[str, Any] = {"job_ids": harbor_job_id, "page_size": 100}
             if page_token:
                 params["page_token"] = page_token
-            rr = await self._http.get(f"{base}/rollouts", params=params, headers=self._harbor_headers(), timeout=15.0)
+            try:
+                rr = await self._http.get(f"{base}/rollouts", params=params, headers=self._harbor_headers(), timeout=15.0)
+            except httpx.HTTPError:
+                return rollouts, False
             if rr.status_code != 200:
-                break
+                return rollouts, False
             body = rr.json()
             rollouts.extend(body.get("items") or ())
             if not (page_token := body.get("next_page_token") or None):
-                break
-        return rollouts
+                return rollouts, True
 
     async def _run_harbor_job(
         self, job: dict[str, Any], workdir: Path, *, grp_key: str, run_id: str,
@@ -684,7 +686,7 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
         job["harbor_job_id"] = harbor_job_id
         emit_started(harbor_job_id)
 
-        deadline, transient_errs = time.monotonic() + self.timeout_seconds, 0
+        deadline, transient_errs, job_state = time.monotonic() + self.timeout_seconds, 0, ""
         while True:
             if cancel_ev.is_set():
                 await self._cancel_harbor_job(harbor_job_id)
@@ -702,7 +704,8 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
             if jr is not None:
                 if jr.status_code == 200:
                     transient_errs = 0
-                    if str((jr.json().get("job") or {}).get("state") or "").lower() in TERMINAL_JOB_STATES:
+                    job_state = str((jr.json().get("job") or {}).get("state") or "").lower()
+                    if job_state in TERMINAL_JOB_STATES:
                         break
                 elif 400 <= jr.status_code < 500:
                     return _fail(f"harbor poll rejected ({jr.status_code}): {jr.text[:200]}", hid=harbor_job_id)
@@ -713,7 +716,7 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(cancel_ev.wait(), timeout=self.poll_interval)
 
-        rollouts = await self._list_rollouts_async(base, harbor_job_id)
+        rollouts, rollouts_complete = await self._list_rollouts_async(base, harbor_job_id)
         trials: list[dict[str, Any]] = []
         for r in (r for r in rollouts if not (r.get("retry_ids") or ())):
             detail: dict[str, Any] | None = None
@@ -724,18 +727,25 @@ class JobsExtension(GroupScopedExtension[_GroupJobs]):
             trials.append(_summarize_rollout(r, detail))
 
         if not trials:
-            return _fail("Harbor finished with no rollouts", hid=harbor_job_id, trials=[])
+            err_msg = f"Harbor job {job_state or 'ended'} with no rollouts" + ("" if rollouts_complete else " (incomplete rollout listing)")
+            return _fail(err_msg, hid=harbor_job_id, trials=[], job_state=job_state, rollouts_complete=rollouts_complete)
         passed = sum(1 for t in trials if t["ok"])
         errored = sum(1 for t in trials if t.get("error"))
         num_rewards = [float(t["reward"]) for t in trials if isinstance(t.get("reward"), (int, float)) and not isinstance(t.get("reward"), bool)]
-        ok = passed == len(trials)
+        ok = (job_state == "finished") and rollouts_complete and (passed == len(trials))
         res_h: dict[str, Any] = {
             "ok": ok, "passed": passed, "errored": errored, "total": len(trials),
             "mean_reward": (sum(num_rewards) / len(num_rewards)) if num_rewards else None,
-            "env": harbor_env, "harbor_job_id": harbor_job_id, "trials": trials,
+            "env": harbor_env, "harbor_job_id": harbor_job_id, "job_state": job_state,
+            "rollouts_complete": rollouts_complete, "trials": trials,
         }
         if not ok:
-            res_h["error"] = next((t["error"] for t in trials if t.get("error")), None) or f"{passed}/{len(trials)} trials passed"
+            if job_state != "finished":
+                res_h["error"] = f"Harbor job ended in state {job_state!r} ({passed}/{len(trials)} trials passed)"
+            elif not rollouts_complete:
+                res_h["error"] = f"incomplete rollout listing from Harbor ({passed}/{len(trials)} listed passed)"
+            else:
+                res_h["error"] = next((t["error"] for t in trials if t.get("error")), None) or f"{passed}/{len(trials)} trials passed"
         return res_h
 
     async def _run_job(self, grp_key: str, jid: str) -> None:

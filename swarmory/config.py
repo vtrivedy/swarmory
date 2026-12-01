@@ -298,10 +298,26 @@ def load_mission(src: Path | dict[str, Any]) -> dict[str, Any]:
                 if _paths_overlap(t["paths"], prev_paths):
                     raise ConfigError(f"{p}.paths: overlaps replace target {prev_id!r}")
             replace_paths.append((tid, t["paths"]))
+    deps_by_id: dict[str, list[str]] = {}
     for i, t in enumerate(targets):
-        for dep in t.get("needs", ()):
+        deps = list(t.get("needs", ()))
+        for dep in deps:
             if dep not in seen_ids:
                 raise ConfigError(f"mission.target[{i}].needs: unknown target {dep!r}")
+        deps_by_id[t["id"]] = deps
+    visiting, visited = set(), set()
+    def _dfs(node: str) -> None:
+        if node in visiting:
+            raise ConfigError(f"mission.target.needs: cycle involving {node!r}")
+        if node in visited:
+            return
+        visiting.add(node)
+        for dep in deps_by_id.get(node, ()):
+            _dfs(dep)
+        visiting.remove(node)
+        visited.add(node)
+    for tid in deps_by_id:
+        _dfs(tid)
     return data
 
 

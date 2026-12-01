@@ -15,7 +15,7 @@ def run_metrics(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any
     mp = f["main_pulse"]
     return {
         "run": run.name, "path": str(run), "seats": n_seats,
-        "usd": f["spent"]["usd"], "tokens": f["spent"]["tokens"], "turns": f["turns"],
+        "usd": f["spent"]["usd"], "tokens": f["spent"]["tokens"], "unpriced": f["spent"]["unpriced"], "turns": f["turns"],
         "messages": f["messages"], "broadcasts": f["broadcasts"], "silent_seat_frac": silent_frac,
         "lands": mp["lands"], "conflicts": mp["conflicts"],
         "scores": f["scores"], "best_score": f["best_score"], "cutoff_seq": f["cutoff_seq"],
@@ -26,7 +26,7 @@ def compare_runs(run_dirs: list[Path], *, equal_budget: bool = True, budget_usd:
     """Compare two or more runs at an equal USD budget (auto-capped to the smallest run's spend if equal_budget=True)."""
     paths = [Path(p) for p in run_dirs]
     if not paths:
-        return {"budget_usd": None, "runs": []}
+        return {"budget_usd": None, "unpriced_warning": False, "budget_indeterminate": False, "runs": []}
     raw = [run_metrics(p) for p in paths]
     cap = budget_usd
     if cap is None and equal_budget and len(raw) > 1:
@@ -34,4 +34,6 @@ def compare_runs(run_dirs: list[Path], *, equal_budget: bool = True, budget_usd:
         if spends:
             cap = min(spends)
     evaluated = [run_metrics(p, max_usd=cap) for p in paths] if cap is not None else raw
-    return {"budget_usd": cap, "runs": evaluated}
+    has_unpriced = any(r["unpriced"] > 0 for r in evaluated)
+    indeterminate = bool(equal_budget and has_unpriced and (cap is not None or any(r["usd"] == 0 and r["unpriced"] > 0 for r in evaluated)))
+    return {"budget_usd": cap, "unpriced_warning": has_unpriced, "budget_indeterminate": indeterminate, "runs": evaluated}

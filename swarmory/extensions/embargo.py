@@ -31,9 +31,17 @@ class EmbargoExtension(BaseExtension):
         self.exempt_kinds = frozenset(exempt_kinds) | frozenset(always_shared)
         self._visible_seq_by_group: dict[str, int] = {}
         self._seq_to_vseq: dict[int, int] = {}
+        self._seq_to_group_vseq: dict[tuple[int, str], int] = {}
         self._known_groups: set[str] = set()
         self._released_keys: set[str] = set()
         self._delayed_heap: list[tuple[int, int, str, dict[str, Any]]] = []
+
+    def group_visible_seq(self, seq: int, group: str) -> int:
+        if (seq, group) in self._seq_to_group_vseq:
+            return self._seq_to_group_vseq[(seq, group)]
+        v = self.next_visible_seq(group)
+        self._seq_to_group_vseq[(seq, group)] = v
+        return v
 
     def next_visible_seq(self, group: str) -> int:
         nxt = self._visible_seq_by_group.get(group, 0) + 1
@@ -53,7 +61,11 @@ class EmbargoExtension(BaseExtension):
             return
         if ev.kind == "embargo.release":
             self._released_keys.add(ev.key)
-        if ev.kind in INTERNAL_KINDS or ev.group is None or ev.kind in self.exempt_kinds:
+        if ev.kind in INTERNAL_KINDS or ev.kind in self.exempt_kinds:
+            return
+        if ev.group is None:
+            for g in sorted(self._known_groups):
+                self._seq_to_group_vseq[(ev.seq, g)] = self.next_visible_seq(g)
             return
         grp = ev.group
         self._known_groups.add(grp)

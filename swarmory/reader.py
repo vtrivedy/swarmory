@@ -158,6 +158,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     tick, ended, end_why, run_id, cid = 0, False, None, cfg.get("run_id") or run.name, cfg.get("cid", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
+    target_better = {t["id"]: t.get("better") for t in ((cfg.get("mission") or {}).get("target") or ()) if isinstance(t, dict) and t.get("id")}
     ext_activity: dict[str, dict[str, Any]] = {}
     _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "pages", "git", "git_repo"})
 
@@ -235,8 +236,11 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 tips[b.get("line") or b.get("branch") or "main"] = b["tip"]
         if (kind.endswith(".score") or kind == "sys.score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
             tid = str(b.get("target") or kind)
-            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "by": b.get("by") or b.get("seat") or ev.by, "landed": bool(b.get("landed", True))})
-            best_score[tid] = float(val) if tid not in best_score else (min if b.get("better") == "lower" else max)(best_score[tid], float(val))
+            better = b.get("better") or target_better.get(tid)
+            landed = bool(b.get("landed", True))
+            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("seat") or ev.by, "landed": landed})
+            if landed:
+                best_score[tid] = float(val) if tid not in best_score else (min if better == "lower" else max)(best_score[tid], float(val))
         # Track custom / extra extension namespaces for offline viewer auto-rendering
         ns = (kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0])
         if ns and ns not in _BUILTIN_NS:

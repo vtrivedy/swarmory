@@ -58,7 +58,7 @@ def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any
             verdict, vseq, reason = "hidden_by_topic", None, f"routed only to {[t for t, _ in ev_topics]}"
         else:
             vseq = min(v for _, v in matched)
-            first_seen = next(({"at_seq": a, "seen_cursor": c, "via": src} for a, c, src in cursors if c >= vseq), None)
+            first_seen = next(({"at_seq": a, "seen_cursor": c, "via": src} for a, c, src in cursors if a >= ev.seq and c >= vseq), None)
             if first_seen is not None:
                 verdict, reason = "seen", f"proven by watermark seen_cursor={first_seen['seen_cursor']} at seq {first_seen['at_seq']}"
             elif max_seen > 0:

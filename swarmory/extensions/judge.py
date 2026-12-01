@@ -195,7 +195,7 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         landed = bool(can_land and ok and (not better or (score is not None and (stand is None or stand.get("score") is None or _beats(float(score), float(stand["score"]), better, float(tcfg.get("delta", 0.0)))))))
         new_tip = (attempt["commit"] if (base == tip and etree == cand_tree) else commit_tree(store_path, etree, [tip, attempt["commit"]], f"{attempt['id']} landed", author="judge")) if landed else None
         why = None if landed else (out.get("why") or ("conflict" if not can_land else "did not beat standing"))
-        return {"ok": ok, "score": score, "landed": landed, "tip": new_tip, "why": why, "state": "passed" if landed else "scored", "unlanded_paths": unlanded}
+        return {"ok": ok, "score": score, "better": better, "landed": landed, "tip": new_tip, "why": why, "state": "passed" if landed else "scored", "unlanded_paths": unlanded}
 
     def _record_score(self, attempt: dict[str, Any], body: dict[str, Any]) -> None:
         assert self._sync_rt is not None and self._git_ext is not None

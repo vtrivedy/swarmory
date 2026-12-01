@@ -78,7 +78,17 @@ class Runtime:
         self.exts.on_event(ev)
     def _route_and_record(self, ev: Event) -> tuple[set[str], set[str]]:
         topics, vseq, wt, ws = self.exts.route(ev, self.view(now=ev.ts), self.seats, self.groups)
-        if topics: self.log.add_topics([(t, vseq, ev.seq) for t in topics])
+        if topics:
+            if self.embargoed and ev.group is None and (emb := self.exts.by_name.get("embargo")) and hasattr(emb, "group_visible_seq"):
+                trows: list[tuple[str, int, int]] = []
+                for t in topics:
+                    if t == "all": trows.extend((f"group:{g}", emb.group_visible_seq(ev.seq, g), ev.seq) for g in sorted(self.groups))
+                    elif t.startswith("group:"): trows.append((t, emb.group_visible_seq(ev.seq, t[6:]), ev.seq))
+                    elif t.startswith("seat:") and (s := t[5:]) in self.seats: trows.append((t, emb.group_visible_seq(ev.seq, self.seats[s]["group"]), ev.seq))
+                    else: trows.append((t, vseq, ev.seq))
+                self.log.add_topics(trows)
+            else:
+                self.log.add_topics([(t, vseq, ev.seq) for t in topics])
         self._wake_targets[ev.seq], active = (set(wt), set(ws)), {s for s in self.seats if self.seat_states.get(s) != "removed" and s != ev.by}
         self._woke[ev.seq] = len(active if "all" in wt else ({s for s in active if f"group:{self.seats[s]['group']}" in wt or f"seat:{s}" in wt} | (ws & active)))
         if ev.kind in ("sys.end", "sys.tick", "op.stop", "op.budget"): wt.add("all")
@@ -90,7 +100,7 @@ class Runtime:
             self._apply(e)
             wt, ws = self._route_and_record(e)
             committed.append(e), w_topics.update(wt), w_seats.update(ws)
-        with self.lock:
+        with self.lock, self.log.batch():
             ev, ins = self.log.append(by, kind, body, key=key, tick=(int(body["n"]) if kind == "sys.tick" else self.tick), on=on, to=to, group=group, meta=meta)
             if not ins: return ev
             _commit(ev)
@@ -145,13 +155,17 @@ class Runtime:
         action, key = req.get("action"), req.get("key")
         if action not in ("steer", "stop", "add", "remove", "restart", "budget") or type(key) is not str or not ACT_KEY_RE.match(key): raise Refusal("bad_schema", "invalid op action or key")
         with self.lock:
-            if action == "steer": return self.append("op", "op.steer", {"text": str(req.get("text", ""))}, key=key, to=req.get("to"))
+            if action == "steer":
+                to = req.get("to")
+                grp = self.seats[to]["group"] if to in self.seats else (to if to in self.groups else None)
+                return self.append("op", "op.steer", {"text": str(req.get("text", ""))}, key=key, to=to, group=grp)
             if action == "stop":
                 ev = self.append("op", "op.stop", {"why": str(req.get("why", "operator"))}, key=key)
                 self.end(str(req.get("why", "operator")))
                 return ev
             if action == "add":
                 seat = {**dict(req.get("seat") or {}), "group": (req.get("seat") or {}).get("group", "all")}
+                if prev := self.log.find_key("op", "op.add", key): return self.append("op", "op.add", {"seat": seat}, key=key, group=seat["group"])
                 if not valid_seat_name(seat.get("name")) or seat["name"] in self.seats: raise Refusal("bad_schema", "add requires valid unique seat.name")
                 ev = self.append("op", "op.add", {"seat": seat}, key=key, group=seat["group"])
                 self.append("core", "sys.session", {"seat": seat["name"], "n": 1, "state": "added"}, key=f"#session:{seat['name']}:1", group=seat["group"])
@@ -160,8 +174,10 @@ class Runtime:
                 if (name := str(req.get("seat", ""))) not in self.seats: raise Refusal("bad_schema", f"unknown seat {name!r}")
                 grp = self.seats[name]["group"]
                 if action == "remove": return self.append("op", "op.remove", {"seat": name}, key=key, group=grp)
+                rbody = {"seat": name, "reset_to": req.get("reset_to"), "fresh_session": bool(req.get("fresh_session"))}
+                if self.log.find_key("op", "op.restart", key): return self.append("op", "op.restart", rbody, key=key, group=grp)
                 n = self.sessions.get(name, 0) + 1
-                ev = self.append("op", "op.restart", {"seat": name, "reset_to": req.get("reset_to"), "fresh_session": bool(req.get("fresh_session"))}, key=key, group=grp)
+                ev = self.append("op", "op.restart", rbody, key=key, group=grp)
                 self.append("core", "sys.session", {"seat": name, "n": n, "state": "restarted"}, key=f"#session:{name}:{n}", group=grp)
                 return ev
             if not (node := str(req.get("node", ""))) or type(lims := req.get("limits")) is not dict: raise Refusal("bad_schema", "budget requires node and limits dict")

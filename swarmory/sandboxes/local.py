@@ -188,12 +188,17 @@ def grade_tree(
     eq_fn: Callable[[Any, Any], bool] = json_eq,
 ) -> dict[str, Any]:
     """Grade a candidate tree with seed-canary retry on sandbox startup errors."""
+    mode = target_cfg.get("runner", "python-call")
     if isinstance(cases, Path):
+        if mode != "command" and not cases.exists():
+            return {"unscored": f"missing cases file: {cases.name}"}
         cases = (
             [json.loads(ln) for ln in cases.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if cases.exists()
             else []
         )
+    if mode != "command" and not cases:
+        return {"unscored": "no test cases"}
 
     def _once(tr: str, cs: list[dict[str, Any]]) -> dict[str, Any]:
         code, res = run_sandbox_cases(sandbox, store_path, tr, runner_path, target_cfg, cs, max_b, tests_host, eq_fn)

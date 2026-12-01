@@ -1,6 +1,6 @@
 """Local NVMe SQLite WAL event log with topic cursor index, atomic backup, and JSONL export/import."""
 from dataclasses import dataclass, field
-import fcntl, hashlib, json, os, sqlite3, threading, time
+import contextlib, fcntl, hashlib, json, os, sqlite3, threading, time
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,20 @@ class EventLog:
         self.conn.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, ts REAL NOT NULL, tick INTEGER NOT NULL, by TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, on_seq INTEGER, to_seat TEXT, group_name TEXT, body_json TEXT NOT NULL, meta_json TEXT NOT NULL, payload_hash TEXT NOT NULL, UNIQUE(by, kind, key))")
         self.conn.execute("CREATE TABLE IF NOT EXISTS event_topics (topic TEXT NOT NULL, visible_seq INTEGER NOT NULL, event_seq INTEGER NOT NULL, PRIMARY KEY(topic, visible_seq, event_seq)) WITHOUT ROWID")
         self.conn.commit()
-        self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+        self._last_seq, self._batch_depth = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]), 0
+    @contextlib.contextmanager
+    def batch(self):
+        with self.lock:
+            outer, prev_seq = self._batch_depth == 0, self._last_seq
+            self._batch_depth += 1
+            try:
+                if outer:
+                    with self.conn: yield
+                else: yield
+            except BaseException:
+                if outer: self._last_seq = prev_seq
+                raise
+            finally: self._batch_depth -= 1
     def last_seq(self) -> int: return self._last_seq
     def has_topics(self) -> bool:
         with self.lock: return self.conn.execute("SELECT 1 FROM event_topics LIMIT 1").fetchone() is not None
@@ -61,13 +74,18 @@ class EventLog:
                 if ex[1] != h: raise KeyMismatch(f"key mismatch: ({by}, {kind}, {k})")
                 return ex[0], False
             seq, now = self._last_seq + 1, (round(time.time(), 6) if ts is None else float(ts))
-            with self.conn:
-                self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (seq, now, int(tick), by, kind, k, on, to, group, json.dumps(cbody, sort_keys=True, separators=(",", ":")), json.dumps(cmeta, sort_keys=True, separators=(",", ":")), h))
+            row = (seq, now, int(tick), by, kind, k, on, to, group, json.dumps(cbody, sort_keys=True, separators=(",", ":")), json.dumps(cmeta, sort_keys=True, separators=(",", ":")), h)
+            if self._batch_depth: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            else:
+                with self.conn: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
             self._last_seq = seq
             return Event(seq, now, int(tick), by, kind, k, on, to, group, cbody, cmeta), True
     def add_topics(self, rows: list[tuple[str, int, int]]) -> None:
         if rows:
-            with self.lock, self.conn: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,visible_seq,event_seq) VALUES (?,?,?)", rows)
+            with self.lock:
+                if self._batch_depth: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,visible_seq,event_seq) VALUES (?,?,?)", rows)
+                else:
+                    with self.conn: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,visible_seq,event_seq) VALUES (?,?,?)", rows)
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
         if not topics or limit <= 0: return [], after, False
         ecols = ",".join("e." + c for c in _COLS.split(","))
