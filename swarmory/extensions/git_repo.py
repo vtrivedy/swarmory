@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 from urllib.parse import parse_qs
 
 from starlette.requests import Request
@@ -24,8 +25,8 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, Event, RunView
-from swarmory.extensions.view import scope_group
+from swarmory.core.extensions import Act, Event, RunView
+from swarmory.extensions.view import GroupScopedExtension, schedule_on_loop, unwrap_runtime
 from swarmory.paths import check_collisions, check_mode, check_path, in_paths
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -83,12 +84,33 @@ if out_file:
 """
 
 
-def run_git(repo: Path, *args: str, input: bytes | str | None = None, env: dict[str, str] | None = None, check: bool = True, text: bool = True) -> Any:
-    p = subprocess.run(["git", "--git-dir", str(repo), *args], input=input, capture_output=True, text=text, env={**os.environ, **GIT_ENV, **(env or {})})
+def run_git(
+    repo: Path,
+    *args: str,
+    input: bytes | str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    text: bool = True,
+) -> Any:
+    p = subprocess.run(
+        ["git", "--git-dir", str(repo), *args],
+        input=input, capture_output=True, text=text,
+        env={**os.environ, **GIT_ENV, **(env or {})},
+    )
     if check and p.returncode != 0:
         err = p.stderr if text else p.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args)}: {err.strip()}")
     return (p.stdout.strip() if text else p.stdout) if p.returncode == 0 else None
+
+
+def commit_error_refusal(err: str | None, raw_commit: str | None, seat: str) -> Refusal:
+    """Translate `resolve_seat_commit` error codes into standard Refusals."""
+    if err == "bad_schema":
+        return Refusal("bad_schema", "commit must be a 7-40 char hex SHA, HEAD, or omitted")
+    if err == "ambiguous":
+        return Refusal("bad_schema", f"short commit {raw_commit!r} is ambiguous; pass full 40-char SHA")
+    label = str(raw_commit)[:12] if raw_commit else "HEAD"
+    return Refusal("not_pushed", f"commit {label} was not pushed by seat {seat!r}")
 
 
 def ls_tree_entries(repo: Path, tree_ish: str) -> list[tuple[str, str, int, str]]:
@@ -103,6 +125,17 @@ def ls_tree_entries(repo: Path, tree_ish: str) -> list[tuple[str, str, int, str]
     return out
 
 
+def _check_tree_caps(items: list[tuple[str, str, int, str]], max_files: int, max_bytes: int) -> int:
+    if max_files > 0 and len(items) > max_files:
+        raise Refusal("too_large", f"tree exceeds max_tree_files ({max_files})")
+    total = 0
+    for _, _, size, _ in items:
+        total += size
+        if max_bytes > 0 and total > max_bytes:
+            raise Refusal("too_large", f"tree exceeds max_tree_bytes ({max_bytes})")
+    return total
+
+
 def validate_tree_entries(
     repo: Path,
     tree_ish: str,
@@ -112,16 +145,12 @@ def validate_tree_entries(
 ) -> tuple[dict[str, tuple[str, str, int]], int]:
     """Shared pre-extraction tree validator (modes, paths, collisions, optional file/byte caps, non-frozen byte size)."""
     items = ls_tree_entries(repo, tree_ish)
-    if max_files > 0 and len(items) > max_files:
-        raise Refusal("too_large", f"tree exceeds max_tree_files ({max_files})")
-    total, non_frozen, by_path = 0, 0, {}
+    total = _check_tree_caps(items, max_files, max_bytes)
+    non_frozen, by_path = 0, {}
     ff = [f.casefold() for f in frozen]
     for mode, sha, size, path in items:
         check_mode(mode)
         check_path(path)
-        total += size
-        if max_bytes > 0 and total > max_bytes:
-            raise Refusal("too_large", f"tree exceeds max_tree_bytes ({max_bytes})")
         by_path[path] = (mode, sha, size)
         if not ff or not in_paths(path.casefold(), ff):
             non_frozen += size
@@ -130,7 +159,7 @@ def validate_tree_entries(
 
 
 def _validate_land_tree(repo: Path, old_tip: str, tree_sha: str, max_files: int, max_bytes: int) -> None:
-    """Validate modes/paths on entries added or modified relative to old_tip, plus optional whole-tree caps."""
+    """Validate modes/paths/collisions on entries added or modified relative to old_tip, plus whole-tree caps."""
     raw = run_git(repo, "diff-tree", "-r", "-z", "--no-renames", old_tip, tree_sha, text=False, check=True) or b""
     parts = raw.split(b"\x00")
     changed: list[str] = []
@@ -145,18 +174,16 @@ def _validate_land_tree(repo: Path, old_tip: str, tree_sha: str, max_files: int,
         check_mode(fields[1])
         check_path(path)
         changed.append(path)
-    if changed:
-        check_collisions(changed)
-    if max_files > 0 or max_bytes > 0:
+    if changed or max_files > 0 or max_bytes > 0:
         items = ls_tree_entries(repo, tree_sha)
-        if max_files > 0 and len(items) > max_files:
-            raise Refusal("too_large", f"tree exceeds max_tree_files ({max_files})")
-        if max_bytes > 0:
-            total = 0
-            for _, _, size, _ in items:
-                total += size
-                if total > max_bytes:
-                    raise Refusal("too_large", f"tree exceeds max_tree_bytes ({max_bytes})")
+        if changed:
+            check_collisions(changed)
+            changed_norm = {unicodedata.normalize("NFC", p).casefold(): p for p in changed}
+            for _, _, _, path in items:
+                norm = unicodedata.normalize("NFC", path).casefold()
+                if norm in changed_norm and changed_norm[norm] != path:
+                    raise Refusal("path_collision", f"colliding paths: {path} and {changed_norm[norm]}")
+        _check_tree_caps(items, max_files, max_bytes)
 
 
 def build_tree(repo: Path, entries: dict[str, tuple[str, str, int]]) -> str:
@@ -180,29 +207,26 @@ def commit_tree(repo: Path, tree: str, parents: list[str], message: str, author:
 
 def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, **GIT_ENV},
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    err_chunks: list[bytes] = []
-    t_err = threading.Thread(target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
-    t_err.start()
-    tar_exc: Exception | None = None
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            tf.extractall(dest, filter="data")
-    except Exception as exc:
-        tar_exc = exc
-    finally:
-        proc.stdout.close()
-        rc = proc.wait()
-        t_err.join(timeout=2.0)
-        proc.stderr.close()
-    if rc != 0:
-        raise RuntimeError(f"git archive {tree_ish}: {b''.join(err_chunks).decode(errors='replace').strip()}")
-    if tar_exc is not None:
-        raise tar_exc
+    with tempfile.TemporaryFile() as err_f:
+        proc = subprocess.Popen(
+            ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
+            stdout=subprocess.PIPE, stderr=err_f, env={**os.environ, **GIT_ENV},
+        )
+        assert proc.stdout is not None
+        tar_exc: Exception | None = None
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                tf.extractall(dest, filter="data")
+        except Exception as exc:
+            tar_exc = exc
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+        if rc != 0:
+            err_f.seek(0)
+            raise RuntimeError(f"git archive {tree_ish}: {err_f.read().decode(errors='replace').strip()}")
+        if tar_exc is not None:
+            raise tar_exc
 
 
 def _sandbox_verify_tree(
@@ -213,13 +237,17 @@ def _sandbox_verify_tree(
     *,
     sandbox_kind: str = "local",
     modal_app: str | None = None,
+    sandbox_cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     from swarmory.sandboxes import make_sandbox
     from swarmory.sandboxes.local import verify_tree_cmd
 
     kw: dict[str, Any] = {}
-    if sandbox_kind == "modal" and modal_app:
-        kw["app_name"] = modal_app
+    if sandbox_kind == "modal":
+        if modal_app:
+            kw["app_name"] = modal_app
+        if sandbox_cfg:
+            kw["sandbox"] = sandbox_cfg
     sb = make_sandbox("modal" if sandbox_kind == "modal" else "local", **kw)
     return verify_tree_cmd(sb, repo, tree_sha, cmd, timeout=timeout)
 
@@ -236,12 +264,11 @@ class _GroupGitState:
         self.total_lands: int = 0
 
 
-class GitRepoExtension(BaseExtension):
+class GitRepoExtension(GroupScopedExtension[_GroupGitState]):
     """ServiceExtension owning bare store.git, seed.bundle, embargo group views, HTTP routes, and bare merge-tree git.land."""
 
     name = "git_repo"
     needs: tuple[str, ...] = ()
-    group_scoped = True
 
     def __init__(
         self,
@@ -257,6 +284,7 @@ class GitRepoExtension(BaseExtension):
         verify_timeout: float = 60.0,
         verify_fn: Callable[[Path, str, list[str], float], tuple[bool, str]] | None = None,
     ) -> None:
+        super().__init__(_GroupGitState)
         self.seed_path = Path(seed_path) if seed_path else None
         self.default_branch = str(default_branch)
         self.max_push_bytes = int(max_push_bytes)
@@ -270,7 +298,6 @@ class GitRepoExtension(BaseExtension):
         self.verify_fn = verify_fn or _sandbox_verify_tree
         self.actions = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
 
-        self._groups: dict[str, _GroupGitState] = {}
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._view_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -290,6 +317,7 @@ class GitRepoExtension(BaseExtension):
         self._pinned_land_commits: dict[int, str] = {}
         self._sandbox_kind: str = "local"
         self._modal_app: str | None = None
+        self._sandbox_cfg: dict[str, Any] | None = None
 
     @property
     def store_path(self) -> Path:
@@ -301,86 +329,97 @@ class GitRepoExtension(BaseExtension):
     def embargo_active(self) -> bool:
         return self._embargo_active
 
-    def _grp(self, group: str | None) -> _GroupGitState:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupGitState()
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupGitState:
-        return self._grp(group)
-
     def group_branch(self, group: str | None) -> str:
         if group and group in self._group_lines:
             return self._group_lines[group]
         return group if (self._embargo_active and group) else self.default_branch
 
-    def git(self, *args: str, **kw: Any) -> Any:
-        return run_git(self.store_path, *args, **kw)
+    def _rev_parse(self, ref: str) -> str | None:
+        if self._store_path is None or not self._store_path.exists():
+            return None
+        return run_git(self._store_path, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False)
 
     def branch_tip(self, branch: str) -> str | None:
-        if self._store_path is None or not self._store_path.exists():
-            return None
-        return run_git(self.store_path, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}", check=False)
+        return self._rev_parse(f"refs/heads/{branch}")
 
     def seed_sha(self) -> str | None:
-        if self._store_path is None or not self._store_path.exists():
-            return None
-        return run_git(self.store_path, "rev-parse", "-q", "--verify", "refs/seed^{commit}", check=False)
+        return self._rev_parse("refs/seed")
+
+    def _seat_head(self, seat: str) -> str | None:
+        return self._rev_parse(f"refs/seats/{seat}/head")
 
     def has_push(self, seat: str, sha: str, group: str | None = None) -> bool:
-        states = [self._grp(group)] if group is not None else list(self._groups.values())
-        if any(sha in st.pushed_by_seat.get(seat, ()) for st in states):
+        if any(sha in st.pushed_by_seat.get(seat, ()) for st in self._group_states(group)):
             return True
-        if self._store_path is not None and self._store_path.exists():
-            return run_git(self.store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False) == sha
-        return False
+        return self._seat_head(seat) == sha
 
-    def resolve_seat_commit(self, seat: str, raw_commit: str | None, group: str | None = None) -> tuple[str | None, str | None]:
-        """Resolve omitted/HEAD/short-SHA commit to a full 40-char SHA pushed by seat. Returns (sha, error_kind)."""
-        states = [self._grp(group)] if group is not None else list(self._groups.values())
+    def resolve_seat_commit(
+        self,
+        seat: str,
+        raw_commit: str | None,
+        group: str | None = None,
+        *,
+        fallback_to_branch: bool = False,
+    ) -> tuple[str | None, str | None]:
+        """Resolve omitted/HEAD/short-SHA commit pushed by seat (or branch/seed if `fallback_to_branch`)."""
+        states = self._group_states(group)
         c = (raw_commit or "").strip()
         if not c or c.upper() == "HEAD":
             for st in states:
                 if head := st.latest_seat_head.get(seat):
                     return head, None
-            if self._store_path is not None and self._store_path.exists():
-                if head := run_git(self._store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False):
-                    return head, None
+            if head := self._seat_head(seat):
+                return head, None
+            if fallback_to_branch and (fb := self.branch_tip(self.group_branch(group)) or self.seed_sha()):
+                return fb, None
             return None, "not_pushed"
         cl = c.lower()
         if not SHORT_SHA_RE.match(cl):
             return None, "bad_schema"
         if len(cl) == 40:
-            return (cl, None) if self.has_push(seat, cl, group=group) else (None, "not_pushed")
-        matches = {s for st in states for s in st.pushed_by_seat.get(seat, ()) if s.startswith(cl)}
-        if self._store_path is not None and self._store_path.exists():
-            if head := run_git(self._store_path, "rev-parse", "-q", "--verify", f"refs/seats/{seat}/head^{{commit}}", check=False):
-                if head.startswith(cl):
-                    matches.add(head)
-        if len(matches) == 1:
-            return next(iter(matches)), None
-        if len(matches) > 1:
-            return None, "ambiguous"
+            if self.has_push(seat, cl, group=group):
+                return cl, None
+        else:
+            matches = {s for st in states for s in st.pushed_by_seat.get(seat, ()) if s.startswith(cl)}
+            if (head := self._seat_head(seat)) and head.startswith(cl):
+                matches.add(head)
+            if len(matches) == 1:
+                return next(iter(matches)), None
+            if len(matches) > 1:
+                return None, "ambiguous"
+        if fallback_to_branch:
+            for cand in (self.branch_tip(self.group_branch(group)), self.seed_sha()):
+                if cand and (cand == cl or cand.startswith(cl)):
+                    return cand, None
         return None, "not_pushed"
 
     def author_of_commit(self, sha: str, group: str | None = None) -> str | None:
-        states = [self._grp(group)] if group is not None else list(self._groups.values())
-        for st in states:
+        for st in self._group_states(group):
             if sha in st.commit_author:
                 return st.commit_author[sha]
         return None
 
-    def _init_bare_repo(self, repo: Path) -> None:
-        repo.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "init", "-q", "--bare", "-b", self.default_branch, str(repo)], env={**os.environ, **GIT_ENV}, check=True)
+    def _configure_bare_repo(self, repo: Path) -> None:
         for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
             run_git(repo, "config", k, v)
         hook = repo / "hooks" / "pre-receive"
+        hook.parent.mkdir(parents=True, exist_ok=True)
         hook.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(HOOK_SCRIPT)}\n", encoding="utf-8")
         hook.chmod(0o755)
 
-    def init_store(self, folder: Path, *, seed_path: Path | None = None, groups: list[dict[str, Any]] | tuple[str, ...] = (), embargo_active: bool = False) -> str:
+    def _init_bare_repo(self, repo: Path) -> None:
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", self.default_branch, str(repo)], env={**os.environ, **GIT_ENV}, check=True)
+        self._configure_bare_repo(repo)
+
+    def init_store(
+        self,
+        folder: Path,
+        *,
+        seed_path: Path | None = None,
+        groups: list[dict[str, Any]] | tuple[str, ...] = (),
+        embargo_active: bool = False,
+    ) -> str:
         self._folder = Path(folder)
         self._store_path = self._folder / "store.git"
         self._views_dir = self._folder / "views"
@@ -390,8 +429,9 @@ class GitRepoExtension(BaseExtension):
         branches = [self.default_branch]
         for g in groups:
             gname = g["name"] if isinstance(g, dict) else str(g)
-            line = (g.get("branch") or g.get("line")) if isinstance(g, dict) else None
-            line = line or (gname if self._embargo_active else self.default_branch)
+            line = ((g.get("branch") or g.get("line")) if isinstance(g, dict) else None) or (
+                gname if self._embargo_active else self.default_branch
+            )
             self._group_lines[gname] = line
             if line not in branches:
                 branches.append(line)
@@ -412,12 +452,7 @@ class GitRepoExtension(BaseExtension):
             run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
             run_git(self._store_path, "repack", "-adq")
         else:
-            for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
-                run_git(self._store_path, "config", k, v)
-            hook = self._store_path / "hooks" / "pre-receive"
-            hook.parent.mkdir(parents=True, exist_ok=True)
-            hook.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(HOOK_SCRIPT)}\n", encoding="utf-8")
-            hook.chmod(0o755)
+            self._configure_bare_repo(self._store_path)
 
         seed_commit = str(run_git(self._store_path, "rev-parse", "refs/seed"))
         for br in branches:
@@ -437,7 +472,7 @@ class GitRepoExtension(BaseExtension):
         assert self._views_dir is not None
         return self._views_dir / f"{group}.git"
 
-    def sync_group_view(self, group: str, rt: Any = None) -> Path:
+    def sync_group_view(self, group: str) -> Path:
         assert self._views_dir is not None and self._store_path is not None
         vp, line = self.group_view_path(group), self.group_branch(group)
         with self._view_locks[group]:
@@ -459,15 +494,18 @@ class GitRepoExtension(BaseExtension):
                 run_git(vp, "unpack-objects", "-q", input=pack, text=False)
                 synced.update(missing)
 
-            cur = {
-                ln.split(" ", 1)[0]: ln.split(" ", 1)[1]
+            cur = dict(
+                ln.split(" ", 1)
                 for ln in (run_git(vp, "for-each-ref", "--format=%(refname) %(objectname)", check=False) or "").splitlines()
                 if " " in ln
-            }
-            cmds = [f"update {r} {s}" for r, s in visible_refs.items() if cur.get(r) != s] + [f"delete {r}" for r in cur if r not in visible_refs]
+            )
+            cmds = [f"update {r} {s}" for r, s in visible_refs.items() if cur.get(r) != s] + [
+                f"delete {r}" for r in cur if r not in visible_refs
+            ]
             if cmds:
                 run_git(vp, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
-            run_git(vp, "symbolic-ref", "HEAD", f"refs/heads/{line}" if f"refs/heads/{line}" in visible_refs else f"refs/heads/{self.default_branch}")
+            head_ref = f"refs/heads/{line}" if f"refs/heads/{line}" in visible_refs else f"refs/heads/{self.default_branch}"
+            run_git(vp, "symbolic-ref", "HEAD", head_ref)
         return vp
 
     def advance_branch(self, branch: str, new_sha: str, old_sha: str | None = None, group: str | None = None) -> str:
@@ -495,17 +533,11 @@ class GitRepoExtension(BaseExtension):
         lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
         if p.returncode == 0 and lines:
             return lines[0].split()[0], []
-        conflicts = [ln for ln in lines[1:] if not ln.startswith("CONFLICT")]
-        return None, sorted(set(conflicts))
+        return None, sorted({ln for ln in lines[1:] if not ln.startswith("CONFLICT")})
 
     def land_commit_sync(self, rt: Any, ev: Event) -> Event:
         raw_commit = ev.body.get("commit")
-        pinned = self._pinned_land_commits.pop(ev.seq, None)
-        if pinned is not None:
-            commit = pinned
-        else:
-            resolved, _err = self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)
-            commit = resolved or str(raw_commit or "")
+        commit = self._pinned_land_commits.pop(ev.seq, None) or self.resolve_seat_commit(ev.by, raw_commit, group=ev.group)[0] or str(raw_commit or "")
         branch = ev.body.get("branch") or self.group_branch(ev.group)
         message = ev.body.get("message") or f"land {commit[:12]} by {ev.by}"
         if not SHA_RE.match(commit):
@@ -533,7 +565,7 @@ class GitRepoExtension(BaseExtension):
                 if self.verify_fn is _sandbox_verify_tree:
                     ok, verify_out = _sandbox_verify_tree(
                         self.store_path, tree_sha, self.verify_cmd, self.verify_timeout,
-                        sandbox_kind=self._sandbox_kind, modal_app=self._modal_app,
+                        sandbox_kind=self._sandbox_kind, modal_app=self._modal_app, sandbox_cfg=self._sandbox_cfg,
                     )
                 else:
                     ok, verify_out = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
@@ -545,8 +577,7 @@ class GitRepoExtension(BaseExtension):
                     continue
                 cand_tree = run_git(self.store_path, "rev-parse", f"{commit}^{{tree}}")
                 new_sha = commit if (base == old_tip and tree_sha == cand_tree) else commit_tree(self.store_path, tree_sha, [old_tip, commit], message, author=ev.by)
-                p = subprocess.run(["git", "--git-dir", str(self.store_path), "update-ref", f"refs/heads/{branch}", new_sha, old_tip], capture_output=True, text=True, env={**os.environ, **GIT_ENV})
-                if p.returncode != 0:
+                if run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha, old_tip, check=False) is None:
                     continue
 
             if self._embargo_active and ev.group:
@@ -577,19 +608,9 @@ class GitRepoExtension(BaseExtension):
                 self._settled_land_seqs.add(ev.on)
             st.conflicts.append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "branch": body.get("branch"), "commit": body.get("commit"), "by": body.get("by"), "conflicts": list(body.get("conflicts") or ()), "reason": body.get("reason")})
         elif kind == "a.git.land":
-            pinned, _err = self.resolve_seat_commit(ev.by, body.get("commit"), group=ev.group)
-            if pinned is not None:
+            if pinned := self.resolve_seat_commit(ev.by, body.get("commit"), group=ev.group)[0]:
                 self._pinned_land_commits[ev.seq] = pinned
-            if self._land_queue is not None and self._loop is not None and not self._loop.is_closed():
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                if running is self._loop:
-                    self._land_queue.put_nowait(ev)
-                else:
-                    self._loop.call_soon_threadsafe(self._land_queue.put_nowait, ev)
-            else:
+            if not (self._land_queue is not None and schedule_on_loop(self._loop, self._land_queue.put_nowait, ev)):
                 self._pending_lands.append(ev)
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
@@ -597,22 +618,19 @@ class GitRepoExtension(BaseExtension):
             return None
         raw_commit, branch = act.body.get("commit"), act.body.get("branch")
         resolved, err = self.resolve_seat_commit(act.by, raw_commit, group=act.group)
-        if err == "bad_schema":
-            return Refusal("bad_schema", "commit must be a 7-40 char hex SHA, HEAD, or omitted")
-        if err == "ambiguous":
-            return Refusal("bad_schema", f"short commit {raw_commit!r} is ambiguous; pass full 40-char SHA")
+        if err in ("bad_schema", "ambiguous"):
+            return commit_error_refusal(err, raw_commit, act.by)
         if branch is not None:
             if not BRANCH_RE.match(branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
                 return Refusal("bad_schema", f"invalid branch name {branch!r}")
             if self._embargo_active and branch != self.group_branch(act.group):
                 return Refusal("embargoed", f"group {act.group!r} may only land on its own branch", 403)
         if resolved is None:
-            label = str(raw_commit)[:12] if raw_commit else "HEAD"
-            return Refusal("not_pushed", f"commit {label} was not pushed by seat {act.by!r}")
+            return commit_error_refusal(err, raw_commit, act.by)
         return None
 
     async def on_start(self, rt: Any) -> None:
-        sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+        sync_rt = unwrap_runtime(rt)
         folder = Path(getattr(rt, "folder", sync_rt.folder))
         config = getattr(rt, "config", sync_rt.config) or {}
         seed = self.seed_path or (Path(config["seed_path"]) if config.get("seed_path") else None)
@@ -620,6 +638,7 @@ class GitRepoExtension(BaseExtension):
         groups_cfg = config.get("groups") or [{"name": g} for g in sorted(sync_rt.groups)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
+        self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
         await asyncio.to_thread(self.init_store, folder, seed_path=seed, groups=groups_cfg, embargo_active=embargo)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
@@ -635,9 +654,8 @@ class GitRepoExtension(BaseExtension):
         while True:
             ev = await self._land_queue.get()
             try:
-                if ev.seq in self._settled_land_seqs:
-                    continue
-                await asyncio.to_thread(self.land_commit_sync, sync_rt, ev)
+                if ev.seq not in self._settled_land_seqs:
+                    await asyncio.to_thread(self.land_commit_sync, sync_rt, ev)
             except Exception as exc:
                 self._emit_conflict(sync_rt, ev, ev.body.get("branch") or self.group_branch(ev.group), ev.body.get("commit", ""), None, f"merge_error: {exc}")
             finally:
@@ -667,7 +685,7 @@ class GitRepoExtension(BaseExtension):
         return True
 
     def routes(self, rt: Any) -> list[Route]:
-        sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+        sync_rt = unwrap_runtime(rt)
 
         def _auth_git_seat(request: Request) -> dict[str, Any]:
             auth = request.headers.get("authorization") or ""
@@ -715,7 +733,7 @@ class GitRepoExtension(BaseExtension):
                 if not self._check_push_rate(seat):
                     return JSONResponse({"error": "rate_limited", "text": "push rate limit exceeded"}, status_code=429)
                 cl_hdr = request.headers.get("content-length")
-                if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > self.max_push_bytes:
+                if self.max_push_bytes > 0 and cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > self.max_push_bytes:
                     return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
             sem = self._http_sem or asyncio.Semaphore(self.http_concurrency)
             async with sem:
@@ -726,9 +744,11 @@ class GitRepoExtension(BaseExtension):
             Route("/git/{path:path}", handle_git_http, methods=["GET", "POST"]),
         ]
 
-    async def _serve_git_backend(self, request: Request, sync_rt: Any, seat: str, grp: str, rest: str, query: str, is_push: bool) -> Response:
+    async def _serve_git_backend(
+        self, request: Request, sync_rt: Any, seat: str, grp: str, rest: str, query: str, is_push: bool,
+    ) -> Response:
         if self._embargo_active:
-            repo_dir = await asyncio.to_thread(self.sync_group_view, grp, sync_rt)
+            repo_dir = await asyncio.to_thread(self.sync_group_view, grp)
             project_root, path_info = repo_dir.parent, f"/{grp}.git{rest}"
         else:
             repo_dir = self.store_path
@@ -739,118 +759,109 @@ class GitRepoExtension(BaseExtension):
             fd, push_out_path = tempfile.mkstemp(prefix=f"sw-push-{seat}-", suffix=".json")
             os.close(fd)
 
-        cl = request.headers.get("content-length")
-        buffered_body: bytes | None = None
-        if not cl and request.method.upper() == "POST":
-            chunks = bytearray()
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                if is_push and len(chunks) + len(chunk) > self.max_push_bytes:
-                    if push_out_path:
-                        Path(push_out_path).unlink(missing_ok=True)
-                    return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
-                chunks.extend(chunk)
-            buffered_body, cl = bytes(chunks), str(len(chunks))
-
-        cfg_params = " ".join(f"'{k}={v}'" for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))))
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), **GIT_ENV,
-            "GIT_PROJECT_ROOT": str(project_root), "GIT_HTTP_EXPORT_ALL": "1",
-            "PATH_INFO": path_info, "REQUEST_METHOD": request.method.upper(),
-            "QUERY_STRING": query, "CONTENT_TYPE": request.headers.get("content-type", ""),
-            "REMOTE_USER": seat, "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_PARAMETERS": cfg_params,
-            "SWARMORY_SEAT": seat, "SWARMORY_STORE": str(self.store_path),
-            "SWARMORY_GROUP_VIEW": "1" if self._embargo_active else "0",
-            "SWARMORY_MAX_UNCOMPRESSED": str(self.max_uncompressed_bytes), "SWARMORY_PUSH_OUT": push_out_path,
-        }
-        if cl:
-            env["CONTENT_LENGTH"] = cl
-        if ce := request.headers.get("content-encoding"):
-            env["HTTP_CONTENT_ENCODING"] = ce
-        if gp := request.headers.get("git-protocol"):
-            env["HTTP_GIT_PROTOCOL"] = gp
-
-        proc = await asyncio.create_subprocess_exec("git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        too_large, stream_err, streamed = False, None, 0
         try:
+            cl = request.headers.get("content-length")
+            buffered_body: bytes | None = None
+            if not cl and request.method.upper() == "POST":
+                chunks = bytearray()
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    if is_push and self.max_push_bytes > 0 and len(chunks) + len(chunk) > self.max_push_bytes:
+                        return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
+                    chunks.extend(chunk)
+                buffered_body, cl = bytes(chunks), str(len(chunks))
+
+            cfg_params = " ".join(f"'{k}={v}'" for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))))
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"), **GIT_ENV,
+                "GIT_PROJECT_ROOT": str(project_root), "GIT_HTTP_EXPORT_ALL": "1",
+                "PATH_INFO": path_info, "REQUEST_METHOD": request.method.upper(),
+                "QUERY_STRING": query, "CONTENT_TYPE": request.headers.get("content-type", ""),
+                "REMOTE_USER": seat, "REMOTE_ADDR": "127.0.0.1", "GIT_CONFIG_PARAMETERS": cfg_params,
+                "SWARMORY_SEAT": seat, "SWARMORY_STORE": str(self.store_path),
+                "SWARMORY_GROUP_VIEW": "1" if self._embargo_active else "0",
+                "SWARMORY_MAX_UNCOMPRESSED": str(self.max_uncompressed_bytes), "SWARMORY_PUSH_OUT": push_out_path,
+            }
+            if cl:
+                env["CONTENT_LENGTH"] = cl
+            if ce := request.headers.get("content-encoding"):
+                env["HTTP_CONTENT_ENCODING"] = ce
+            if gp := request.headers.get("git-protocol"):
+                env["HTTP_GIT_PROTOCOL"] = gp
+
+            proc = await asyncio.create_subprocess_exec(
+                "git", "http-backend", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            too_large, stream_err, streamed = False, None, 0
             try:
-                if buffered_body is not None:
-                    streamed = len(buffered_body)
-                    if buffered_body:
-                        proc.stdin.write(buffered_body)
-                        await proc.stdin.drain()
-                else:
-                    async for chunk in request.stream():
-                        if not chunk:
-                            continue
-                        streamed += len(chunk)
-                        if is_push and streamed > self.max_push_bytes:
-                            too_large = True
-                            proc.kill()
-                            break
-                        proc.stdin.write(chunk)
-                        await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as exc:
-                stream_err = exc
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+                try:
+                    if buffered_body is not None:
+                        streamed = len(buffered_body)
+                        if buffered_body:
+                            proc.stdin.write(buffered_body)
+                            await proc.stdin.drain()
+                    else:
+                        async for chunk in request.stream():
+                            if not chunk:
+                                continue
+                            streamed += len(chunk)
+                            if is_push and self.max_push_bytes > 0 and streamed > self.max_push_bytes:
+                                too_large = True
+                                proc.kill()
+                                break
+                            proc.stdin.write(chunk)
+                            await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception as exc:
+                    stream_err = exc
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                finally:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+
+                if stream_err is not None or too_large:
+                    await proc.wait()
+                    if too_large:
+                        return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
+                    return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
+
+                headers: dict[str, str] = {}
+                while (line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
+                    if b":" in line:
+                        k, v = line.decode("latin-1").split(":", 1)
+                        headers[k.strip()] = v.strip()
+                status = int(headers.pop("Status", "200").split()[0])
+                body = await proc.stdout.read()
+                await stderr_task
+                rc = await proc.wait()
             finally:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await stderr_task
 
-            if stream_err is not None:
-                await proc.wait()
-                if push_out_path:
-                    Path(push_out_path).unlink(missing_ok=True)
-                return JSONResponse({"error": "stream_error", "text": f"git request stream failed: {stream_err}"}, status_code=400)
-
-            if too_large:
-                await proc.wait()
-                if push_out_path:
-                    Path(push_out_path).unlink(missing_ok=True)
-                return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
-
-            headers: dict[str, str] = {}
-            while (line := await proc.stdout.readline()) not in (b"", b"\r\n", b"\n"):
-                if b":" in line:
-                    k, v = line.decode("latin-1").split(":", 1)
-                    headers[k.strip()] = v.strip()
-            status = int(headers.pop("Status", "200").split()[0])
-            body = await proc.stdout.read()
-            await stderr_task
-            rc = await proc.wait()
-        finally:
-            if not stderr_task.done():
-                stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await stderr_task
-
-        if is_push and push_out_path:
-            try:
+            if is_push and push_out_path and rc == 0:
                 pfile = Path(push_out_path)
-                if rc == 0 and pfile.exists() and pfile.stat().st_size > 0:
+                if pfile.exists() and pfile.stat().st_size > 0:
                     rec = json.loads(pfile.read_text(encoding="utf-8"))
                     self.record_push(sync_rt, rec["seat"], rec["sha"], rec["ref"], rec.get("bytes") or streamed)
-            finally:
+
+            return Response(content=body, status_code=(500 if not headers and rc != 0 else status), headers=headers)
+        finally:
+            if push_out_path:
                 Path(push_out_path).unlink(missing_ok=True)
 
-        return Response(content=body, status_code=(500 if not headers and rc != 0 else status), headers=headers)
-
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
+        target_group, groups = self._snapshot_groups(params, view)
         compact = bool(params.get("compact"))
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
         if target_group is not None:
             return self._snapshot_group(target_group, compact)
-        return {"embargo_views": self._embargo_active, "groups": {g: self._snapshot_group(g, compact) for g in sorted(set(self._groups) | set(view.groups)) if g != "_global"}}
+        return {"embargo_views": self._embargo_active, "groups": {g: self._snapshot_group(g, compact) for g in groups}}
 
     def _snapshot_group(self, grp: str, compact: bool) -> dict[str, Any]:
         st, br = self._grp(grp), self.group_branch(grp)

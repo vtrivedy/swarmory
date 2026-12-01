@@ -13,9 +13,9 @@ import time
 from typing import Any, Callable
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, Event, RunView
+from swarmory.core.extensions import Act, Event, RunView
 from swarmory.extensions.git_repo import build_tree, commit_tree, run_git, validate_tree_entries
-from swarmory.extensions.view import scope_group
+from swarmory.extensions.view import GroupScopedExtension, schedule_on_loop, unwrap_runtime
 from swarmory.paths import in_paths
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
@@ -30,18 +30,16 @@ class _GroupJudgeState:
     def __init__(self) -> None:
         self.counter: int = 0
         self.attempts: dict[str, dict[str, Any]] = {}
-        self.seq_to_aid: dict[int, str] = {}
         self.verdicts: dict[str, dict[str, Any]] = {}
         self.standing: dict[tuple[str, str], dict[str, Any]] = {}
         self.sealed: dict[tuple[str, str], dict[str, Any]] = {}
 
 
-class JudgeExtension(BaseExtension):
+class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
     """Opt-in benchmark judge: grades target submissions, lands beats via git_repo, lockstep barrier, sealed holdout k=3."""
 
     name = "judge"
     needs: tuple[str, ...] = ("git_repo",)
-    group_scoped = True
 
     def __init__(
         self,
@@ -49,27 +47,28 @@ class JudgeExtension(BaseExtension):
         mission_dir: str | Path | None = None,
         holdout_k: int = 3,
         lockstep: bool = False,
-        sandbox_kind: str = "process",
+        sandbox_kind: str = "local",
         max_answer_bytes: int = 65536,
         max_tree_files: int = 4096,
         max_tree_bytes: int = 64 * 1024 * 1024,
         grader_fn: Callable[[dict[str, Any], Path, str, str, int, str], dict[str, Any]] | None = None,
         sandbox: Any = None,
     ) -> None:
+        super().__init__(_GroupJudgeState)
         self.mission = dict(mission) if mission else {}
         self.mission_dir = Path(mission_dir) if mission_dir else None
         self.holdout_k = max(0, int(holdout_k))
         self.lockstep = bool(lockstep)
-        self.sandbox_kind = str(sandbox_kind)
+        self.sandbox_kind = "local" if sandbox_kind == "process" else str(sandbox_kind)
         self.max_answer_bytes = int(max_answer_bytes)
         self.max_tree_files = int(max_tree_files)
         self.max_tree_bytes = int(max_tree_bytes)
         self.grader_fn = grader_fn
         self._sandbox = sandbox
         self._modal_app: str | None = None
+        self._sandbox_cfg: dict[str, Any] | None = None
         self.targets: dict[str, dict[str, Any]] = {t["id"]: dict(t) for t in (self.mission.get("target") or ())}
 
-        self._groups: dict[str, _GroupJudgeState] = {}
         self._group_branches: dict[str, str] = {}
         self._seed_cache: tuple[str, dict[str, tuple[str, str, int]]] | None = None
         self._line_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -87,15 +86,6 @@ class JudgeExtension(BaseExtension):
                 "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024)),
             }
         }
-
-    def _grp(self, group: str | None) -> _GroupJudgeState:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupJudgeState()
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupJudgeState:
-        return self._grp(group)
 
     def _frozen(self, target_cfg: dict[str, Any]) -> list[str]:
         return list(dict.fromkeys([*self.mission.get("frozen", ()), *target_cfg.get("frozen", ())]))
@@ -121,8 +111,16 @@ class JudgeExtension(BaseExtension):
             from swarmory.sandboxes import make_sandbox
 
             kw: dict[str, Any] = {}
-            if self.sandbox_kind == "modal" and (app_nm := self._modal_app or os.environ.get("SWARMORY_MODAL_APP")):
-                kw["app_name"] = app_nm
+            if self.sandbox_kind == "modal":
+                if app_nm := (self._modal_app or os.environ.get("SWARMORY_MODAL_APP")):
+                    kw["app_name"] = app_nm
+                sb_cfg = self._sandbox_cfg or (
+                    dict(self._sync_rt.config["sandbox"])
+                    if self._sync_rt is not None and isinstance(self._sync_rt.config.get("sandbox"), dict)
+                    else None
+                )
+                if sb_cfg:
+                    kw["sandbox"] = sb_cfg
             self._sandbox = make_sandbox(self.sandbox_kind, **kw)
         return self._sandbox
 
@@ -299,16 +297,9 @@ class JudgeExtension(BaseExtension):
             line = self._resolve_line(ev.group)
             st.counter += 1
             aid = f"a{st.counter}"
-            st.seq_to_aid[ev.seq] = aid
             st.attempts[aid] = {"id": aid, "n": st.counter, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "group": ev.group, "line": line, "target": tid, "commit": body["commit"], "expect": body.get("expect"), "note": body.get("note")}
             item = (ev.group or "_global", aid)
-            if self._queue is not None and self._loop is not None and not self._loop.is_closed():
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                self._queue.put_nowait(item) if running is self._loop else self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
-            else:
+            if not (self._queue is not None and schedule_on_loop(self._loop, self._queue.put_nowait, item)):
                 self._pending_aids.append(item)
         elif kind == "judge.score":
             aid = body.get("attempt", "")
@@ -338,16 +329,18 @@ class JudgeExtension(BaseExtension):
         return None
 
     async def on_start(self, rt: Any) -> None:
-        self._sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+        self._sync_rt = unwrap_runtime(rt)
         config = getattr(rt, "config", self._sync_rt.config) or {}
         if not self.mission and config.get("mission"):
             self.mission = dict(config["mission"])
             self.targets = {t["id"]: dict(t) for t in (self.mission.get("target") or ())}
         if self.mission_dir is None and config.get("mission_dir"):
             self.mission_dir = Path(config["mission_dir"])
-        if config.get("sandbox_kind") and self.sandbox_kind == "process":
-            self.sandbox_kind = str(config["sandbox_kind"])
+        if config.get("sandbox_kind") and self.sandbox_kind == "local":
+            sk = str(config["sandbox_kind"])
+            self.sandbox_kind = "local" if sk == "process" else sk
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
+        self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
         self._git_ext = self._sync_rt.exts.by_name.get("git_repo")
         if self._git_ext is not None:
             for st in self._groups.values():
@@ -393,15 +386,11 @@ class JudgeExtension(BaseExtension):
             await asyncio.to_thread(self.seal_holdout_sync, self.holdout_k)
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
+        target_group, groups = self._snapshot_groups(params, view)
         compact = bool(params.get("compact"))
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
         if target_group is not None:
             return self._snapshot_group(target_group, compact)
-        return {"targets": sorted(self.targets), "groups": {g: self._snapshot_group(g, compact) for g in sorted(set(self._groups) | set(view.groups)) if g != "_global"}}
+        return {"targets": sorted(self.targets), "groups": {g: self._snapshot_group(g, compact) for g in groups}}
 
     def _snapshot_group(self, grp: str, compact: bool) -> dict[str, Any]:
         st = self._grp(grp)
