@@ -7,11 +7,10 @@ import tomllib
 from typing import Any
 from urllib.parse import urlsplit
 
+from swarmory.core.auth import SEAT_NAME_RE
 from swarmory.paths import norm_rel_path
-from swarmory.sandboxes.base import check_seat_env, parse_resources
+from swarmory.sandboxes.base import SANDBOX_FORBIDDEN_ENV, check_seat_env, parse_resources
 
-IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
-SEAT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
@@ -22,7 +21,6 @@ FORBIDDEN_PROXY_SECRETS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SW
 VALID_PROXY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
 DEFAULT_PROXY_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
 RESERVED_EXTS = frozenset({"core", "sys", "meter", "op"})
-RESERVED_FIELDS = frozenset({"to", "on"})
 RESERVED_SEAT_NAMES = frozenset({
     "all", "channel", "here", "general", "me", "operator", "sys", "judge", "core", "proxy",
 })
@@ -40,8 +38,6 @@ NAMES: tuple[str, ...] = (
     "bryn", "cleo", "dante", "evie", "felix", "greta", "hadi", "isla",
     "jasmin", "kenji", "lyra", "marco", "neve", "otto", "paloma", "ren",
 )
-SCALAR_TAGS = frozenset({"str", "int", "float", "bool", "enum", "seat"})
-MAX_LIST_LEN = 256
 _PKG_KITS_DIR = Path(__file__).resolve().parent / "kits"
 _REPO_KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
 KITS_DIR = _PKG_KITS_DIR if _PKG_KITS_DIR.is_dir() else _REPO_KITS_DIR
@@ -77,7 +73,6 @@ class Limits:
 
 
 _NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes", "sealed_k"})
-_SANDBOX_FORBIDDEN_ENV = frozenset({"HOME", "PYTHONPATH", "PATH"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -135,7 +130,7 @@ def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
             if type(ek) is not str or not ek or type(ev) is not str:
                 raise ConfigError(f"sandbox.env.{ek!r}: expected string key and string value")
             eku = ek.upper()
-            if eku.startswith("SWARMORY_") or eku in _SANDBOX_FORBIDDEN_ENV:
+            if eku.startswith("SWARMORY_") or eku in SANDBOX_FORBIDDEN_ENV:
                 raise ConfigError(f"sandbox.env.{ek}: variable {ek!r} is forbidden")
             clean_env[ek] = ev
         try:
@@ -175,6 +170,19 @@ def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     return out
 
 
+def _validate_upstream(upstream: Any, path: str) -> str:
+    if type(upstream) is not str or not upstream or any(ch in upstream for ch in "?#") or any(ch.isspace() or ord(ch) < 32 for ch in upstream):
+        raise ConfigError(f"{path}.upstream: invalid upstream URL {upstream!r}")
+    parsed = urlsplit(upstream)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"{path}.upstream: invalid port in {upstream!r}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise ConfigError(f"{path}.upstream: invalid upstream URL {upstream!r}")
+    return upstream.rstrip("/")
+
+
 def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -190,46 +198,20 @@ def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
         if type(name) is not str or not KIT_RE.match(name) or name in seen:
             raise ConfigError(f"{p}.name: duplicate or invalid service name {name!r}")
         seen.add(name)
-
-        upstream = entry["upstream"]
-        if (
-            type(upstream) is not str
-            or not upstream
-            or "?" in upstream
-            or "#" in upstream
-            or any(ch.isspace() or ord(ch) < 32 for ch in upstream)
-        ):
-            raise ConfigError(f"{p}.upstream: invalid upstream URL {upstream!r}")
-        parsed = urlsplit(upstream)
-        try:
-            _ = parsed.port
-        except ValueError as exc:
-            raise ConfigError(f"{p}.upstream: invalid port in {upstream!r}") from exc
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or "@" in parsed.netloc
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ConfigError(f"{p}.upstream: invalid upstream URL {upstream!r}")
+        upstream = _validate_upstream(entry["upstream"], p)
 
         auth = entry.get("auth", "bearer")
         if type(auth) is not str:
             raise ConfigError(f"{p}.auth: expected string")
-        if auth in ("bearer", "none"):
-            pass
-        elif auth.startswith("header:"):
-            hdr = auth[len("header:"):]
+        if auth.startswith("header:"):
+            hdr = auth.removeprefix("header:")
             if not AUTH_HEADER_RE.match(hdr) or hdr.lower() in FORBIDDEN_AUTH_HEADERS:
                 raise ConfigError(f"{p}.auth: invalid or forbidden header {hdr!r}")
         elif auth.startswith("query:"):
-            param = auth[len("query:"):]
+            param = auth.removeprefix("query:")
             if not AUTH_QUERY_RE.match(param):
                 raise ConfigError(f"{p}.auth: invalid query param {param!r}")
-        else:
+        elif auth not in ("bearer", "none"):
             raise ConfigError(f"{p}.auth: unsupported auth mode {auth!r}")
 
         secret_env = entry.get("secret_env")
@@ -242,88 +224,38 @@ def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
             if su in FORBIDDEN_PROXY_SECRETS or su.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")):
                 raise ConfigError(f"{p}.secret_env: forbidden internal secret {secret_env!r}")
 
-        if "allow_methods" in entry:
-            raw_m = entry["allow_methods"]
+        raw_m = entry.get("allow_methods")
+        if raw_m is not None:
             if not isinstance(raw_m, list) or not raw_m or not all(type(m) is str and m in VALID_PROXY_METHODS for m in raw_m):
                 raise ConfigError(f"{p}.allow_methods: expected non-empty list of uppercase HTTP methods")
             allow_methods = list(dict.fromkeys(raw_m))
         else:
             allow_methods = list(DEFAULT_PROXY_METHODS)
 
-        if "allow_paths" in entry:
-            raw_p = entry["allow_paths"]
-            if not isinstance(raw_p, list) or not raw_p:
-                raise ConfigError(f"{p}.allow_paths: expected non-empty list of path patterns")
-            for pat in raw_p:
-                if (
-                    type(pat) is not str
-                    or not pat.startswith("/")
-                    or ".." in pat
-                    or any(bad in pat for bad in ("\x00", "\r", "\n", "\\"))
-                ):
-                    raise ConfigError(f"{p}.allow_paths: invalid path pattern {pat!r}")
+        raw_p = entry.get("allow_paths")
+        if raw_p is not None:
+            if not isinstance(raw_p, list) or not raw_p or any(
+                type(pat) is not str or not pat.startswith("/") or ".." in pat or any(b in pat for b in ("\x00", "\r", "\n", "\\"))
+                for pat in raw_p
+            ):
+                raise ConfigError(f"{p}.allow_paths: invalid path patterns {raw_p!r}")
             allow_paths = list(raw_p)
         else:
             allow_paths = ["/*"]
 
         raw_seats = entry.get("seats")
         if raw_seats is not None:
-            if not isinstance(raw_seats, list) or not all(
-                type(s) is str and s and SEAT_NAME_RE.match(s) and ".." not in s for s in raw_seats
-            ):
+            if not isinstance(raw_seats, list) or not all(type(s) is str and s and SEAT_NAME_RE.match(s) and ".." not in s for s in raw_seats):
                 raise ConfigError(f"{p}.seats: expected list of valid seat names")
             seats_val: list[str] | None = list(raw_seats)
         else:
             seats_val = None
 
         out.append({
-            "name": name,
-            "upstream": upstream.rstrip("/"),
-            "secret_env": secret_env,
-            "auth": auth,
-            "allow_methods": allow_methods,
-            "allow_paths": allow_paths,
-            "seats": seats_val,
+            "name": name, "upstream": upstream, "secret_env": secret_env, "auth": auth,
+            "allow_methods": allow_methods, "allow_paths": allow_paths, "seats": seats_val,
         })
     return out
-
-
-def _check_scalar(spec: Any, path: str) -> None:
-    if not isinstance(spec, (tuple, list)) or not spec or spec[0] not in SCALAR_TAGS:
-        raise ConfigError(f"{path}: invalid scalar spec {spec!r}")
-    tag = spec[0]
-    if tag == "str":
-        if len(spec) != 2 or type(spec[1]) is not int or spec[1] <= 0:
-            raise ConfigError(f"{path}: str requires positive int max_bytes")
-    elif tag == "int":
-        if len(spec) != 3 or type(spec[1]) is not int or type(spec[2]) is not int or spec[1] > spec[2]:
-            raise ConfigError(f"{path}: int requires (lo, hi) ints")
-    elif tag == "float":
-        if (len(spec) != 3 or type(spec[1]) is bool or type(spec[2]) is bool
-                or not isinstance(spec[1], (int, float)) or not isinstance(spec[2], (int, float)) or spec[1] > spec[2]):
-            raise ConfigError(f"{path}: float requires (lo, hi) numbers")
-    elif tag == "enum":
-        if len(spec) != 2 or not isinstance(spec[1], (tuple, list)) or not spec[1] or not all(type(v) is str and v for v in spec[1]):
-            raise ConfigError(f"{path}: enum requires non-empty tuple of strings")
-    elif len(spec) != 1:
-        raise ConfigError(f"{path}: {tag} takes no arguments")
-
-
-def norm_field_spec(spec: Any, path: str = "field") -> tuple:
-    if not isinstance(spec, (tuple, list)) or not spec:
-        raise ConfigError(f"{path}: invalid field spec {spec!r}")
-    tag = spec[0]
-    if tag == "opt":
-        if len(spec) != 2:
-            raise ConfigError(f"{path}: opt takes one inner spec")
-        return ("opt", norm_field_spec(spec[1], f"{path}.opt"))
-    if tag == "list":
-        if len(spec) != 3 or type(spec[2]) is not int or not (1 <= spec[2] <= MAX_LIST_LEN):
-            raise ConfigError(f"{path}: list requires (scalar, 1..{MAX_LIST_LEN})")
-        _check_scalar(spec[1], f"{path}.list")
-        return ("list", norm_field_spec(spec[1], f"{path}.list"), spec[2])
-    _check_scalar(spec, path)
-    return ("enum", tuple(spec[1])) if tag == "enum" else tuple(spec)
 
 
 def _paths_overlap(a: list[str], b: list[str]) -> bool:
@@ -437,9 +369,8 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
     groups = {g["name"]: g for g in (design.get("group") or [])}
     raw_seats = list(design.get("seat") or [])
     explicit_names = {str(s["name"]).lower() for s in raw_seats if isinstance(s, dict) and s.get("name")}
-    need_auto = sum(int(s.get("count", 1)) for s in raw_seats if isinstance(s, dict) and not s.get("name") and isinstance(s.get("count", 1), int) and s.get("count", 1) > 0)
-    auto_pool = [n for n in pick_seat_names(need_auto + len(explicit_names) + 8) if n.lower() not in explicit_names]
-    auto_iter = iter(auto_pool)
+    need_auto = sum(int(s.get("count", 1)) for s in raw_seats if isinstance(s, dict) and not s.get("name") and type(s.get("count", 1)) is int and s.get("count", 1) > 0)
+    auto_iter = iter([n for n in pick_seat_names(need_auto + len(explicit_names) + 8) if n.lower() not in explicit_names]) if need_auto else iter(())
     out: list[dict[str, Any]] = []
     for i, s in enumerate(raw_seats):
         p = f"design.seat[{i}]"
@@ -475,9 +406,7 @@ def expand_seats(design: dict[str, Any]) -> list[dict[str, Any]]:
         branch = groups.get(grp, {}).get("branch", "main" if grp == "all" else grp)
         for idx in range(1, count + 1):
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
-            if name.lower() in RESERVED_SEAT_NAMES:
-                raise ConfigError(f"{p}.name: reserved seat name {name!r} is not allowed")
-            seat_args = {"cli_args": list(norm_args["cli_args"])} if list(norm_args) == ["cli_args"] and isinstance(norm_args["cli_args"], list) else dict(norm_args)
+            seat_args = {k: list(v) if isinstance(v, list) else v for k, v in norm_args.items()}
             seat = {"name": name, "group": grp, "branch": branch, "actions": s.get("actions"),
                     "budget": dict(s.get("budget") or {}), "args": seat_args}
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
