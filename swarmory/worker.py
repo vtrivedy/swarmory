@@ -304,10 +304,10 @@ class SeatWorker:
         if brief_md.is_file() and brief_md.read_text(encoding="utf-8", errors="replace").strip():
             return
         with contextlib.suppress(Exception):
-            raw = self.client._request_raw("GET", "/brief.md", timeout=15.0)
-            if raw and raw.strip():
+            text = self.client.fetch_text("/brief.md", timeout=15.0)
+            if text and text.strip():
                 self.work.mkdir(parents=True, exist_ok=True)
-                brief_md.write_bytes(raw)
+                brief_md.write_text(text, encoding="utf-8")
 
     def _clone_seed(self) -> None:
         bundle, branch = self.dir / "seed.bundle", self.env.get("SWARMORY_BRANCH") or "main"
@@ -406,9 +406,9 @@ class SeatWorker:
             parts.append(brief_md.read_text(encoding="utf-8").rstrip("\n"))
         if self.guide_url and not self.guide_path.is_file():
             with contextlib.suppress(Exception):
-                if raw := self.client._request_raw("GET", self.guide_url.removeprefix(self.client.url), timeout=30.0):
+                if text := self.client.fetch_text(self.guide_url.removeprefix(self.client.url), timeout=30.0):
                     self.guide_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.guide_path.write_bytes(raw)
+                    self.guide_path.write_text(text, encoding="utf-8")
         guide_text = self.guide_path.read_text(encoding="utf-8").rstrip("\n") if self.guide_path.is_file() else ""
         if guide_text:
             parts.append(guide_text)
@@ -574,6 +574,10 @@ class SeatWorker:
                     if st == "budget_spent":
                         self.nap(min(5.0, self.left()))
                         continue
+                    if st == "paused":
+                        self.nap(self._pause_wait(res.get("wait_s"), pauses))
+                        pauses += 1
+                        continue
                     resumed_from_budget = False
                     if budget_blocked:
                         cur_budget = res.get("budget")
@@ -583,15 +587,14 @@ class SeatWorker:
                             or (blocked_snap is None and st == "ok")
                         )
                         if not (st == "ok" and budget_raised):
+                            if st == "ok":
+                                if non_self := [ev for ev in (res.get("events") or ()) if ev.get("by") != self.seat]:
+                                    deferred_events = (deferred_events + non_self)[-50:]
                             continue
                         budget_blocked, blocked_snap, last_budget, resumed_from_budget = False, None, cur_budget, True
                     else:
                         if "budget" in res:
                             last_budget = res.get("budget")
-                        if st == "paused":
-                            self.nap(self._pause_wait(res.get("wait_s"), pauses))
-                            pauses += 1
-                            continue
                         if st != "ok":
                             stagger_wait = st == "wait"
                             continue

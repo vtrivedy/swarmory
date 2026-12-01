@@ -70,7 +70,7 @@ AGENT_INSTALL_CMDS = (
 )
 _SANDBOX_LAYER_KEYS = ("apt", "pip", "run", "env")
 _PKG_NAME_RE = re.compile(r"^\s*([A-Za-z0-9._-]+)")
-_SERVER_BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0", "harbor[modal]==0.27.0")
+_SERVER_BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27", "modal>=1.0")
 
 
 def _modal(mod: Any = None) -> Any:
@@ -172,10 +172,12 @@ def _pkg_norm(spec: str) -> str:
 
 
 def server_image(package_dir: Path | None = None, modal_mod: Any = None, *, sandbox: dict[str, Any] | None = None) -> Any:
+    from swarmory.extensions.jobs import HARBOR_VERSION
+
     m = _modal(modal_mod)
     extra_pip = [str(p) for p in ((sandbox or {}).get("pip") or ()) if str(p).strip()]
     extra_names = {_pkg_norm(p) for p in extra_pip}
-    base_pip = [spec for spec in _SERVER_BASE_PIP if _pkg_norm(spec) not in extra_names]
+    base_pip = [spec for spec in (*_SERVER_BASE_PIP, HARBOR_VERSION) if _pkg_norm(spec) not in extra_names]
     base = (
         m.Image.debian_slim(python_version="3.12")
         .apt_install("git", "ca-certificates", "procps")
@@ -888,7 +890,8 @@ async def run_modal_swarm(
 ) -> dict[str, Any]:
     """End-to-end 1-App/2-Function Modal runner wired directly into `swarmory run --sandbox modal`."""
     import httpx
-    from swarmory.launcher import forbidden_proxy_env, resolve_codex_auth
+    from swarmory.launcher import forbidden_proxy_env
+    from swarmory.proxy.credentials import resolve_codex_auth
 
     m = _modal(modal_mod)
     host_env = dict(os.environ if env is None else env)

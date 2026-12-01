@@ -59,7 +59,7 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         self.mission_dir = Path(mission_dir) if mission_dir else None
         self.holdout_k = max(0, int(holdout_k))
         self.lockstep = bool(lockstep)
-        self.sandbox_kind = "local" if sandbox_kind == "process" else str(sandbox_kind)
+        self.sandbox_kind = str(sandbox_kind)
         self.max_answer_bytes = int(max_answer_bytes)
         self.max_tree_files = int(max_tree_files)
         self.max_tree_bytes = int(max_tree_bytes)
@@ -337,8 +337,7 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         if self.mission_dir is None and config.get("mission_dir"):
             self.mission_dir = Path(config["mission_dir"])
         if config.get("sandbox_kind") and self.sandbox_kind == "local":
-            sk = str(config["sandbox_kind"])
-            self.sandbox_kind = "local" if sk == "process" else sk
+            self.sandbox_kind = str(config["sandbox_kind"])
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
         self._git_ext = self._sync_rt.exts.by_name.get("git_repo")

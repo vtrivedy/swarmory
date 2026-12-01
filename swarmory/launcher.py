@@ -15,8 +15,8 @@ from urllib.parse import urlsplit
 
 from swarmory.core.auth import SEAT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
-from swarmory.proxy.credentials import MAX_OAUTH_SEATS, ROUTES
-from swarmory.proxy.usage import SELF_HOSTED_PROVIDERS, model_provider
+from swarmory.proxy.credentials import MAX_OAUTH_SEATS, ROUTES, resolve_codex_auth
+from swarmory.proxy.usage import model_provider
 from swarmory.sandboxes.base import check_seat_env, filter_sandbox_env
 
 SAFE_LOCAL_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
@@ -38,56 +38,24 @@ def _env_home(host_env: dict[str, str], *, allow_default_home: bool) -> Path | N
     return Path.home() if allow_default_home else None
 
 
-def resolve_codex_auth(host_env: dict[str, str], *, allow_default_home: bool = True) -> tuple[str | None, str | None]:
-    """Resolve and validate CODEX_AUTH_JSON env value or local ~/.codex/auth.json without logging secrets."""
-    raw = (host_env.get("CODEX_AUTH_JSON") or "").strip()
-    source = "CODEX_AUTH_JSON"
-    if raw:
-        if not raw.startswith("{") and (cand := Path(raw).expanduser()).is_file():
-            try:
-                raw = cand.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                return None, f"{cand} could not be read"
-    else:
-        codex_home = (host_env.get("CODEX_HOME") or "").strip()
-        auth_path = (Path(codex_home).expanduser() / "auth.json") if codex_home else (
-            (home / ".codex" / "auth.json") if (home := _env_home(host_env, allow_default_home=allow_default_home)) else None
-        )
-        if auth_path is None or not auth_path.is_file():
-            return None, "OAuth subscription mode requires CODEX_AUTH_JSON or a valid ~/.codex/auth.json"
-        source = str(auth_path)
-        try:
-            raw = auth_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None, f"{source} could not be read"
-    try:
-        obj = json.loads(raw)
-    except ValueError:
-        return None, f"{source} is not valid JSON"
-    if not isinstance(obj, dict) or not obj:
-        return None, f"{source} must be a non-empty JSON object"
-    return raw, None
-
-
 def _ping_provider_key(prov: str, key: str, timeout: float = 2.0, *, env: dict[str, str] | None = None) -> None:
     """Optional fast 2s credential ping failing immediately on 401/403."""
     import urllib.error
     import urllib.request
 
-    src_env = os.environ if env is None else env
-    ant_base = (src_env.get("SWARMORY_PROXY_ANTHROPIC") or "https://api.anthropic.com").rstrip("/")
-    oai_base = (src_env.get("SWARMORY_PROXY_OPENAI") or "https://api.openai.com").rstrip("/")
-    gem_base = (src_env.get("SWARMORY_PROXY_GEMINI") or "https://generativelanguage.googleapis.com").rstrip("/").removesuffix("/v1beta")
-    oai_models = f"{oai_base}/models" if oai_base.endswith("/v1") else f"{oai_base}/v1/models"
-    checks = {
-        "anthropic": (f"{ant_base}/v1/models", {"x-api-key": key, "anthropic-version": "2023-06-01"}),
-        "openai": (oai_models, {"Authorization": f"Bearer {key}"}),
-        "google": (f"{gem_base}/v1beta/models", {"x-goog-api-key": key}),
-    }
-    item = checks.get(prov)
-    if item is None:
+    route = _route_for_provider(prov)
+    if route is None:
         return
-    url, hdrs = item
+    src_env = os.environ if env is None else env
+    base = (src_env.get(route.upstream_env) or route.default_upstream).rstrip("/")
+    if prov == "anthropic":
+        url, hdrs = f"{base}/v1/models", {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    elif prov == "openai":
+        url, hdrs = (f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"), {"Authorization": f"Bearer {key}"}
+    elif prov == "google":
+        url, hdrs = f"{base.removesuffix('/v1beta')}/v1beta/models", {"x-goog-api-key": key}
+    else:
+        return
     req = urllib.request.Request(url, headers=hdrs, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout):
@@ -253,9 +221,9 @@ def preflight(
         except ValueError as exc:
             raise PreflightError(str(exc)) from None
 
-    norm_kind = "local" if sandbox_kind == "process" else sandbox_kind
-    if norm_kind not in ("local", "modal"):
+    if sandbox_kind not in ("local", "modal"):
         raise PreflightError(f"unknown sandbox kind {sandbox_kind!r} (expected 'local' or 'modal')")
+    norm_kind = sandbox_kind
 
     seats = design.get("seats")
     if seats is None:
@@ -317,13 +285,13 @@ def preflight(
             prov = "google"
         route = _route_for_provider(prov) if prov else None
         if prov:
-            if route is None and not upstream_proxy and prov not in SELF_HOSTED_PROVIDERS:
+            if route is None and not upstream_proxy:
                 raise PreflightError(f"seat {sname!r}: unsupported model provider {prov!r} for model {model!r}")
             provs = frozenset(getattr(h, "providers", ()) or ())
-            if provs and prov not in provs and not ((upstream_proxy or prov in SELF_HOSTED_PROVIDERS) and "openai" in provs):
+            if provs and prov not in provs and not (upstream_proxy and "openai" in provs):
                 raise PreflightError(f"seat {sname!r}: harness {hname!r} does not support provider {prov!r} (model {model!r})")
 
-        if upstream_proxy or (prov in SELF_HOSTED_PROVIDERS) or route is None:
+        if upstream_proxy or route is None:
             continue
 
         login_var = getattr(route, "login_var", None)
@@ -335,7 +303,7 @@ def preflight(
             elif not (host_env.get(login_var) or "").strip():
                 raise PreflightError(f"seat {sname!r}: OAuth subscription mode requires {login_var} in proxy environment")
         elif getattr(route, "require_key", True):
-            env_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY") if prov == "google" else (route.env_key,)
+            env_keys = route.env_keys
             found = next(((host_env.get(k) or "").strip() for k in env_keys if (host_env.get(k) or "").strip()), "")
             if not found:
                 raise PreflightError(f"seat {sname!r}: missing API key for provider {prov!r} (set {' or '.join(env_keys)})")

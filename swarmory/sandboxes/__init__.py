@@ -28,8 +28,7 @@ SANDBOXES: dict[str, type] = {
 
 def make_sandbox(kind: str = "local", **kwargs: Any) -> Any:
     """Instantiate a sandbox backend by canonical name ('local' or 'modal')."""
-    norm = "local" if kind == "process" else kind
-    cls = SANDBOXES.get(norm)
+    cls = SANDBOXES.get(kind)
     if cls is None:
         raise ValueError(f"unknown sandbox kind {kind!r} (expected one of {sorted(SANDBOXES)})")
     return cls(**kwargs)

@@ -24,13 +24,12 @@ logger = logging.getLogger(__name__)
 
 def extract_tree(store_path: Path, tree: str) -> Path:
     """Extract a git tree into a fresh temporary directory with safe permissions."""
+    from swarmory.extensions.git_repo import extract_tree_to_dir
+
     folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
     os.chmod(folder, 0o755)
-    ar = subprocess.Popen(["git", "--git-dir", str(store_path), "archive", tree], stdout=subprocess.PIPE)
     try:
-        subprocess.run(["tar", "-x", "-C", str(folder)], stdin=ar.stdout, check=True)
-        if ar.wait() != 0:
-            raise RuntimeError("git archive failed")
+        extract_tree_to_dir(store_path, tree, folder)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise

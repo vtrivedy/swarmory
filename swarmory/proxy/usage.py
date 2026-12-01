@@ -14,7 +14,6 @@ from typing import Any
 import httpx
 
 KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini"})
-SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset()
 PRIMARY_LITELLM_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "gemini")
 ALLOWED_LITELLM_PROVIDERS: frozenset[str] = frozenset((*PRIMARY_LITELLM_PROVIDERS, "vertex_ai-language-models"))
 
