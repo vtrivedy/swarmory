@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -127,19 +128,16 @@ def run_sandbox_cases(
 
             def _writer() -> None:
                 try:
-                    for off in range(0, len(payload), PIPELINE_CHUNK_BYTES):
-                        if stop_write.is_set():
-                            break
-                        stdin.write(payload[off : off + PIPELINE_CHUNK_BYTES])
-                    if not stop_write.is_set():
-                        stdin.flush()
-                except Exception:
-                    pass
+                    with contextlib.suppress(Exception):
+                        for off in range(0, len(payload), PIPELINE_CHUNK_BYTES):
+                            if stop_write.is_set():
+                                break
+                            stdin.write(payload[off : off + PIPELINE_CHUNK_BYTES])
+                        if not stop_write.is_set():
+                            stdin.flush()
                 finally:
-                    try:
+                    with contextlib.suppress(Exception):
                         stdin.close()
-                    except Exception:
-                        pass
 
             wt = threading.Thread(target=_writer, daemon=True)
             wt.start()
@@ -210,17 +208,18 @@ def grade_tree(
             return {"ok": passed > 0, "score": round(passed / max(1, len(cs)), 6), "why": None}
         return {"ok": all_ok, "score": 1.0 if all_ok else 0.0, "why": None if all_ok else "case failed"}
 
-    for attempt in range(2):
+    try:
+        return _once(tree, cases)
+    except SandboxError:
+        pass
+    try:
+        return _once(tree, cases)
+    except SandboxError:
         try:
-            return _once(tree, cases)
+            _once(seed_tree, cases[:1])
+            return {"ok": False, "score": None, "why": "candidate sandbox start failed"}
         except SandboxError:
-            if attempt == 1:
-                try:
-                    _once(seed_tree, cases[:1])
-                    return {"ok": False, "score": None, "why": "candidate sandbox start failed"}
-                except SandboxError:
-                    return {"unscored": "sandbox_failed"}
-    return {"ok": False, "score": None, "why": "grading aborted"}
+            return {"unscored": "sandbox_failed"}
 
 
 def verify_tree_cmd(
@@ -236,10 +235,8 @@ def verify_tree_cmd(
         spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "env": {"SWARMORY_BLOCK_NETWORK": "1"}, "merge_stderr": True}
 
         def _capture(stdin: Any, stdout: Any) -> str:
-            try:
+            with contextlib.suppress(Exception):
                 stdin.close()
-            except Exception:
-                pass
             raw = stdout.read(16384)
             return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
 
@@ -308,11 +305,9 @@ class LocalSandbox:
         if item is None:
             return
         proc, _ = item
-        try:
+        with contextlib.suppress(ProcessLookupError):
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         await asyncio.to_thread(proc.wait)
 
     def run(
@@ -334,10 +329,9 @@ class LocalSandbox:
             "HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0",
             **extra_env,
         }
-        merge_stderr = bool(spec.get("merge_stderr"))
         kw: dict[str, Any] = {
-            "cwd": str(spec["cwd"]), "env": env, "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            "cwd": str(spec["cwd"]), "env": env, "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT if spec.get("merge_stderr") else subprocess.DEVNULL,
             "start_new_session": True,
         }
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -349,38 +343,21 @@ class LocalSandbox:
             shutil.rmtree(tmp, ignore_errors=True)
             raise SandboxError(str(exc)) from exc
 
-        stderr_buf: list[bytes] = []
-        stderr_thread: threading.Thread | None = None
-        if not merge_stderr and proc.stderr is not None:
-            def _drain_stderr() -> None:
-                try:
-                    stderr_buf.append(proc.stderr.read(max_bytes))
-                except Exception:
-                    pass
-            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-            stderr_thread.start()
-
         timed_out = threading.Event()
 
         def _kill_all() -> None:
             timed_out.set()
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
 
         timer = threading.Timer(timeout, _kill_all)
         timer.start()
         try:
             result = io_handler(proc.stdin, proc.stdout)
-            try:
+            with contextlib.suppress(OSError):
                 if proc.stdin is not None:
                     proc.stdin.close()
-            except OSError:
-                pass
             code = proc.wait(timeout=max(1.0, timeout))
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=1.0)
             return (None if timed_out.is_set() else code), result
         except Exception as exc:
             logger.warning("LocalSandbox.run failed: %s", exc)
@@ -388,14 +365,10 @@ class LocalSandbox:
             return None, None
         finally:
             timer.cancel()
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
-            except Exception:
-                pass
             shutil.rmtree(tmp, ignore_errors=True)
 
     async def run_candidate(
