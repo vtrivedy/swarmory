@@ -27,6 +27,8 @@ class _FakeImage:
     def debian_slim(cls, python_version: str = "3.12") -> "_FakeImage": return cls([f"debian_slim:{python_version}"])
     @classmethod
     def from_id(cls, image_id: str) -> "_FakeImage": return cls([f"from_id:{image_id}"])
+    @classmethod
+    def from_registry(cls, image: str, add_python: str = "3.12") -> "_FakeImage": return cls([f"from_registry:{image}:{add_python}"])
     def apt_install(self, *pkgs: str) -> "_FakeImage": return _FakeImage([*self.steps, f"apt:{','.join(pkgs)}"])
     def pip_install(self, *pkgs: str) -> "_FakeImage": return _FakeImage([*self.steps, f"pip:{','.join(pkgs)}"])
     def run_commands(self, *cmds: str) -> "_FakeImage": return _FakeImage([*self.steps, *cmds])
@@ -377,3 +379,48 @@ def test_modal_server_image_honors_sandbox_pip_and_harbor_override():
     assert "harbor[modal]==0.23.0" in srv_pips and "harbor[modal]==0.27.0" not in srv_pips
     assert "modal==1.6.1" in srv_pips and "modal>=1.0" not in srv_pips
     assert "starlette>=0.40" in srv_pips and "dockerfile-parse==2.0.1" in srv_pips and "Pillow==12.3.0" in srv_pips
+
+
+def test_modal_agent_image_resolution_local_large_stderr_and_codex_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from swarmory.launcher import resolve_codex_auth
+    from swarmory.sandboxes.modal import _resolve_sandbox_image
+
+    fake = _FakeModalModule()
+    # Registry SWARMORY_AGENT_IMAGE must still install agent CLIs and bake swarmory
+    reg_img = _resolve_sandbox_image(fake, env_img="ubuntu:24.04", sandbox={})
+    assert reg_img.steps[0] == "from_registry:ubuntu:24.04:3.12"
+    assert any(s.startswith("apt:") and "git" in s for s in reg_img.steps)
+    assert "dir:/opt/swarmory/swarmory" in reg_img.steps
+
+    # Prebuilt im-* without layers stays fast; with layers skips CLI install but applies layers + bakes swarmory
+    fast_img = _resolve_sandbox_image(fake, env_img="im-prebuilt123", sandbox={})
+    assert fast_img.steps == ["from_id:im-prebuilt123"]
+    layered_img = _resolve_sandbox_image(fake, env_img="im-prebuilt123", sandbox={"pip": ["scipy"]})
+    assert layered_img.steps[0] == "from_id:im-prebuilt123" and "pip:scipy" in layered_img.steps
+    assert "dir:/opt/swarmory/swarmory" in layered_img.steps and not any("nodejs" in s for s in layered_img.steps)
+
+    # LocalSandbox.run must not deadlock when stderr exceeds pipe buffer (>128KB) and merge_stderr is False
+    code, payload = LocalSandbox().run(
+        {"cwd": str(tmp_path), "net": "none", "cmd": [sys.executable, "-c", "import json, sys; sys.stderr.write('E' * 200000); sys.stderr.flush(); print(json.dumps({'ok': True}))"]},
+        lambda _in, out: json.loads(out.readline().decode()),
+        timeout=5.0,
+    )
+    assert code == 0 and payload == {"ok": True}
+
+    # resolve_codex_auth supports file path in CODEX_AUTH_JSON, CODEX_HOME, and explicit HOME
+    auth_file = tmp_path / "custom_auth.json"
+    auth_file.write_text('{"tokens":{"access_token":"tok"}}', encoding="utf-8")
+    assert resolve_codex_auth({"CODEX_AUTH_JSON": str(auth_file)}, allow_default_home=False)[1] is None
+    codex_dir = tmp_path / "home" / ".codex"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "auth.json").write_text('{"tokens":{"access_token":"tok2"}}', encoding="utf-8")
+    assert resolve_codex_auth({"HOME": str(tmp_path / "home")}, allow_default_home=False)[1] is None
+    assert resolve_codex_auth({"CODEX_HOME": str(codex_dir)}, allow_default_home=False)[1] is None
+
+    # Local AsyncLauncher falls back to server /guide URL when guides/<seat>.md does not exist (e.g. op.add)
+    rt = Runtime(tmp_path / "guide-fb", {"run_id": "r-g", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}]}, SECRETS)
+    try:
+        spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_seat_spec(rt.seats["a1"])
+        assert spec["env"]["SWARMORY_GUIDE"] == "http://127.0.0.1:8080/guide"
+    finally:
+        rt.close()
