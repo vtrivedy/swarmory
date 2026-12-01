@@ -1,0 +1,6 @@
+# No-Web Proxy Kit: strips provider-side web search, fetch, and hosted tools at the proxy for fair evals.
+# Compose with any kit: `--kit eval,no-web` or `kit = ["eval", "no-web"]` in design.toml.
+extension = []
+
+[proxy_policy]
+no_hosted_tools = true

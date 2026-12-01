@@ -10,15 +10,15 @@ from starlette.applications import Starlette
 
 from swarmory.core import Runtime
 from swarmory.extensions.compute import ComputeExtension
-from swarmory.extensions.git_repo import GitRepoExtension, build_tree, ls_tree_entries, run_git
+from swarmory.extensions.git import GitExtension, build_tree, ls_tree_entries, run_git
 from swarmory.launcher import AsyncLauncher, PreflightError, preflight
 from swarmory.sandboxes import (
-    LocalSandbox, ModalSandbox, Sandbox, check_seat_env, create_modal_app,
+    LocalSandbox, ModalSandbox, Sandbox, check_agent_env, create_modal_app,
     export_run, grade_tree, make_sandbox, split_disjoint_env, validate_net, verify_tree_cmd,
 )
 from swarmory.server import create_app as create_server_app
 
-SECRETS = {"secret": "sb-hmac-secret", "op": "sb-op-tok", "view": "sb-view-tok", "gateway": "sb-gw-auth"}
+SECRETS = {"secret": "sb-hmac-secret", "op": "sb-op-tok", "view": "sb-view-tok", "proxy": "sb-px-auth"}
 
 
 class _FakeImage:
@@ -131,9 +131,9 @@ async def test_local_sandbox_lifecycle_env_and_net_guards(tmp_path: Path):
     sb = make_sandbox("local")
     assert isinstance(sb, LocalSandbox) and isinstance(sb, Sandbox)
 
-    check_seat_env({"SWARMORY_TOKEN": "a.1.s", "SWARMORY_PROXY_TOKEN": "a.1.p", "PATH": "/usr/bin"})
+    check_agent_env({"SWARMORY_TOKEN": "a.1.s", "SWARMORY_PROXY_TOKEN": "a.1.p", "PATH": "/usr/bin"})
     for bad_env, extra in [({"ANTHROPIC_API_KEY": "sk-bad"}, ()), ({"MODAL_TOKEN_ID": "ak-1"}, ()), ({"CUSTOM_API_KEY": "k"}, ()), ({"STRIPE_SECRET": "whsec"}, ("STRIPE_SECRET",))]:
-        with pytest.raises(ValueError, match="forbidden"): check_seat_env(bad_env, extra_forbidden=extra)
+        with pytest.raises(ValueError, match="forbidden"): check_agent_env(bad_env, extra_forbidden=extra)
 
     assert validate_net("none") == "none" and validate_net(["127.0.0.1", "proxy.test", "127.0.0.1"]) == ["127.0.0.1", "proxy.test"]
     for bad_net in ([], ["*.evil.com"], ["bad/path"], ["has space"], "all"):
@@ -142,8 +142,8 @@ async def test_local_sandbox_lifecycle_env_and_net_guards(tmp_path: Path):
     with pytest.raises(ValueError, match="forbidden"):
         await sb.start({"cmd": [sys.executable, "-c", "pass"], "cwd": str(tmp_path), "env": {"ANTHROPIC_API_KEY": "sk-bad"}})
 
-    sid = await sb.start({"cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cwd": str(tmp_path), "env": {"SWARMORY_TOKEN": "seat.1.abc"}, "net": ["127.0.0.1"], "tags": {"run": "r1", "role": "seat", "seat": "alice"}, "log_path": str(tmp_path / "alice.log")})
-    live = await sb.list_live({"run": "r1", "seat": "alice"})
+    sid = await sb.start({"cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cwd": str(tmp_path), "env": {"SWARMORY_TOKEN": "agent.1.abc"}, "net": ["127.0.0.1"], "tags": {"run": "r1", "role": "agent", "agent": "alice"}, "log_path": str(tmp_path / "alice.log")})
+    live = await sb.list_live({"run": "r1", "agent": "alice"})
     assert len(live) == 1 and live[0]["id"] == sid
     await sb.stop(sid)
     assert await sb.list_live({"run": "r1"}) == []
@@ -157,8 +157,8 @@ async def test_local_sandbox_candidate_grade_tree_and_verify_tree_cmd(tmp_path: 
 
     seed = tmp_path / "seed"; seed.mkdir()
     (seed / "sol.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-    git_ext = GitRepoExtension(seed_path=seed)
-    seed_sha = git_ext.init_store(tmp_path / "run", groups=[{"name": "all", "branch": "main"}])
+    git_ext = GitExtension(seed_path=seed)
+    seed_sha = git_ext.init_store(tmp_path / "run", teams=[{"name": "default", "branch": "main"}])
     seed_tree, runner_py = f"{seed_sha}^{{tree}}", Path(__file__).resolve().parents[1] / "swarmory" / "runner.py"
     target = {"id": "t1", "runner": "python-call", "metric": "fraction", "seconds": 10}
     cases = [{"call": "sol:add", "args": [2, 3], "want": 5}, {"call": "sol:add", "args": [10, -4], "want": 6}]
@@ -176,24 +176,24 @@ async def test_local_sandbox_candidate_grade_tree_and_verify_tree_cmd(tmp_path: 
 
 
 def test_preflight_valid_configs():
-    assert preflight({"seats": [{"name": "a1", "harness": "claude-code", "model": "claude-haiku-4-5"}]}, env={"ANTHROPIC_API_KEY": "sk-ok"})["seat_count"] == 1
-    assert preflight({"seats": [{"name": "v1", "harness": "codex", "model": "vllm/Qwen/Qwen3-Coder-30B", "provider": "vllm"}]}, env={}, upstream_proxy="http://127.0.0.1:8000")["ok"] is True
-    assert preflight({"seats": [{"name": "g1", "harness": "agy", "model": "gemini-2.5-pro"}]}, env={"GOOGLE_API_KEY": "goog-key"})["ok"] is True
-    assert preflight({"seats": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, env={"CODEX_AUTH_JSON": '{"tokens":{"access_token":"x"}}'}, subscription=True)["ok"] is True
+    assert preflight({"agents": [{"name": "a1", "harness": "claude-code", "model": "claude-haiku-4-5"}]}, env={"ANTHROPIC_API_KEY": "sk-ok"})["agent_count"] == 1
+    assert preflight({"agents": [{"name": "v1", "harness": "codex", "model": "vllm/Qwen/Qwen3-Coder-30B", "provider": "vllm"}]}, env={}, upstream_proxy="http://127.0.0.1:8000")["ok"] is True
+    assert preflight({"agents": [{"name": "g1", "harness": "agy", "model": "gemini-2.5-pro"}]}, env={"GOOGLE_API_KEY": "goog-key"})["ok"] is True
+    assert preflight({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, env={"CODEX_AUTH_JSON": '{"tokens":{"access_token":"x"}}'}, subscription=True)["ok"] is True
     ten = [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(10)]
-    assert preflight({"seats": ten}, env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok"}, subscription=True, max_containers_proxy=1)["oauth_seats"] == 10
+    assert preflight({"agents": ten}, env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok"}, subscription=True, max_containers_proxy=1)["oauth_agents"] == 10
 
 
 @pytest.mark.parametrize(
     ("design", "kwargs", "match"),
     [
-        ({"seats": [{"name": "a1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {}}, "ANTHROPIC_API_KEY"),
-        ({"seats": [{"name": "a1", "harness": "claude-code", "model": "gpt-5.4"}]}, {"env": {"OPENAI_API_KEY": "sk"}}, "does not support provider"),
-        ({"seats": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, {"env": {"CODEX_AUTH_JSON": "not-json"}, "subscription": True}, "not valid JSON"),
-        ({"seats": [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(11)]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 1}, "at most 10 seats"),
-        ({"seats": [{"name": "c0", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 4}, "max_containers=1"),
-        ({"seats": [{"name": "m1", "harness": "mock"}]}, {"seat_env": {"OPENAI_API_KEY": "sk-leak"}}, "forbidden"),
-        ({"seats": [{"name": "../evil", "harness": "mock"}]}, {}, "invalid seat name"),
+        ({"agents": [{"name": "a1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {}}, "ANTHROPIC_API_KEY"),
+        ({"agents": [{"name": "a1", "harness": "claude-code", "model": "gpt-5.4"}]}, {"env": {"OPENAI_API_KEY": "sk"}}, "does not support provider"),
+        ({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, {"env": {"CODEX_AUTH_JSON": "not-json"}, "subscription": True}, "not valid JSON"),
+        ({"agents": [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(11)]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 1}, "at most 10 agents"),
+        ({"agents": [{"name": "c0", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 4}, "max_containers=1"),
+        ({"agents": [{"name": "m1", "harness": "mock"}]}, {"agent_env": {"OPENAI_API_KEY": "sk-leak"}}, "forbidden"),
+        ({"agents": [{"name": "../evil", "harness": "mock"}]}, {}, "invalid agent name"),
     ],
 )
 def test_preflight_failures(design: dict[str, Any], kwargs: dict[str, Any], match: str):
@@ -203,23 +203,23 @@ def test_preflight_failures(design: dict[str, Any], kwargs: dict[str, Any], matc
 @pytest.mark.asyncio
 async def test_modal_topology_disjoint_env_and_asgi_entrypoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     split = split_disjoint_env(
-        {"ANTHROPIC_API_KEY": "sk-ant", "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "EXA_TOKEN": "exa", "SWARMORY_SECRET": "master", "MODAL_TOKEN_ID": "ak-1", "SWARMORY_GW_AUTH": "gw"},
+        {"ANTHROPIC_API_KEY": "sk-ant", "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "EXA_TOKEN": "exa", "SWARMORY_SECRET": "master", "MODAL_TOKEN_ID": "ak-1", "SWARMORY_PROXY_AUTH": "px"},
         extra_proxy_keys=["EXA_TOKEN", "SWARMORY_SECRET"],
     )
-    assert set(split["proxy"]) == {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "EXA_TOKEN", "SWARMORY_GW_AUTH"}
-    assert set(split["server"]) == {"SWARMORY_SECRET", "MODAL_TOKEN_ID", "SWARMORY_GW_AUTH"}
+    assert set(split["proxy"]) == {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "EXA_TOKEN", "SWARMORY_PROXY_AUTH"}
+    assert set(split["server"]) == {"SWARMORY_SECRET", "MODAL_TOKEN_ID", "SWARMORY_PROXY_AUTH"}
 
     fake_modal = _FakeModalModule()
-    built = create_modal_app(app_name="swarmory-topo", proxy_secret="sec-proxy", server_secret="sec-server", oauth_mode=False, modal_mod=fake_modal)
+    built = create_modal_app(app_name="swarmory-topo", proxy_secret="sec-proxy", server_secret="sec-server", subscription=False, modal_mod=fake_modal)
     assert len(built["app"].functions) == 2
     assert built["proxy"]["kwargs"]["volumes"] == {} and [s.name for s in built["proxy"]["kwargs"]["secrets"]] == ["sec-proxy"] and "max_containers" not in built["proxy"]["kwargs"]
     assert built["server"]["kwargs"]["max_containers"] == 1 and list(built["server"]["kwargs"]["volumes"]) == ["/data"] and [s.name for s in built["server"]["kwargs"]["secrets"]] == ["sec-server"]
-    assert create_modal_app(app_name="swarmory-oauth", oauth_mode=True, modal_mod=fake_modal)["proxy"]["kwargs"]["max_containers"] == 1
+    assert create_modal_app(app_name="swarmory-oauth", subscription=True, modal_mod=fake_modal)["proxy"]["kwargs"]["max_containers"] == 1
 
-    nvme_dir, data_dir, run_id = tmp_path / "nvme", tmp_path / "vol", "modal-boot"
-    (data_dir / "runs" / run_id).mkdir(parents=True)
-    (data_dir / "runs" / run_id / "design.toml").write_text('kit = "chat"\n[[seat]]\nname = "alice"\n', encoding="utf-8")
-    for k, v in {"SWARMORY_RUN_ID": run_id, "SWARMORY_SERVER_URL": "http://127.0.0.1:8080", "SWARMORY_GW_AUTH": SECRETS["gateway"], "SWARMORY_SECRET": SECRETS["secret"], "SWARMORY_OP_TOKEN": SECRETS["op"], "SWARMORY_VIEW_TOKEN": SECRETS["view"], "SWARMORY_NVME_DIR": str(nvme_dir), "SWARMORY_DATA_DIR": str(data_dir)}.items():
+    work_dir, backup_dir, run_id = tmp_path / "work", tmp_path / "vol", "modal-boot"
+    (backup_dir / "runs" / run_id).mkdir(parents=True)
+    (backup_dir / "runs" / run_id / "design.toml").write_text('kit = "chat"\n[[agent]]\nname = "alice"\n', encoding="utf-8")
+    for k, v in {"SWARMORY_RUN_ID": run_id, "SWARMORY_SERVER_URL": "http://127.0.0.1:8080", "SWARMORY_PROXY_AUTH": SECRETS["proxy"], "SWARMORY_SECRET": SECRETS["secret"], "SWARMORY_OP_TOKEN": SECRETS["op"], "SWARMORY_VIEW_TOKEN": SECRETS["view"], "SWARMORY_WORK_DIR": str(work_dir), "SWARMORY_BACKUP_DIR": str(backup_dir)}.items():
         monkeypatch.setenv(k, v)
 
     proxy_app = built["proxy"]["fn"]()
@@ -234,31 +234,31 @@ async def test_modal_topology_disjoint_env_and_asgi_entrypoints(tmp_path: Path, 
         async with server_app.router.lifespan_context(server_app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server_app), base_url="http://server") as sc:
                 assert (await sc.get("/healthz")).json()["ok"] is True
-                assert "alice" in (await sc.get("/status", headers={"Authorization": f"Bearer {SECRETS['view']}"})).json()["seats"]
-                assert "alice" in (await sc.get("/guide", headers={"Authorization": f"Bearer {srt.rt.seat_token('alice')}"})).text
+                assert "alice" in (await sc.get("/status", headers={"Authorization": f"Bearer {SECRETS['view']}"})).json()["agents"]
+                assert "alice" in (await sc.get("/guide", headers={"Authorization": f"Bearer {srt.rt.agent_token('alice')}"})).text
     finally:
         srt.rt.close()
 
 
 @pytest.mark.asyncio
-async def test_modal_ephemeral_seats_resources_and_setpriv_candidates(tmp_path: Path):
+async def test_modal_ephemeral_agents_resources_and_setpriv_candidates(tmp_path: Path):
     def fake_exec(cmd: tuple[str, ...], kwargs: dict[str, Any]) -> _FakeExecHandle:
         if cmd[0] == "sh": return _FakeExecHandle([], rc=0)
         assert cmd[:5] == ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs")
         return _FakeExecHandle([b'{"answer":42}\n'], rc=0)
 
     fake_modal = _FakeModalModule(on_exec=fake_exec, start_delay=0.015)
-    sb = ModalSandbox(app_name="swarmory-seats", max_concurrency=3, modal_mod=fake_modal)
+    sb = ModalSandbox(app_name="swarmory-agents", max_concurrency=3, modal_mod=fake_modal)
 
     for bad_spec, match in [({"net": ["srv.modal.run"], "secrets": ["bad"]}, "Secrets"), ({"net": ["srv.modal.run"], "volumes": {"/data": "vol"}}, "Volume"), ({"net": ["srv.modal.run"], "env": {"EXA_TOKEN": "leak"}, "forbidden_env": ["EXA_TOKEN"]}, "forbidden")]:
         with pytest.raises(ValueError, match=match): await sb.start(bad_spec)
 
-    gpu_kw = fake_modal.sandboxes[await sb.start({"net": ["srv.modal.run"], "tags": {"run": "r-res", "role": "seat", "seat": "g1", "gen": "1"}, "resources": {"cpu": 4.0, "memory": 8192, "gpu": "A10G"}})].kwargs
+    gpu_kw = fake_modal.sandboxes[await sb.start({"net": ["srv.modal.run"], "tags": {"run": "r-res", "role": "agent", "agent": "g1", "gen": "1"}, "resources": {"cpu": 4.0, "memory": 8192, "gpu": "A10G"}})].kwargs
     assert (gpu_kw["cpu"], gpu_kw["memory"], gpu_kw["gpu"]) == (4.0, 8192, "A10G")
-    nogpu_kw = fake_modal.sandboxes[await sb.start({"net": ["srv.modal.run"], "tags": {"run": "r-res", "role": "seat", "seat": "g2", "gen": "1"}, "resources": {"cpu": 2.0, "memory": 2048, "gpu": None}})].kwargs
+    nogpu_kw = fake_modal.sandboxes[await sb.start({"net": ["srv.modal.run"], "tags": {"run": "r-res", "role": "agent", "agent": "g2", "gen": "1"}, "resources": {"cpu": 2.0, "memory": 2048, "gpu": None}})].kwargs
     assert (nogpu_kw["cpu"], nogpu_kw["memory"]) == (2.0, 2048) and "gpu" not in nogpu_kw
 
-    specs = [{"net": ["srv.modal.run", "prx.modal.run"], "env": {"SWARMORY_SEAT": f"s{i}"}, "tags": {"run": "r-batch", "role": "seat", "seat": f"s{i}", "gen": "1"}} for i in range(6)]
+    specs = [{"net": ["srv.modal.run", "prx.modal.run"], "env": {"SWARMORY_AGENT": f"a{i}"}, "tags": {"run": "r-batch", "role": "agent", "agent": f"a{i}", "gen": "1"}} for i in range(6)]
     ids = await sb.start_many(specs, concurrency=3)
     assert len(ids) == 6 and fake_modal.peak_in_flight <= 3 and await sb.start(specs[0]) == ids[0]
     assert all(fake_modal.sandboxes[oid].kwargs["secrets"] == [] and "volumes" not in fake_modal.sandboxes[oid].kwargs and fake_modal.sandboxes[oid].kwargs["outbound_domain_allowlist"] == ["srv.modal.run", "prx.modal.run"] for oid in ids)
@@ -279,34 +279,34 @@ async def test_modal_ephemeral_seats_resources_and_setpriv_candidates(tmp_path: 
 async def test_async_launcher_waves_liveness_ops_and_local_run(tmp_path: Path):
     fake_modal = _FakeModalModule(start_delay=0.01)
     modal_sb = ModalSandbox(app_name="swarmory-launch", max_concurrency=3, modal_mod=fake_modal)
-    rt = Runtime(tmp_path / "modal-run", {"run_id": "run-ops", "groups": [{"name": "all", "branch": "main"}], "seats": [{"name": f"s{i}", "group": "all", "harness": "mock"} for i in range(4)], "budget": {"usd": 5.0}}, SECRETS)
+    rt = Runtime(tmp_path / "modal-run", {"run_id": "run-ops", "teams": [{"name": "default", "branch": "main"}], "agents": [{"name": f"a{i}", "team": "default", "harness": "mock"} for i in range(4)], "budget": {"usd": 5.0}}, SECRETS)
     launcher = AsyncLauncher(rt, modal_sb, server_url="https://srv.modal.run", proxy_url="https://prx.modal.run", wave_size=2, wave_concurrency=2, heartbeat_timeout=10.0)
     try:
         assert len(await launcher.start_waves()) == 4 and fake_modal.peak_in_flight <= 2
-        crash_sid, clean_sid = launcher.sandbox_ids["s0"], launcher.sandbox_ids["s1"]
+        crash_sid, clean_sid = launcher.sandbox_ids["a0"], launcher.sandbox_ids["a1"]
         fake_modal.sandboxes[crash_sid].exit_code, fake_modal.sandboxes[clean_sid].exit_code = 137, 0
-        rt.heartbeats["s2"], rt.heartbeats["s3"] = time.time() - 30.0, time.time()
+        rt.heartbeats["a2"], rt.heartbeats["a3"] = time.time() - 30.0, time.time()
         live = await launcher.check_liveness()
-        assert "s0" in live["restarted"] and launcher.sandbox_ids["s0"] != crash_sid and "s0" not in launcher.exited_clean
-        assert "s1" in launcher.exited_clean and "s1" not in launcher.sandbox_ids and "s2" in live["stale"] and "s3" not in launcher.stale_seats
+        assert "a0" in live["restarted"] and launcher.sandbox_ids["a0"] != crash_sid and "a0" not in launcher.exited_clean
+        assert "a1" in launcher.exited_clean and "a1" not in launcher.sandbox_ids and "a2" in live["stale"] and "a3" not in launcher.stale_agents
 
-        await launcher.apply_op({"action": "add", "key": "k-add", "seat": {"name": "s4", "group": "all", "harness": "mock"}})
-        assert "s4" in launcher.sandbox_ids
-        old_s2 = launcher.sandbox_ids["s2"]
-        await launcher.apply_op({"action": "restart", "key": "k-rst", "seat": "s2", "fresh_session": True})
-        new_s2 = launcher.sandbox_ids["s2"]
-        assert new_s2 != old_s2 and fake_modal.sandboxes[old_s2].terminated is True and fake_modal.sandboxes[new_s2].kwargs["env"]["SWARMORY_FRESH_SESSION"] == "1" and fake_modal.sandboxes[new_s2].get_tags()["gen"] == "2"
+        await launcher.apply_op({"action": "add", "key": "k-add", "agent": {"name": "a4", "team": "default", "harness": "mock"}})
+        assert "a4" in launcher.sandbox_ids
+        old_a2 = launcher.sandbox_ids["a2"]
+        await launcher.apply_op({"action": "restart", "key": "k-rst", "agent": "a2", "fresh_session": True})
+        new_a2 = launcher.sandbox_ids["a2"]
+        assert new_a2 != old_a2 and fake_modal.sandboxes[old_a2].terminated is True and fake_modal.sandboxes[new_a2].kwargs["env"]["SWARMORY_FRESH_SESSION"] == "1" and fake_modal.sandboxes[new_a2].get_tags()["gen"] == "2"
 
-        old_s4 = launcher.sandbox_ids["s4"]
-        await launcher.apply_op({"action": "remove", "key": "k-rm", "seat": "s4"})
-        assert "s4" not in launcher.sandbox_ids and fake_modal.sandboxes[old_s4].terminated is True
-        await launcher.apply_op({"action": "stop", "key": "k-stop", "why": "done"})
+        old_a4 = launcher.sandbox_ids["a4"]
+        await launcher.apply_op({"action": "remove", "key": "k-rm", "agent": "a4"})
+        assert "a4" not in launcher.sandbox_ids and fake_modal.sandboxes[old_a4].terminated is True
+        await launcher.apply_op({"action": "stop", "key": "k-stop", "reason": "done"})
         assert rt.ended is True and await modal_sb.list_live({"run": "run-ops"}) == []
     finally:
         await launcher.stop_all(); rt.close()
 
     local_sb = LocalSandbox()
-    rt_l = Runtime(tmp_path / "local-run", {"run_id": "run-local", "groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "fast", "group": "all", "cmd": [sys.executable, "-c", "import time; time.sleep(0.03)"]}]}, SECRETS)
+    rt_l = Runtime(tmp_path / "local-run", {"run_id": "run-local", "teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "fast", "team": "default", "cmd": [sys.executable, "-c", "import time; time.sleep(0.03)"]}]}, SECRETS)
     launcher_l = AsyncLauncher(rt_l, local_sb, server_url="http://127.0.0.1:8080", proxy_url="http://127.0.0.1:8081", reconcile_interval=0.03)
     try:
         summary = await launcher_l.run(timeout_seconds=3.0)
@@ -321,7 +321,7 @@ async def test_async_launcher_live_compute_resize_restarts_with_updated_resource
     sb = ModalSandbox(app_name="swarmory-resize", modal_mod=fake_modal)
     rt = Runtime(
         tmp_path / "resize-run",
-        {"run_id": "run-resize", "groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "gpu-1", "group": "all", "harness": "mock", "resources": {"cpu": 2.0, "memory": 2048, "gpu": "T4"}}], "proxy_service": [{"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY"}]},
+        {"run_id": "run-resize", "teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "gpu-1", "team": "default", "harness": "mock", "resources": {"cpu": 2.0, "memory": 2048, "gpu": "T4"}}], "proxy_service": [{"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY"}]},
         SECRETS, extensions=[ComputeExtension(max_cpu=16.0, max_memory=32768, allow_gpu=True)],
     )
     launcher = AsyncLauncher(rt, sb, server_url="https://srv.modal.run", proxy_url="https://prx.modal.run")
@@ -331,7 +331,7 @@ async def test_async_launcher_live_compute_resize_restarts_with_updated_resource
             await launcher.start_waves()
             sid0 = launcher.sandbox_ids["gpu-1"]
             assert (fake_modal.sandboxes[sid0].kwargs["cpu"], fake_modal.sandboxes[sid0].kwargs["memory"], fake_modal.sandboxes[sid0].kwargs["gpu"]) == (2.0, 2048, "T4")
-            assert launcher.build_seat_spec(rt.seats["gpu-1"])["forbidden_env"] == ["DOCS_KEY"]
+            assert launcher.build_agent_spec(rt.agents["gpu-1"])["forbidden_env"] == ["DOCS_KEY"]
 
             rt.act("gpu-1", json.dumps({"action": "compute.resize", "key": "rs-1", "body": {"cpu": 4.0, "memory": 8192, "gpu": "A10G"}}).encode())
             for _ in range(50):
@@ -354,11 +354,11 @@ async def test_async_launcher_live_compute_resize_restarts_with_updated_resource
 
 def test_sandbox_local_warnings_and_env_forwarding(tmp_path: Path):
     sb_cfg = {"image": "ubuntu:24.04", "env": {"DATA_DIR": "/opt/data"}, "cpu": [1.0, 4.0]}
-    pf = preflight({"seats": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg}, env={}, sandbox_kind="local")
+    pf = preflight({"agents": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg}, env={}, sandbox_kind="local")
     assert pf["ok"] is True and pf["warnings"] and "image" in pf["warnings"][0]
-    rt = Runtime(tmp_path / "sb-env", {"run_id": "r-sb", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg}, SECRETS)
+    rt = Runtime(tmp_path / "sb-env", {"run_id": "r-sb", "teams": [{"name": "default"}], "agents": [{"name": "a1", "harness": "mock"}], "sandbox": sb_cfg}, SECRETS)
     try:
-        spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_seat_spec(rt.seats["a1"])
+        spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_agent_spec(rt.agents["a1"])
         assert spec["env"]["DATA_DIR"] == "/opt/data"
     finally:
         rt.close()
@@ -420,10 +420,10 @@ def test_modal_agent_image_resolution_local_large_stderr_and_codex_auth(tmp_path
     assert resolve_codex_auth({"CODEX_HOME": str(codex_dir)}, allow_default_home=False)[1] is None
 
     # Local AsyncLauncher always points SWARMORY_GUIDE to the server /guide endpoint
-    rt = Runtime(tmp_path / "guide-fb", {"run_id": "r-g", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}]}, SECRETS)
+    rt = Runtime(tmp_path / "guide-fb", {"run_id": "r-g", "teams": [{"name": "default"}], "agents": [{"name": "a1", "harness": "mock"}]}, SECRETS)
     try:
-        spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_seat_spec(rt.seats["a1"])
+        spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_agent_spec(rt.agents["a1"])
         assert spec["env"]["SWARMORY_GUIDE"] == "http://127.0.0.1:8080/guide"
-        assert "SWARMORY_SEAT_TOKEN" not in spec["env"] and spec["env"]["SWARMORY_TOKEN"] == rt.seat_token("a1")
+        assert "SWARMORY_AGENT_TOKEN" not in spec["env"] and spec["env"]["SWARMORY_TOKEN"] == rt.agent_token("a1")
     finally:
         rt.close()

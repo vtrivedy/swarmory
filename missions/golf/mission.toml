@@ -1,12 +1,11 @@
 frozen = ["check", "try.sh", "BRIEF.md"]
-aggregate = "mean"
 
 [[target]]
 id = "golf"
-says = "solution.py defines primes, roman and fizz, passes every case, and is as few bytes as possible."
+description = "solution.py defines primes, roman and fizz, passes every case, and is as few bytes as possible."
 metric = "bytes"
 better = "lower"
-delta = 0
+min_improvement = 0
 landing = "replace"
 runner = "python-call"
 seconds = 30

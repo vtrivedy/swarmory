@@ -1,4 +1,4 @@
-"""Compute ServiceExtension: direct hardware pass-through (cpu, memory, gpu) with ceilings and live seat restarts."""
+"""Compute ServiceExtension: direct hardware pass-through (cpu, memory, gpu) with ceilings and live agent restarts."""
 from __future__ import annotations
 
 import asyncio
@@ -9,26 +9,26 @@ from typing import Any
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RunView
-from swarmory.extensions.view import GroupScopedExtension, group_seats, schedule_on_loop
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team, schedule_on_loop
 from swarmory.sandboxes.base import parse_resources
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
-class _SeatCompute:
+class _AgentCompute:
     resources: dict[str, Any] = field(default_factory=dict)
     resizes: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
 
 
-class _GroupCompute:
+class _TeamCompute:
     def __init__(self) -> None:
-        self.seats: dict[str, _SeatCompute] = {}
+        self.agents: dict[str, _AgentCompute] = {}
 
 
-class ComputeExtension(GroupScopedExtension[_GroupCompute]):
-    """Direct hardware resize extension (`compute.resize`) with per-run ceilings and async seat restart reconciliation."""
+class ComputeExtension(TeamScopedExtension[_TeamCompute]):
+    """Direct hardware resize extension (`compute.resize`) with per-run ceilings and async agent restart reconciliation."""
 
     name = "compute"
     needs: tuple[str, ...] = ()
@@ -48,20 +48,20 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
         max_memory: int = 32768,
         allow_gpu: bool = True,
         allowed_gpus: list[str] | tuple[str, ...] | None = None,
-        max_resizes_per_seat: int = 10,
+        max_resizes_per_agent: int = 10,
     ) -> None:
-        super().__init__(_GroupCompute)
+        super().__init__(_TeamCompute)
         if isinstance(max_cpu, bool) or not isinstance(max_cpu, (int, float)) or not math.isfinite(max_cpu) or float(max_cpu) <= 0:
             raise ValueError(f"max_cpu must be a positive finite number, got {max_cpu!r}")
         if type(max_memory) is not int or max_memory <= 0:
             raise ValueError(f"max_memory must be a positive int, got {max_memory!r}")
-        if type(max_resizes_per_seat) is not int or max_resizes_per_seat < 0:
-            raise ValueError(f"max_resizes_per_seat must be a non-negative int, got {max_resizes_per_seat!r}")
+        if type(max_resizes_per_agent) is not int or max_resizes_per_agent < 0:
+            raise ValueError(f"max_resizes_per_agent must be a non-negative int, got {max_resizes_per_agent!r}")
 
         self.max_cpu = float(max_cpu)
         self.max_memory = max_memory
         self.allow_gpu = bool(allow_gpu)
-        self.max_resizes_per_seat = max_resizes_per_seat
+        self.max_resizes_per_agent = max_resizes_per_agent
 
         if allowed_gpus is None:
             self.allowed_gpus: frozenset[str] | None = None
@@ -75,13 +75,13 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
                 norm_gpus.add(item.strip().upper())
             self.allowed_gpus = frozenset(norm_gpus)
 
-        self._seat_resources: dict[str, dict[str, Any]] = {}
+        self._agent_resources: dict[str, dict[str, Any]] = {}
         self._server_rt: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
 
-    def resources_for(self, seat: str) -> dict[str, Any]:
-        return dict(self._seat_resources.get(seat) or {})
+    def resources_for(self, agent: str) -> dict[str, Any]:
+        return dict(self._agent_resources.get(agent) or {})
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.compute.resize":
@@ -104,28 +104,28 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
             if self.allowed_gpus is not None and parsed["gpu"].upper() not in self.allowed_gpus:
                 return Refusal("gpu_not_allowed", f"GPU {parsed['gpu']!r} is not in allowed_gpus", 403)
 
-        seat_st = self._grp(act.group).seats.get(act.by)
-        if (seat_st.resizes if seat_st is not None else 0) >= self.max_resizes_per_seat:
-            return Refusal("too_many_resizes", f"seat {act.by!r} reached max resizes ({self.max_resizes_per_seat})", 429)
+        agent_st = self._team(act.team).agents.get(act.by)
+        if (agent_st.resizes if agent_st is not None else 0) >= self.max_resizes_per_agent:
+            return Refusal("too_many_resizes", f"agent {act.by!r} reached max resizes ({self.max_resizes_per_agent})", 429)
         return None
 
-    def _schedule_restart(self, seat: str, seq: int) -> None:
+    def _schedule_restart(self, agent: str, seq: int) -> None:
         if self._server_rt is None or self._loop is None or self._loop.is_closed():
             return
-        task = self._loop.create_task(self._restart_seat(seat, seq))
+        task = self._loop.create_task(self._restart_agent(agent, seq))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _restart_seat(self, seat: str, seq: int) -> None:
+    async def _restart_agent(self, agent: str, seq: int) -> None:
         srt = self._server_rt
         if srt is None or srt.rt.ended:
             return
         try:
-            await srt.apply_op({"action": "restart", "seat": seat, "key": f"compute:{seq}"})
+            await srt.apply_op({"action": "restart", "agent": agent, "key": f"compute:{seq}"})
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("compute resize restart failed for seat %r (seq=%s)", seat, seq)
+            logger.exception("compute resize restart failed for agent %r (seq=%s)", agent, seq)
 
     def on_event(self, ev: Event) -> None:
         if ev.kind != "a.compute.resize":
@@ -138,15 +138,15 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
         except ValueError:
             return
 
-        seat_st = self._grp(ev.group).seats.setdefault(ev.by, _SeatCompute())
-        seat_st.resources.update(parsed)
-        seat_st.resizes += 1
-        seat_st.history.append({
+        agent_st = self._team(ev.team).agents.setdefault(ev.by, _AgentCompute())
+        agent_st.resources.update(parsed)
+        agent_st.resizes += 1
+        agent_st.history.append({
             "seq": ev.seq, "ts": ev.ts, "tick": ev.tick,
             "cpu": parsed.get("cpu"), "memory": parsed.get("memory"),
             "gpu": parsed.get("gpu") if "gpu" in parsed else None, "reason": ev.body.get("reason"),
         })
-        self._seat_resources[ev.by] = dict(seat_st.resources)
+        self._agent_resources[ev.by] = dict(agent_st.resources)
         if self._server_rt is not None:
             schedule_on_loop(self._loop, self._schedule_restart, ev.by, ev.seq)
 
@@ -154,7 +154,7 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
         self._server_rt = rt
         self._loop = asyncio.get_running_loop()
 
-    async def on_stop(self, rt: Any, why: str) -> None:
+    async def on_stop(self, rt: Any, reason: str) -> None:
         tasks = list(self._tasks)
         for task in tasks:
             if not task.done():
@@ -165,8 +165,8 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
         self._loop = None
         self._server_rt = None
 
-    def _effective_seat_resources(self, seat: str, view: RunView, rec: _SeatCompute | None) -> dict[str, Any]:
-        eff: dict[str, Any] = dict((view.seat_info(seat).get("resources") if seat in view.seats else None) or {})
+    def _effective_agent_resources(self, agent: str, view: RunView, rec: _AgentCompute | None) -> dict[str, Any]:
+        eff: dict[str, Any] = dict((view.agent_info(agent).get("resources") if agent in view.agents else None) or {})
         if rec is not None:
             for k, v in rec.resources.items():
                 if v is None:
@@ -175,32 +175,32 @@ class ComputeExtension(GroupScopedExtension[_GroupCompute]):
                     eff[k] = v
         return {k: v for k, v in eff.items() if v is not None}
 
-    def _snapshot_group(self, grp: str, view: RunView, compact: bool) -> dict[str, Any]:
-        st = self._grp(grp)
-        seats_out: dict[str, Any] = {}
-        for seat in sorted(set(group_seats(view, grp)) | set(st.seats)):
-            rec = st.seats.get(seat)
+    def _snapshot_team(self, team: str, view: RunView, compact: bool) -> dict[str, Any]:
+        st = self._team(team)
+        agents_out: dict[str, Any] = {}
+        for agent in sorted(set(agents_in_team(view, team)) | set(st.agents)):
+            rec = st.agents.get(agent)
             entry: dict[str, Any] = {
-                "resources": self._effective_seat_resources(seat, view, rec),
+                "resources": self._effective_agent_resources(agent, view, rec),
                 "resizes": rec.resizes if rec is not None else 0,
             }
             if not compact:
                 entry["history"] = list(rec.history) if rec is not None else []
-            seats_out[seat] = entry
-        return seats_out
+            agents_out[agent] = entry
+        return agents_out
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = self._snapshot_groups(params, view)
+        target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         ceilings: dict[str, Any] = {
             "max_cpu": self.max_cpu, "max_memory": self.max_memory, "allow_gpu": self.allow_gpu,
             "allowed_gpus": sorted(self.allowed_gpus) if self.allowed_gpus is not None else None,
-            "max_resizes_per_seat": self.max_resizes_per_seat,
+            "max_resizes_per_agent": self.max_resizes_per_agent,
         }
-        if target_group is not None:
-            return {"group": target_group, **ceilings, "seats": self._snapshot_group(target_group, view, compact)}
-        by_group = {g: self._snapshot_group(g, view, compact) for g in groups}
-        all_seats: dict[str, Any] = {}
-        for gseats in by_group.values():
-            all_seats.update(gseats)
-        return {**ceilings, "groups": {g: {"group": g, "seats": gs} for g, gs in by_group.items()}, "seats": all_seats}
+        if target_team is not None:
+            return {"team": target_team, **ceilings, "agents": self._snapshot_team(target_team, view, compact)}
+        by_team = {t: self._snapshot_team(t, view, compact) for t in teams}
+        all_agents: dict[str, Any] = {}
+        for tagents in by_team.values():
+            all_agents.update(tagents)
+        return {**ceilings, "teams": {t: {"team": t, "agents": ta} for t, ta in by_team.items()}, "agents": all_agents}

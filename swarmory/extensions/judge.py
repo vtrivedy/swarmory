@@ -1,4 +1,4 @@
-"""Judge ServiceExtension: target grading, landing on beat via git_repo, lockstep before_tick, sealed holdout k=3."""
+"""Judge ServiceExtension: target grading, landing on beat via git, lockstep before_tick, hidden holdout tests."""
 from __future__ import annotations
 
 import asyncio
@@ -14,38 +14,38 @@ from typing import Any, Callable
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RunView
-from swarmory.extensions.git_repo import build_tree, commit_tree, run_git, validate_tree_entries
-from swarmory.extensions.view import GroupScopedExtension, schedule_on_loop, unwrap_runtime
+from swarmory.extensions.git import build_tree, commit_tree, run_git, validate_tree_entries
+from swarmory.extensions.view import TeamScopedExtension, schedule_on_loop, unwrap_runtime
 from swarmory.paths import in_paths
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 RUNNER_PATH = Path(__file__).resolve().parents[1] / "runner.py"
 
 
-def _beats(score: float, best: float, better: str, delta: float = 0.0) -> bool:
-    return score < best - abs(best) * delta if better == "lower" else score > best + abs(best) * delta
+def _beats(score: float, best: float, better: str, min_improvement: float = 0.0) -> bool:
+    return score < best - abs(best) * min_improvement if better == "lower" else score > best + abs(best) * min_improvement
 
 
-class _GroupJudgeState:
+class _TeamJudgeState:
     def __init__(self) -> None:
         self.counter: int = 0
         self.attempts: dict[str, dict[str, Any]] = {}
         self.verdicts: dict[str, dict[str, Any]] = {}
-        self.standing: dict[tuple[str, str], dict[str, Any]] = {}
-        self.sealed: dict[tuple[str, str], dict[str, Any]] = {}
+        self.best: dict[tuple[str, str], dict[str, Any]] = {}
+        self.holdout: dict[tuple[str, str], dict[str, Any]] = {}
 
 
-class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
-    """Opt-in benchmark judge: grades target submissions, lands beats via git_repo, lockstep barrier, sealed holdout k=3."""
+class JudgeExtension(TeamScopedExtension[_TeamJudgeState]):
+    """Opt-in benchmark judge: grades target submissions, lands beats via git, lockstep barrier, hidden holdout tests."""
 
     name = "judge"
-    needs: tuple[str, ...] = ("git_repo",)
+    needs: tuple[str, ...] = ("git",)
 
     def __init__(
         self,
         mission: dict[str, Any] | None = None,
         mission_dir: str | Path | None = None,
-        holdout_k: int = 3,
+        holdout_runs: int = 3,
         lockstep: bool = False,
         sandbox_kind: str = "local",
         max_answer_bytes: int = 65536,
@@ -54,10 +54,10 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         grader_fn: Callable[[dict[str, Any], Path, str, str, int, str], dict[str, Any]] | None = None,
         sandbox: Any = None,
     ) -> None:
-        super().__init__(_GroupJudgeState)
+        super().__init__(_TeamJudgeState)
         self.mission = dict(mission) if mission else {}
         self.mission_dir = Path(mission_dir) if mission_dir else None
-        self.holdout_k = max(0, int(holdout_k))
+        self.holdout_runs = max(0, int(holdout_runs))
         self.lockstep = bool(lockstep)
         self.sandbox_kind = str(sandbox_kind)
         self.max_answer_bytes = int(max_answer_bytes)
@@ -69,9 +69,9 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         self._sandbox_cfg: dict[str, Any] | None = None
         self.targets: dict[str, dict[str, Any]] = {t["id"]: dict(t) for t in (self.mission.get("target") or ())}
 
-        self._group_branches: dict[str, str] = {}
+        self._team_branches: dict[str, str] = {}
         self._seed_cache: tuple[str, dict[str, tuple[str, str, int]]] | None = None
-        self._line_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+        self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._buf_lock = threading.Lock()
         self._buffered: dict[tuple[str, str, int], tuple[dict[str, Any], dict[str, Any]]] = {}
         self._sync_rt: Any = None
@@ -82,8 +82,9 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         self._pending_aids: list[tuple[str, str]] = []
         self.actions = {
             "judge.submit": {
-                "target": ("opt", ("str", 64)), "commit": ("str", 40),
-                "expect": ("opt", ("float", -1e18, 1e18)), "note": ("opt", ("str", 1024)),
+                "target": ("opt", ("str", 64)),
+                "commit": ("str", 40),
+                "note": ("opt", ("str", 1024)),
             }
         }
 
@@ -103,8 +104,8 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
             self._seed_cache = (sha, validate_tree_entries(store_path, f"{sha}^{{tree}}", self.max_tree_files, self.max_tree_bytes, frozen)[0])
         return self._seed_cache
 
-    def _refused_body(self, kind: str, why: str, state: str = "refused") -> dict[str, Any]:
-        return {"ok": False, "score": None, "landed": False, "tip": None, "state": state, "why": why, "unlanded_paths": [], **({"kind": kind} if kind else {})}
+    def _refused_body(self, kind: str, reason: str, state: str = "refused") -> dict[str, Any]:
+        return {"ok": False, "score": None, "landed": False, "tip": None, "state": state, "reason": reason, "unlanded_paths": [], **({"kind": kind} if kind else {})}
 
     def _get_sandbox(self) -> Any:
         if self._sandbox is None:
@@ -130,20 +131,29 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         from swarmory.sandboxes.local import grade_tree
 
         mdir = self.mission_dir or (self._sync_rt.folder if self._sync_rt else Path("."))
+        if tier == "eval" and (check := target_cfg.get("check")):
+            raw_check = str(check)
+            base = mdir.resolve()
+            cand = (base / raw_check).resolve()
+            if Path(raw_check).is_absolute() or cand == base or not cand.is_relative_to(base):
+                return {"unscored": f"invalid check path: {check!r}"}
+            cases_path = cand
+        else:
+            cases_path = mdir / "private" / f"{target_cfg['id']}.{tier}.jsonl"
         return grade_tree(
             self._get_sandbox(), store_path, tree_sha, RUNNER_PATH, target_cfg,
-            mdir / "private" / f"{target_cfg['id']}.{tier}.jsonl",
+            cases_path,
             size_bytes, self.max_answer_bytes, mdir / "private" / target_cfg["id"], seed_tree,
         )
 
     def _evaluate_attempt(self, attempt: dict[str, Any], tip: str) -> dict[str, Any]:
         assert self._git_ext is not None
-        store_path, st = self._git_ext.store_path, self._grp(attempt["group"])
+        store_path, st = self._git_ext.store_path, self._team(attempt["team"])
         tcfg = self.targets[attempt["target"]]
         frozen = self._frozen(tcfg)
 
-        if not self._git_ext.has_push(attempt["by"], attempt["commit"], group=attempt["group"]):
-            return self._refused_body("not_pushed", "commit was not pushed by this seat")
+        if not self._git_ext.has_push(attempt["by"], attempt["commit"], team=attempt["team"]):
+            return self._refused_body("not_pushed", "commit was not pushed by this agent")
         try:
             seed_sha, seed_map = self._seed_tree(store_path, frozen)
             cand_tree = str(run_git(store_path, "rev-parse", f"{attempt['commit']}^{{tree}}"))
@@ -154,13 +164,14 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
 
         if not self._frozen_ok(cand_map, seed_map, frozen):
             return self._refused_body("frozen", "changes frozen files")
-        if unmet := [n for n in tcfg.get("needs", ()) if (attempt["line"], n) not in st.standing]:
+        branch = attempt["branch"]
+        if unmet := [n for n in tcfg.get("needs", ()) if (branch, n) not in st.best]:
             return self._refused_body("needs_unmet", f"needs {', '.join(unmet)}")
-        stand = st.standing.get((attempt["line"], tcfg["id"]))
-        if stand and not tcfg.get("better"):
+        best = st.best.get((branch, tcfg["id"]))
+        if best and not tcfg.get("better"):
             return self._refused_body("bad_schema", f"{tcfg['id']} already passed")
         if (base := run_git(store_path, "merge-base", tip, attempt["commit"], check=False)) is None:
-            return self._refused_body("bad_path", f"no common history with {attempt['line']}")
+            return self._refused_body("bad_path", f"no common history with {branch}")
 
         tpaths, landing = list(tcfg.get("paths") or ()), tcfg.get("landing", "replace")
         if tpaths:
@@ -187,47 +198,47 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
                 if tpaths and self._tree_sig(mmap, lambda p: not in_paths(p, tpaths)) != self._tree_sig(tip_map, lambda p: not in_paths(p, tpaths)):
                     return self._refused_body("outside_paths", "merge alters files outside target paths")
 
-        out = self._grade_tree(tcfg, store_path, etree, "gate", ebytes, f"{seed_sha}^{{tree}}")
+        out = self._grade_tree(tcfg, store_path, etree, "eval", ebytes, f"{seed_sha}^{{tree}}")
         if out.get("unscored"):
             return self._refused_body("", str(out["unscored"]), state="unscored")
 
         score, better, ok = out.get("score"), tcfg.get("better"), bool(out.get("ok"))
-        landed = bool(can_land and ok and (not better or (score is not None and (stand is None or stand.get("score") is None or _beats(float(score), float(stand["score"]), better, float(tcfg.get("delta", 0.0)))))))
+        landed = bool(can_land and ok and (not better or (score is not None and (best is None or best.get("score") is None or _beats(float(score), float(best["score"]), better, float(tcfg.get("min_improvement", 0.0)))))))
         new_tip = (attempt["commit"] if (base == tip and etree == cand_tree) else commit_tree(store_path, etree, [tip, attempt["commit"]], f"{attempt['id']} landed", author="judge")) if landed else None
-        why = None if landed else (out.get("why") or ("conflict" if not can_land else "did not beat standing"))
-        return {"ok": ok, "score": score, "better": better, "landed": landed, "tip": new_tip, "why": why, "state": "passed" if landed else "scored", "unlanded_paths": unlanded}
+        reason = None if landed else (out.get("reason") or out.get("why") or ("conflict" if not can_land else "did not beat best"))
+        return {"ok": ok, "score": score, "better": better, "landed": landed, "tip": new_tip, "reason": reason, "state": "passed" if landed else "scored", "unlanded_paths": unlanded}
 
     def _record_score(self, attempt: dict[str, Any], body: dict[str, Any]) -> None:
         assert self._sync_rt is not None and self._git_ext is not None
-        graded_tip, line = body.pop("_tip", None), attempt["line"]
-        if body.get("landed") and graded_tip is not None and graded_tip != self._git_ext.branch_tip(line):
-            if cur_tip := self._git_ext.branch_tip(line):
+        graded_tip, branch = body.pop("_tip", None), attempt["branch"]
+        if body.get("landed") and graded_tip is not None and graded_tip != self._git_ext.branch_tip(branch):
+            if cur_tip := self._git_ext.branch_tip(branch):
                 body = self._evaluate_attempt(attempt, cur_tip)
         if body.get("landed") and body.get("tip"):
-            self._git_ext.advance_branch(line, body["tip"], old_sha=self._git_ext.branch_tip(line), group=attempt["group"])
+            self._git_ext.advance_branch(branch, body["tip"], old_sha=self._git_ext.branch_tip(branch), team=attempt["team"])
         self._sync_rt.append(
             "judge", "judge.score",
-            {"attempt": attempt["id"], "target": attempt["target"], "line": line, "by": attempt["by"], "commit": attempt["commit"], **body},
-            key=f"#score:{attempt['group']}:{attempt['seq']}", on=attempt["seq"], group=attempt["group"],
+            {"attempt": attempt["id"], "target": attempt["target"], "branch": branch, "by": attempt["by"], "commit": attempt["commit"], **body},
+            key=f"#score:{attempt['team']}:{attempt['seq']}", on=attempt["seq"], team=attempt["team"],
         )
 
-    def _decide_attempt_sync(self, grp_key: str, aid: str) -> None:
+    def _decide_attempt_sync(self, team_key: str, aid: str) -> None:
         assert self._sync_rt is not None and self._git_ext is not None
-        st = self._groups.get(grp_key)
+        st = self._teams.get(team_key)
         if st is None or aid not in st.attempts or aid in st.verdicts:
             return
         attempt, started = st.attempts[aid], time.monotonic()
-        line = attempt["line"]
+        branch = attempt["branch"]
         while aid not in st.verdicts:
-            tip = self._git_ext.branch_tip(line)
+            tip = self._git_ext.branch_tip(branch)
             if tip is None:
-                self._emit_score(attempt, self._refused_body("bad_path", f"unknown branch {line!r}"))
+                self._emit_score(attempt, self._refused_body("bad_path", f"unknown branch {branch!r}"))
                 return
             body = self._evaluate_attempt(attempt, tip)
-            with self._line_locks[line]:
+            with self._branch_locks[branch]:
                 if aid in st.verdicts:
                     return
-                if body.get("landed") and tip != self._git_ext.branch_tip(line):
+                if body.get("landed") and tip != self._git_ext.branch_tip(branch):
                     continue
                 body["seconds"], body["_tip"] = round(time.monotonic() - started, 3), tip
                 self._emit_score(attempt, body)
@@ -237,7 +248,7 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         assert self._sync_rt is not None
         if self.lockstep or getattr(self._sync_rt, "tick_driver", "") == "lockstep":
             with self._buf_lock:
-                self._buffered[(attempt["group"] or "_global", attempt["by"], attempt["n"])] = (attempt, body)
+                self._buffered[(attempt["team"] or "_global", attempt["by"], attempt["n"])] = (attempt, body)
         else:
             self._record_score(attempt, body)
 
@@ -246,70 +257,70 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
             return True
         with self._buf_lock:
             buf_aids = {a["id"] for a, _ in self._buffered.values()}
-            if any(aid not in st.verdicts and aid not in buf_aids for st in self._groups.values() for aid in st.attempts):
+            if any(aid not in st.verdicts and aid not in buf_aids for st in self._teams.values() for aid in st.attempts):
                 return False
             items = [self._buffered.pop(k) for k in sorted(self._buffered)]
         for attempt, body in items:
-            if attempt["id"] not in self._grp(attempt["group"]).verdicts:
+            if attempt["id"] not in self._team(attempt["team"]).verdicts:
                 self._record_score(attempt, body)
         return True
 
-    def seal_holdout_sync(self, k: int | None = None) -> list[Event]:
+    def run_holdout_sync(self, runs: int | None = None) -> list[Event]:
         assert self._sync_rt is not None and self._git_ext is not None
-        repeats = self.holdout_k if k is None else int(k)
+        repeats = self.holdout_runs if runs is None else int(runs)
         seed_sha = self._git_ext.seed_sha()
         if repeats <= 0 or not seed_sha:
             return []
         store_path, mdir, emitted = self._git_ext.store_path, (self.mission_dir or self._sync_rt.folder), []
-        for grp_key, st in list(self._groups.items()):
-            grp = None if grp_key == "_global" else grp_key
-            for (line, tid), stand in list(st.standing.items()):
+        for team_key, st in list(self._teams.items()):
+            team = None if team_key == "_global" else team_key
+            for (branch, tid), best in list(st.best.items()):
                 tcfg = self.targets.get(tid)
-                if (line, tid) in st.sealed or not stand.get("tip") or tcfg is None:
+                if (branch, tid) in st.holdout or not best.get("tip") or tcfg is None:
                     continue
                 if self.grader_fn is None and not (mdir / "private" / f"{tid}.holdout.jsonl").exists():
                     continue
-                tree = str(run_git(store_path, "rev-parse", f"{stand['tip']}^{{tree}}"))
+                tree = str(run_git(store_path, "rev-parse", f"{best['tip']}^{{tree}}"))
                 _, sz = validate_tree_entries(store_path, tree, self.max_tree_files, self.max_tree_bytes, self._frozen(tcfg))
                 grades = [self._grade_tree(tcfg, store_path, tree, "holdout", sz, f"{seed_sha}^{{tree}}") for _ in range(repeats)]
                 scores = [g.get("score") for g in grades]
                 numeric = [float(s) for s in scores if isinstance(s, (int, float)) and math.isfinite(s)]
-                gate = stand.get("score")
-                gap = round((sum(numeric) / len(numeric)) - float(gate), 6) if (numeric and isinstance(gate, (int, float))) else None
+                eval_score = best.get("score")
+                gap = round((sum(numeric) / len(numeric)) - float(eval_score), 6) if (numeric and isinstance(eval_score, (int, float))) else None
                 emitted.append(self._sync_rt.append(
-                    "judge", "judge.sealed",
-                    {"line": line, "target": tid, "attempt": stand["attempt"], "gate": gate, "k": repeats, "ok": [bool(g.get("ok")) for g in grades], "scores": scores, "gap": gap},
-                    key=f"#sealed:{grp_key}:{line}:{tid}", group=grp,
+                    "judge", "judge.holdout",
+                    {"branch": branch, "target": tid, "attempt": best["attempt"], "eval_score": eval_score, "runs": repeats, "ok": [bool(g.get("ok")) for g in grades], "scores": scores, "gap": gap},
+                    key=f"#holdout:{team_key}:{branch}:{tid}", team=team,
                 ))
         return emitted
 
-    def _resolve_line(self, group: str | None) -> str:
+    def _resolve_branch(self, team: str | None) -> str:
         if self._git_ext is not None:
-            return self._git_ext.group_branch(group)
-        if group and group in self._group_branches:
-            return self._group_branches[group]
-        return "main" if group in (None, "all") else group
+            return self._git_ext.team_branch(team)
+        if team and team in self._team_branches:
+            return self._team_branches[team]
+        return "main" if team in (None, "default") else team
 
     def on_event(self, ev: Event) -> None:
-        kind, st, body = ev.kind, self._grp(ev.group), ev.body
+        kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.judge.submit":
             tid = body.get("target") or next(iter(self.targets), "default")
-            line = self._resolve_line(ev.group)
+            branch = self._resolve_branch(ev.team)
             st.counter += 1
             aid = f"a{st.counter}"
-            st.attempts[aid] = {"id": aid, "n": st.counter, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "group": ev.group, "line": line, "target": tid, "commit": body["commit"], "expect": body.get("expect"), "note": body.get("note")}
-            item = (ev.group or "_global", aid)
+            st.attempts[aid] = {"id": aid, "n": st.counter, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "team": ev.team, "branch": branch, "target": tid, "commit": body["commit"], "note": body.get("note")}
+            item = (ev.team or "_global", aid)
             if not (self._queue is not None and schedule_on_loop(self._loop, self._queue.put_nowait, item)):
                 self._pending_aids.append(item)
         elif kind == "judge.score":
             aid = body.get("attempt", "")
-            if ev.group and body.get("line"):
-                self._group_branches[ev.group] = body["line"]
+            if ev.team and body.get("branch"):
+                self._team_branches[ev.team] = body["branch"]
             st.verdicts[aid] = dict(body)
             if body.get("landed"):
-                st.standing[(body["line"], body["target"])] = {"attempt": aid, "tip": body.get("tip"), "score": body.get("score"), "by": body.get("by"), "tick": ev.tick}
-        elif kind == "judge.sealed":
-            st.sealed[(body["line"], body["target"])] = dict(body)
+                st.best[(body["branch"], body["target"])] = {"attempt": aid, "tip": body.get("tip"), "score": body.get("score"), "by": body.get("by"), "tick": ev.tick}
+        elif kind == "judge.holdout":
+            st.holdout[(body["branch"], body["target"])] = dict(body)
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.judge.submit":
@@ -320,11 +331,11 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         tid = act.body.get("target") or next(iter(self.targets), None)
         if not tid or tid not in self.targets:
             return Refusal("unknown_target", f"unknown target {tid!r}", 404)
-        git_ext = view.ext("git_repo") or self._git_ext
-        if git_ext is not None and not git_ext.has_push(act.by, commit, group=act.group):
-            return Refusal("not_pushed", f"commit {commit[:12]} was not pushed by seat {act.by!r}")
-        line = git_ext.group_branch(act.group) if git_ext is not None else (act.group or "main")
-        if unmet := [n for n in self.targets[tid].get("needs", ()) if (line, n) not in self._grp(act.group).standing]:
+        git_ext = view.ext("git") or self._git_ext
+        if git_ext is not None and not git_ext.has_push(act.by, commit, team=act.team):
+            return Refusal("not_pushed", f"commit {commit[:12]} was not pushed by agent {act.by!r}")
+        branch = git_ext.team_branch(act.team) if git_ext is not None else self._resolve_branch(act.team)
+        if unmet := [n for n in self.targets[tid].get("needs", ()) if (branch, n) not in self._team(act.team).best]:
             return Refusal("needs_unmet", f"target {tid!r} needs {', '.join(unmet)}", 409)
         return None
 
@@ -340,29 +351,29 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
             self.sandbox_kind = str(config["sandbox_kind"])
         self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
-        self._git_ext = self._sync_rt.exts.by_name.get("git_repo")
+        self._git_ext = self._sync_rt.exts.by_name.get("git")
         if self._git_ext is not None:
-            for st in self._groups.values():
+            for st in self._teams.values():
                 for aid, att in st.attempts.items():
                     if aid not in st.verdicts:
-                        att["line"] = self._git_ext.group_branch(att["group"])
+                        att["branch"] = self._git_ext.team_branch(att["team"])
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue()
-        for grp_key, aid in self._pending_aids:
-            st = self._groups.get(grp_key)
+        for team_key, aid in self._pending_aids:
+            st = self._teams.get(team_key)
             if st is not None and aid in st.attempts and aid not in st.verdicts:
-                self._queue.put_nowait((grp_key, aid))
+                self._queue.put_nowait((team_key, aid))
         self._pending_aids.clear()
         self._worker_task = asyncio.create_task(self._grade_worker())
 
     async def _grade_worker(self) -> None:
         assert self._queue is not None
         while True:
-            grp_key, aid = await self._queue.get()
+            team_key, aid = await self._queue.get()
             try:
-                await asyncio.to_thread(self._decide_attempt_sync, grp_key, aid)
+                await asyncio.to_thread(self._decide_attempt_sync, team_key, aid)
             except Exception as exc:
-                st = self._groups.get(grp_key)
+                st = self._teams.get(team_key)
                 if st and aid in st.attempts and aid not in st.verdicts:
                     self._emit_score(st.attempts[aid], self._refused_body("", f"judge error: {exc}", state="error"))
             finally:
@@ -372,7 +383,7 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
         if self._queue is not None:
             await self._queue.join()
 
-    async def on_stop(self, rt: Any, why: str) -> None:
+    async def on_stop(self, rt: Any, reason: str) -> None:
         if self._queue is not None:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._queue.join(), timeout=30.0)
@@ -381,22 +392,22 @@ class JudgeExtension(GroupScopedExtension[_GroupJudgeState]):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
-        if self._sync_rt is not None and self._git_ext is not None and self.holdout_k > 0:
-            await asyncio.to_thread(self.seal_holdout_sync, self.holdout_k)
+        if self._sync_rt is not None and self._git_ext is not None and self.holdout_runs > 0:
+            await asyncio.to_thread(self.run_holdout_sync, self.holdout_runs)
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = self._snapshot_groups(params, view)
+        target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
-        if target_group is not None:
-            return self._snapshot_group(target_group, compact)
-        return {"targets": sorted(self.targets), "groups": {g: self._snapshot_group(g, compact) for g in groups}}
+        if target_team is not None:
+            return self._snapshot_team(target_team, compact)
+        return {"targets": sorted(self.targets), "teams": {t: self._snapshot_team(t, compact) for t in teams}}
 
-    def _snapshot_group(self, grp: str, compact: bool) -> dict[str, Any]:
-        st = self._grp(grp)
+    def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
+        st = self._team(team)
         out: dict[str, Any] = {
-            "group": grp, "targets": sorted(self.targets), "attempt_count": len(st.attempts),
-            "standing": {f"{l}:{t}": v for (l, t), v in sorted(st.standing.items())},
-            "sealed": {f"{l}:{t}": v for (l, t), v in sorted(st.sealed.items())},
+            "team": team, "targets": sorted(self.targets), "attempt_count": len(st.attempts),
+            "best": {f"{b}:{t}": v for (b, t), v in sorted(st.best.items())},
+            "holdout": {f"{b}:{t}": v for (b, t), v in sorted(st.holdout.items())},
         }
         if not compact:
             out["attempts"] = list(st.attempts.values())

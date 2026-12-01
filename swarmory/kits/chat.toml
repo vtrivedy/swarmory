@@ -10,7 +10,7 @@ lease_seconds = 300
 
 [[extension]]
 use = "wake"
-settle = 0
+settle_ticks = 0
 
 [[extension]]
 use = "stagger"
@@ -19,9 +19,9 @@ max_wait_seconds = 30
 
 [[extension]]
 use = "winddown"
-wall_seconds_left = 60
+warn_seconds_left = 60
 ticks_left = 2
-budget_frac = 0.9
+budget_threshold = 0.9
 
 [[extension]]
 use = "stall"

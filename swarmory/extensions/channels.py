@@ -8,7 +8,7 @@ from typing import Any
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import GroupScopedExtension, group_seats
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team
 
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
@@ -35,7 +35,7 @@ class _ThreadRecord:
     count: int = 0
 
 
-class _GroupChannels:
+class _TeamChannels:
     def __init__(self, history_limit: int) -> None:
         self.history_limit = history_limit
         self.channels: dict[str, _ChannelRecord] = {
@@ -57,18 +57,17 @@ def parse_mentions(text: str) -> tuple[bool, tuple[str, ...]]:
     return broadcast, tuple(targets)
 
 
-class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
+class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
     """Slack-style channels with thread_id, @mentions, non-waking #general, and bounded late-join history."""
 
     name = "channels"
     needs: tuple[str, ...] = ()
-    seat_routing = True
 
     def __init__(self, max_bytes: int = 4096, history_limit: int = 50, general_wakes_all: bool = False) -> None:
         self.max_bytes = int(max_bytes)
         self.history_limit = max(1, int(history_limit))
         self.general_wakes_all = bool(general_wakes_all)
-        super().__init__(lambda: _GroupChannels(self.history_limit))
+        super().__init__(lambda: _TeamChannels(self.history_limit))
         self.actions = {
             "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
             "channels.join": {"channel": ("str", 40)},
@@ -76,22 +75,23 @@ class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
             "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
         }
 
-    def _members_of(self, st: _GroupChannels, channel: str, seats_in_grp: tuple[str, ...]) -> set[str]:
+    def _members_of(self, st: _TeamChannels, channel: str, team_agents: tuple[str, ...]) -> set[str]:
         rec = st.channels.get(channel)
         if rec is None:
             return set()
-        return {s for s in seats_in_grp if s not in rec.left} if channel == "general" else {s for s in rec.members if s in seats_in_grp}
+        return {a for a in team_agents if a not in rec.left} if channel == "general" else {a for a in rec.members if a in team_agents}
 
-    def _is_member(self, st: _GroupChannels, channel: str, seat: str) -> bool:
+    def _is_member(self, st: _TeamChannels, channel: str, agent: str) -> bool:
         rec = st.channels.get(channel)
         if rec is None:
             return False
-        return seat not in rec.left if channel == "general" else seat in rec.members
+        return agent not in rec.left if channel == "general" else agent in rec.members
 
     def on_event(self, ev: Event) -> None:
         if not ev.kind.startswith("a.channels."):
             return
-        st, body, by = self._grp(ev.group), ev.body, ev.by
+        team = ev.team or "default"
+        st, body, by = self._team(team), ev.body, ev.by
         if ev.kind == "a.channels.create":
             cname = body["name"]
             if cname not in st.channels:
@@ -109,7 +109,7 @@ class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
             cname, text, tid = body.get("channel") or "general", body.get("text", ""), body.get("thread_id")
             broadcast, mentions = parse_mentions(text)
             msg = {"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "to": ev.to, "channel": cname, "text": text, "thread_id": tid, "mentions": list(mentions), "broadcast": broadcast, "woke_count": 0}
-            if ev.to and ev.to not in ("all", ev.group):
+            if ev.to and ev.to not in ("all", team):
                 st.dms.append(msg)
             elif rec := st.channels.get(cname):
                 rec.messages.append(msg)
@@ -123,7 +123,8 @@ class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.channels."):
             return None
-        st, body = self._grp(act.group), act.body
+        team = act.team or "default"
+        st, body = self._team(team), act.body
         if act.kind == "a.channels.create":
             cname = body["name"]
             if not CHANNEL_RE.match(cname):
@@ -131,9 +132,9 @@ class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
             return Refusal("already_exists", f"channel #{cname} already exists", 409) if cname in st.channels else None
         if act.kind == "a.channels.send":
             cname = body.get("channel") or "general"
-            if act.to is not None and act.to not in ("all", act.group):
-                if act.to not in set(group_seats(view, act.group)):
-                    return Refusal("not_found", f"unknown recipient {act.to!r} in group", 404)
+            if act.to is not None and act.to not in ("all", team):
+                if act.to not in set(agents_in_team(view, team)):
+                    return Refusal("not_found", f"unknown recipient {act.to!r} in team", 404)
                 return None
             if cname not in st.channels:
                 return Refusal("not_found", f"unknown channel #{cname}", 404)
@@ -150,64 +151,65 @@ class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind != "a.channels.send":
             return None
-        st = self._grp(ev.group)
-        seats_in_grp = group_seats(view, ev.group)
-        seats_set = set(seats_in_grp)
+        team = ev.team or "default"
+        st = self._team(team)
+        team_agents = agents_in_team(view, ev.team)
+        agents_set = set(team_agents)
         cname, tid = ev.body.get("channel") or "general", ev.body.get("thread_id")
         broadcast, raw_mentions = parse_mentions(ev.body.get("text", ""))
-        mentioned = [m for m in raw_mentions if m in seats_set and m != ev.by]
+        mentioned = [m for m in raw_mentions if m in agents_set and m != ev.by]
 
-        if ev.to is not None and ev.to in seats_set:
-            wake_seats = (ev.to,) if ev.to != ev.by else ()
+        if ev.to is not None and ev.to in agents_set:
+            wake_agents = (ev.to,) if ev.to != ev.by else ()
             if st.dms and st.dms[-1]["seq"] == ev.seq:
-                st.dms[-1]["woke_count"] = len(wake_seats)
-            return RouteDirective(topics=tuple(dict.fromkeys((f"seat:{ev.by}", f"seat:{ev.to}"))), wake_topics=(), wake_seats=wake_seats, suppress_wake=(not wake_seats))
+                st.dms[-1]["woke_count"] = len(wake_agents)
+            return RouteDirective(topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{ev.to}"))), wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
-        members = self._members_of(st, cname, seats_in_grp)
-        recipients = set(members) | set(mentioned) | ({ev.by} if ev.by in seats_set else set())
-        topics = ((f"group:{ev.group}",) if ev.group else ("all",)) if (cname == "general" and not st.channels["general"].left) else tuple(f"seat:{s}" for s in sorted(recipients))
+        members = self._members_of(st, cname, team_agents)
+        recipients = set(members) | set(mentioned) | ({ev.by} if ev.by in agents_set else set())
+        topics = ((f"team:{ev.team}",) if ev.team else ("all",)) if (cname == "general" and not st.channels["general"].left) else tuple(f"agent:{a}" for a in sorted(recipients))
 
         wake_set = set(mentioned)
         if tid and tid in st.threads:
-            wake_set.update(p for p in st.threads[tid].participants if p in seats_set and p != ev.by)
+            wake_set.update(p for p in st.threads[tid].participants if p in agents_set and p != ev.by)
         if cname != "general" or self.general_wakes_all or broadcast:
-            wake_set.update(s for s in members if s != ev.by)
-        wake_seats = tuple(sorted(wake_set))
+            wake_set.update(a for a in members if a != ev.by)
+        wake_agents = tuple(sorted(wake_set))
         if (rec := st.channels.get(cname)) and rec.messages and rec.messages[-1]["seq"] == ev.seq:
-            rec.messages[-1]["woke_count"] = len(wake_seats)
-        return RouteDirective(topics=topics, wake_topics=(), wake_seats=wake_seats, suppress_wake=(not wake_seats))
+            rec.messages[-1]["woke_count"] = len(wake_agents)
+        return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, groups = self._snapshot_groups(params, view)
+        target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         limit = min(self.history_limit, max(1, int(params.get("limit") or (10 if compact else self.history_limit))))
-        if target_group is not None:
-            return self._snapshot_group(target_group, view, compact, params.get("channel"), params.get("thread_id"), limit)
-        return {"groups": {g: self._snapshot_group(g, view, compact, params.get("channel"), params.get("thread_id"), limit) for g in groups}}
+        if target_team is not None:
+            return self._snapshot_team(target_team, view, compact, params.get("channel"), params.get("thread_id"), limit)
+        return {"teams": {t: self._snapshot_team(t, view, compact, params.get("channel"), params.get("thread_id"), limit) for t in teams}}
 
-    def _snapshot_group(self, grp: str, view: RunView, compact: bool, ch_flt: str | None, th_flt: str | None, limit: int) -> dict[str, Any]:
-        st, seats_in_grp = self._grp(grp), group_seats(view, grp)
+    def _snapshot_team(self, team: str, view: RunView, compact: bool, ch_flt: str | None, th_flt: str | None, limit: int) -> dict[str, Any]:
+        st, team_agents = self._team(team), agents_in_team(view, team)
         if th_flt:
             tr = st.threads.get(th_flt)
             if tr is None:
-                return {"group": grp, "thread_id": th_flt, "found": False, "messages": []}
-            return {"group": grp, "thread_id": tr.thread_id, "channel": tr.channel, "found": True, "participants": sorted(tr.participants), "count": tr.count, "messages": list(tr.messages)[-limit:]}
+                return {"team": team, "thread_id": th_flt, "found": False, "messages": []}
+            return {"team": team, "thread_id": tr.thread_id, "channel": tr.channel, "found": True, "participants": sorted(tr.participants), "count": tr.count, "messages": list(tr.messages)[-limit:]}
         if ch_flt:
             rec = st.channels.get(ch_flt)
             if rec is None:
-                return {"group": grp, "channel": ch_flt, "found": False, "messages": []}
-            return {"group": grp, "channel": rec.name, "about": rec.about, "found": True, "members": sorted(self._members_of(st, rec.name, seats_in_grp)), "total_messages": rec.total_messages, "messages": list(rec.messages)[-limit:]}
+                return {"team": team, "channel": ch_flt, "found": False, "messages": []}
+            return {"team": team, "channel": rec.name, "about": rec.about, "found": True, "members": sorted(self._members_of(st, rec.name, team_agents)), "total_messages": rec.total_messages, "messages": list(rec.messages)[-limit:]}
 
         summary: dict[str, Any] = {}
         for cname, rec in sorted(st.channels.items()):
-            members = sorted(self._members_of(st, cname, seats_in_grp))
+            members = sorted(self._members_of(st, cname, team_agents))
             entry: dict[str, Any] = {"name": rec.name, "about": rec.about, "member_count": len(members), "total_messages": rec.total_messages}
             if compact:
                 entry["recent"] = [{"seq": m["seq"], "by": m["by"], "text": m["text"][:160], "thread_id": m["thread_id"]} for m in list(rec.messages)[-min(limit, 5):]]
             else:
                 entry["members"], entry["recent"] = members, list(rec.messages)[-limit:]
             summary[cname] = entry
-        out: dict[str, Any] = {"group": grp, "channels": summary, "thread_count": len(st.threads)}
+        out: dict[str, Any] = {"team": team, "channels": summary, "thread_count": len(st.threads)}
         if not compact:
             out["threads"] = {tid: {"channel": tr.channel, "root_seq": tr.root_seq, "participants": sorted(tr.participants), "count": tr.count} for tid, tr in sorted(st.threads.items())}
         return out

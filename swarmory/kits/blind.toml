@@ -1,6 +1,0 @@
-# Blind Proxy Kit: strips provider-side web search, fetch, and hosted tools at the proxy for fair evals.
-# Compose with any kit: `--kit eval,blind` or `kits = ["eval", "blind"]` in design.toml.
-extension = []
-
-[proxy_policy]
-blind = true

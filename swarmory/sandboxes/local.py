@@ -16,7 +16,7 @@ import tempfile
 import threading
 from typing import Any, Callable
 
-from .base import SandboxError, check_seat_env, validate_net
+from .base import SandboxError, check_agent_env, validate_net
 
 PIPELINE_CHUNK_BYTES = 16384
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 def extract_tree(store_path: Path, tree: str) -> Path:
     """Extract a git tree into a fresh temporary directory with safe permissions."""
-    from swarmory.extensions.git_repo import extract_tree_to_dir
+    from swarmory.extensions.git import extract_tree_to_dir
 
     folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
     os.chmod(folder, 0o755)
@@ -203,14 +203,14 @@ def grade_tree(
     def _once(tr: str, cs: list[dict[str, Any]]) -> dict[str, Any]:
         code, res = run_sandbox_cases(sandbox, store_path, tr, runner_path, target_cfg, cs, max_b, tests_host, eq_fn)
         if code != 0 or res is None:
-            return {"ok": False, "score": None, "why": "candidate failed or timed out"}
+            return {"ok": False, "score": None, "reason": "candidate failed or timed out"}
         passed, all_ok = res[0], res[1]
         metric = target_cfg.get("metric", "pass")
         if metric == "bytes":
-            return {"ok": all_ok, "score": float(size_bytes) if all_ok else None, "why": None if all_ok else "case failed"}
+            return {"ok": all_ok, "score": float(size_bytes) if all_ok else None, "reason": None if all_ok else "case failed"}
         if metric == "fraction":
-            return {"ok": passed > 0, "score": round(passed / max(1, len(cs)), 6), "why": None}
-        return {"ok": all_ok, "score": 1.0 if all_ok else 0.0, "why": None if all_ok else "case failed"}
+            return {"ok": passed > 0, "score": round(passed / max(1, len(cs)), 6), "reason": None}
+        return {"ok": all_ok, "score": 1.0 if all_ok else 0.0, "reason": None if all_ok else "case failed"}
 
     try:
         return _once(tree, cases)
@@ -221,7 +221,7 @@ def grade_tree(
     except SandboxError:
         try:
             _once(seed_tree, cases[:1])
-            return {"ok": False, "score": None, "why": "candidate sandbox start failed"}
+            return {"ok": False, "score": None, "reason": "candidate sandbox start failed"}
         except SandboxError:
             return {"unscored": "sandbox_failed"}
 
@@ -233,10 +233,10 @@ def verify_tree_cmd(
     cmd: list[str],
     timeout: float = 60.0,
 ) -> tuple[bool, str]:
-    """Run an off-lock `git_repo` verification command against an extracted tree inside `sandbox`."""
+    """Run an off-lock `git` verification command against an extracted tree inside `sandbox`."""
     folder = extract_tree(store_path, tree_sha)
     try:
-        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "env": {"SWARMORY_BLOCK_NETWORK": "1"}, "merge_stderr": True}
+        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "merge_stderr": True}
 
         def _capture(stdin: Any, stdout: Any) -> str:
             with contextlib.suppress(Exception):
@@ -254,7 +254,6 @@ class LocalSandbox:
     """Local subprocess sandbox for development & offline testing (unprivileged UID 65534 when root)."""
 
     kind = "local"
-    sealed = False
 
     def __init__(self) -> None:
         self._procs: dict[str, tuple[subprocess.Popen[Any], dict[str, str]]] = {}
@@ -263,7 +262,7 @@ class LocalSandbox:
     async def start(self, spec: dict[str, Any]) -> str:
         validate_net(spec.get("net", "none"))
         env = dict(spec.get("env") or {})
-        check_seat_env(env)
+        check_agent_env(env)
         sid = f"proc-{secrets.token_hex(6)}"
         log_handle = None
         stdout_t: Any = subprocess.DEVNULL
@@ -324,7 +323,7 @@ class LocalSandbox:
         if validate_net(spec.get("net", "none")) != "none":
             raise ValueError("candidate run requires net='none'")
         extra_env = dict(spec.get("env") or {})
-        check_seat_env(extra_env)
+        check_agent_env(extra_env)
         tmp = Path(tempfile.mkdtemp(prefix="sw-cand-tmp-"))
         os.chmod(tmp, 0o777)
         env = {

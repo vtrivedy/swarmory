@@ -15,24 +15,24 @@ from typing import Any, Callable
 
 import httpx
 
-MAX_OAUTH_SEATS = 10
+MAX_OAUTH_AGENTS = 10
 DEFAULT_REFRESH_MARGIN_S = 300.0
 _OAUTH_SPECS = {
     "anthropic": {
         "url_env": "SWARMORY_CLAUDE_OAUTH_REFRESH_URL",
         "url_default": "https://console.anthropic.com/v1/oauth/token",
-        "cid_env": "SWARMORY_CLAUDE_OAUTH_CLIENT_ID",
-        "cid_default": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-        "upstream_env": "SWARMORY_PROXY_ANTHROPIC",
+        "client_id_env": "SWARMORY_CLAUDE_OAUTH_CLIENT_ID",
+        "client_id_default": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        "upstream_env": "SWARMORY_ANTHROPIC_URL",
         "upstream_default": "https://api.anthropic.com",
         "reauth_hint": "re-run `claude setup-token`",
     },
     "openai": {
         "url_env": "SWARMORY_CODEX_OAUTH_REFRESH_URL",
         "url_default": "https://auth.openai.com/oauth/token",
-        "cid_env": "SWARMORY_CODEX_OAUTH_CLIENT_ID",
-        "cid_default": "app_EMoamEEZ73f0CkXaXp7hrann",
-        "upstream_env": "SWARMORY_PROXY_OPENAI",
+        "client_id_env": "SWARMORY_CODEX_OAUTH_CLIENT_ID",
+        "client_id_default": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "upstream_env": "SWARMORY_OPENAI_URL",
         "upstream_default": "https://chatgpt.com/backend-api/codex",
         "reauth_hint": "re-authenticate `codex login`",
     },
@@ -208,7 +208,7 @@ def _safe_oauth_err_detail(resp: httpx.Response) -> str:
 
 
 class OAuthManager:
-    """Single-flight OAuth token holder & refresher (strictly <= 10 seats, Volume-free)."""
+    """Single-flight OAuth token holder & refresher (strictly <= 10 agents, Volume-free)."""
 
     def __init__(
         self,
@@ -228,11 +228,11 @@ class OAuthManager:
         self._states: dict[str, _OAuthState] = {}
 
     @staticmethod
-    def check_seat_limit(seat_count: int) -> None:
-        if seat_count > MAX_OAUTH_SEATS:
+    def check_agent_limit(agent_count: int) -> None:
+        if agent_count > MAX_OAUTH_AGENTS:
             raise OAuthError(
-                f"OAuth subscription mode is limited to <= {MAX_OAUTH_SEATS} seats "
-                f"(got {seat_count}); use API keys or open-weight models for larger swarms"
+                f"OAuth subscription mode is limited to <= {MAX_OAUTH_AGENTS} agents "
+                f"(got {agent_count}); use API keys or open-weight models for larger swarms"
             )
 
     def persist_path_for(self, provider: str) -> Path | None:
@@ -302,11 +302,11 @@ class OAuthManager:
         self,
         provider: str,
         *,
-        seat_count: int = 1,
+        agent_count: int = 1,
         force_refresh: bool = False,
         failed_token: str | None = None,
     ) -> SignedRequest:
-        self.check_seat_limit(seat_count)
+        self.check_agent_limit(agent_count)
         state = self._load_state(provider)
         if state is None:
             raise OAuthRefreshError(f"missing OAuth login for {provider}")
@@ -340,7 +340,7 @@ class OAuthManager:
     async def _do_refresh_http(self, state: _OAuthState) -> _OAuthState:
         spec = _OAUTH_SPECS[state.provider]
         url = self.env.get(spec["url_env"]) or spec["url_default"]
-        client_id = self.env.get(spec["cid_env"]) or spec["cid_default"]
+        client_id = self.env.get(spec["client_id_env"]) or spec["client_id_default"]
         own = self._http_client is None
         client = self._http_client or httpx.AsyncClient(http2=False, timeout=20.0)
         try:
@@ -488,9 +488,9 @@ class Route:
 
 
 ROUTES: tuple[Route, ...] = (
-    Route("openai", "openai", ("openai/",), ("OPENAI_API_KEY",), "SWARMORY_PROXY_OPENAI", "https://api.openai.com", login_var="CODEX_AUTH_JSON"),
-    Route("google", "gemini", ("gemini/", "google/"), ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "SWARMORY_PROXY_GEMINI", "https://generativelanguage.googleapis.com"),
-    Route("anthropic", "anthropic", ("anthropic/", ""), ("ANTHROPIC_API_KEY",), "SWARMORY_PROXY_ANTHROPIC", "https://api.anthropic.com", login_var="CLAUDE_CODE_OAUTH_TOKEN"),
+    Route("openai", "openai", ("openai/",), ("OPENAI_API_KEY",), "SWARMORY_OPENAI_URL", "https://api.openai.com", login_var="CODEX_AUTH_JSON"),
+    Route("google", "gemini", ("gemini/", "google/"), ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "SWARMORY_GEMINI_URL", "https://generativelanguage.googleapis.com"),
+    Route("anthropic", "anthropic", ("anthropic/", ""), ("ANTHROPIC_API_KEY",), "SWARMORY_ANTHROPIC_URL", "https://api.anthropic.com", login_var="CLAUDE_CODE_OAUTH_TOKEN"),
 )
 
 

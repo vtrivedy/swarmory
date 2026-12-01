@@ -115,6 +115,6 @@ def load_extensions(
     return loaded, hashes
 
 
-def compute_cid(design: dict[str, Any], ext_hashes: dict[str, str]) -> str:
+def compute_config_hash(design: dict[str, Any], ext_hashes: dict[str, str]) -> str:
     payload = json.dumps({"design": design, "ext_hashes": ext_hashes}, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()[:16]

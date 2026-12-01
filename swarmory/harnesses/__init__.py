@@ -1,4 +1,4 @@
-"""Swarmory v4 harness registry (`claude-code`, `codex`, `agy`, `mock`)."""
+"""Swarmory harness registry (`claude-code`, `codex`, `agy`, `mock`)."""
 
 from __future__ import annotations
 

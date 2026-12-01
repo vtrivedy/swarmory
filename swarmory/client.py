@@ -1,4 +1,4 @@
-"""HTTP client for Swarmory v4 seats, hooks, and operators (stdlib only)."""
+"""HTTP client for Swarmory agents, hooks, and operators (stdlib only)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ class Refused(Exception):
         self.detail = detail
 
 
-def read_seat_token(env: dict[str, str] | None = None) -> str:
+def read_agent_token(env: dict[str, str] | None = None) -> str:
     e = os.environ if env is None else env
     if tf := e.get("SWARMORY_TOKEN_FILE"):
         return Path(tf).read_text(encoding="utf-8").strip()
@@ -41,9 +41,9 @@ def read_seat_token(env: dict[str, str] | None = None) -> str:
     if tok := (e.get("SWARMORY_TOKEN") or "").strip():
         return tok
     if sdir := (e.get("SWARMORY_DIR") or "").strip():
-        sf = Path(sdir) / ".seat_token"
-        if sf.is_file():
-            if tok := sf.read_text(encoding="utf-8").strip():
+        af = Path(sdir) / ".agent_token"
+        if af.is_file():
+            if tok := af.read_text(encoding="utf-8").strip():
                 return tok
     raise KeyError("missing SWARMORY_TOKEN / SWARMORY_TOKEN_FILE")
 
@@ -102,39 +102,39 @@ class CursorStore:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
-class SeatClient:
-    """Clean v4 HTTP client for seats, hooks, and operators."""
+class AgentClient:
+    """HTTP client for agents, hooks, and operators."""
 
     def __init__(
         self,
         url: str,
         token: str,
-        seat: str,
+        agent: str,
         *,
-        group: str = "all",
+        team: str = "default",
         cursor_path: Path | str | None = None,
         timeout: float = 60.0,
         max_retries: int = 8,
     ):
         self.url = url.rstrip("/")
         self.token = token
-        self.seat = seat
-        self.group = group
+        self.agent = agent
+        self.team = team
         self.timeout = float(timeout)
         self.max_retries = max(1, int(max_retries))
         self._cursor_store = CursorStore(Path(cursor_path)) if cursor_path else None
         self._seen_cursor = self._cursor_store.read() if self._cursor_store else 0
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> SeatClient:
+    def from_env(cls, env: dict[str, str] | None = None) -> AgentClient:
         e = os.environ if env is None else env
-        url = e["SWARMORY_URL"]
-        token = read_seat_token(e)
-        seat = e.get("SWARMORY_SEAT") or e.get("SWARMORY_NAME") or ""
-        group = e.get("SWARMORY_GROUP") or "all"
+        url = e["SWARMORY_SERVER_URL"]
+        token = read_agent_token(e)
+        agent = e.get("SWARMORY_AGENT") or ""
+        team = e.get("SWARMORY_TEAM") or "default"
         run_dir = e.get("SWARMORY_DIR")
         cursor_path = Path(run_dir) / ".seen_cursor" if run_dir else None
-        return cls(url, token, seat, group=group, cursor_path=cursor_path)
+        return cls(url, token, agent, team=team, cursor_path=cursor_path)
 
     def seen_cursor(self) -> int:
         if self._cursor_store is not None:
@@ -320,12 +320,12 @@ class SeatClient:
         )
         return json.loads(res_raw) if res_raw else {"ok": True}
 
-    def view(self, ext: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def state(self, ext: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         qs = f"?{urllib.parse.urlencode(params)}" if params else ""
-        return self._request_json("GET", f"/view/{ext}{qs}")
+        return self._request_json("GET", f"/state/{ext}{qs}")
 
-    def view_brief(self) -> dict[str, Any]:
-        return self.view("brief")
+    def state_overview(self) -> dict[str, Any]:
+        return self.state("overview")
 
     def download_seed_bundle(self, dest: Path | str) -> Path:
         out = Path(dest)
@@ -381,11 +381,11 @@ def resolve_op_target(
     use_env: bool = False,
 ) -> tuple[str, str]:
     """Resolve live operator `(url, op_token)` from explicit args, env, and/or `<run>/live.json`."""
-    eff_url = (url or (os.environ.get("SWARMORY_URL", "") if use_env else "")).strip()
+    eff_url = (url or (os.environ.get("SWARMORY_SERVER_URL", "") if use_env else "")).strip()
     eff_tok = (token or (os.environ.get("SWARMORY_OP_TOKEN", "") if use_env else "")).strip()
     if run:
         live = read_live_meta(run)
-        eff_url = eff_url or str(live.get("url") or live.get("server_url") or "").strip()
+        eff_url = eff_url or str(live.get("server_url") or "").strip()
         eff_tok = eff_tok or str(live.get("op_token") or "").strip()
     if not eff_url or not eff_tok:
         if run and not use_env:
@@ -399,28 +399,28 @@ def build_op_payload(action: str, **kwargs: Any) -> dict[str, Any]:
     if action == "steer":
         return {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(kwargs["text"]), "to": kwargs.get("to")}
     if action == "stop":
-        return {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": str(kwargs.get("why") or "operator")}
+        return {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "reason": str(kwargs.get("reason") or "operator")}
     if action == "budget":
         lims = {k: float(kwargs[k]) for k in ("usd", "tokens") if kwargs.get(k) is not None}
         if not lims:
             raise ValueError("specify --usd and/or --tokens")
-        return {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": str(kwargs.get("node") or "run"), "limits": lims}
+        return {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "scope": str(kwargs.get("scope") or "run"), "limits": lims}
     if action == "add":
         name = str(kwargs["name"])
-        seat = {"name": name, "group": str(kwargs.get("group") or "all"), **{k: kwargs[k] for k in ("harness", "model") if kwargs.get(k)}}
-        return {"action": "add", "key": f"add-{name}-{secrets.token_hex(3)}", "seat": seat}
+        agent = {"name": name, "team": str(kwargs.get("team") or "default"), **{k: kwargs[k] for k in ("harness", "model") if kwargs.get(k)}}
+        return {"action": "add", "key": f"add-{name}-{secrets.token_hex(3)}", "agent": agent}
     if action == "remove":
         name = str(kwargs["name"])
-        return {"action": "remove", "key": f"rm-{name}-{secrets.token_hex(3)}", "seat": name}
+        return {"action": "remove", "key": f"rm-{name}-{secrets.token_hex(3)}", "agent": name}
     if action == "restart":
         name = str(kwargs["name"])
         return {
-            "action": "restart", "key": f"rs-{name}-{secrets.token_hex(3)}", "seat": name,
+            "action": "restart", "key": f"rs-{name}-{secrets.token_hex(3)}", "agent": name,
             "reset_to": kwargs.get("reset_to"), "fresh_session": bool(kwargs.get("fresh_session", False)),
         }
     raise ValueError(f"unknown operator action: {action!r}")
 
 
 def post_op(url: str, token: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
-    """POST an operator action to `<url>/op` via stdlib SeatClient (ignores ambient HTTP_PROXY)."""
-    return SeatClient(url, token, "op", timeout=timeout, max_retries=1).op(payload)
+    """POST an operator action to `<url>/op` via stdlib AgentClient (ignores ambient HTTP_PROXY)."""
+    return AgentClient(url, token, "op", timeout=timeout, max_retries=1).op(payload)

@@ -1,4 +1,4 @@
-"""SUTVA scope guards, group-scoped extension base, and async dispatch helpers."""
+"""Team isolation scope guards, team-scoped extension base, and async dispatch helpers."""
 from __future__ import annotations
 
 import asyncio
@@ -10,37 +10,37 @@ from swarmory.core.extensions import BaseExtension, RunView
 T = TypeVar("T")
 
 
-def scope_group(view: RunView, requested: str | None = None) -> str | None:
-    """Enforce SUTVA viewer_group scope for snapshot/query parameters."""
-    vg = view.viewer_group
-    if vg is not None:
-        if requested is not None and requested != vg:
+def scope_team(view: RunView, requested: str | None = None) -> str | None:
+    """Enforce team isolation viewer_team scope for snapshot/query parameters."""
+    vt = view.viewer_team
+    if vt is not None:
+        if requested is not None and requested != vt:
             raise PermissionError(
-                f"cross-group read forbidden under SUTVA scope ({vg!r} cannot read {requested!r})"
+                f"cross-team read forbidden under team isolation ({vt!r} cannot read {requested!r})"
             )
-        return vg
+        return vt
     return requested
 
 
-def group_seats(view: RunView, group: str | None) -> tuple[str, ...]:
-    """Return sorted seats visible in `group` (respecting `view.viewer_group`)."""
-    target = scope_group(view, group)
+def agents_in_team(view: RunView, team: str | None) -> tuple[str, ...]:
+    """Return sorted agents visible in `team` (respecting `view.viewer_team`)."""
+    target = scope_team(view, team)
     if target is None:
-        return tuple(view.seats)
-    return tuple(s for s in view.seats if view.group(s) == target)
+        return tuple(view.agents)
+    return tuple(a for a in view.agents if view.team(a) == target)
 
 
-def snapshot_groups(
+def snapshot_teams(
     view: RunView,
     requested: str | None,
     existing: Iterable[str] = (),
 ) -> tuple[str | None, list[str]]:
-    """Resolve snapshot target group or sorted non-global groups under SUTVA scope."""
-    target = scope_group(view, requested)
+    """Resolve snapshot target team or sorted non-global teams under team isolation."""
+    target = scope_team(view, requested)
     if target is not None:
         return target, []
-    groups = sorted((set(existing) | set(view.groups)) - {"_global"})
-    return (groups[0] if len(groups) == 1 else None), groups
+    teams = sorted((set(existing) | set(view.teams)) - {"_global"})
+    return (teams[0] if len(teams) == 1 else None), teams
 
 
 def unwrap_runtime(rt: Any) -> Any:
@@ -67,38 +67,38 @@ def schedule_on_loop(
     return True
 
 
-class GroupScopedExtension(BaseExtension, Generic[T]):
-    """Base class for extensions with isolated per-group state and SUTVA-scoped snapshots."""
+class TeamScopedExtension(BaseExtension, Generic[T]):
+    """Base class for extensions with isolated per-team state and team-scoped snapshots."""
 
-    group_scoped = True
+    team_scoped = True
     _state_factory: Callable[[], T]
 
     def __init__(self, state_factory: Callable[[], T]) -> None:
         self._state_factory = state_factory
-        self._groups: dict[str, T] = {}
+        self._teams: dict[str, T] = {}
 
-    def _grp(self, group: str | None) -> T:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = self._state_factory()
-        return self._groups[key]
+    def _team(self, team: str | None) -> T:
+        key = team or "_global"
+        if key not in self._teams:
+            self._teams[key] = self._state_factory()
+        return self._teams[key]
 
-    def state_for(self, group: str | None) -> T:
-        return self._grp(group)
+    def state_for(self, team: str | None) -> T:
+        return self._team(team)
 
-    def _group_states(self, group: str | None = None) -> list[T]:
-        return [self._grp(group)] if group is not None else list(self._groups.values())
+    def _team_states(self, team: str | None = None) -> list[T]:
+        return [self._team(team)] if team is not None else list(self._teams.values())
 
-    def _snapshot_groups(self, params: dict[str, Any], view: RunView) -> tuple[str | None, list[str]]:
-        return snapshot_groups(view, params.get("group"), self._groups)
+    def _snapshot_teams(self, params: dict[str, Any], view: RunView) -> tuple[str | None, list[str]]:
+        return snapshot_teams(view, params.get("team"), self._teams)
 
 
 __all__ = [
     "RunView",
-    "GroupScopedExtension",
-    "scope_group",
-    "group_seats",
-    "snapshot_groups",
+    "TeamScopedExtension",
+    "scope_team",
+    "agents_in_team",
+    "snapshot_teams",
     "unwrap_runtime",
     "schedule_on_loop",
 ]

@@ -1,4 +1,4 @@
-"""Read-only Viewer server: cached summary, events with routing topics, git commits/diffs, traces & FTS5 search."""
+"""Read-only Viewer server: cached summary, events with routing topics, git commits/diffs, traces & search."""
 import asyncio
 import hmac
 import os
@@ -15,7 +15,7 @@ from starlette.routing import Route
 
 from swarmory.reader import (
     connect_sqlite_ro,
-    effective_seat_state,
+    effective_agent_state,
     fold_run_state,
     has_event_source,
     iter_sqlite_events,
@@ -134,60 +134,60 @@ class ViewerState:
         rt = self.runtime
         st, view, now_wall = rt.status(), rt.view(), time.time()
         sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "snapshot", None)) and (snap := fn({}, view))}
-        seats_out = []
-        for name, info in sorted(rt.seats.items()):
+        agents_out = []
+        for name, info in sorted(rt.agents.items()):
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
-            state = "paused" if (pw > 0 and rt.seat_states.get(name) != "removed") else rt.seat_states.get(name, "waiting")
-            seats_out.append({
-                "name": name, "group": info.get("group", "all"), "model": info.get("model", ""),
+            state = "paused" if (pw > 0 and rt.agent_states.get(name) != "removed") else rt.agent_states.get(name, "waiting")
+            agents_out.append({
+                "name": name, "team": info.get("team", "default"), "model": info.get("model", ""),
                 "harness": info.get("harness", ""), "state": state, "turn": rt.turns.get(name, 0),
-                "usd": rt.budgets.spent_of(f"seat/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"seat/{name}", "tokens")),
+                "usd": rt.budgets.spent_of(f"agent/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{name}", "tokens")),
                 "heartbeat_age_s": round(now_wall - hb, 1) if hb else None, "paused_wait_s": round(pw, 1) if pw > 0 else 0.0,
             })
-        git_snap = sections.get("git_repo") or {}
-        g_snaps = list((git_snap.get("groups") or {}).values()) if "groups" in git_snap else ([git_snap] if git_snap else [])
-        tips = {g["branch"]: g["tip"] for g in g_snaps if g.get("branch") and g.get("tip")}
-        groups = sorted(rt.groups) if getattr(rt, "groups", None) else sorted({s["group"] for s in seats_out} or {"all"})
+        git_snap = sections.get("git") or {}
+        t_snaps = list((git_snap.get("teams") or {}).values()) if "teams" in git_snap else ([git_snap] if git_snap else [])
+        tips = {t["branch"]: t["tip"] for t in t_snaps if t.get("branch") and t.get("tip")}
+        teams = sorted(rt.teams) if getattr(rt, "teams", None) else sorted({a["team"] for a in agents_out} or {"default"})
         spent = {**st["spent"], "unpriced": int(st.get("unpriced", 0))}
         return {
-            "mode": "live", "run_id": st["run_id"], "cid": rt.config.get("cid", ""), "tick": st["tick"],
+            "mode": "live", "run_id": st["run_id"], "config_hash": rt.config.get("config_hash", ""), "tick": st["tick"],
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
-            "groups": groups, "embargo": bool(getattr(rt, "embargoed", False)),
+            "teams": teams, "isolated": bool(getattr(rt, "isolated", False)),
             "has_git": (self.run_dir / "store.git").is_dir(),
-            "main_pulse": {"tips": tips, "lands": sum(int(g.get("total_lands", 0)) for g in g_snaps), "pushes": sum(int(g.get("total_pushes", 0)) for g in g_snaps)},
-            "seats": seats_out, "sections": sections,
+            "git_summary": {"tips": tips, "lands": sum(int(t.get("total_lands", 0)) for t in t_snaps), "pushes": sum(int(t.get("total_pushes", 0)) for t in t_snaps)},
+            "agents": agents_out, "sections": sections,
         }
 
     def _build_offline_summary(self) -> dict[str, Any]:
         if not has_event_source(self.run_dir):
-            return {"mode": "offline", "run_id": self.run_dir.name, "cid": "", "tick": 0, "ended": False, "last_seq": 0,
-                    "spent": {"usd": 0.0, "tokens": 0}, "budget_usd": None, "groups": ["all"], "embargo": False,
+            return {"mode": "offline", "run_id": self.run_dir.name, "config_hash": "", "tick": 0, "ended": False, "last_seq": 0,
+                    "spent": {"usd": 0.0, "tokens": 0}, "budget_usd": None, "teams": ["default"], "isolated": False,
                     "has_git": (self.run_dir / "store.git").is_dir(),
-                    "main_pulse": {"tips": {}, "lands": 0, "pushes": 0}, "seats": [], "sections": {}}
+                    "git_summary": {"tips": {}, "lands": 0, "pushes": 0}, "agents": [], "sections": {}}
         f, now = fold_run_state(self.run_dir), time.time()
-        seats_out = []
-        for name, i in sorted(f["seats"].items()):
-            state, wait_s = effective_seat_state(i, now)
-            seats_out.append({
-                "name": name, "group": i["group"], "model": i["model"], "harness": i["harness"],
+        agents_out = []
+        for name, i in sorted(f["agents"].items()):
+            state, wait_s = effective_agent_state(i, now)
+            agents_out.append({
+                "name": name, "team": i["team"], "model": i["model"], "harness": i["harness"],
                 "state": state, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                 "heartbeat_age_s": None, "paused_wait_s": wait_s,
             })
-        groups = sorted({s["group"] for s in seats_out} or {"all"})
+        teams = sorted({a["team"] for a in agents_out} or {"default"})
         return {
-            "mode": "offline", "run_id": f["run_id"], "cid": f["cid"], "tick": f["tick"], "ended": f["ended"],
+            "mode": "offline", "run_id": f["run_id"], "config_hash": f["config_hash"], "tick": f["tick"], "ended": f["ended"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
-            "groups": groups, "embargo": f["embargo"], "has_git": f["has_git"],
-            "main_pulse": f["main_pulse"], "seats": seats_out, "sections": f["sections"],
+            "teams": teams, "isolated": f["isolated"], "has_git": f["has_git"],
+            "git_summary": f["git_summary"], "agents": agents_out, "sections": f["sections"],
         }
 
     def meta(self) -> dict[str, Any]:
         s = self.summary()
         return {
-            "mode": s["mode"], "run_id": s["run_id"], "cid": s.get("cid", ""), "can_steer": False,
-            "ended": s["ended"], "tick": s["tick"], "seats": len(s["seats"]),
-            "groups": s.get("groups", ["all"]), "embargo": bool(s.get("embargo", False)),
+            "mode": s["mode"], "run_id": s["run_id"], "config_hash": s.get("config_hash", ""), "can_steer": False,
+            "ended": s["ended"], "tick": s["tick"], "agents": len(s["agents"]),
+            "teams": s.get("teams", ["default"]), "isolated": bool(s.get("isolated", False)),
             "has_git": bool(s.get("has_git", False)), "budget_usd": s.get("budget_usd"),
             "brief_title": _brief_title(self.brief_text()),
         }
@@ -197,15 +197,15 @@ class ViewerState:
             return self.runtime.status()
         s = self.summary()
         return {"run_id": s["run_id"], "tick": s["tick"], "ended": s["ended"], "last_seq": s["last_seq"], "spent": s["spent"],
-                "seats": {x["name"]: {"group": x["group"], "state": x["state"], "turn": x["turn"], "heartbeat": None} for x in s["seats"]}}
+                "agents": {x["name"]: {"team": x["team"], "state": x["state"], "turn": x["turn"], "heartbeat": None} for x in s["agents"]}}
 
-    def view_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    def state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
             ext = self.runtime.exts.by_name.get(name)
             return None if ext is None else (ext.snapshot(params, self.runtime.view()) if hasattr(ext, "snapshot") else {})
         return self.summary()["sections"].get(name)
 
-    async def async_view_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
+    async def async_state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
             ext = self.runtime.exts.by_name.get(name)
             if ext is None:
@@ -255,10 +255,10 @@ class ViewerState:
     def commits(self, *, branch: str | None = None, limit: int = 500) -> dict[str, Any]:
         store = self.run_dir / "store.git"
         if not store.is_dir():
-            return {"commits": [], "branches": {}, "seat_heads": {}, "seed": None}
+            return {"commits": [], "branches": {}, "agent_heads": {}, "seed": None}
         refs_raw = _git(store, "for-each-ref", "--format=%(refname) %(objectname)") or ""
         branches: dict[str, str] = {}
-        seat_heads: dict[str, str] = {}
+        agent_heads: dict[str, str] = {}
         seed: str | None = None
         for ln in refs_raw.splitlines():
             parts = ln.split(" ", 1)
@@ -267,8 +267,8 @@ class ViewerState:
             ref, sha = parts
             if ref.startswith("refs/heads/"):
                 branches[ref[len("refs/heads/"):]] = sha
-            elif ref.startswith("refs/seats/") and ref.endswith("/head"):
-                seat_heads[ref[len("refs/seats/"):-len("/head")]] = sha
+            elif ref.startswith("refs/agents/") and ref.endswith("/head"):
+                agent_heads[ref[len("refs/agents/"):-len("/head")]] = sha
             elif ref == "refs/seed":
                 seed = sha
 
@@ -278,7 +278,7 @@ class ViewerState:
         tip_sig = "|".join(f"{b}={branches.get(b, '')}" for b in target_branches) + f"|seed={seed or ''}"
         cached = self._commits_cache.get(cache_key)
         if cached and cached[0] == tip_sig:
-            return {**cached[1], "branches": branches, "seat_heads": seat_heads, "seed": seed}
+            return {**cached[1], "branches": branches, "agent_heads": agent_heads, "seed": seed}
 
         seen: dict[str, dict[str, Any]] = {}
         sep = "\x1e"
@@ -307,7 +307,7 @@ class ViewerState:
                     "add": sum(x["add"] for x in stats), "del": sum(x["del"] for x in stats),
                 }
         ordered = sorted(seen.values(), key=lambda c: c["ts"], reverse=True)[:lim]
-        res = {"commits": ordered, "branches": branches, "seat_heads": seat_heads, "seed": seed}
+        res = {"commits": ordered, "branches": branches, "agent_heads": agent_heads, "seed": seed}
         self._commits_cache[cache_key] = (tip_sig, res)
         return res
 
@@ -361,10 +361,10 @@ def viewer_routes(state: ViewerState) -> list[Route]:
             return JSONResponse({"error": "not_found", "detail": f"commit {sha!r} not found"}, status_code=404)
         return JSONResponse(detail)
 
-    async def handle_view_ext(request: Request) -> Response:
+    async def handle_state_ext(request: Request) -> Response:
         state.check_auth(request)
         name = request.path_params["ext"]
-        snap = await state.async_view_ext(name, dict(request.query_params))
+        snap = await state.async_state_ext(name, dict(request.query_params))
         if snap is None:
             return JSONResponse({"error": "not_found", "detail": f"unknown extension {name!r}"}, status_code=404)
         return JSONResponse(snap)
@@ -373,9 +373,9 @@ def viewer_routes(state: ViewerState) -> list[Route]:
         state.check_auth(request)
         return JSONResponse({"error": "read_only", "detail": "viewer API is read-only"}, status_code=403)
 
-    def _view_brief(_r: Request) -> dict[str, Any]:
+    def _state_overview(_r: Request) -> dict[str, Any]:
         s = state.summary()
-        return {"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "seats": [x["name"] for x in s["seats"]], "groups": s.get("groups", ["all"]), "sections": s["sections"]}
+        return {"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "agents": [x["name"] for x in s["agents"]], "teams": s.get("teams", ["default"]), "sections": s["sections"]}
 
     return [
         Route("/", handle_index, methods=["GET"]),
@@ -386,10 +386,10 @@ def viewer_routes(state: ViewerState) -> list[Route]:
         Route("/api/events", _get(lambda r: state.events_page(after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "100")))))), methods=["GET"]),
         Route("/api/commits", _get(lambda r: state.commits(branch=r.query_params.get("branch") or None, limit=min(1000, max(1, int(r.query_params.get("limit", "500")))))), methods=["GET"]),
         Route("/api/commit", handle_commit, methods=["GET"]),
-        Route("/api/traces", _get(lambda r: state.traces.search(q=r.query_params.get("q") or None, seat=r.query_params.get("seat") or None, kind=r.query_params.get("kind") or None, after=max(0, int(r.query_params.get("after", "0"))), limit=min(500, max(1, int(r.query_params.get("limit", "50")))))), methods=["GET"]),
-        Route("/api/agent/{seat}/trace", _get(lambda r: state.traces.seat_trace(r.path_params["seat"], after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "1000")))))), methods=["GET"]),
-        Route("/api/view/brief", _get(_view_brief), methods=["GET"]),
-        Route("/api/view/{ext}", handle_view_ext, methods=["GET"]),
+        Route("/api/traces", _get(lambda r: state.traces.search(q=r.query_params.get("q") or None, agent=r.query_params.get("agent") or None, kind=r.query_params.get("kind") or None, after=max(0, int(r.query_params.get("after", "0"))), limit=min(500, max(1, int(r.query_params.get("limit", "50")))))), methods=["GET"]),
+        Route("/api/agent/{agent}/trace", _get(lambda r: state.traces.agent_trace(r.path_params["agent"], after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "1000")))))), methods=["GET"]),
+        Route("/api/state/overview", _get(_state_overview), methods=["GET"]),
+        Route("/api/state/{ext}", handle_state_ext, methods=["GET"]),
         Route("/api/{path:path}", handle_write_forbidden, methods=["POST", "PUT", "PATCH", "DELETE"]),
     ]
 

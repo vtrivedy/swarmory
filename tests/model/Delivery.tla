@@ -1,7 +1,7 @@
 ---------------------------- MODULE Delivery ----------------------------
-(* Rev 3 unified Delivery model: sys.deliver for turn & mid-turn hook,
-   tick-re-evaluated WAIT in sees, monotone per-seat ordinals, and
-   RefusalIsolation (refuse depends only on visible(seat, tick)). *)
+(* Unified Delivery model: sys.deliver for turn & mid-turn hook,
+   tick-re-evaluated WAIT in sees, monotone per-agent ordinals, and
+   RefusalIsolation (refuse depends only on visible(agent, tick)). *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS N, MaxTick
@@ -10,8 +10,8 @@ VARIABLES
     tick,       \* kernel logical tick (sys.tick)
     facts,      \* sequence of appended facts: [tick, mode \in {"immediate", "wait", "hidden"}]
     held,       \* facts currently returning WAIT (re-evaluated strictly on sys.tick)
-    scheduled,  \* set of <<deliver_tick, seq>> pairs in seat's inbox heap
-    shown,      \* sequence of delivered seqs (index = per-seat 1-based ordinal)
+    scheduled,  \* set of <<deliver_tick, seq>> pairs in agent's inbox heap
+    shown,      \* sequence of delivered seqs (index = per-agent 1-based ordinal)
     delivered   \* delivery count per seq
 
 vars == <<tick, facts, held, scheduled, shown, delivered>>

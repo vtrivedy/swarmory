@@ -1,10 +1,10 @@
-"""Wake extension: O(1) targeted wakes (thread replies, @mentions, channel topics, unblocked issues) + cadence pacing."""
+"""Wake extension: O(1) targeted wakes (thread replies, @mentions, wake channels, unblocked issues) + cadence pacing."""
 from __future__ import annotations
 
 from typing import Any
 
 from swarmory.core.extensions import BaseExtension, Event, RouteDirective, RunView
-from swarmory.extensions.view import group_seats, scope_group
+from swarmory.extensions.view import agents_in_team, scope_team
 
 _QUIET_KINDS = frozenset({
     "git.push", "a.git.land", "a.judge.submit", "a.jobs.run", "a.jobs.cancel", "jobs.started",
@@ -15,89 +15,89 @@ _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
 
 class WakeExtension(BaseExtension):
-    """Targeted wake routing for thread replies, @mentions, channel topics, unblocked issues, and cadence pacing."""
+    """Targeted wake routing for thread replies, @mentions, wake channels, unblocked issues, and cadence pacing."""
 
     name = "wake"
     needs: tuple[str, ...] = ()
-    group_scoped = True
+    team_scoped = True
 
     def __init__(
         self,
-        settle: int = 0,
-        min_gap: int = 0,
-        max_wakes: int = 0,
-        wake_topics: tuple[str, ...] | list[str] = (),
+        settle_ticks: int = 0,
+        cooldown_ticks: int = 0,
+        max_turns: int = 0,
+        wake_channels: tuple[str, ...] | list[str] = (),
     ) -> None:
-        self.settle = max(0, int(settle))
-        self.min_gap = max(0, int(min_gap))
-        self.max_wakes = max(0, int(max_wakes))
-        self.wake_topics = frozenset(wake_topics)
+        self.settle_ticks = max(0, int(settle_ticks))
+        self.cooldown_ticks = max(0, int(cooldown_ticks))
+        self.max_turns = max(0, int(max_turns))
+        self.wake_channels = frozenset(wake_channels)
         self._last_turn_tick: dict[str, int] = {}
-        self._last_event_tick_by_group: dict[str, int] = {}
+        self._last_event_tick_by_team: dict[str, int] = {}
 
     def on_event(self, ev: Event) -> None:
         if ev.kind == "sys.turn.end":
-            if seat := (ev.body.get("seat") or ev.by):
-                self._last_turn_tick[seat] = ev.tick
+            if agent := (ev.body.get("agent") or ev.by):
+                self._last_turn_tick[agent] = ev.tick
         elif ev.kind.startswith("a.") and ev.by:
             self._last_turn_tick[ev.by] = ev.tick
-        if ev.group is not None and not ev.kind.startswith("sys."):
-            self._last_event_tick_by_group[ev.group] = ev.tick
+        if ev.team is not None and not ev.kind.startswith("sys."):
+            self._last_event_tick_by_team[ev.team] = ev.tick
 
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
-        kind, grp = ev.kind, ev.group
+        kind, team = ev.kind, ev.team
         if kind in _QUIET_KINDS:
             return _SILENT
         if kind in ("issues.unblocked", "issues.lease_expired"):
-            return RouteDirective(wake_topics=(f"group:{grp}",) if grp else ("all",))
+            return RouteDirective(wake_topics=(f"team:{team}",) if team else ("all",))
 
-        seats_in_grp = group_seats(view, grp)
+        team_agents = agents_in_team(view, team)
 
         if kind == "a.issues.comment":
-            if (iss_ext := view.ext("issues")) is not None and (iss := iss_ext.state_for(grp).issues.get(ev.body.get("id", ""))):
-                targets = tuple(sorted({s for s in (iss.get("author"), iss.get("assignee")) if s and s != ev.by and s in seats_in_grp}))
+            if (iss_ext := view.ext("issues")) is not None and (iss := iss_ext.state_for(team).issues.get(ev.body.get("id", ""))):
+                targets = tuple(sorted({a for a in (iss.get("author"), iss.get("assignee")) if a and a != ev.by and a in team_agents}))
                 if targets:
-                    return RouteDirective(wake_topics=(), wake_seats=targets)
+                    return RouteDirective(wake_topics=(), wake_agents=targets)
             return _SILENT
 
         if kind == "a.review.ask":
-            peers = tuple(s for s in seats_in_grp if s != ev.by)
-            return RouteDirective(wake_topics=(), wake_seats=peers) if peers else _SILENT
+            peers = tuple(a for a in team_agents if a != ev.by)
+            return RouteDirective(wake_topics=(), wake_agents=peers) if peers else _SILENT
 
-        if kind == "a.review.approve":
+        if kind == "a.review.submit":
             if (rev_ext := view.ext("review")) is not None:
-                author = rev_ext.commit_author(ev.body.get("commit", ""), grp)
-                if author and author != ev.by and author in seats_in_grp:
-                    return RouteDirective(wake_topics=(), wake_seats=(author,))
+                author = rev_ext.commit_author(ev.body.get("commit", ""), team)
+                if author and author != ev.by and author in team_agents:
+                    return RouteDirective(wake_topics=(), wake_agents=(author,))
             return _SILENT
 
         if kind in ("git.landed", "git.conflict", "judge.score"):
             author = ev.body.get("by")
-            return RouteDirective(wake_topics=(), wake_seats=(author,)) if (author and author in seats_in_grp) else _SILENT
+            return RouteDirective(wake_topics=(), wake_agents=(author,)) if (author and author in team_agents) else _SILENT
 
-        if kind == "a.channels.send" and self.wake_topics:
+        if kind == "a.channels.send" and self.wake_channels:
             cname = ev.body.get("channel") or "general"
-            if cname in self.wake_topics and (ch_ext := view.ext("channels")) is not None:
-                members = ch_ext._members_of(ch_ext.state_for(grp), cname, seats_in_grp)
-                if targets := tuple(sorted(s for s in members if s != ev.by)):
-                    return RouteDirective(wake_topics=(), wake_seats=targets, suppress_wake=False)
+            if cname in self.wake_channels and (ch_ext := view.ext("channels")) is not None:
+                members = ch_ext._members_of(ch_ext.state_for(team or "default"), cname, team_agents)
+                if targets := tuple(sorted(a for a in members if a != ev.by)):
+                    return RouteDirective(wake_topics=(), wake_agents=targets, suppress_wake=False)
         return None
 
-    def wake(self, seat: str, pending_count: int, view: RunView) -> int | None:
-        if self.max_wakes and view.turn(seat) >= self.max_wakes:
+    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None:
+        if self.max_turns and view.turn(agent) >= self.max_turns:
             return None
         base = view.tick
-        if self.min_gap > 0 and (last_tick := self._last_turn_tick.get(seat)) is not None:
-            base = max(base, last_tick + self.min_gap)
-        if self.settle > 0 and pending_count > 0:
-            base = max(base, self._last_event_tick_by_group.get(view.group(seat), view.tick) + self.settle)
+        if self.cooldown_ticks > 0 and (last_tick := self._last_turn_tick.get(agent)) is not None:
+            base = max(base, last_tick + self.cooldown_ticks)
+        if self.settle_ticks > 0 and pending_count > 0:
+            base = max(base, self._last_event_tick_by_team.get(view.team(agent), view.tick) + self.settle_ticks)
         return base
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         return {
-            "group": scope_group(view, params.get("group")),
-            "settle": self.settle,
-            "min_gap": self.min_gap,
-            "max_wakes": self.max_wakes,
-            "wake_topics": sorted(self.wake_topics),
+            "team": scope_team(view, params.get("team")),
+            "settle_ticks": self.settle_ticks,
+            "cooldown_ticks": self.cooldown_ticks,
+            "max_turns": self.max_turns,
+            "wake_channels": sorted(self.wake_channels),
         }

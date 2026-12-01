@@ -1,4 +1,4 @@
-"""Local NVMe SQLite WAL event log with topic cursor index, atomic backup, and JSONL export/import."""
+"""Local SQLite WAL event log with topic cursor index, atomic backup, and JSONL export/import."""
 from dataclasses import dataclass, field
 import contextlib, fcntl, hashlib, json, os, sqlite3, threading, time
 from pathlib import Path
@@ -6,7 +6,7 @@ from typing import Any
 
 class AlreadyLocked(Exception): pass
 class KeyMismatch(Exception): pass
-_COLS = "seq,ts,tick,by,kind,key,on_seq,to_seat,group_name,body_json,meta_json"
+_COLS = "seq,ts,tick,by,kind,key,on_seq,to_agent,team,body_json,meta_json"
 payload_hash = lambda to, on, body: hashlib.sha256(json.dumps({"to": to, "on": on, "body": body}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 @dataclass(frozen=True, slots=True)
@@ -19,11 +19,11 @@ class Event:
     key: str
     on: int | None
     to: str | None
-    group: str | None
+    team: str | None
     body: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
     def to_dict(self, *, include_meta: bool = True) -> dict[str, Any]:
-        d = {"seq": self.seq, "ts": self.ts, "tick": self.tick, "by": self.by, "kind": self.kind, "key": self.key, "on": self.on, "to": self.to, "group": self.group, "body": self.body}
+        d = {"seq": self.seq, "ts": self.ts, "tick": self.tick, "by": self.by, "kind": self.kind, "key": self.key, "on": self.on, "to": self.to, "team": self.team, "body": self.body}
         return {**d, "meta": self.meta} if (include_meta and self.meta) else d
 
 _row = lambda r: Event(*r[:9], json.loads(r[9]), json.loads(r[10]))
@@ -40,8 +40,8 @@ class EventLog:
             raise AlreadyLocked(f"another runtime owns {self.path.parent}") from None
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"): self.conn.execute(f"PRAGMA {p}")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, ts REAL NOT NULL, tick INTEGER NOT NULL, by TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, on_seq INTEGER, to_seat TEXT, group_name TEXT, body_json TEXT NOT NULL, meta_json TEXT NOT NULL, payload_hash TEXT NOT NULL, UNIQUE(by, kind, key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS event_topics (topic TEXT NOT NULL, visible_seq INTEGER NOT NULL, event_seq INTEGER NOT NULL, PRIMARY KEY(topic, visible_seq, event_seq)) WITHOUT ROWID")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, ts REAL NOT NULL, tick INTEGER NOT NULL, by TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, on_seq INTEGER, to_agent TEXT, team TEXT, body_json TEXT NOT NULL, meta_json TEXT NOT NULL, payload_hash TEXT NOT NULL, UNIQUE(by, kind, key))")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS event_topics (topic TEXT NOT NULL, team_seq INTEGER NOT NULL, event_seq INTEGER NOT NULL, PRIMARY KEY(topic, team_seq, event_seq)) WITHOUT ROWID")
         self.conn.commit()
         self._last_seq, self._batch_depth = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]), 0
     @contextlib.contextmanager
@@ -65,7 +65,7 @@ class EventLog:
     def find_key(self, by: str, kind: str, key: str) -> tuple[Event, str] | None:
         with self.lock: return (_row(r[:11]), r[11]) if (r := self.conn.execute(f"SELECT {_COLS},payload_hash FROM events WHERE by=? AND kind=? AND key=?", (by, kind, key)).fetchone()) else None
     def append(self, by: str, kind: str, body: dict[str, Any], *, key: str | None = None, tick: int = 0, on: int | None = None,
-               to: str | None = None, group: str | None = None, meta: dict[str, Any] | None = None, ts: float | None = None) -> tuple[Event, bool]:
+               to: str | None = None, team: str | None = None, meta: dict[str, Any] | None = None, ts: float | None = None) -> tuple[Event, bool]:
         with self.lock:
             if self._closed: raise RuntimeError("event log is closed")
             cbody, cmeta = dict(body), (dict(meta) if meta else {})
@@ -74,22 +74,22 @@ class EventLog:
                 if ex[1] != h: raise KeyMismatch(f"key mismatch: ({by}, {kind}, {k})")
                 return ex[0], False
             seq, now = self._last_seq + 1, (round(time.time(), 6) if ts is None else float(ts))
-            row = (seq, now, int(tick), by, kind, k, on, to, group, json.dumps(cbody, sort_keys=True, separators=(",", ":")), json.dumps(cmeta, sort_keys=True, separators=(",", ":")), h)
+            row = (seq, now, int(tick), by, kind, k, on, to, team, json.dumps(cbody, sort_keys=True, separators=(",", ":")), json.dumps(cmeta, sort_keys=True, separators=(",", ":")), h)
             if self._batch_depth: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
             else:
                 with self.conn: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
             self._last_seq = seq
-            return Event(seq, now, int(tick), by, kind, k, on, to, group, cbody, cmeta), True
+            return Event(seq, now, int(tick), by, kind, k, on, to, team, cbody, cmeta), True
     def add_topics(self, rows: list[tuple[str, int, int]]) -> None:
         if rows:
             with self.lock:
-                if self._batch_depth: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,visible_seq,event_seq) VALUES (?,?,?)", rows)
+                if self._batch_depth: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,team_seq,event_seq) VALUES (?,?,?)", rows)
                 else:
-                    with self.conn: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,visible_seq,event_seq) VALUES (?,?,?)", rows)
+                    with self.conn: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,team_seq,event_seq) VALUES (?,?,?)", rows)
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
         if not topics or limit <= 0: return [], after, False
         ecols = ",".join("e." + c for c in _COLS.split(","))
-        sql = f"SELECT MIN(t.visible_seq) AS vseq, {ecols} FROM event_topics t JOIN events e ON e.seq=t.event_seq WHERE t.topic IN ({','.join('?' for _ in topics)}) AND t.visible_seq>? GROUP BY e.seq ORDER BY vseq ASC, e.seq ASC LIMIT ?"
+        sql = f"SELECT MIN(t.team_seq) AS tseq, {ecols} FROM event_topics t JOIN events e ON e.seq=t.event_seq WHERE t.topic IN ({','.join('?' for _ in topics)}) AND t.team_seq>? GROUP BY e.seq ORDER BY tseq ASC, e.seq ASC LIMIT ?"
         with self.lock: rows = self.conn.execute(sql, (*topics, int(after), int(limit) + 1)).fetchall()
         page = rows[:limit]
         return [_row(r[1:]) for r in page], (max(after, int(page[-1][0])) if page else after), len(rows) > limit
@@ -112,7 +112,7 @@ class EventLog:
         dest.write_text("".join(json.dumps(ev.to_dict(include_meta=True), sort_keys=True, separators=(",", ":")) + "\n" for ev in evs), encoding="utf-8")
         return len(evs)
     def import_jsonl(self, src_path: Path) -> int:
-        return sum(int(self.append(d["by"], d["kind"], d["body"], key=d["key"], tick=d["tick"], on=d.get("on"), to=d.get("to"), group=d.get("group"), meta=d.get("meta"), ts=d.get("ts"))[1])
+        return sum(int(self.append(d["by"], d["kind"], d["body"], key=d["key"], tick=d["tick"], on=d.get("on"), to=d.get("to"), team=d.get("team"), meta=d.get("meta"), ts=d.get("ts"))[1])
                    for line in Path(src_path).read_text(encoding="utf-8").splitlines() if (raw := line.strip()) and (d := json.loads(raw)))
     def close(self) -> None:
         with self.lock:

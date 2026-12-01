@@ -1,4 +1,4 @@
-"""Deterministic scripted mock harness for E2E and 250-seat scale load tests."""
+"""Deterministic scripted mock harness for E2E and 250-agent scale load tests."""
 
 from __future__ import annotations
 
@@ -114,15 +114,15 @@ def main(argv: list[str] | None = None) -> None:
         p.write_text(str(wf.get("content", "")), encoding="utf-8")
 
     if gp := step.get("git_commit_push"):
-        seat = os.environ.get("SWARMORY_SEAT", "seat")
-        for gcmd in (["git", "add", "-A"], ["git", "commit", "-m", str(gp.get("message") or f"turn {turn}")], ["git", "push", "origin", f"HEAD:refs/seats/{seat}/head"]):
+        agent = os.environ.get("SWARMORY_AGENT", "agent")
+        for gcmd in (["git", "add", "-A"], ["git", "commit", "-m", str(gp.get("message") or f"turn {turn}")], ["git", "push", "origin", f"HEAD:refs/agents/{agent}/head"]):
             subprocess.run(gcmd, check=True, capture_output=True)
 
     acts = step.get("acts") or ([step["act"]] if step.get("act") else [])
     if acts:
-        from swarmory.client import SeatClient
+        from swarmory.client import AgentClient
 
-        client = SeatClient.from_env()
+        client = AgentClient.from_env()
         for idx, act in enumerate(acts):
             client.act(
                 act["action"],

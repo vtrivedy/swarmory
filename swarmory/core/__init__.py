@@ -1,6 +1,6 @@
-"""Pure synchronous Swarmory v4 core: event log, auth, budgets, extensions, runtime."""
-from .auth import ACT_KEY_RE, RESERVED_FIELDS, RESERVED_NS, Refusal, make_token, parse_act, parse_field, verify_token
-from .budgets import Budgets, OverBudget, nodes_for
+"""Pure synchronous Swarmory core: event log, auth, budgets, extensions, runtime."""
+from .auth import ACT_KEY_RE, AGENT_NAME_RE, RESERVED_FIELDS, RESERVED_NS, Refusal, make_token, parse_act, parse_field, valid_agent_name, verify_token
+from .budgets import Budgets, OverBudget, scopes_for
 from .event_log import AlreadyLocked, Event, EventLog, KeyMismatch, payload_hash
 from .extensions import Act, BaseExtension, EmittedEvent, Extension, ExtensionHost, FieldSpec, RouteDirective, RunView, ServiceExtension
 from .runtime import Runtime

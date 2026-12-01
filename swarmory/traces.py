@@ -1,4 +1,4 @@
-"""Live normalized JSONL traces + lightweight stdlib SQLite FTS5 index + RL trajectory export."""
+"""Live normalized JSONL traces + lightweight stdlib SQLite full-text search index + RL trajectory export."""
 import json
 from pathlib import Path
 import re
@@ -7,11 +7,11 @@ import threading
 import time
 from typing import Any
 
-from swarmory.core.auth import Refusal, valid_seat_name
+from swarmory.core.auth import Refusal, valid_agent_name
 from swarmory.reader import connect_sqlite_ro, iter_sqlite_events
 
-MAX_TRACE_BYTES_PER_SEAT = 8 * 1024 * 1024
-MAX_TRACE_ENTRIES_PER_SEAT = 20000
+MAX_TRACE_BYTES_PER_AGENT = 8 * 1024 * 1024
+MAX_TRACE_ENTRIES_PER_AGENT = 20000
 FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 ERR_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\.err\Z")
 
@@ -41,23 +41,23 @@ def _extract_text(rec: dict[str, Any]) -> str:
 
 
 class TraceStore:
-    """Local NVMe JSONL + SQLite FTS5 trace store with O(1) in-memory per-seat (count, bytes) quota cache."""
+    """Local JSONL + SQLite full-text trace store with O(1) in-memory per-agent (count, bytes) quota cache."""
 
     def __init__(
         self,
         root: Path,
         *,
-        max_bytes_per_seat: int = MAX_TRACE_BYTES_PER_SEAT,
-        max_entries_per_seat: int = MAX_TRACE_ENTRIES_PER_SEAT,
+        max_bytes_per_agent: int = MAX_TRACE_BYTES_PER_AGENT,
+        max_entries_per_agent: int = MAX_TRACE_ENTRIES_PER_AGENT,
         read_only: bool = False,
     ):
         self.root = Path(root)
         self.read_only = bool(read_only)
-        self.max_bytes_per_seat = int(max_bytes_per_seat)
-        self.max_entries_per_seat = int(max_entries_per_seat)
+        self.max_bytes_per_agent = int(max_bytes_per_agent)
+        self.max_entries_per_agent = int(max_entries_per_agent)
         self._lock = threading.RLock()
         self._closed = False
-        self._quotas: dict[str, list[int]] = {}  # seat -> [entry_count, total_bytes]
+        self._quotas: dict[str, list[int]] = {}  # agent -> [entry_count, total_bytes]
         self.db_path = self.root / "traces.sqlite"
         self.conn: sqlite3.Connection | None = None
         if self.read_only:
@@ -69,13 +69,13 @@ class TraceStore:
             self.conn.execute(f"PRAGMA {p}")
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS trace_entries ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, seat TEXT NOT NULL, turn INTEGER NOT NULL, "
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, turn INTEGER NOT NULL, "
             "ts REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, raw_json TEXT NOT NULL)"
         )
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_seat_id ON trace_entries(seat, id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_agent_id ON trace_entries(agent, id)")
         self.conn.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS trace_fts USING fts5("
-            "text, seat UNINDEXED, kind UNINDEXED, content='trace_entries', content_rowid='id')"
+            "text, agent UNINDEXED, kind UNINDEXED, content='trace_entries', content_rowid='id')"
         )
         self.conn.commit()
         self._load_quotas()
@@ -94,20 +94,20 @@ class TraceStore:
         if self.conn is None:
             return
         rows = self.conn.execute(
-            "SELECT seat, COUNT(*), COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0) FROM trace_entries GROUP BY seat"
+            "SELECT agent, COUNT(*), COALESCE(SUM(LENGTH(CAST(raw_json AS BLOB))), 0) FROM trace_entries GROUP BY agent"
         ).fetchall()
-        for seat, cnt, nbytes in rows:
-            self._quotas[str(seat)] = [int(cnt), int(nbytes)]
+        for agent, cnt, nbytes in rows:
+            self._quotas[str(agent)] = [int(cnt), int(nbytes)]
 
     @staticmethod
     def _row_to_item(r: tuple[Any, ...]) -> dict[str, Any]:
-        return {"id": r[0], "seat": r[1], "turn": r[2], "ts": r[3], "kind": r[4], "text": r[5], "data": json.loads(r[6])}
+        return {"id": r[0], "agent": r[1], "turn": r[2], "ts": r[3], "kind": r[4], "text": r[5], "data": json.loads(r[6])}
 
-    def append_jsonl(self, seat: str, raw: bytes | str, *, turn: int | None = None, file: str | None = None) -> dict[str, Any]:
+    def append_jsonl(self, agent: str, raw: bytes | str, *, turn: int | None = None, file: str | None = None) -> dict[str, Any]:
         if self.read_only:
             raise PermissionError("trace store is read-only")
-        if not valid_seat_name(seat):
-            raise Refusal("bad_schema", f"invalid seat name {seat!r}")
+        if not valid_agent_name(agent):
+            raise Refusal("bad_schema", f"invalid agent name {agent!r}")
         safe_file = _validate_err_file(file)
         text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
         lines = [ln for ln in text.splitlines() if ln.strip()]
@@ -129,15 +129,15 @@ class TraceStore:
             idx_text = _extract_text(obj)
             canon = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
             total_bytes += len(canon.encode("utf-8")) + 1
-            parsed_rows.append((seat, t_val, ts_val, kind_val, idx_text, canon))
+            parsed_rows.append((agent, t_val, ts_val, kind_val, idx_text, canon))
 
         with self._lock:
             if self._closed:
                 raise RuntimeError("trace store is closed")
-            q = self._quotas.setdefault(seat, [0, 0])
-            if q[0] + len(parsed_rows) > self.max_entries_per_seat or q[1] + total_bytes > self.max_bytes_per_seat:
-                raise Refusal("too_large", f"seat {seat} trace quota exceeded", 413)
-            dest = (self.root / (f"{seat}.{safe_file}" if safe_file else f"{seat}.jsonl")).resolve()
+            q = self._quotas.setdefault(agent, [0, 0])
+            if q[0] + len(parsed_rows) > self.max_entries_per_agent or q[1] + total_bytes > self.max_bytes_per_agent:
+                raise Refusal("too_large", f"agent {agent} trace quota exceeded", 413)
+            dest = (self.root / (f"{agent}.{safe_file}" if safe_file else f"{agent}.jsonl")).resolve()
             if not dest.is_relative_to(self.root.resolve()):
                 raise Refusal("bad_schema", "trace path escapes root")
             with dest.open("ab") as f:
@@ -146,19 +146,19 @@ class TraceStore:
                 cur = self.conn.cursor()
                 for row in parsed_rows:
                     cur.execute(
-                        "INSERT INTO trace_entries(seat, turn, ts, kind, text, raw_json) VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO trace_entries(agent, turn, ts, kind, text, raw_json) VALUES (?, ?, ?, ?, ?, ?)",
                         row,
                     )
                     rid = cur.lastrowid
                     cur.execute(
-                        "INSERT INTO trace_fts(rowid, text, seat, kind) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO trace_fts(rowid, text, agent, kind) VALUES (?, ?, ?, ?)",
                         (rid, row[4], row[0], row[3]),
                     )
             q[0] += len(parsed_rows)
             q[1] += total_bytes
         return {"ok": True, "entries": len(parsed_rows), "bytes": total_bytes}
 
-    def list_seats(self) -> list[str]:
+    def list_agents(self) -> list[str]:
         with self._lock:
             self._ensure_ro()
             return sorted(self._quotas)
@@ -167,7 +167,7 @@ class TraceStore:
         self,
         *,
         q: str | None = None,
-        seat: str | None = None,
+        agent: str | None = None,
         kind: str | None = None,
         after: int = 0,
         limit: int = 50,
@@ -175,9 +175,9 @@ class TraceStore:
         lim = min(500, max(1, int(limit)))
         where: list[str] = ["e.id > ?"]
         params: list[Any] = [int(after)]
-        if seat:
-            where.append("e.seat = ?")
-            params.append(seat)
+        if agent:
+            where.append("e.agent = ?")
+            params.append(agent)
         if kind:
             where.append("e.kind = ?")
             params.append(kind)
@@ -188,33 +188,33 @@ class TraceStore:
             src = "trace_fts JOIN trace_entries e ON e.id = trace_fts.rowid"
         else:
             src = "trace_entries e"
-        sql = f"SELECT e.id, e.seat, e.turn, e.ts, e.kind, e.text, e.raw_json FROM {src} WHERE {' AND '.join(where)} ORDER BY e.id DESC LIMIT ?"
+        sql = f"SELECT e.id, e.agent, e.turn, e.ts, e.kind, e.text, e.raw_json FROM {src} WHERE {' AND '.join(where)} ORDER BY e.id DESC LIMIT ?"
         params.append(lim + 1)
         with self._lock:
             conn = self._ensure_ro()
             if conn is None:
-                return {"items": [], "has_more": False, "seats": []}
+                return {"items": [], "has_more": False, "agents": []}
             try:
                 rows = conn.execute(sql, params).fetchall()
             except sqlite3.OperationalError:
-                return {"items": [], "has_more": False, "seats": self.list_seats()}
-        return {"items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "seats": self.list_seats()}
+                return {"items": [], "has_more": False, "agents": self.list_agents()}
+        return {"items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "agents": self.list_agents()}
 
-    def seat_trace(self, seat: str, *, after: int = 0, limit: int = 1000) -> dict[str, Any]:
+    def agent_trace(self, agent: str, *, after: int = 0, limit: int = 1000) -> dict[str, Any]:
         lim = min(2000, max(1, int(limit)))
         with self._lock:
             conn = self._ensure_ro()
             if conn is None:
-                return {"seat": seat, "items": [], "has_more": False, "total": 0}
+                return {"agent": agent, "items": [], "has_more": False, "total": 0}
             try:
-                total = int(conn.execute("SELECT COUNT(*) FROM trace_entries WHERE seat = ?", (seat,)).fetchone()[0])
+                total = int(conn.execute("SELECT COUNT(*) FROM trace_entries WHERE agent = ?", (agent,)).fetchone()[0])
                 rows = conn.execute(
-                    "SELECT id, seat, turn, ts, kind, text, raw_json FROM trace_entries WHERE seat = ? AND id > ? ORDER BY id ASC LIMIT ?",
-                    (seat, int(after), lim + 1),
+                    "SELECT id, agent, turn, ts, kind, text, raw_json FROM trace_entries WHERE agent = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (agent, int(after), lim + 1),
                 ).fetchall()
             except sqlite3.OperationalError:
-                return {"seat": seat, "items": [], "has_more": False, "total": 0}
-        return {"seat": seat, "items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "total": total}
+                return {"agent": agent, "items": [], "has_more": False, "total": 0}
+        return {"agent": agent, "items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "total": total}
 
     def close(self) -> None:
         with self._lock:
@@ -242,45 +242,45 @@ def _read_jsonl(path: Path, *, keep_raw: bool = False) -> list[dict[str, Any]]:
 
 
 def export_trajectories(run_dir: Path, dest_path: Path) -> int:
-    """Export per-seat RL trajectories combining events.sqlite, traces/, and optional llm_calls/."""
+    """Export per-agent RL trajectories combining events.sqlite, traces/, and optional llm_calls/."""
     run = Path(run_dir)
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    events_by_seat: dict[str, list[dict[str, Any]]] = {}
-    scores_by_seat: dict[str, list[dict[str, Any]]] = {}
+    events_by_agent: dict[str, list[dict[str, Any]]] = {}
+    scores_by_agent: dict[str, list[dict[str, Any]]] = {}
     if (run / "events.sqlite").is_file():
         events, _ = iter_sqlite_events(run)
         for ev in events:
             rec: dict[str, Any] = {
                 "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "kind": ev.kind,
-                "on": ev.on, "to": ev.to, "group": ev.group, "body": ev.body,
+                "on": ev.on, "to": ev.to, "team": ev.team, "body": ev.body,
             }
             if ev.meta:
                 rec["meta"] = ev.meta
             if ev.kind.startswith("a."):
-                events_by_seat.setdefault(ev.by, []).append(rec)
-            elif ev.kind == "sys.turn.end" and ev.body.get("seat"):
-                events_by_seat.setdefault(ev.body["seat"], []).append(rec)
-            elif ev.kind.endswith(".score") or ev.kind == "sys.score":
-                owner = ev.body.get("seat") or ev.body.get("by") or ev.by
-                scores_by_seat.setdefault(owner, []).append(rec)
+                events_by_agent.setdefault(ev.by, []).append(rec)
+            elif ev.kind == "sys.turn.end" and ev.body.get("agent"):
+                events_by_agent.setdefault(ev.body["agent"], []).append(rec)
+            elif ev.kind.endswith(".score"):
+                owner = ev.body.get("agent") or ev.body.get("by") or ev.by
+                scores_by_agent.setdefault(owner, []).append(rec)
 
     traces_dir, llm_dir = run / "traces", run / "llm_calls"
-    seats = set(events_by_seat) | set(scores_by_seat)
+    agents = set(events_by_agent) | set(scores_by_agent)
     for d in (traces_dir, llm_dir):
         if d.is_dir():
-            seats |= {p.stem for p in d.glob("*.jsonl")}
+            agents |= {p.stem for p in d.glob("*.jsonl")}
 
     count = 0
     with dest.open("w", encoding="utf-8") as out:
-        for seat in sorted(seats):
+        for agent in sorted(agents):
             traj = {
                 "run_id": run.name,
-                "seat": seat,
-                "events": events_by_seat.get(seat, []),
-                "scores": scores_by_seat.get(seat, []),
-                "traces": _read_jsonl(traces_dir / f"{seat}.jsonl", keep_raw=True),
-                "llm_calls": _read_jsonl(llm_dir / f"{seat}.jsonl", keep_raw=False),
+                "agent": agent,
+                "events": events_by_agent.get(agent, []),
+                "scores": scores_by_agent.get(agent, []),
+                "traces": _read_jsonl(traces_dir / f"{agent}.jsonl", keep_raw=True),
+                "llm_calls": _read_jsonl(llm_dir / f"{agent}.jsonl", keep_raw=False),
             }
             out.write(json.dumps(traj, separators=(",", ":"), ensure_ascii=False) + "\n")
             count += 1

@@ -1,4 +1,4 @@
-"""Swarmory v4 seat worker loop: conditional git, heartbeats, live trace streaming, smart resume."""
+"""Swarmory agent worker loop: conditional git, heartbeats, live trace streaming, smart resume."""
 
 from __future__ import annotations
 
@@ -16,13 +16,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from swarmory.client import Refused, SeatClient
+from swarmory.client import AgentClient, Refused
 from swarmory.guide import SKILL_SEARCH_ROOTS, discover_skills, format_skills_section
 from swarmory.harnesses import Endpoint, get_harness
 
 RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
 SKILL_DIRS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
-INTERNAL_BRIEF_SECTIONS = frozenset({"stagger", "stall", "wake", "winddown"})
+INTERNAL_OVERVIEW_SECTIONS = frozenset({"stagger", "stall", "wake", "winddown"})
 REBASE_WARNING = (
     "Your clone is in the middle of a rebase or merge. Run `git status`, then finish it "
     "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`)."
@@ -117,7 +117,7 @@ def format_events(events: list[dict[str, Any]]) -> str:
             ch = body.get("channel") or "general"
             tid = f" thread={body['thread_id']}" if body.get("thread_id") else ""
             to = ev.get("to")
-            if to and to not in ("all", ev.get("group")):
+            if to and to not in ("all", ev.get("team")):
                 lines.append(f"[#{seq} DM from {by} -> {to}{tid}] {body.get('text', '')}")
             else:
                 lines.append(f"[#{seq} #{ch} from {by}{tid}] {body.get('text', '')}")
@@ -129,53 +129,70 @@ def format_events(events: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def format_brief(brief: dict[str, Any]) -> str:
-    if not brief:
+def format_overview(overview: dict[str, Any]) -> str:
+    if not overview:
         return ""
     lines = [
         "## Current Swarm State",
-        f"- Active seats: {len(brief.get('seats') or ())} | Tick: {brief.get('tick', 0)} | Events: {brief.get('last_seq', 0)}",
+        f"- Active agents: {len(overview.get('agents') or ())} | Tick: {overview.get('tick', 0)} | Events: {overview.get('last_seq', 0)}",
     ]
-    for name, snap in sorted((brief.get("sections") or {}).items()):
-        if name in INTERNAL_BRIEF_SECTIONS or not snap:
+    for name, snap in sorted((overview.get("sections") or {}).items()):
+        if name in INTERNAL_OVERVIEW_SECTIONS or not snap:
             continue
         if name == "issues" and isinstance(snap, dict):
-            c = snap.get("counts") or {}
-            if not c.get("total"):
-                continue
-            lines.append(
-                f"- **issues**: {c.get('open', 0)} open ({c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, "
-                f"{c.get('blocked', 0)} blocked), {c.get('closed', 0)} closed"
-            )
-            for iss in (snap.get("issues") or [])[:10]:
-                who = f" @{iss['assignee']}" if iss.get("assignee") else ""
-                lines.append(f"  - `{iss.get('id')}` [{iss.get('status')}{who}]: {iss.get('title')}")
+            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
+            for tag, ts in snaps:
+                c = ts.get("counts") or {}
+                if not c.get("total"):
+                    continue
+                lines.append(
+                    f"- **issues{tag}**: {c.get('open', 0)} open ({c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, "
+                    f"{c.get('blocked', 0)} blocked), {c.get('closed', 0)} closed"
+                )
+                for iss in (ts.get("issues") or [])[:10]:
+                    who = f" @{iss['assignee']}" if iss.get("assignee") else ""
+                    lines.append(f"  - `{iss.get('id')}` [{iss.get('status')}{who}]: {iss.get('title')}")
         elif name == "channels" and isinstance(snap, dict):
-            active = [f"#{c} ({i.get('total_messages', 0)} msgs)" for c, i in sorted((snap.get("channels") or {}).items()) if isinstance(i, dict)]
-            if active:
-                lines.append(f"- **channels**: {', '.join(active)}")
-        elif name == "git_repo" and isinstance(snap, dict):
-            if branches := (snap.get("branches") or snap.get("tips") or {}):
-                lines.append("- **git**: " + ", ".join(f"`{b}`@{str(sha)[:8]}" for b, sha in sorted(branches.items())))
+            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
+            for tag, ts in snaps:
+                active = [f"#{c} ({i.get('total_messages', 0)} msgs)" for c, i in sorted((ts.get("channels") or {}).items()) if isinstance(i, dict)]
+                if active:
+                    lines.append(f"- **channels{tag}**: {', '.join(active)}")
+        elif name == "git" and isinstance(snap, dict):
+            branches: dict[str, str] = {}
+            if snap.get("branch") and snap.get("tip"):
+                branches[str(snap["branch"])] = str(snap["tip"])
+            elif isinstance(snap.get("teams"), dict):
+                for tinfo in snap["teams"].values():
+                    if isinstance(tinfo, dict) and tinfo.get("branch") and tinfo.get("tip"):
+                        branches[str(tinfo["branch"])] = str(tinfo["tip"])
+            elif isinstance(snap.get("tips"), dict):
+                branches = {str(b): str(sha) for b, sha in snap["tips"].items() if sha}
+            if branches:
+                lines.append("- **git**: " + ", ".join(f"`{b}`@{sha[:8]}" for b, sha in sorted(branches.items())))
         elif name == "jobs" and isinstance(snap, dict):
-            if jobs := (snap.get("jobs") or []):
-                lines.append(f"- **jobs**: {len(jobs)} total")
+            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
+            for tag, ts in snaps:
+                if jobs := (ts.get("jobs") or []):
+                    lines.append(f"- **jobs{tag}**: {len(jobs)} total")
         elif name == "review" and isinstance(snap, dict):
-            items = snap.get("items") or []
-            if items or snap.get("require_review"):
-                lines.append(f"- **review**: require_review={snap.get('require_review', False)}, {len(items)} item(s)")
+            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
+            for tag, ts in snaps:
+                items = ts.get("items") or []
+                if items or ts.get("require_review"):
+                    lines.append(f"- **review{tag}**: require_review={ts.get('require_review', False)}, {len(items)} item(s)")
         else:
             lines.append(f"- **{name}**: {json.dumps(snap, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
-class SeatWorker:
-    """Turn loop running a seat's harness against the v4 Swarmory server and proxy."""
+class AgentWorker:
+    """Turn loop running an agent's harness against the Swarmory server and proxy."""
 
     def __init__(
         self,
         env: dict[str, str] | None = None,
-        client: SeatClient | None = None,
+        client: AgentClient | None = None,
         *,
         heartbeat_interval: float = 30.0,
         trace_flush_interval: float = 2.0,
@@ -183,13 +200,13 @@ class SeatWorker:
         check_model: bool | None = None,
     ):
         self.env = dict(os.environ if env is None else env)
-        self.client = client or SeatClient.from_env(self.env)
-        self.seat = getattr(self.client, "seat", "") or self.env.get("SWARMORY_SEAT") or ""
+        self.client = client or AgentClient.from_env(self.env)
+        self.agent = getattr(self.client, "agent", "") or self.env.get("SWARMORY_AGENT") or ""
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
         self.has_git = _env_bool(self.env, "SWARMORY_HAS_GIT", False)
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
         self.work, self.sessions, self.resumable = self.dir / "work", self.dir / "sessions", self.dir / "resumable"
-        self.conversations = (self._seat_home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
+        self.conversations = (self._agent_home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
         self.allow_resume = _env_bool(self.env, "SWARMORY_RESUME", True)
@@ -198,7 +215,7 @@ class SeatWorker:
             self.setup_cfg = json.loads(raw_setup) if raw_setup else None
         except ValueError:
             self.setup_cfg = None
-        self.hooks_midturn = _env_bool(self.env, "SWARMORY_HOOKS_MIDTURN", False)
+        self.midturn_inbox = _env_bool(self.env, "SWARMORY_MIDTURN_INBOX", False)
         self.deadline = float(self.env.get("SWARMORY_DEADLINE") or (time.time() + 3600))
         self.proxy_url = (self.env.get("SWARMORY_PROXY_URL") or self.client.url).rstrip("/")
         self.proxy_token = self.env.get("SWARMORY_PROXY_TOKEN") or ""
@@ -221,7 +238,7 @@ class SeatWorker:
     def _pause_wait(self, wait_s: Any, pauses: int) -> float:
         return max(1.0, float(wait_s or 5.0), min(self.retry_base_s * (2 ** pauses), 3600.0) if pauses else 0.0)
 
-    def _seat_home(self) -> Path:
+    def _agent_home(self) -> Path:
         raw = self.env.get("HOME")
         return Path(raw) if raw else Path.home()
 
@@ -273,9 +290,9 @@ class SeatWorker:
             **(extra or {}),
         }
         if getattr(self.client, "url", ""):
-            env.setdefault("SWARMORY_URL", self.client.url)
-        if self.seat:
-            env.setdefault("SWARMORY_SEAT", self.seat)
+            env.setdefault("SWARMORY_SERVER_URL", self.client.url)
+        if self.agent:
+            env.setdefault("SWARMORY_AGENT", self.agent)
         if getattr(self.client, "token", ""):
             env["SWARMORY_TOKEN"] = self.client.token
         bdir = str(self._ensure_cli_shim())
@@ -326,7 +343,7 @@ class SeatWorker:
             return
         except (Refused, ConnectionError, RuntimeError):
             pass
-        # S5: Configure credential.helper BEFORE fetching so bearer token is never written into .git/config.
+        # Configure credential.helper BEFORE fetching so bearer token is never written into .git/config.
         shutil.rmtree(self.work, ignore_errors=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self._git("init", "-q", "-b", branch)
@@ -341,16 +358,16 @@ class SeatWorker:
     def setup_workspace(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
-        self._seat_home().mkdir(parents=True, exist_ok=True)
+        self._agent_home().mkdir(parents=True, exist_ok=True)
         if tok := getattr(self.client, "token", ""):
-            tf = self.dir / ".seat_token"
+            tf = self.dir / ".agent_token"
             with os.fdopen(os.open(str(tf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
                 fh.write(tok + "\n")
             with contextlib.suppress(OSError):
                 tf.chmod(0o600)
         if not self.has_git:
             self._fetch_brief_md()
-            link_skills(self.work, home=self._seat_home())
+            link_skills(self.work, home=self._agent_home())
             return ""
 
         if not (self.work / ".git").is_dir():
@@ -358,13 +375,13 @@ class SeatWorker:
 
         (self.work / ".git" / "index.lock").unlink(missing_ok=True)
         for k, v in (
-            ("user.name", self.client.seat), ("user.email", f"{self.client.seat}@swarmory.local"),
+            ("user.name", self.client.agent), ("user.email", f"{self.client.agent}@swarmory.local"),
             ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"),
         ):
             self._git("config", "--local", k, v)
-        seat_refspec = "+refs/seats/*:refs/remotes/origin/seats/*"
-        if seat_refspec not in self._git("config", "--local", "--get-all", "remote.origin.fetch", check=False).splitlines():
-            self._git("config", "--local", "--add", "remote.origin.fetch", seat_refspec)
+        agent_refspec = "+refs/agents/*:refs/remotes/origin/agents/*"
+        if agent_refspec not in self._git("config", "--local", "--get-all", "remote.origin.fetch", check=False).splitlines():
+            self._git("config", "--local", "--add", "remote.origin.fetch", agent_refspec)
         self._configure_git_credentials()
         if self.reset_to:
             self._git("fetch", "-q", "origin")
@@ -372,7 +389,7 @@ class SeatWorker:
             self._git("clean", "-fd")
 
         self._fetch_brief_md()
-        link_skills(self.work, home=self._seat_home())
+        link_skills(self.work, home=self._agent_home())
         if not (self.work / "setup.sh").is_file():
             return ""
         proc = self.running = subprocess.Popen(
@@ -413,8 +430,8 @@ class SeatWorker:
             if skills_md := format_skills_section(discover_skills(self.work)):
                 parts.append(skills_md)
         with contextlib.suppress(Exception):
-            if btxt := format_brief(self.client.view_brief()):
-                parts.append(btxt)
+            if ov_txt := format_overview(self.client.state_overview()):
+                parts.append(ov_txt)
         if extra:
             parts.append(extra)
         if events_text:
@@ -428,7 +445,7 @@ class SeatWorker:
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
-        self.harness.setup(self.work, llm, model=self.model, hooks_midturn=self.hooks_midturn, config=self.setup_cfg)
+        self.harness.setup(self.work, llm, model=self.model, midturn_inbox=self.midturn_inbox, config=self.setup_cfg)
         cmd = self.harness.cmd(prompt, resume=was_resumed, model=self.model, args=self.args)
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
         out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"
@@ -436,12 +453,12 @@ class SeatWorker:
         env = self._subproc_env(
             clean=True,
             extra={
-                **self.harness.sandboxed,
+                **self.harness.sandbox_env,
                 **self.harness.env(llm),
                 "SWARMORY_TURN": str(turn),
-                "SWARMORY_URL": self.client.url,
-                "SWARMORY_SEAT": self.client.seat,
-                "SWARMORY_GROUP": self.client.group,
+                "SWARMORY_SERVER_URL": self.client.url,
+                "SWARMORY_AGENT": self.client.agent,
+                "SWARMORY_TEAM": self.client.team,
                 "SWARMORY_DIR": str(self.dir),
             },
         )
@@ -476,7 +493,7 @@ class SeatWorker:
                             pending.append(norm)
                     _flush(force=False)
 
-            rt = threading.Thread(target=_reader, name=f"trace-{self.client.seat}", daemon=True)
+            rt = threading.Thread(target=_reader, name=f"trace-{self.client.agent}", daemon=True)
             rt.start()
             try:
                 proc.wait(timeout=max(1.0, self.left()))
@@ -553,7 +570,7 @@ class SeatWorker:
                 except Exception as exc:
                     self._log_diag(f"heartbeat error: {exc}")
 
-        hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.seat}", daemon=True)
+        hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.agent}", daemon=True)
         hb_t.start()
         deferred_events: list[dict[str, Any]] = []
         stagger_wait = False
@@ -584,7 +601,7 @@ class SeatWorker:
                         )
                         if not (st == "ok" and budget_raised):
                             if st == "ok":
-                                if non_self := [ev for ev in (res.get("events") or ()) if ev.get("by") != self.seat]:
+                                if non_self := [ev for ev in (res.get("events") or ()) if ev.get("by") != self.agent]:
                                     deferred_events = (deferred_events + non_self)[-50:]
                             continue
                         budget_blocked, blocked_snap, last_budget, resumed_from_budget = False, None, cur_budget, True
@@ -604,7 +621,7 @@ class SeatWorker:
                         deferred_events = []
                         pending_prompt = ev_text or "Budget raised. Continue your work."
                     else:
-                        non_self = [ev for ev in evs if ev.get("by") != self.seat]
+                        non_self = [ev for ev in evs if ev.get("by") != self.agent]
                         has_waking = bool(res.get("wake", True)) and bool(non_self)
                         if not has_waking and not extra:
                             if non_self:
@@ -672,7 +689,7 @@ def main() -> None:
         os.setpgid(0, 0)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
-    worker = SeatWorker()
+    worker = AgentWorker()
     try:
         worker.live()
     finally:

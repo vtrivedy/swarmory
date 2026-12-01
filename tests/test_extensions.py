@@ -10,18 +10,18 @@ import httpx, pytest, uvicorn
 from swarmory.config import load_design
 from swarmory.core import Act, Refusal, Runtime
 from swarmory.extensions import (
-    ChannelsExtension, ComputeExtension, EmbargoExtension, GitRepoExtension,
+    ChannelsExtension, ComputeExtension, GitExtension, IsolateExtension,
     IssuesExtension, JobsExtension, PagesExtension,
     StaggerExtension, StallExtension, WakeExtension, WinddownExtension,
 )
-from swarmory.extensions.git_repo import build_tree, commit_tree, ls_tree_entries, run_git
+from swarmory.extensions.git import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.extensions.jobs import _run_local_cmd, build_harbor_job_config, validate_harbor_task_dir
 from swarmory.reader import fold_run_state
 from swarmory.registry import load_extensions
 from swarmory.server import create_app
 from swarmory.viewer.server import ViewerState
 
-SECRETS = {"secret": "test-hmac-secret-v4-ext", "op": "op-tok", "view": "view-tok", "gateway": "gw-tok"}
+SECRETS = {"secret": "test-hmac-secret-ext", "op": "op-tok", "view": "view-tok", "proxy": "px-tok"}
 
 
 @contextlib.contextmanager
@@ -41,10 +41,10 @@ def act_bytes(action: str, key: str, body: dict[str, Any], *, to: str | None = N
 
 
 def assert_refusal(
-    rt: Runtime, seat: str, action: str, key: str, body: dict[str, Any], kind: str | None = None, *, status: int | None = None, to: str | None = None
+    rt: Runtime, agent: str, action: str, key: str, body: dict[str, Any], kind: str | None = None, *, status: int | None = None, to: str | None = None
 ) -> Refusal:
     with pytest.raises(Refusal) as exc:
-        rt.act(seat, act_bytes(action, key, body, to=to))
+        rt.act(agent, act_bytes(action, key, body, to=to))
     if kind is not None:
         assert exc.value.kind == kind
     if status is not None:
@@ -60,10 +60,10 @@ def make_commit(store: Path, parent: str, updates: dict[str, bytes], *, mode: st
     return commit_tree(store, build_tree(store, entries), [parent], "edit", author=author)
 
 
-def push_commit(rt: Runtime, git_ext: GitRepoExtension, seat: str, sha: str) -> None:
-    ref = f"refs/seats/{seat}/head"
+def push_commit(rt: Runtime, git_ext: GitExtension, agent: str, sha: str) -> None:
+    ref = f"refs/agents/{agent}/head"
     run_git(git_ext.store_path, "update-ref", ref, sha)
-    git_ext.record_push(rt, seat, sha, ref, nbytes=128)
+    git_ext.record_push(rt, agent, sha, ref, nbytes=128)
 
 
 def make_seed(tmp_path: Path, files: dict[str, str], name: str = "seed") -> Path:
@@ -75,27 +75,27 @@ def make_seed(tmp_path: Path, files: dict[str, str], name: str = "seed") -> Path
     return seed
 
 
-def base_cfg(seats: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
-    return {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": s} if isinstance(s, str) else s for s in seats], **extra}
+def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    return {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": a} if isinstance(a, str) else a for a in agents], **extra}
 
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "chat", "group": [{"name": "all", "branch": "main"}], "seat": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "chat", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             assert not (rt.folder / "store.git").exists() and not (rt.folder / "mission.toml").exists()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                ah, bh = {"Authorization": f"Bearer {rt.seat_token('alice')}"}, {"Authorization": f"Bearer {rt.seat_token('bob')}"}
+                ah, bh = {"Authorization": f"Bearer {rt.agent_token('alice')}"}, {"Authorization": f"Bearer {rt.agent_token('bob')}"}
                 assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k1", {"text": "FYI"}))).json()["woke_count"] == 0
                 assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k2", {"channel": "general", "text": "ping @bob"}))).json()["woke_count"] == 1
                 assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k3", {"channel": "general", "text": "@all sync"}))).json()["woke_count"] == 2
                 assert (await client.post("/act", headers=ah, content=act_bytes("issues.open", "k4", {"title": "Draft", "tags": ["w"]}))).status_code == 200
                 assert (await client.post("/act", headers=bh, content=act_bytes("issues.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
-                assert (await client.get("/view/issues", headers=bh)).json()["counts"]["claimed"] == 1
-                sections = (await client.get("/view/brief", headers=ah)).json()["sections"]
-                assert {"channels", "issues"}.issubset(sections) and "git_repo" not in sections and "judge" not in sections
+                assert (await client.get("/state/issues", headers=bh)).json()["counts"]["claimed"] == 1
+                sections = (await client.get("/state/overview", headers=ah)).json()["sections"]
+                assert {"channels", "issues"}.issubset(sections) and "git" not in sections and "judge" not in sections
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
@@ -111,21 +111,21 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
         for i in range(8):
             rt.act("alice", act_bytes("channels.send", f"eng-{i}", {"channel": "eng", "text": f"msg {i}"}))
         rt.act("carol", act_bytes("channels.join", "j1", {"channel": "eng"}))
-        snap = ch_ext.snapshot({"channel": "eng"}, rt.view(viewer_seat="carol"))
+        snap = ch_ext.snapshot({"channel": "eng"}, rt.view(viewer_agent="carol"))
         assert snap["found"] is True and snap["total_messages"] == 8 and [m["text"] for m in snap["messages"]] == [f"msg {i}" for i in range(3, 8)]
 
         e_dm = rt.act("alice", act_bytes("channels.send", "dm-1", {"text": "secret dm", "thread_id": "dm-th"}, to="bob"))
         assert rt.woke_count(e_dm.seq) == 1
         assert any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("bob", after=0, limit=100)["events"])
         assert not any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("carol", after=0, limit=100)["events"])
-        assert ch_ext.snapshot({"thread_id": "dm-th"}, rt.view(viewer_seat="carol"))["found"] is False
-        assert "secret dm" not in json.dumps(ch_ext.snapshot({}, rt.view(viewer_seat="carol")))
+        assert ch_ext.snapshot({"thread_id": "dm-th"}, rt.view(viewer_agent="carol"))["found"] is False
+        assert "secret dm" not in json.dumps(ch_ext.snapshot({}, rt.view(viewer_agent="carol")))
 
 
 def test_issues_concurrency_dag_and_leases(tmp_path: Path):
-    seats = [{"name": f"worker-{i}", "group": "all"} for i in range(25)]
+    agents = [{"name": f"worker-{i}", "team": "default"} for i in range(25)]
     issues_ext = IssuesExtension(lease_seconds=0.06)
-    with open_rt(tmp_path / "issues-run", base_cfg(seats), [issues_ext]) as rt:
+    with open_rt(tmp_path / "issues-run", base_cfg(agents), [issues_ext]) as rt:
         for i in range(8):
             rt.act("worker-0", act_bytes("issues.open", f"o-{i}", {"title": f"Task {i}", "tags": ["core"], "priority": i}))
         rt.act("worker-0", act_bytes("issues.open", "o-dep", {"title": "Final", "tags": ["core"], "needs": ["i1", "i2"]}))
@@ -134,7 +134,7 @@ def test_issues_concurrency_dag_and_leases(tmp_path: Path):
         def race(idx: int) -> tuple[str | None, str | None]:
             try:
                 ev = rt.act(f"worker-{idx}", act_bytes("issues.claim_next", f"r-{idx}", {"tags": ["core"]}))
-                return issues_ext.claimed_issue_for_seq(ev.seq, "all"), None
+                return issues_ext.claimed_issue_for_seq(ev.seq, "default"), None
             except Refusal as ref:
                 return None, ref.kind
 
@@ -162,24 +162,24 @@ def test_issues_concurrency_dag_and_leases(tmp_path: Path):
         assert any(e.kind == "issues.lease_expired" and e.body["id"] == "i9" and e.body["previous_assignee"] == "worker-1" for e in rt.log.iter_events())
 
         rt.act("worker-2", act_bytes("issues.claim", "c-i9-w2", {"id": "i9"}))
-        rt.op({"action": "remove", "key": "rm-w2", "seat": "worker-2"})
+        rt.op({"action": "remove", "key": "rm-w2", "agent": "worker-2"})
         iss9 = next(i for i in issues_ext.snapshot({}, rt.view())["issues"] if i["id"] == "i9")
         assert iss9["assignee"] is None and iss9["ready"] is True
 
 
 @pytest.mark.asyncio
-async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
+async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
-    design = load_design({"kit": "team", "group": [{"name": "all", "branch": "main"}], "seat": [{"name": "alice"}, {"name": "bob"}]})
+    design = load_design({"kit": "code", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
-    git_ext, review_ext = next(e for e in exts if e.name == "git_repo"), next(e for e in exts if e.name == "review")
+    git_ext, review_ext = next(e for e in exts if e.name == "git"), next(e for e in exts if e.name == "review")
 
-    with open_rt(tmp_path / "team-run", design, exts) as rt:
-        async def land_new(seat: str, parent: str, updates: dict[str, bytes], key: str, *, mode: str = "100644") -> str:
-            sha = make_commit(git_ext.store_path, parent, updates, mode=mode, author=seat)
-            push_commit(rt, git_ext, seat, sha)
-            rt.act(seat, act_bytes("git.land", key, {"commit": sha}))
+    with open_rt(tmp_path / "code-run", design, exts) as rt:
+        async def land_new(agent: str, parent: str, updates: dict[str, bytes], key: str, *, mode: str = "100644") -> str:
+            sha = make_commit(git_ext.store_path, parent, updates, mode=mode, author=agent)
+            push_commit(rt, git_ext, agent, sha)
+            rt.act(agent, act_bytes("git.land", key, {"commit": sha}))
             await git_ext.drain()
             return sha
 
@@ -196,7 +196,7 @@ async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             assert server.started
 
             work = tmp_path / "alice-clone"
-            git_url = f"http://alice:{rt.seat_token('alice')}@127.0.0.1:{port}/git"
+            git_url = f"http://alice:{rt.agent_token('alice')}@127.0.0.1:{port}/git"
             assert (await asyncio.to_thread(subprocess.run, ["git", "clone", "-q", git_url, str(work)], capture_output=True)).returncode == 0
             (work / "alice.txt").write_text("from alice\n", encoding="utf-8")
             gcfg = ["git", "-C", str(work), "-c", "user.name=alice", "-c", "user.email=alice@swarmory"]
@@ -204,17 +204,17 @@ async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             subprocess.run([*gcfg, "commit", "-q", "-m", "add alice"], check=True)
             sha_a = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
 
-            for ref, ok in (("HEAD:refs/heads/main", False), ("HEAD:refs/seats/bob/head", False), ("HEAD:refs/seats/alice/head", True)):
+            for ref, ok in (("HEAD:refs/heads/main", False), ("HEAD:refs/agents/bob/head", False), ("HEAD:refs/agents/alice/head", True)):
                 rc = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", ref], capture_output=True)).returncode
                 assert (rc == 0) is ok
-            assert git_ext.has_push("alice", sha_a, group="all")
+            assert git_ext.has_push("alice", sha_a, team="default")
 
             # max_push_bytes=0 disables push size cap (must not reject with HTTP 413)
             git_ext.max_push_bytes = 0
             (work / "zero_cap.txt").write_text("ok\n", encoding="utf-8")
             subprocess.run([*gcfg, "add", "zero_cap.txt"], check=True)
             subprocess.run([*gcfg, "commit", "-q", "-m", "zero cap"], check=True)
-            assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/seats/alice/head"], capture_output=True)).returncode == 0
+            assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/agents/alice/head"], capture_output=True)).returncode == 0
 
             base_tip = git_ext.branch_tip("main")
             assert base_tip is not None
@@ -242,11 +242,11 @@ async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             sha_r1 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"v1\n"}, author="alice")
             push_commit(rt, git_ext, "alice", sha_r1)
             assert_refusal(rt, "alice", "git.land", "l-r0", {}, "review_required", status=403)
-            assert_refusal(rt, "alice", "review.approve", "self", {"commit": sha_r1, "verdict": "approve", "text": "lgtm"}, "self_review")
-            rt.act("bob", act_bytes("review.approve", "rc", {"commit": sha_r1, "verdict": "request_changes", "text": "fix"}))
+            assert_refusal(rt, "alice", "review.submit", "self", {"commit": sha_r1, "verdict": "approve", "text": "lgtm"}, "self_review")
+            rt.act("bob", act_bytes("review.submit", "rc", {"commit": sha_r1, "verdict": "request_changes", "text": "fix"}))
             assert_refusal(rt, "alice", "git.land", "l-r1", {"commit": sha_r1}, "changes_requested")
 
-            rt.act("bob", act_bytes("review.approve", "ok", {"commit": sha_r1, "verdict": "approve", "text": "ok"}))
+            rt.act("bob", act_bytes("review.submit", "ok", {"commit": sha_r1, "verdict": "approve", "text": "ok"}))
             sha_r2 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"unreviewed\n"}, author="alice")
             rt.act("alice", act_bytes("git.land", "l-r2", {"commit": "HEAD"}))
             push_commit(rt, git_ext, "alice", sha_r2)
@@ -303,7 +303,7 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
     seed_dir, run_dir = make_seed(tmp_path, {"t/ver.txt": "main\n"}), tmp_path / "jobs-run"
     cfg = base_cfg(["alice", "bob", "carol"], seed_path=str(seed_dir))
-    git1, jobs1 = GitRepoExtension(seed_path=seed_dir), JobsExtension(max_concurrent_swarm=2, max_concurrent_per_seat=1, runner_fn=runner)
+    git1, jobs1 = GitExtension(seed_path=seed_dir), JobsExtension(max_concurrent_swarm=2, max_concurrent_per_agent=1, runner_fn=runner)
     with open_rt(run_dir, cfg, [git1, jobs1]) as rt1:
         app1 = create_app(rt1)
         async with app1.router.lifespan_context(app1):
@@ -311,12 +311,12 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
             assert_refusal(rt1, "alice", "jobs.run", "bad-cmd", {"path": "t", "cmd": ["env"]}, status=403)
             push_commit(rt1, git1, "alice", make_commit(git1.store_path, git1.branch_tip("main"), {"t/ver.txt": b"alice-pin\n"}, author="alice"))
 
-            rt1.act("alice", act_bytes("jobs.run", "j1", {"path": "t", "agent": "oracle"}))
+            rt1.act("alice", act_bytes("jobs.run", "j1", {"path": "t", "harbor_agent": "oracle"}))
             await asyncio.wait_for(started.wait(), timeout=2.0)
-            assert_refusal(rt1, "alice", "jobs.run", "j2", {"path": "t", "agent": "oracle"}, "too_many_jobs", status=429)
+            assert_refusal(rt1, "alice", "jobs.run", "j2", {"path": "t", "harbor_agent": "oracle"}, "too_many_jobs", status=429)
 
-            rt1.act("bob", act_bytes("jobs.run", "j3", {"path": "t", "agent": "oracle"}))
-            assert_refusal(rt1, "carol", "jobs.run", "j4", {"path": "t", "agent": "oracle"}, "too_many_jobs")
+            rt1.act("bob", act_bytes("jobs.run", "j3", {"path": "t", "harbor_agent": "oracle"}))
+            assert_refusal(rt1, "carol", "jobs.run", "j4", {"path": "t", "harbor_agent": "oracle"}, "too_many_jobs")
 
             release.set()
             await jobs1.drain()
@@ -326,14 +326,14 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
     replayed: list[str] = []
     jobs2 = JobsExtension(runner_fn=lambda j, _w, _t: (replayed.append(j["id"]) or {"ok": True, "passed": 1, "total": 1}))
-    with open_rt(run_dir, cfg, [GitRepoExtension(seed_path=seed_dir), jobs2]) as rt2:
+    with open_rt(run_dir, cfg, [GitExtension(seed_path=seed_dir), jobs2]) as rt2:
         app2 = create_app(rt2)
         async with app2.router.lifespan_context(app2):
             await jobs2.drain()
             assert replayed == []
 
     jobs_c = JobsExtension(allow_cmd=True)
-    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [GitRepoExtension(seed_path=seed_dir), jobs_c]) as rt_c:
+    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [GitExtension(seed_path=seed_dir), jobs_c]) as rt_c:
         app_c = create_app(rt_c)
         async with app_c.router.lifespan_context(app_c):
             t0 = time.monotonic()
@@ -345,105 +345,105 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_eval_kit_judge_embargo_sutva_holdout_and_replay(tmp_path: Path):
+async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"sol.py": "VALUE = 1\n", "frozen.txt": "keep\n"})
     design = load_design({
-        "kit": "eval", "tick": {"driver": "lockstep", "period": 30},
-        "group": [{"name": "group_a", "branch": "group_a"}, {"name": "group_b", "branch": "group_b"}],
-        "seat": [{"name": "a1", "group": "group_a"}, {"name": "a2", "group": "group_a"}, {"name": "b1", "group": "group_b"}],
+        "kit": "eval", "tick": {"driver": "lockstep", "interval_seconds": 30},
+        "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
+        "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
     })
     design["seed_path"] = str(seed_dir)
     design["mission"] = {"frozen": ["frozen.txt"], "target": [{"id": "t1", "better": "higher", "metric": "fraction", "paths": ["sol.py"], "landing": "replace"}]}
     exts = [ChannelsExtension(), IssuesExtension(), *load_extensions(design["extension"])[0]]
-    git_ext, judge_ext, emb_ext = (next(e for e in exts if e.name == n) for n in ("git_repo", "judge", "embargo"))
+    git_ext, judge_ext, iso_ext = (next(e for e in exts if e.name == n) for n in ("git", "judge", "isolate"))
     judge_ext.grader_fn = lambda _c, store, sha, _t, _sz, _s: {"ok": True, "score": float(int(run_git(store, "show", f"{sha}:sol.py").split("=")[1].strip()))}
-    judge_ext.holdout_k = 3
+    judge_ext.holdout_runs = 3
 
     run_dir = tmp_path / "eval-run"
     with open_rt(run_dir, design, exts) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
-            assert git_ext.embargo_active is True and (rt.folder / "views" / "group_a.git").is_dir() and (rt.folder / "views" / "group_b.git").is_dir()
+            assert git_ext.isolated is True and (rt.folder / "views" / "team_a.git").is_dir() and (rt.folder / "views" / "team_b.git").is_dir()
             rt.act("a1", act_bytes("issues.open", "oa1", {"title": "A plan"}))
             rt.act("b1", act_bytes("issues.open", "ob1", {"title": "B plan"}))
             rt.act("a1", act_bytes("channels.send", "ca1", {"channel": "general", "text": "A secret"}))
             rt.act("b1", act_bytes("channels.send", "cb1", {"channel": "general", "text": "B secret"}))
 
-            assert assert_refusal(rt, "a1", "channels.send", "x1", {"text": "leak"}, to="b1").kind == assert_refusal(rt, "a1", "channels.send", "x2", {"text": "leak"}, to="no_such_seat").kind
-            assert emb_ext.validate(Act("a1", "channels.send", "a.channels.send", "k", "b1", None, "group_a", {"text": "x"}), rt.view(viewer_seat="a1")).kind == "embargoed"
+            assert assert_refusal(rt, "a1", "channels.send", "x1", {"text": "leak"}, to="b1").kind == assert_refusal(rt, "a1", "channels.send", "x2", {"text": "leak"}, to="no_such_agent").kind
+            assert iso_ext.validate(Act("a1", "channels.send", "a.channels.send", "k", "b1", None, "team_a", {"text": "x"}), rt.view(viewer_agent="a1")).kind == "cross_team_blocked"
 
-            view_a = rt.view(viewer_seat="a1")
+            view_a = rt.view(viewer_agent="a1")
             for ext in exts:
                 dumped = json.dumps(ext.snapshot({}, view_a))
                 assert "B secret" not in dumped and "B plan" not in dumped
                 with pytest.raises(PermissionError):
-                    ext.snapshot({"group": "group_b"}, view_a)
+                    ext.snapshot({"team": "team_b"}, view_a)
             with pytest.raises(PermissionError):
-                view_a.ext_state("judge", group="group_b")
+                view_a.ext_state("judge", team="team_b")
 
             deliv_a = rt.deliver("a2", after=0, limit=100)
-            assert all(e["group"] == "group_a" for e in deliv_a["events"]) and "B secret" not in json.dumps(deliv_a)
+            assert all(e["team"] == "team_a" for e in deliv_a["events"]) and "B secret" not in json.dumps(deliv_a)
 
-            sha_a = make_commit(git_ext.store_path, git_ext.branch_tip("group_a"), {"sol.py": b"VALUE = 42\n"}, author="a1")
-            sha_b = make_commit(git_ext.store_path, git_ext.branch_tip("group_b"), {"sol.py": b"VALUE = 99\n"}, author="b1")
+            sha_a = make_commit(git_ext.store_path, git_ext.branch_tip("team_a"), {"sol.py": b"VALUE = 42\n"}, author="a1")
+            sha_b = make_commit(git_ext.store_path, git_ext.branch_tip("team_b"), {"sol.py": b"VALUE = 99\n"}, author="b1")
             push_commit(rt, git_ext, "a1", sha_a)
             push_commit(rt, git_ext, "b1", sha_b)
             rt.act("a1", act_bytes("judge.submit", "sa", {"target": "t1", "commit": sha_a}))
             rt.act("b1", act_bytes("judge.submit", "sb", {"target": "t1", "commit": sha_b}))
             await judge_ext.drain()
-            assert judge_ext.before_tick(rt) is True and git_ext.branch_tip("group_a") == sha_a and git_ext.branch_tip("group_b") == sha_b
-            assert run_git(git_ext.group_view_path("group_a"), "cat-file", "-e", sha_b, check=False) is None
-            assert run_git(git_ext.group_view_path("group_b"), "cat-file", "-e", sha_a, check=False) is None
-            assert judge_ext.snapshot({}, view_a)["standing"]["group_a:t1"]["score"] == 42.0
+            assert judge_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_a and git_ext.branch_tip("team_b") == sha_b
+            assert run_git(git_ext.team_view_path("team_a"), "cat-file", "-e", sha_b, check=False) is None
+            assert run_git(git_ext.team_view_path("team_b"), "cat-file", "-e", sha_a, check=False) is None
+            assert judge_ext.snapshot({}, view_a)["best"]["team_a:t1"]["score"] == 42.0
 
         cur_a = rt.deliver("a1", after=0)["cursor"]
-        sealed = {e.group: e.body for e in rt.log.iter_events() if e.kind == "judge.sealed"}
-        assert sealed["group_a"]["scores"] == [42.0, 42.0, 42.0] and sealed["group_b"]["scores"] == [99.0, 99.0, 99.0]
+        holdout = {e.team: e.body for e in rt.log.iter_events() if e.kind == "judge.holdout"}
+        assert holdout["team_a"]["scores"] == [42.0, 42.0, 42.0] and holdout["team_b"]["scores"] == [99.0, 99.0, 99.0]
         snap_before = {e.name: e.snapshot({}, rt.view()) for e in exts if e.name in ("channels", "issues")}
 
     exts2 = [ChannelsExtension(), IssuesExtension(), *load_extensions(design["extension"])[0]]
-    emb2, judge2 = next(e for e in exts2 if e.name == "embargo"), next(e for e in exts2 if e.name == "judge")
+    iso2, judge2 = next(e for e in exts2 if e.name == "isolate"), next(e for e in exts2 if e.name == "judge")
     with open_rt(run_dir, design, exts2) as rt2:
-        assert emb2.visible_count("group_a") == cur_a
+        assert iso2.visible_count("team_a") == cur_a
         assert next(e for e in exts2 if e.name == "channels").snapshot({}, rt2.view()) == snap_before["channels"]
         assert next(e for e in exts2 if e.name == "issues").snapshot({}, rt2.view()) == snap_before["issues"]
-        assert judge2.snapshot({}, rt2.view(viewer_seat="a1"))["standing"]["group_a:t1"]["score"] == 42.0
-        assert judge2.snapshot({}, rt2.view(viewer_seat="b1"))["standing"]["group_b:t1"]["score"] == 99.0
+        assert judge2.snapshot({}, rt2.view(viewer_agent="a1"))["best"]["team_a:t1"]["score"] == 42.0
+        assert judge2.snapshot({}, rt2.view(viewer_agent="b1"))["best"]["team_b:t1"]["score"] == 99.0
         rt2.act("a1", act_bytes("channels.send", "ca2", {"text": "after replay"}))
         assert any(e["body"].get("text") == "after replay" for e in rt2.deliver("a1", after=cur_a)["events"])
 
 
-def test_embargo_share_every_and_share_only(tmp_path: Path):
-    cfg = {"embargo": True, "groups": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "seats": [{"name": "a1", "group": "ta"}, {"name": "b1", "group": "tb"}]}
-    with open_rt(tmp_path / "share", cfg, [EmbargoExtension(share_every=2, share_only=["a.issues.open"]), ChannelsExtension(), IssuesExtension()]) as rt:
+def test_isolate_share_every_and_share_only(tmp_path: Path):
+    cfg = {"isolate": True, "teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "agents": [{"name": "a1", "team": "ta"}, {"name": "b1", "team": "tb"}]}
+    with open_rt(tmp_path / "share", cfg, [IsolateExtension(share_every=2, share_only=["a.issues.open"]), ChannelsExtension(), IssuesExtension()]) as rt:
         rt.act("a1", act_bytes("channels.send", "m1", {"text": "private chatter"}))
         rt.act("a1", act_bytes("issues.open", "i1", {"title": "verified result"}))
         rt.step_tick()
         rt.step_tick()
         deliv_b = rt.deliver("b1", after=0, limit=100)
-        releases = [e for e in deliv_b["events"] if e["kind"] == "embargo.release"]
-        assert len(releases) == 1 and releases[0]["body"]["kind"] == "a.issues.open" and "private chatter" not in json.dumps(deliv_b)
+        shares = [e for e in deliv_b["events"] if e["kind"] == "isolate.share"]
+        assert len(shares) == 1 and shares[0]["body"]["kind"] == "a.issues.open" and "private chatter" not in json.dumps(deliv_b)
 
 
 def test_stagger_stall_winddown_and_wake(tmp_path: Path):
     stag_s = StaggerExtension(batch_size=4)
-    with open_rt(tmp_path / "small", base_cfg(["s1", "s2"]), [stag_s]) as rt_s:
-        assert stag_s.snapshot({}, rt_s.view())["dormant"] is True and stag_s.wake("s2", 1, rt_s.view(viewer_seat="s2")) == 0
+    with open_rt(tmp_path / "small", base_cfg(["a1", "a2"]), [stag_s]) as rt_s:
+        assert stag_s.snapshot({}, rt_s.view())["dormant"] is True and stag_s.wake("a2", 1, rt_s.view(viewer_agent="a2")) == 0
 
     stag = StaggerExtension(batch_size=2, max_wait_seconds=60.0, max_wait_ticks=10)
-    exts = [IssuesExtension(), stag, StallExtension(activity_timeout_ticks=3, heartbeat_timeout=30.0), WinddownExtension(wall_seconds_left=30.0, ticks_left=2, budget_frac=0.9), WakeExtension(max_wakes=5)]
-    with open_rt(tmp_path / "policy", base_cfg(["s0", "s1", "s2", "s3"], seconds=20.0, budget={"usd": 10.0, "ticks": 5}), exts) as rt:
-        assert stag.wake("s0", 1, rt.view(viewer_seat="s0")) == 0 and stag.wake("s2", 1, rt.view(viewer_seat="s2")) == 1
-        rt.act("s0", act_bytes("issues.open", "o1", {"title": "Work"}))
-        assert stag.wake("s2", 1, rt.view(viewer_seat="s2")) == 0
+    exts = [IssuesExtension(), stag, StallExtension(activity_timeout_ticks=3, heartbeat_timeout=30.0), WinddownExtension(warn_seconds_left=30.0, ticks_left=2, budget_threshold=0.9), WakeExtension(max_turns=5)]
+    with open_rt(tmp_path / "policy", base_cfg(["a0", "a1", "a2", "a3"], seconds=20.0, budget={"usd": 10.0, "ticks": 5}), exts) as rt:
+        assert stag.wake("a0", 1, rt.view(viewer_agent="a0")) == 0 and stag.wake("a2", 1, rt.view(viewer_agent="a2")) == 1
+        rt.act("a0", act_bytes("issues.open", "o1", {"title": "Work"}))
+        assert stag.wake("a2", 1, rt.view(viewer_agent="a2")) == 0
 
-        assert rt.woke_count(rt.act("s1", act_bytes("issues.claim", "c1", {"id": "i1"})).seq) == 0
-        e_cmt = rt.act("s1", act_bytes("issues.comment", "cm1", {"id": "i1", "text": "ping"}))
-        assert rt.woke_count(e_cmt.seq) == 1 and rt.deliver("s0", after=e_cmt.seq - 1)["wake"] is True and rt.deliver("s2", after=e_cmt.seq - 1)["wake"] is False
-        e_conf = rt.append("git_repo", "git.conflict", {"branch": "main", "commit": "a" * 40, "by": "s0", "reason": "conflict"}, key="cf1", group="all")
-        assert rt.woke_count(e_conf.seq) == 1 and rt.deliver("s0", after=e_conf.seq - 1)["wake"] is True and rt.deliver("s1", after=e_conf.seq - 1)["wake"] is False
+        assert rt.woke_count(rt.act("a1", act_bytes("issues.claim", "c1", {"id": "i1"})).seq) == 0
+        e_cmt = rt.act("a1", act_bytes("issues.comment", "cm1", {"id": "i1", "text": "ping"}))
+        assert rt.woke_count(e_cmt.seq) == 1 and rt.deliver("a0", after=e_cmt.seq - 1)["wake"] is True and rt.deliver("a2", after=e_cmt.seq - 1)["wake"] is False
+        e_conf = rt.append("git", "git.conflict", {"branch": "main", "commit": "a" * 40, "by": "a0", "reason": "conflict"}, key="cf1", team="default")
+        assert rt.woke_count(e_conf.seq) == 1 and rt.deliver("a0", after=e_conf.seq - 1)["wake"] is True and rt.deliver("a1", after=e_conf.seq - 1)["wake"] is False
 
-        rt.internal_charge({"call_id": "c1", "seat": "s0", "usd": 9.2, "tokens": 100})
+        rt.internal_charge({"call_id": "c1", "agent": "a0", "usd": 9.2, "tokens": 100})
         for _ in range(3):
             rt.step_tick()
         evs = rt.log.iter_events()
@@ -452,15 +452,15 @@ def test_stagger_stall_winddown_and_wake(tmp_path: Path):
         assert all("push and submit" not in e.body["text"].lower() for e in wind) and any(e.kind == "stall.notice" for e in evs)
 
 
-def test_pages_inline_git_sutva_and_offline_viewer(tmp_path: Path):
+def test_pages_inline_git_isolation_and_offline_viewer(tmp_path: Path):
     assert {e.name for e in load_extensions([{"use": "pages"}, {"use": "compute"}])[0]} == {"pages", "compute"}
 
     seed_dir = make_seed(tmp_path, {"reports/index.html": "<h1>Git</h1>\n", "reports/big.html": "x" * 600})
-    git_ext, pages_ext = GitRepoExtension(seed_path=seed_dir), PagesExtension(max_pages=2, max_page_bytes=200)
+    git_ext, pages_ext = GitExtension(seed_path=seed_dir), PagesExtension(max_pages=2, max_page_bytes=200)
     run_dir = tmp_path / "pages-run"
-    cfg = {"embargo": True, "seed_path": str(seed_dir), "groups": [{"name": "ga", "branch": "ga"}, {"name": "gb", "branch": "gb"}], "seats": [{"name": "a1", "group": "ga"}, {"name": "b1", "group": "gb"}]}
-    with open_rt(run_dir, cfg, [EmbargoExtension(), git_ext, pages_ext]) as rt:
-        git_ext.init_store(run_dir, seed_path=seed_dir, groups=cfg["groups"], embargo_active=True)
+    cfg = {"isolate": True, "seed_path": str(seed_dir), "teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "agents": [{"name": "a1", "team": "ta"}, {"name": "b1", "team": "tb"}]}
+    with open_rt(run_dir, cfg, [IsolateExtension(), git_ext, pages_ext]) as rt:
+        git_ext.init_store(run_dir, seed_path=seed_dir, teams=cfg["teams"], isolated=True)
         for key, body, kind in (
             ("p-none", {"slug": "s1", "title": "T", "format": "markdown"}, "bad_schema"),
             ("p-both", {"slug": "s1", "title": "T", "format": "html", "body": "<p>a</p>", "path": "reports/index.html"}, "bad_schema"),
@@ -472,17 +472,17 @@ def test_pages_inline_git_sutva_and_offline_viewer(tmp_path: Path):
 
         rt.act("a1", act_bytes("pages.publish", "p1", {"slug": "notes", "title": "v1", "format": "markdown", "body": "# v1"}))
         rt.act("a1", act_bytes("pages.publish", "p2", {"slug": "notes", "title": "v2", "format": "markdown", "body": "# v2"}))
-        push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ga"), {"reports/index.html": b"<h1>Pushed HTML</h1>"}, author="a1"))
+        push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML</h1>"}, author="a1"))
 
-        rt.act("b1", act_bytes("pages.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "group b only"}))
+        rt.act("b1", act_bytes("pages.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "team b only"}))
         rt.act("a1", act_bytes("pages.publish", "p3", {"slug": "dash", "title": "Dash", "format": "html", "path": "reports/index.html", "pin": True}))
         assert_refusal(rt, "a1", "pages.publish", "p4", {"slug": "extra", "title": "Extra", "format": "markdown", "body": "over"}, "too_many_pages", status=429)
 
-        snap_a = pages_ext.snapshot({}, rt.view(viewer_seat="a1"))
+        snap_a = pages_ext.snapshot({}, rt.view(viewer_agent="a1"))
         assert snap_a["pinned"] == "dash" and snap_a["_html"] == "<h1>Pushed HTML</h1>"
-        assert next(p for p in snap_a["_pages"] if p["slug"] == "notes")["version"] == 2 and "group b only" not in json.dumps(snap_a)
+        assert next(p for p in snap_a["_pages"] if p["slug"] == "notes")["version"] == 2 and "team b only" not in json.dumps(snap_a)
         with pytest.raises(PermissionError):
-            pages_ext.snapshot({"group": "gb"}, rt.view(viewer_seat="a1"))
+            pages_ext.snapshot({"team": "tb"}, rt.view(viewer_agent="a1"))
 
     folded = fold_run_state(run_dir)["sections"]["pages"]
     viewer_pages = ViewerState(run_dir=run_dir).summary(force=True)["sections"]["pages"]
@@ -502,12 +502,12 @@ def test_compute_ceiling_refusals(tmp_path: Path, cfg_kw: dict[str, Any], body: 
 
 
 @pytest.mark.asyncio
-async def test_compute_passthrough_gpu_clear_embargo_and_replay(tmp_path: Path):
+async def test_compute_passthrough_gpu_clear_isolate_and_replay(tmp_path: Path):
     run_dir = tmp_path / "comp-run"
-    cfg = {"embargo": True, "groups": [{"name": "ga", "branch": "ga"}, {"name": "gb", "branch": "gb"}], "seats": [{"name": "a1", "group": "ga"}, {"name": "b1", "group": "gb"}]}
+    cfg = {"isolate": True, "teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "agents": [{"name": "a1", "team": "ta"}, {"name": "b1", "team": "tb"}]}
     ops_live: list[str] = []
-    comp1 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_seat=2)
-    with open_rt(run_dir, cfg, [EmbargoExtension(), comp1]) as rt1:
+    comp1 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_agent=2)
+    with open_rt(run_dir, cfg, [IsolateExtension(), comp1]) as rt1:
         app1 = create_app(rt1, op_callback=lambda ev: ops_live.append(ev.kind))
         async with app1.router.lifespan_context(app1):
             rt1.act("a1", act_bytes("compute.resize", "r1", {"cpu": 8.0, "memory": 16384, "gpu": "L4", "reason": "train"}))
@@ -516,21 +516,21 @@ async def test_compute_passthrough_gpu_clear_embargo_and_replay(tmp_path: Path):
 
             rt1.act("b1", act_bytes("compute.resize", "rb1", {"cpu": 4.0, "gpu": "A10G"}))
             await asyncio.sleep(0.05)
-            snap_a = comp1.snapshot({}, rt1.view(viewer_seat="a1"))
-            assert snap_a["seats"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384} and snap_a["seats"]["a1"]["resizes"] == 2 and "b1" not in snap_a["seats"]
+            snap_a = comp1.snapshot({}, rt1.view(viewer_agent="a1"))
+            assert snap_a["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384} and snap_a["agents"]["a1"]["resizes"] == 2 and "b1" not in snap_a["agents"]
             with pytest.raises(PermissionError):
-                comp1.snapshot({"group": "gb"}, rt1.view(viewer_seat="a1"))
+                comp1.snapshot({"team": "tb"}, rt1.view(viewer_agent="a1"))
             assert ops_live.count("op.restart") == 3
 
     ops_replay: list[str] = []
-    comp2 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_seat=2)
-    with open_rt(run_dir, cfg, [EmbargoExtension(), comp2]) as rt2:
+    comp2 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_agent=2)
+    with open_rt(run_dir, cfg, [IsolateExtension(), comp2]) as rt2:
         app2 = create_app(rt2, op_callback=lambda ev: ops_replay.append(ev.kind))
         async with app2.router.lifespan_context(app2):
             await asyncio.sleep(0.05)
             assert ops_replay == []
-            assert comp2.snapshot({}, rt2.view(viewer_seat="a1"))["seats"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
-            assert comp2.snapshot({}, rt2.view(viewer_seat="b1"))["seats"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
+            assert comp2.snapshot({}, rt2.view(viewer_agent="a1"))["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
+            assert comp2.snapshot({}, rt2.view(viewer_agent="b1"))["agents"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
 
 
 def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
@@ -545,8 +545,8 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     tdir.mkdir(parents=True)
     (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n', encoding="utf-8")
     jcfg, jerr = build_harbor_job_config(
-        {"path": "tasks/t1", "agent": "claude-code", "model": "claude-sonnet-5-5", "attempts": 3},
-        tmp_path / "repo", harbor_env="modal", job_name="r1-all-j1",
+        {"path": "tasks/t1", "harbor_agent": "claude-code", "model": "claude-sonnet-5-5", "attempts": 3},
+        tmp_path / "repo", harbor_env="modal", job_name="r1-default-j1",
         proxy_url="https://proxy.example.modal.run", proxy_token="job-proxy-tok",
     )
     assert jerr is None and jcfg is not None
@@ -556,20 +556,20 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     assert "proxy.example.modal.run" in jcfg["agents"][0]["extra_allowed_hosts"]
     assert "proxy.example.modal.run" in jcfg["environment"]["extra_allowed_hosts"]
     _, loop_err = build_harbor_job_config(
-        {"path": "tasks/t1", "agent": "claude-code", "attempts": 1},
-        tmp_path / "repo", harbor_env="modal", job_name="r1-all-j2",
+        {"path": "tasks/t1", "harbor_agent": "claude-code", "attempts": 1},
+        tmp_path / "repo", harbor_env="modal", job_name="r1-default-j2",
         proxy_url="http://127.0.0.1:9000", proxy_token="tok",
     )
     assert loop_err and "loopback" in loop_err
 
     ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml")
-    assert len(ef["seats"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
+    assert len(ef["agents"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
 
     m_dir = tmp_path / "mission_auto"
     m_dir.mkdir()
-    (m_dir / "design.toml").write_text('kit = "team"\n[[seat]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
+    (m_dir / "design.toml").write_text('kit = "code"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
     (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
-    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, team=None, kit="team", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), keep_agent_docs=False)
+    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, agents=None, kit="code", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), keep_agent_docs=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:
         assert ns.design == str((m_dir / "design.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"
@@ -579,7 +579,7 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
 
     live_dir = tmp_path / "live_modal_run"
     live_dir.mkdir()
-    (live_dir / "live.json").write_text(json.dumps({"url": "https://example.modal.run", "view_token": "vt-1"}), encoding="utf-8")
+    (live_dir / "live.json").write_text(json.dumps({"server_url": "https://example.modal.run", "view_token": "vt-1"}), encoding="utf-8")
 
     class _Resp(io.BytesIO):
         def __enter__(self): return self
@@ -587,26 +587,26 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
 
     def _fake_urlopen(req, timeout=15.0):
         assert req.headers.get("Authorization") == "Bearer vt-1"
-        return _Resp(json.dumps({"last_seq": 1, "events": [{"seq": 1, "ts": 100.0, "tick": 0, "by": "core", "kind": "sys.boot", "body": {"run_id": "r-live", "seats": []}}]}).encode())
+        return _Resp(json.dumps({"last_seq": 1, "events": [{"seq": 1, "ts": 100.0, "tick": 0, "by": "core", "kind": "sys.boot", "body": {"run_id": "r-live", "agents": []}}]}).encode())
 
     monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
     evs, last_seq = iter_sqlite_events(live_dir)
     assert last_seq == 1 and len(evs) == 1 and evs[0].kind == "sys.boot"
 
-    with open_rt(tmp_path / "iss_hint", {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "a", "group": "all"}]}, [IssuesExtension()]) as rt:
+    with open_rt(tmp_path / "iss_hint", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "a", "team": "default"}]}, [IssuesExtension()]) as rt:
         rt.act("a", act_bytes("issues.open", "o1", {"title": "Task one"}))
         with pytest.raises(Refusal) as exc:
             rt.act("a", act_bytes("issues.claim", "c1", {"id": "99"}))
         assert "i1" in exc.value.text
 
 
-def test_cli_act_body_plain_text_and_json_envelope():
-    """Regression for #14 item 2: --body works as plain text on issues.open/pages.publish and keeps JSON envelope compatibility."""
+def test_cli_act_body_plain_text_and_json_payload():
+    """--body is strictly the text body field; --json passes raw JSON object payloads merged with extra flags."""
     from swarmory.cli import _parse_act_body, build_parser
 
     def parse_cli(argv: list[str]) -> dict[str, Any]:
         ns, extra = build_parser().parse_known_args(["act", *argv])
-        return _parse_act_body(ns.action, ns.json_body, ns.body, extra)
+        return _parse_act_body(ns.action, ns.json_payload, ns.body, extra)
 
     assert parse_cli(["issues.open", "--title", "Fix bug", "--body", "Scope and files", "--tags", "calc"]) == {
         "title": "Fix bug", "tags": ["calc"], "body": "Scope and files",
@@ -619,72 +619,68 @@ def test_cli_act_body_plain_text_and_json_envelope():
     assert parse_cli(["pages.publish", "--slug", "rep", "--title", "Rep", "--format", "markdown", "--body", "- bullet\n- item 2"]) == {
         "slug": "rep", "title": "Rep", "format": "markdown", "body": "- bullet\n- item 2",
     }
-    assert parse_cli(["issues.open", "--body", '{"title": "From JSON", "body": "details"}']) == {
+    assert parse_cli(["issues.open", "--json", '{"title": "From JSON", "body": "details"}']) == {
         "title": "From JSON", "body": "details",
     }
-    assert parse_cli(["issues.open", "--json-body", '{"title": "T"}', "--body", '{"title": "literal"}']) == {
+    assert parse_cli(["issues.open", "--json", '{"title": "T"}', "--body", '{"title": "literal"}']) == {
         "title": "T", "body": '{"title": "literal"}',
     }
-    assert parse_cli(["channels.send", "--body", '{"text": "hello"}']) == {"text": "hello"}
-    assert parse_cli(["channels.send", "--json-body", '{"channel": "general"}', "--text", "hi"]) == {
+    assert parse_cli(["channels.send", "--json", '{"channel": "general"}', "--text", "hi"]) == {
         "channel": "general", "text": "hi",
     }
     assert parse_cli(["custom.note", "--topic", "t1", "--body", "plain note"]) == {"topic": "t1", "body": "plain note"}
-    assert parse_cli(["custom.note", "--json-body", '{"topic": "t1"}', "--body", "plain note"]) == {
+    assert parse_cli(["custom.note", "--json", '{"topic": "t1"}', "--body", "plain note"]) == {
         "topic": "t1", "body": "plain note",
     }
-    assert parse_cli(["custom.note", "--body", '{"topic": "t1", "x": 2}']) == {"topic": "t1", "x": 2}
     with pytest.raises(SystemExit):
-        parse_cli(["channels.send", "--body", "not json"])
+        parse_cli(["issues.open", "--json", "not json", "--title", "x"])
     with pytest.raises(SystemExit):
-        parse_cli(["channels.send", "--json-body", '{"channel": "general"}', "--body", '{"text": "hi"}'])
-    with pytest.raises(SystemExit):
-        parse_cli(["issues.open", "--json-body", "not json", "--title", "x"])
+        parse_cli(["issues.open", "--json", "[1, 2]"])
 
 
 def test_trace_audit_regressions(tmp_path: Path):
     """Regressions from 5-agent Modal run:
-    - pages.publish / pages.published must not wake the author or peers (with/without Wake & Embargo)
-    - Modal SEAT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
+    - pages.publish / pages.published must not wake the author or peers (with/without Wake & Isolate)
+    - Modal AGENT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
     """
-    from swarmory.sandboxes.modal import SEAT_WORKDIR
+    from swarmory.sandboxes.modal import AGENT_WORKDIR
 
-    assert not SEAT_WORKDIR.startswith("/tmp")
+    assert not AGENT_WORKDIR.startswith("/tmp")
 
     for label, exts in (
         ("pages-only", [PagesExtension()]),
         ("pages+wake", [PagesExtension(), WakeExtension()]),
-        ("pages+embargo", [PagesExtension(), EmbargoExtension()]),
-        ("embargo+pages", [EmbargoExtension(), PagesExtension()]),
+        ("pages+isolate", [PagesExtension(), IsolateExtension()]),
+        ("isolate+pages", [IsolateExtension(), PagesExtension()]),
     ):
         woken: list[tuple[set[str], set[str]]] = []
         cfg = {
-            "embargo": "embargo" in label,
-            "groups": [{"name": "ga", "branch": "ga"}, {"name": "gb", "branch": "gb"}] if "embargo" in label else [{"name": "all", "branch": "main"}],
-            "seats": (
-                [{"name": "dee", "group": "ga"}, {"name": "eli", "group": "ga"}, {"name": "bob", "group": "gb"}]
-                if "embargo" in label else
-                [{"name": "dee", "group": "all"}, {"name": "eli", "group": "all"}]
+            "isolate": "isolate" in label,
+            "teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}] if "isolate" in label else [{"name": "default", "branch": "main"}],
+            "agents": (
+                [{"name": "dee", "team": "ta"}, {"name": "eli", "team": "ta"}, {"name": "bob", "team": "tb"}]
+                if "isolate" in label else
+                [{"name": "dee", "team": "default"}, {"name": "eli", "team": "default"}]
             ),
         }
-        rt = Runtime(tmp_path / label, cfg, SECRETS, extensions=exts, on_commit=lambda _evs, wt, ws: woken.append((set(wt), set(ws))))
+        rt = Runtime(tmp_path / label, cfg, SECRETS, extensions=exts, on_commit=lambda _evs, wt, wa: woken.append((set(wt), set(wa))))
         try:
             woken.clear()
             rt.act("dee", act_bytes("pages.publish", "p1", {"slug": "dash", "title": "Dash", "format": "markdown", "body": "# Hi"}))
-            assert all(not wt and not ws for wt, ws in woken), f"{label} unexpectedly woke: {woken}"
+            assert all(not wt and not wa for wt, wa in woken), f"{label} unexpectedly woke: {woken}"
             assert rt.deliver("dee", after=0, wake_only=True)["wake"] is False
             assert rt.deliver("eli", after=0, wake_only=True)["wake"] is False
             pages_ext = next(e for e in exts if isinstance(e, PagesExtension))
-            assert pages_ext.snapshot({}, rt.view(viewer_seat="eli"))["pages"][0]["slug"] == "dash"
-            if "embargo" in label:
-                assert pages_ext.snapshot({}, rt.view(viewer_seat="bob"))["pages"] == []
+            assert pages_ext.snapshot({}, rt.view(viewer_agent="eli"))["pages"][0]["slug"] == "dash"
+            if "isolate" in label:
+                assert pages_ext.snapshot({}, rt.view(viewer_agent="bob"))["pages"] == []
         finally:
             rt.close()
 
 
 @pytest.mark.asyncio
-async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path: Path):
-    """End-to-end test of thin `harbor serve` HTTP client: submit, poll, cancel, rollout/artifact download, scrubbing, and SUTVA embargo."""
+async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_isolate(tmp_path: Path):
+    """End-to-end test of thin `harbor serve` HTTP client: submit, poll, cancel, rollout/artifact download, scrubbing, retry_ids filtering, and team isolation."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     from urllib.parse import parse_qs, urlsplit
@@ -697,7 +693,7 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
             "steps": [{"data": b64_img, "note": f"tok={secret_tok} api=sk-ant-1234567890abcdef1234"}]
         }).encode("utf-8"),
         "file:///harbor/r1/verifier.txt": b"HEAD\nline1\nFINAL_ERROR: detector D7\n",
-        "file:///harbor/r2/verifier.txt": b"group2 diagnostic only\n",
+        "file:///harbor/r2/verifier.txt": b"team2 diagnostic only\n",
         "file:///harbor/secret.txt": b"UNLISTED_SECRET",
     }
 
@@ -720,16 +716,22 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                 state["jobs"][hid] = {"id": hid, "state": j_state, "config": body.get("config")}
                 rid = f"r_{agent_name}_{state['counter']}"
                 if agent_name == "claude-code":
+                    # Harbor 0.27.0 puts [self_id] in retry_ids on active rollouts; superseded rollout ends with a newer retry id
                     state["rollouts"][rid] = {
                         "id": rid, "job_id": hid, "name": "t1__a1", "state": "finished",
-                        "rewards": {"reward": 0.0}, "error_type": "VerifierFail",
+                        "retry_ids": [rid], "rewards": {"reward": 0.0}, "error_type": "VerifierFail",
                         "result": {"exception_info": {"exception_type": "VerifierFail", "exception_message": "detector D7 missed"}},
                         "artifacts": {"trajectory.json": "file:///harbor/r1/trajectory.json", "verifier.txt": "file:///harbor/r1/verifier.txt"},
+                    }
+                    sup_id = f"{rid}_old"
+                    state["rollouts"][sup_id] = {
+                        "id": sup_id, "job_id": hid, "name": "t1__a1_superseded", "state": "finished",
+                        "retry_ids": [sup_id, rid], "rewards": {"reward": 1.0}, "error_type": None, "result": None, "artifacts": {},
                     }
                 else:
                     state["rollouts"][rid] = {
                         "id": rid, "job_id": hid, "name": "t2__b1", "state": "finished",
-                        "rewards": {"reward": 1.0}, "error_type": None, "result": None,
+                        "retry_ids": [rid], "rewards": {"reward": 1.0}, "error_type": None, "result": None,
                         "artifacts": {"verifier.txt": "file:///harbor/r2/verifier.txt"},
                     }
                 self._send(200, json.dumps({"job_id": hid}).encode())
@@ -778,55 +780,55 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
             "t2/task.toml": '[environment]\nnetwork_mode = "public"\n',
         })
         cfg = {
-            "embargo": True,
+            "isolate": True,
             "proxy_url": "https://proxy.example.modal.run",
-            "groups": [{"name": "g1", "branch": "g1"}, {"name": "g2", "branch": "g2"}],
-            "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}],
+            "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
+            "agents": [{"name": "a1", "team": "t1"}, {"name": "b1", "team": "t2"}],
         }
-        git_ext = GitRepoExtension(seed_path=seed)
-        jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_seat=2, harbor_url=harbor_url, poll_interval=0.05)
+        git_ext = GitExtension(seed_path=seed)
+        jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_agent=2, harbor_url=harbor_url, poll_interval=0.05)
         with open_rt(tmp_path / "run-hs", cfg, [git_ext, jobs_ext]) as rt:
             app = create_app(rt)
             async with app.router.lifespan_context(app):
-                rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "agent": "claude-code", "model": "claude-sonnet-5-5", "env": "modal"}))
-                rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "agent": "oracle", "env": "modal"}))
+                rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "harbor_agent": "claude-code", "model": "claude-sonnet-5-5", "env": "modal"}))
+                rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "harbor_agent": "oracle", "env": "modal"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
 
                 # Verify proxy injection on model job and no proxy injection on oracle
-                v_a1, v_b1 = rt.view(viewer_seat="a1"), rt.view(viewer_seat="b1")
+                v_a1, v_b1 = rt.view(viewer_agent="a1"), rt.view(viewer_agent="b1")
                 snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
                 snap_b = jobs_ext.snapshot({"job_id": "j1"}, v_b1)
                 hid_a, hid_b = snap_a["job"]["harbor_job_id"], snap_b["job"]["harbor_job_id"]
                 assert "ANTHROPIC_BASE_URL" in state["jobs"][hid_a]["config"]["agents"][0]["env"]
                 assert "env" not in state["jobs"][hid_b]["config"]["agents"][0]
 
-                # Verify rollout summary captured exception_message on errored rollout
-                assert snap_a["job"]["result"]["trials"][0]["error"] == "VerifierFail: detector D7 missed"
-                assert len(snap_a["rollouts"]) == 1
-                rid_a = snap_a["rollouts"][0]["id"]
+                # Bug #2 regression: Harbor 0.27.0 retry_ids=[self_id] kept, superseded [old_id, self_id] skipped; exception_message captured
+                trials_a = snap_a["job"]["result"]["trials"]
+                assert len(trials_a) == 1 and trials_a[0]["trial"] == "t1__a1" and trials_a[0]["error"] == "VerifierFail: detector D7 missed"
+                rid_a = next(r["id"] for r in snap_a["rollouts"] if r["name"] == "t1__a1")
 
                 # Inspect rollout detail + download scrubbed trajectory & tail of verifier log
                 rdet = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_a1)
                 assert "trajectory.json" in rdet["rollout"]["artifacts"]
-                traj = jobs_ext.snapshot({"job_id": "j1", "artifact": "trajectory.json"}, v_a1)
+                traj = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "artifact": "trajectory.json"}, v_a1)
                 assert "<omitted base64: 1024 chars>" in traj["content"] and b64_img not in traj["content"]
                 assert secret_tok not in traj["content"] and "sk-ant-1234567890abcdef1234" not in traj["content"]
-                vtail = jobs_ext.snapshot({"job_id": "j1", "artifact": "verifier.txt", "tail": "25"}, v_a1)
+                vtail = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "artifact": "verifier.txt", "tail": "25"}, v_a1)
                 assert vtail["content"].endswith("FINAL_ERROR: detector D7\n") and vtail["truncated"] is True
 
-                # Security & SUTVA embargo: cross-group read, foreign rollout ID, traversal rollout ID, and unlisted URI all blocked
+                # Security & team isolation: cross-team read, foreign rollout ID, traversal rollout ID, and unlisted URI all blocked
                 with pytest.raises(PermissionError):
-                    jobs_ext.snapshot({"job_id": "j1", "group": "g1"}, v_b1)
+                    jobs_ext.snapshot({"job_id": "j1", "team": "t1"}, v_b1)
                 with pytest.raises(Refusal):
                     jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_b1)
                 with pytest.raises(Refusal):
                     jobs_ext.snapshot({"job_id": "j1", "rollout": "../download?uri=file:///harbor/secret.txt"}, v_a1)
                 with pytest.raises(Refusal):
-                    jobs_ext.snapshot({"job_id": "j1", "uri": "file:///harbor/secret.txt"}, v_a1)
+                    jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "uri": "file:///harbor/secret.txt"}, v_a1)
                 b_art = jobs_ext.snapshot({"job_id": "j1", "artifact": "verifier.txt"}, v_b1)
-                assert b_art["group"] == "g2" and "group2 diagnostic only" in b_art["content"]
+                assert b_art["team"] == "t2" and "team2 diagnostic only" in b_art["content"]
 
-                # allow_cmd=False refuses check.sh even when task.toml is present and agent/config omitted
+                # allow_cmd=False refuses check.sh even when task.toml is present and harbor_agent/config omitted
                 seed_chk = tmp_path / "chk_repo" / "t1"
                 seed_chk.mkdir(parents=True)
                 (seed_chk / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n', encoding="utf-8")
@@ -856,15 +858,15 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                     os.environ.pop("OPENROUTER_API_KEY", None)
 
                 # Cancellation calls POST /jobs/{hid}/cancel
-                rt.act("a1", act_bytes("jobs.run", "k3", {"path": "t1", "agent": "slow", "env": "modal"}))
+                rt.act("a1", act_bytes("jobs.run", "k3", {"path": "t1", "harbor_agent": "slow", "env": "modal"}))
                 await asyncio.sleep(0.15)
                 rt.act("a1", act_bytes("jobs.cancel", "c3", {"job_id": "j2"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
                 assert "hj3" in state["canceled"]
 
                 # HTTP 409 with non-JSON body returns structured error instead of UnboundLocalError
-                rt.act("a1", act_bytes("jobs.run", "k409", {"path": "t1", "agent": "conflict409", "env": "modal"}))
-                rt.act("a1", act_bytes("jobs.run", "kfp", {"path": "t1", "agent": "failparent", "env": "modal"}))
+                rt.act("a1", act_bytes("jobs.run", "k409", {"path": "t1", "harbor_agent": "conflict409", "env": "modal"}))
+                rt.act("a1", act_bytes("jobs.run", "kfp", {"path": "t1", "harbor_agent": "failparent", "env": "modal"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
                 c409 = [e for e in rt.log.iter_events() if e.kind == "jobs.completed" and e.body.get("id") == "j3"]
                 assert len(c409) == 1 and c409[0].body["ok"] is False and "409" in c409[0].body["result"]["error"]
@@ -877,16 +879,18 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
 
 
 def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Regressions: ReviewExtension excludes _global from multi-group snapshots; Modal [sandbox] forwarded."""
+    """Regressions: ReviewExtension excludes _global from multi-team snapshots; Modal [sandbox] forwarded; JudgeExtension honors target['check'] for tier='eval'."""
     from swarmory.extensions import JudgeExtension, ReviewExtension
-    from swarmory.extensions.git_repo import _sandbox_verify_tree
+    from swarmory.extensions.git import _sandbox_verify_tree
 
-    cfg_mg = {"groups": [{"name": "g1"}, {"name": "g2"}], "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}]}
-    rev_mg = ReviewExtension()
-    with open_rt(tmp_path / "run-rev", cfg_mg, [rev_mg]) as rt_mg:
-        rev_mg._grp(None)
-        snap = rev_mg.snapshot({}, rt_mg.view())
-        assert "_global" not in snap["groups"] and {"g1", "g2"} <= set(snap["groups"])
+    cfg_mt = {"teams": [{"name": "alpha"}, {"name": "beta"}], "agents": [{"name": "a1", "team": "alpha"}, {"name": "b1", "team": "beta"}]}
+    rev_mt = ReviewExtension()
+    with open_rt(tmp_path / "run-rev", cfg_mt, [rev_mt]) as rt_mt:
+        assert rt_mt.teams == {"alpha", "beta"} and "default" not in rt_mt.teams
+        assert next(e for e in rt_mt.log.iter_events() if e.kind == "sys.boot").body["teams"] == ["alpha", "beta"]
+        rev_mt._team(None)
+        snap = rev_mt.snapshot({}, rt_mt.view())
+        assert "_global" not in snap["teams"] and {"alpha", "beta"} <= set(snap["teams"])
 
     seen_calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr("swarmory.sandboxes.make_sandbox", lambda kind, **kw: (seen_calls.append((kind, kw)) or object()))
@@ -898,22 +902,36 @@ def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, mo
     _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="modal", modal_app="test-app", sandbox_cfg=sb_cfg)
     assert seen_calls == [("modal", {"app_name": "test-app", "sandbox": sb_cfg})] * 2
 
+    # Bug #1 regression: judge._grade_tree honors target["check"] for tier="eval", uses private/{id}.holdout.jsonl for holdout, and rejects traversal/absolute paths
+    from swarmory.config import ConfigError, load_mission
+
+    seen_cases: list[Path] = []
+    monkeypatch.setattr("swarmory.sandboxes.local.grade_tree", lambda _sb, _st, _tr, _rn, _tc, cases_path, *_a: (seen_cases.append(cases_path) or {"ok": True, "score": 1.0}))
+    j_ext.mission_dir = tmp_path
+    j_ext._grade_tree({"id": "t1", "check": "custom/eval_cases.jsonl"}, tmp_path, "deadbeef", "eval", 10, "deadbeef")
+    j_ext._grade_tree({"id": "t1", "check": "custom/eval_cases.jsonl"}, tmp_path, "deadbeef", "holdout", 10, "deadbeef")
+    assert [p.resolve() for p in seen_cases] == [(tmp_path / "custom/eval_cases.jsonl").resolve(), (tmp_path / "private/t1.holdout.jsonl").resolve()]
+    for bad_check in ("../escape.jsonl", "/etc/passwd"):
+        assert "unscored" in j_ext._grade_tree({"id": "t1", "check": bad_check}, tmp_path, "deadbeef", "eval", 10, "deadbeef")
+        with pytest.raises(ConfigError):
+            load_mission({"target": [{"id": "t1", "check": bad_check}]})
+
 
 def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path: Path):
-    """Regressions for R01 (atomic batch), R02 (lower-is-better), R03 (missing cases + cyclic needs), R04 (embargoed global steer), R08 (duplicate restart), R09 (unpriced compare)."""
+    """Regressions for R01 (atomic batch), R02 (lower-is-better), R03 (missing cases + cyclic needs), R04 (isolated global steer), R08 (duplicate restart), R09 (unpriced compare)."""
     from swarmory.config import ConfigError, load_mission
     from swarmory.sandboxes.local import LocalSandbox, grade_tree
     from swarmory.tools.compare import compare_runs
-    from swarmory.tools.why import why_event
+    from swarmory.tools.explain import explain_event
 
     # R03: cyclic target.needs rejected + missing case file is unscored (never 1.0)
     with pytest.raises(ConfigError, match="cycle"):
         load_mission({"target": [{"id": "a", "needs": ["b"]}, {"id": "b", "needs": ["a"]}]})
     assert "unscored" in grade_tree(LocalSandbox(), tmp_path, "deadbeef", tmp_path / "r.py", {"runner": "python-call"}, tmp_path / "missing.jsonl", 10, 1024, tmp_path, "deadbeef")
 
-    # R04 + R08 + R01: embargoed global steer uses per-group ordinal; duplicate op.restart is idempotent; batch rolls back on mid-emit failure
-    cfg = {"embargo": True, "record_deliveries": True, "groups": [{"name": "red"}, {"name": "blue"}], "seats": [{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}]}
-    with open_rt(tmp_path / "run-emb", cfg, [EmbargoExtension(), ChannelsExtension()]) as rt:
+    # R04 + R08 + R01: isolated global steer uses per-team ordinal; duplicate op.restart is idempotent; batch rolls back on mid-emit failure
+    cfg = {"isolate": True, "record_deliveries": True, "teams": [{"name": "red"}, {"name": "blue"}], "agents": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}
+    with open_rt(tmp_path / "run-iso", cfg, [IsolateExtension(), ChannelsExtension()]) as rt:
         rt.act("r1", act_bytes("channels.send", "m1", {"channel": "general", "text": "one"}))
         d1 = rt.deliver("r1", after=0)
         rt.op({"action": "steer", "key": "st1", "text": "global note"})
@@ -922,30 +940,30 @@ def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path
         m2 = rt.act("r1", act_bytes("channels.send", "m2", {"channel": "general", "text": "two"}))
         d3 = rt.deliver("r1", after=d2["cursor"])
         assert [e["seq"] for e in d3["events"]] == [m2.seq]
-        w = why_event(tmp_path / "run-emb", "r1", m2.seq)["events"][0]
+        w = explain_event(tmp_path / "run-iso", "r1", m2.seq)["events"][0]
         assert w["verdict"] == "seen" and w["first_seen"]["at_seq"] >= m2.seq
 
         # R08: duplicate op.restart with same key does not double-increment session
-        rt.op({"action": "restart", "key": "rs1", "seat": "r1"})
-        rt.op({"action": "restart", "key": "rs1", "seat": "r1"})
+        rt.op({"action": "restart", "key": "rs1", "agent": "r1"})
+        rt.op({"action": "restart", "key": "rs1", "agent": "r1"})
         assert rt.sessions["r1"] == 2
 
         # R01: failed mid-batch write rolls back parent event atomically
         prev_seq = rt.log.last_seq()
         with pytest.raises(RuntimeError):
             with rt.log.batch():
-                rt.log.append("r1", "a.channels.send", {"channel": "general", "text": "aborted"}, key="ab1", group="red")
+                rt.log.append("r1", "a.channels.send", {"channel": "general", "text": "aborted"}, key="ab1", team="red")
                 raise RuntimeError("boom")
         assert rt.log.last_seq() == prev_seq and rt.log.find_key("r1", "a.channels.send", "ab1") is None
 
     # R02 + R09: lower-is-better offline best_score picks 25 over 54 (landed only); compare surfaces unpriced spend
     r_a, r_b = tmp_path / "cmp_a", tmp_path / "cmp_b"
     for rdir, usd, unp in ((r_a, 0.5, False), (r_b, None, True)):
-        with open_rt(rdir, {"groups": [{"name": "all"}], "seats": [{"name": "a", "group": "all"}]}, []) as rt:
+        with open_rt(rdir, {"teams": [{"name": "default"}], "agents": [{"name": "a", "team": "default"}]}, []) as rt:
             rt.append("judge", "judge.score", {"target": "golf", "score": 54.0, "better": "lower", "landed": True, "by": "a"}, key="s1")
             rt.append("judge", "judge.score", {"target": "golf", "score": 25.0, "better": "lower", "landed": True, "by": "a"}, key="s2")
             rt.append("judge", "judge.score", {"target": "golf", "score": 10.0, "better": "lower", "landed": False, "by": "a"}, key="s3")
-            rt.internal_charge({"call_id": "c1", "seat": "a", "model": "m", "usd": usd, "unpriced": unp, "tokens": 100})
+            rt.internal_charge({"call_id": "c1", "agent": "a", "model": "m", "usd": usd, "unpriced": unp, "tokens": 100})
     assert fold_run_state(r_a)["best_score"]["golf"] == 25.0
     cmp_res = compare_runs([r_a, r_b])
     assert cmp_res["unpriced_warning"] is True and cmp_res["budget_indeterminate"] is True

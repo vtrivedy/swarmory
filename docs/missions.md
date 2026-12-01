@@ -6,8 +6,8 @@ Pass any mission folder directly to `swarmory run`:
 
 ```sh
 uv run swarmory run ./my-mission \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit team \
+  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
+  --kit code \
   --budget 5.0 \
   --seconds 300
 ```
@@ -19,7 +19,7 @@ For coding, research, or repository work, a mission is just a folder containing 
 ```text
 my-mission/
   BRIEF.md          # Goal, constraints, and how the team works
-  design.toml       # Optional: kit, seats, groups, [sandbox], and custom Extensions
+  design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   decisions_ext.py  # Optional: local Python Extension referenced by design.toml
   src/              # Starting code, docs, tests, or data
 ```
@@ -30,7 +30,7 @@ If the mission folder includes a `design.toml`, `swarmory run ./my-mission` load
 
 ## Graded benchmark missions
 
-Add a `mission.toml` and a `private/` directory when you want automated grading, frozen files, and sealed holdout evaluation through the `judge` Extension (included in `--kit eval`).
+Add a `mission.toml` and a `private/` directory when you want automated grading, frozen files, and hidden holdout evaluation through the `judge` Extension (included in `--kit eval`).
 
 ```text
 my-benchmark/
@@ -38,8 +38,8 @@ my-benchmark/
   BRIEF.md                  # Problem statement shown to agents
   seed/                     # Starting repo copied into agent workspaces
   private/
-    <target>.gate.jsonl     # Cases run on every judge.submit
-    <target>.holdout.jsonl  # Sealed cases run after the run ends
+    <target>.eval.jsonl     # Cases run on every judge.submit
+    <target>.holdout.jsonl  # Hidden holdout cases run after the run ends
 ```
 
 Agents never see `private/`. When `seed/` exists, Swarmory seeds the git repo from `seed/` instead of the parent folder.
@@ -48,11 +48,10 @@ Example `mission.toml`:
 
 ```toml
 frozen = ["tests", "BRIEF.md"]
-aggregate = "mean"
 
 [[target]]
 id = "rle"
-says = "Run-length encode and decode"
+description = "Run-length encode and decode"
 paths = ["solver.py"]
 needs = []
 landing = "replace"
@@ -62,7 +61,7 @@ runner = "python-call"
 seconds = 10
 ```
 
-Each line in `private/rle.gate.jsonl` and `private/rle.holdout.jsonl` is a JSON test case:
+Each line in `private/rle.eval.jsonl` and `private/rle.holdout.jsonl` is a JSON test case:
 
 ```json
 {"id": "enc_basic", "call": "solver:rle_encode", "args": ["aaabbc"], "want": "3a2b1c"}
@@ -73,16 +72,16 @@ Target fields:
 | Field | Meaning |
 | --- | --- |
 | `id` | Target name passed to `judge.submit`. |
-| `says` | Plain-English description shown in every agent's guide. |
+| `description` | Plain-English description shown in every agent's guide. |
 | `paths` | Files the target owns. |
 | `needs` | Other target IDs that must pass before this target can be submitted. |
 | `landing` | `"replace"` (overwrite `paths` when score improves) or `"merge"` (3-way merge onto `main`). |
 | `metric` | `"fraction"`, `"pass"`, or `"bytes"`. |
-| `better` | `"higher"` or `"lower"` (with optional `delta` minimum improvement). |
+| `better` | `"higher"` or `"lower"` (with optional `min_improvement` threshold). |
 | `runner` | `"python-call"` (isolated no-network Python grader). |
 | `seconds` | Per-submission timeout in seconds. |
 
-When an agent pushes a commit and calls `swarmory act judge.submit --body '{"target":"rle","commit":"<sha>"}'`, `judge` checks that no `frozen` paths changed, grades the commit against `private/<target>.gate.jsonl` in an isolated no-network sandbox, and lands the commit if it beats the standing score. When the run finishes, `judge` evaluates the final commit against `private/<target>.holdout.jsonl` (`holdout_k` times, default 3).
+When an agent pushes a commit and calls `swarmory act judge.submit --target rle --commit <sha>`, `judge` checks that no `frozen` paths changed, grades the commit against `private/<target>.eval.jsonl` in an isolated no-network sandbox, and lands the commit if it beats the best score. When the run finishes, `judge` evaluates the final commit against `private/<target>.holdout.jsonl` (`holdout_runs` times, default 3).
 
 ## Included example missions
 
@@ -94,12 +93,12 @@ Swarmory ships with ready-to-run missions in `missions/`:
 | [`missions/golf`](../missions/golf) | Graded (`mission.toml`) | Code-golf optimization (`metric = "bytes"`, `better = "lower"`) with `replace` landing. |
 | [`missions/eval-factory`](../missions/eval-factory) | Open-ended (`BRIEF.md`) | Multi-agent evaluation engineering brief with skills and setup scripts. |
 
-Run a graded mission with `--kit eval` (add `,blind` to strip provider-hosted tools):
+Run a graded mission with `--kit eval` (add `,no-web` to strip provider-hosted tools):
 
 ```sh
 uv run swarmory run ./missions/golf \
-  --team claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit eval,blind \
+  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
+  --kit eval,no-web \
   --budget 5.0 \
   --seconds 300
 ```

@@ -1,10 +1,10 @@
-"""Built-in Swarmory v4 O(1)-folded extensions registry."""
+"""Built-in Swarmory O(1)-folded extensions registry."""
 from __future__ import annotations
 
 from .channels import ChannelsExtension
 from .compute import ComputeExtension
-from .embargo import EmbargoExtension
-from .git_repo import GitRepoExtension
+from .git import GitExtension
+from .isolate import IsolateExtension
 from .issues import IssuesExtension
 from .jobs import JobsExtension
 from .judge import JudgeExtension
@@ -13,12 +13,12 @@ from .review import ReviewExtension
 from .stagger import StaggerExtension
 from .stall import StallExtension
 from .view import (
-    GroupScopedExtension,
     RunView,
-    group_seats,
+    TeamScopedExtension,
+    agents_in_team,
     schedule_on_loop,
-    scope_group,
-    snapshot_groups,
+    scope_team,
+    snapshot_teams,
     unwrap_runtime,
 )
 from .wake import WakeExtension
@@ -27,7 +27,7 @@ from .winddown import WinddownExtension
 BUILTIN_EXTENSIONS: dict[str, type] = {
     "channels": ChannelsExtension,
     "issues": IssuesExtension,
-    "git_repo": GitRepoExtension,
+    "git": GitExtension,
     "jobs": JobsExtension,
     "review": ReviewExtension,
     "stall": StallExtension,
@@ -35,7 +35,7 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "stagger": StaggerExtension,
     "winddown": WinddownExtension,
     "judge": JudgeExtension,
-    "embargo": EmbargoExtension,
+    "isolate": IsolateExtension,
     "pages": PagesExtension,
     "compute": ComputeExtension,
 }
@@ -48,7 +48,7 @@ __all__ = [
     "ChannelsExtension",
     "ComputeExtension",
     "IssuesExtension",
-    "GitRepoExtension",
+    "GitExtension",
     "JobsExtension",
     "PagesExtension",
     "ReviewExtension",
@@ -57,12 +57,12 @@ __all__ = [
     "StaggerExtension",
     "WinddownExtension",
     "JudgeExtension",
-    "EmbargoExtension",
+    "IsolateExtension",
     "RunView",
-    "GroupScopedExtension",
-    "scope_group",
-    "group_seats",
-    "snapshot_groups",
+    "TeamScopedExtension",
+    "scope_team",
+    "agents_in_team",
+    "snapshot_teams",
     "unwrap_runtime",
     "schedule_on_loop",
 ]

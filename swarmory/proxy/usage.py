@@ -211,9 +211,9 @@ async def refresh_pricing_cache(
     timeout: float = 10.0,
     force: bool = False,
 ) -> dict[str, dict[str, float]]:
-    """Asynchronously fetch LiteLLM pricing via httpx (or local file via SWARMORY_PROXY_PRICES) & cache on disk."""
+    """Asynchronously fetch LiteLLM pricing via httpx (or local file via SWARMORY_PRICING_URL) & cache on disk."""
     cpath = cache_path or _default_pricing_cache_path()
-    env_override = (os.environ.get("SWARMORY_PROXY_PRICES") or "").strip()
+    env_override = (os.environ.get("SWARMORY_PRICING_URL") or "").strip()
     src = (url or env_override or LITELLM_PRICES_URL).strip()
     stale, fetched_at = load_cached_pricing(cpath)
     if not force and not url and not env_override and stale and (time.time() - fetched_at) < ttl_seconds:

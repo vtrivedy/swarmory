@@ -13,10 +13,10 @@ from swarmory.core.event_log import Event
 def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
     """Fetch events from a live remote server described by `live.json` (e.g. Modal run before final export)."""
     meta = read_live_meta(run_dir)
-    base = str(meta.get("url") or meta.get("server_url") or "").rstrip("/")
+    base = str(meta.get("server_url") or "").rstrip("/")
     tok = str(meta.get("view_token") or meta.get("op_token") or "")
     if not base or not tok:
-        raise FileNotFoundError(f"live.json in {run_dir} missing url or view_token")
+        raise FileNotFoundError(f"live.json in {run_dir} missing server_url or view_token")
     hdrs = {"Authorization": f"Bearer {tok}"}
     out: list[Event] = []
     cursor, last = int(after), int(after)
@@ -32,7 +32,7 @@ def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
             out.append(Event(
                 seq=seq, ts=float(raw.get("ts") or 0.0), tick=int(raw.get("tick") or 0),
                 by=str(raw.get("by") or ""), kind=str(raw.get("kind") or ""), key=raw.get("key"),
-                on=raw.get("on"), to=raw.get("to"), group=raw.get("group"),
+                on=raw.get("on"), to=raw.get("to"), team=raw.get("team"),
                 body=dict(raw.get("body") or {}), meta=dict(raw.get("meta") or {}),
             ))
             cursor = max(cursor, seq)
@@ -56,14 +56,14 @@ def has_event_source(run_dir: Path) -> bool:
     return (run / "events.sqlite").is_file() or (run / "live.json").is_file()
 
 
-def is_embargoed(cfg: dict[str, Any]) -> bool:
-    return bool(cfg.get("embargo")) or any(
-        isinstance(e, dict) and e.get("use") == "embargo" for e in (cfg.get("extension") or ())
+def is_isolated(cfg: dict[str, Any]) -> bool:
+    return bool(cfg.get("isolate")) or any(
+        isinstance(e, dict) and e.get("use") == "isolate" for e in (cfg.get("extension") or ())
     )
 
 
-def effective_seat_state(info: dict[str, Any], now: float) -> tuple[str, float]:
-    """Compute live/offline `(state, paused_wait_s)` for a folded seat record."""
+def effective_agent_state(info: dict[str, Any], now: float) -> tuple[str, float]:
+    """Compute live/offline `(state, paused_wait_s)` for a folded agent record."""
     wait = max(0.0, float(info.get("paused_until") or 0.0) - now)
     state = "paused" if (wait > 0.0 and info["state"] != "removed") else info["state"]
     return state, round(wait, 1)
@@ -89,7 +89,7 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
         raise FileNotFoundError(f"missing {db}")
     conn = connect_sqlite_ro(db)
     try:
-        sql = "SELECT seq,ts,tick,by,kind,key,on_seq,to_seat,group_name,body_json,meta_json FROM events WHERE seq>? ORDER BY seq ASC" + ("" if limit is None else " LIMIT ?")
+        sql = "SELECT seq,ts,tick,by,kind,key,on_seq,to_agent,team,body_json,meta_json FROM events WHERE seq>? ORDER BY seq ASC" + ("" if limit is None else " LIMIT ?")
         rows = conn.execute(sql, (int(after),) if limit is None else (int(after), int(limit))).fetchall()
         last = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
     finally:
@@ -104,8 +104,8 @@ def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
     out: dict[int, list[tuple[str, int]]] = {}
     conn = connect_sqlite_ro(db)
     try:
-        for topic, vseq, eseq in conn.execute("SELECT topic, visible_seq, event_seq FROM event_topics"):
-            out.setdefault(int(eseq), []).append((str(topic), int(vseq)))
+        for topic, tseq, eseq in conn.execute("SELECT topic, team_seq, event_seq FROM event_topics"):
+            out.setdefault(int(eseq), []).append((str(topic), int(tseq)))
     finally:
         conn.close()
     return out
@@ -114,21 +114,21 @@ def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
 class _OfflineRunView:
     """Minimal read-only RunView adapter for offline extension `.snapshot()` calls."""
 
-    viewer_seat: str | None = None
-    viewer_group: str | None = None
+    viewer_agent: str | None = None
+    viewer_team: str | None = None
 
-    def __init__(self, seats: dict[str, dict[str, Any]], groups: set[str], *, now: float, embargoed: bool, heartbeats: dict[str, float], exts: dict[str, Any]) -> None:
-        self._seats, self.seats, self.groups = seats, tuple(sorted(seats)), tuple(sorted(groups))
-        self.now, self.is_embargoed, self._heartbeats, self._exts = now, embargoed, heartbeats, exts
+    def __init__(self, agents: dict[str, dict[str, Any]], teams: set[str], *, now: float, isolated: bool, heartbeats: dict[str, float], exts: dict[str, Any]) -> None:
+        self._agents, self.agents, self.teams = agents, tuple(sorted(agents)), tuple(sorted(teams))
+        self.now, self.is_isolated, self._heartbeats, self._exts = now, isolated, heartbeats, exts
 
-    def group(self, seat: str) -> str: return str(self._seats[seat].get("group", "all"))
-    def last_heartbeat(self, seat: str) -> float | None: return self._heartbeats.get(seat)
+    def team(self, agent: str) -> str: return str(self._agents[agent].get("team", "default"))
+    def last_heartbeat(self, agent: str) -> float | None: return self._heartbeats.get(agent)
     def has_ext(self, name: str) -> bool: return name in self._exts
     def ext(self, name: str) -> Any: return self._exts.get(name)
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
-    """Single offline replay pass producing seats, spend, main_pulse, channels, issues, pages, and scores."""
+    """Single offline replay pass producing agents, spend, git_summary, channels, issues, pages, and scores."""
     from swarmory.extensions.channels import ChannelsExtension
     from swarmory.extensions.issues import IssuesExtension
     from swarmory.extensions.pages import PagesExtension
@@ -150,33 +150,33 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         store_path=store_dir if store_dir.is_dir() else None,
     )
     fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "pages": pages_ext}
-    seats: dict[str, dict[str, Any]] = {}
-    groups: set[str] = {g["name"] for g in (cfg.get("groups") or ()) if isinstance(g, dict) and g.get("name")}
+    agents: dict[str, dict[str, Any]] = {}
+    teams: set[str] = {t["name"] for t in (cfg.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
     heartbeats: dict[str, float] = {}
     limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
     spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
-    tick, ended, end_why, run_id, cid = 0, False, None, cfg.get("run_id") or run.name, cfg.get("cid", "")
+    tick, ended, end_reason, run_id, config_hash = 0, False, None, cfg.get("run_id") or run.name, cfg.get("config_hash", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
     target_better = {t["id"]: t.get("better") for t in ((cfg.get("mission") or {}).get("target") or ()) if isinstance(t, dict) and t.get("id")}
     ext_activity: dict[str, dict[str, Any]] = {}
-    _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "pages", "git", "git_repo"})
+    _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "pages", "git"})
 
-    def _add_seat(s: dict[str, Any], ts: float) -> None:
-        grp = s.get("group", "all")
-        groups.add(grp)
-        seats[s["name"]] = {"name": s["name"], "group": grp, "model": s.get("model", ""), "harness": s.get("harness", ""),
-                            "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
+    def _add_agent(a: dict[str, Any], ts: float) -> None:
+        tm = a.get("team", "default")
+        teams.add(tm)
+        agents[a["name"]] = {"name": a["name"], "team": tm, "model": a.get("model", ""), "harness": a.get("harness", ""),
+                             "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
 
-    def _touch(sn: str, ts: float, *, clear_error: bool = True) -> None:
-        seats[sn]["last_act_ts"] = ts
-        if clear_error and seats[sn]["paused_until"] <= ts:
-            seats[sn]["last_error"] = None
+    def _touch(an: str, ts: float, *, clear_error: bool = True) -> None:
+        agents[an]["last_act_ts"] = ts
+        if clear_error and agents[an]["paused_until"] <= ts:
+            agents[an]["last_error"] = None
 
     for ev in events:
         kind, b = ev.kind, ev.body
         tick = max(tick, ev.tick)
-        if kind == "meter.charge" and not b.get("aborted"):
+        if kind == "budget.charge" and not b.get("aborted"):
             raw_usd = b.get("usd")
             is_unpriced = bool(b.get("unpriced")) or raw_usd is None
             usd_val = 0.0 if raw_usd is None else float(raw_usd)
@@ -188,33 +188,33 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             spent["tokens"] += toks
             if is_unpriced:
                 spent["unpriced"] += 1
-            if (sn := b.get("seat")) in seats:
-                seats[sn]["usd"] = round(seats[sn]["usd"] + usd_val, 6)
-                seats[sn]["tokens"] += toks
+            if (an := b.get("agent")) in agents:
+                agents[an]["usd"] = round(agents[an]["usd"] + usd_val, 6)
+                agents[an]["tokens"] += toks
                 if is_unpriced:
-                    seats[sn]["unpriced"] += 1
-                _touch(sn, ev.ts, clear_error=False)
+                    agents[an]["unpriced"] += 1
+                _touch(an, ev.ts, clear_error=False)
         elif kind == "sys.boot":
-            run_id, cid = b.get("run_id") or run_id, b.get("cid") or cid
-            groups.update(b.get("groups") or ())
-            for s in b.get("seats") or (): _add_seat(s, ev.ts)
+            run_id, config_hash = b.get("run_id") or run_id, b.get("config_hash") or config_hash
+            teams.update(b.get("teams") or ())
+            for a in b.get("agents") or (): _add_agent(a, ev.ts)
         elif kind == "sys.heartbeat":
-            if sn := (b.get("seat") or ev.by):
-                heartbeats[sn] = ev.ts
-        elif kind == "op.add": _add_seat(b["seat"], ev.ts)
-        elif kind == "op.remove" and b.get("seat") in seats: seats[b["seat"]]["state"] = "removed"
-        elif kind == "op.budget": limits.setdefault(b["node"], {}).update({k: float(v) for k, v in (b.get("limits") or {}).items()})
+            if an := (b.get("agent") or ev.by):
+                heartbeats[an] = ev.ts
+        elif kind == "op.add": _add_agent(b["agent"], ev.ts)
+        elif kind == "op.remove" and b.get("agent") in agents: agents[b["agent"]]["state"] = "removed"
+        elif kind == "op.budget": limits.setdefault(b["scope"], {}).update({k: float(v) for k, v in (b.get("limits") or {}).items()})
         elif kind == "sys.turn.end":
             turns += 1
-            if (sn := b.get("seat")) in seats:
-                seats[sn]["turn"] = max(seats[sn]["turn"], int(b.get("turn", 0)))
-                _touch(sn, ev.ts, clear_error=(b.get("status", "ok") == "ok"))
-        elif kind == "sys.refusal" and b.get("seat") in seats: seats[b["seat"]]["last_error"] = f"{b.get('kind')}: {b.get('text')}"
-        elif kind == "sys.end": ended, end_why = True, b.get("why", "completed")
-        elif kind == "meter.pause":
-            until, tgt = float(b.get("until_wall") or 0.0), b.get("seat")
-            for sn, info in seats.items():
-                if tgt is None or sn == tgt:
+            if (an := b.get("agent")) in agents:
+                agents[an]["turn"] = max(agents[an]["turn"], int(b.get("turn", 0)))
+                _touch(an, ev.ts, clear_error=(b.get("status", "ok") == "ok"))
+        elif kind == "sys.refusal" and b.get("agent") in agents: agents[b["agent"]]["last_error"] = f"{b.get('kind')}: {b.get('text')}"
+        elif kind == "sys.end": ended, end_reason = True, b.get("reason", "completed")
+        elif kind == "budget.pause":
+            until, tgt = float(b.get("until_wall") or 0.0), b.get("agent")
+            for an, info in agents.items():
+                if tgt is None or an == tgt:
                     info["paused_until"], info["last_error"] = max(info["paused_until"], until), f"paused ({b.get('reason', 'upstream')})"
         elif kind == "git.push": pushes += 1
         elif kind == "git.landed":
@@ -224,31 +224,31 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         elif kind == "a.channels.send":
             messages += 1
             speakers.add(ev.by)
-            if ev.by in seats:
+            if ev.by in agents:
                 _touch(ev.by, ev.ts)
             if ev.to in (None, "all") and not b.get("to") and b.get("channel", "general") == "general": broadcasts += 1
-        elif kind.startswith("a.") and ev.by in seats:
+        elif kind.startswith("a.") and ev.by in agents:
             speakers.add(ev.by)
             _touch(ev.by, ev.ts)
-        if kind in ("judge.score", "judge.verdict") and b.get("landed"):
+        if kind == "judge.score" and b.get("landed"):
             lands += 1
             if b.get("tip"):
-                tips[b.get("line") or b.get("branch") or "main"] = b["tip"]
-        if (kind.endswith(".score") or kind == "sys.score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
+                tips[b.get("branch") or "main"] = b["tip"]
+        if kind.endswith(".score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
             tid = str(b.get("target") or kind)
             better = b.get("better") or target_better.get(tid)
             landed = bool(b.get("landed", True))
-            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("seat") or ev.by, "landed": landed})
+            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "landed": landed})
             if landed:
                 best_score[tid] = float(val) if tid not in best_score else (min if better == "lower" else max)(best_score[tid], float(val))
         # Track custom / extra extension namespaces for offline viewer auto-rendering
         ns = (kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0])
         if ns and ns not in _BUILTIN_NS:
-            rec = ext_activity.setdefault(ns, {"count": 0, "kinds": {}, "by_seat": {}, "recent": []})
+            rec = ext_activity.setdefault(ns, {"count": 0, "kinds": {}, "by_agent": {}, "recent": []})
             rec["count"] += 1
             rec["kinds"][kind] = rec["kinds"].get(kind, 0) + 1
-            if ev.by in seats:
-                rec["by_seat"][ev.by] = rec["by_seat"].get(ev.by, 0) + 1
+            if ev.by in agents:
+                rec["by_agent"][ev.by] = rec["by_agent"].get(ev.by, 0) + 1
             rec["recent"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "to": ev.to, "kind": kind, "body": b})
             if len(rec["recent"]) > 50:
                 del rec["recent"][:-50]
@@ -257,28 +257,28 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             ext.on_event(ev)
 
     view = _OfflineRunView(
-        seats,
-        groups,
+        agents,
+        teams,
         now=last_ts if last_ts is not None else time.time(),
-        embargoed=is_embargoed(cfg),
+        isolated=is_isolated(cfg),
         heartbeats=heartbeats,
         exts=fold_exts,
     )
     sections: dict[str, Any] = {
         "channels": channels_ext.snapshot({}, view),
         "issues": issues_ext.snapshot({}, view),
-        "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
+        "git": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
         **ext_activity,
     }
     pages_snap = pages_ext.snapshot({}, view)
     if pages_snap.get("count", 0) > 0:
         sections["pages"] = pages_snap
     return {
-        "run_id": run_id, "cid": cid, "tick": tick, "ended": ended, "end_why": end_why, "last_seq": last_seq,
-        "embargo": is_embargoed(cfg), "has_git": store_dir.is_dir(),
-        "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "seats": seats,
+        "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
+        "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),
+        "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents,
         "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
         "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,
-        "main_pulse": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},
+        "git_summary": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},
         "sections": sections,
     }

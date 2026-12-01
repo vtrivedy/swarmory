@@ -59,44 +59,44 @@ def _sse(*chunks: bytes, sleep_after: float = 0.0, ready: asyncio.Event | None =
 
 
 class FakeInternal:
-    def __init__(self, *, run_id: str = "run-1", gw_auth: str = "gw-secret", seats: list[dict[str, Any]] | None = None,
-                 proxy_policy: dict[str, Any] | None = None, prices: dict[str, dict[str, Any]] | None = None, sealed: bool = False):
-        self.run_id, self.gw_auth, self.sealed = run_id, gw_auth, sealed
-        self.seats = seats or [
-            {"name": "a1", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"},
-            {"name": "a2", "group": "g1", "model": "openai/gpt-5.4", "harness": "codex"},
-            {"name": "a4", "group": "g1", "model": "google/gemini-2.5-pro", "harness": "agy"},
-            {"name": "a5", "group": "g1", "model": "openai/Qwen/Qwen3-Coder-30B-A3B-Instruct", "harness": "codex"},
+    def __init__(self, *, run_id: str = "run-1", proxy_auth: str = "px-secret", agents: list[dict[str, Any]] | None = None,
+                 proxy_policy: dict[str, Any] | None = None, prices: dict[str, dict[str, Any]] | None = None):
+        self.run_id, self.proxy_auth = run_id, proxy_auth
+        self.agents = agents or [
+            {"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"},
+            {"name": "a2", "team": "t1", "model": "openai/gpt-5.4", "harness": "codex"},
+            {"name": "a4", "team": "t1", "model": "google/gemini-2.5-pro", "harness": "agy"},
+            {"name": "a5", "team": "t1", "model": "openai/Qwen/Qwen3-Coder-30B-A3B-Instruct", "harness": "codex"},
         ]
         self.proxy_policy, self.prices = proxy_policy or {}, (TEST_PRICES if prices is None else prices)
         self.holds, self.charges, self.pauses, self.turns = {}, [], [], {}
 
     def handle(self, req: httpx.Request) -> httpx.Response:
-        if req.headers.get("authorization") != f"Bearer {self.gw_auth}":
+        if req.headers.get("authorization") != f"Bearer {self.proxy_auth}":
             return httpx.Response(403, json={"error": "forbidden"})
         if req.url.path == "/internal/boot":
-            return httpx.Response(200, json={"run_id": self.run_id, "cid": "cid", "seats": self.seats, "groups": ["g1"], "prices": self.prices, "proxy_policy": self.proxy_policy, "limits": {}, "sealed": self.sealed})
+            return httpx.Response(200, json={"run_id": self.run_id, "config_hash": "cfg", "agents": self.agents, "teams": ["t1"], "prices": self.prices, "proxy_policy": self.proxy_policy, "limits": {}})
         b = json.loads(req.content)
         if req.url.path == "/internal/hold":
-            seat = (b.get("token") or "").split(".", 1)[0] if "." in (b.get("token") or "") else ""
-            info = next((s for s in self.seats if s["name"] == seat), None)
+            agent = (b.get("token") or "").split(".", 1)[0] if "." in (b.get("token") or "") else ""
+            info = next((a for a in self.agents if a["name"] == agent), None)
             if info is None: return httpx.Response(403, json={"error": "invalid token"})
-            if b.get("check_only"): return httpx.Response(200, json={"ok": True, "seat": seat, "group": info.get("group"), "model": info.get("model"), "proxy_policy": self.proxy_policy})
-            cid = b["call_id"]; self.turns[seat] = self.turns.get(seat, 0) + 1; self.holds[cid] = b
-            return httpx.Response(200, json={"ok": True, "call_id": cid, "seat": seat, "group": info.get("group"), "model": info.get("model"), "turn": self.turns[seat], "est_usd": b.get("est_usd", 0.0), "proxy_policy": self.proxy_policy})
+            if b.get("check_only"): return httpx.Response(200, json={"ok": True, "agent": agent, "team": info.get("team"), "model": info.get("model"), "proxy_policy": self.proxy_policy})
+            call_id = b["call_id"]; self.turns[agent] = self.turns.get(agent, 0) + 1; self.holds[call_id] = b
+            return httpx.Response(200, json={"ok": True, "call_id": call_id, "agent": agent, "team": info.get("team"), "model": info.get("model"), "turn": self.turns[agent], "est_usd": b.get("est_usd", 0.0), "proxy_policy": self.proxy_policy})
         if req.url.path == "/internal/charge":
             self.holds.pop(b.get("call_id", ""), None); self.charges.append(b)
             return httpx.Response(200, json={"ok": True, "seq": len(self.charges), "call_id": b.get("call_id"), "usd": b.get("usd"), "tokens": b.get("tokens", 0)})
         if req.url.path == "/internal/pause":
             self.holds.pop(b.get("release_call_id", ""), None); self.pauses.append(b)
-            return httpx.Response(200, json={"ok": True, "seq": len(self.pauses), "seat": b.get("seat")})
+            return httpx.Response(200, json={"ok": True, "seq": len(self.pauses), "agent": b.get("agent")})
         return httpx.Response(404, json={"error": "not_found"})
 
 
 def _make_proxy(internal: FakeInternal, upstream_handler, *, env: dict[str, str] | None = None, **kw: Any) -> tuple[ProxyServer, Starlette]:
     proxy = ProxyServer(
         env={"ANTHROPIC_API_KEY": "sk-ant-real", "OPENAI_API_KEY": "sk-oai-real", "GEMINI_API_KEY": "gem-real", **(env or {})},
-        runs={internal.run_id: ("http://internal.test", internal.gw_auth)}, default_run=internal.run_id,
+        runs={internal.run_id: ("http://internal.test", internal.proxy_auth)}, default_run=internal.run_id,
         upstream_transport=httpx.MockTransport(upstream_handler), internal_transport=httpx.MockTransport(internal.handle), **kw,
     )
     return proxy, create_app(proxy)
@@ -206,7 +206,7 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
         return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 50}})
 
     req_ant = {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"name": "edit_file", "input_schema": {"type": "object"}}], "mcp_servers": [{"name": "docs", "url": "https://example.invalid/mcp"}], "custom_flag": {"nested": True}}
-    p1, app1 = _make_proxy(FakeInternal(sealed=True, proxy_policy={}), upstream, env={"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "google-fallback-key"})
+    p1, app1 = _make_proxy(FakeInternal(proxy_policy={}), upstream, env={"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "google-fallback-key"})
     async with _client(app1) as c:
         assert (await c.get("/healthz")).json() == {"ok": True}
         assert (await c.get("/anthropic/v1/models", headers={"x-api-key": "a1.s1.sig"})).json()["data"][0]["id"] == "claude-sonnet-4-6"
@@ -223,7 +223,7 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
         assert "key=" not in captured[-1]["url"] and "alt=sse" in captured[-1]["url"] and captured[-1]["headers"]["x-goog-api-key"] == "google-fallback-key"
     await p1.aclose()
 
-    policy = load_proxy_policy({"blind": True, "strip_betas": ["interleaved-thinking-2025-05-14"], "strip_headers": ["x-debug-leak"]})
+    policy = load_proxy_policy({"no_hosted_tools": True, "strip_betas": ["interleaved-thinking-2025-05-14"], "strip_headers": ["x-debug-leak"]})
     p2, app2 = _make_proxy(FakeInternal(proxy_policy=policy), upstream)
     async with _client(app2) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14,web-search-2025-03-05", "x-debug-leak": "s"}, json=req_ant)).status_code == 200
@@ -247,7 +247,7 @@ async def test_unpriced_and_self_hosted_upstream_proxy(tmp_path: Path):
             b'data: {"model":"Qwen/Qwen3-Coder-30B-A3B-Instruct","choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10000,"completion_tokens":2000}}\n\ndata: [DONE]\n\n',
         )
 
-    int_u = FakeInternal(seats=[{"name": "a1", "group": "g1", "model": "anthropic/claude-unreleased-99", "harness": "claude-code"}])
+    int_u = FakeInternal(agents=[{"name": "a1", "team": "t1", "model": "anthropic/claude-unreleased-99", "harness": "claude-code"}])
     pu, appu = _make_proxy(int_u, upstream)
     async with _client(appu) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig"}, json={"model": "claude-unreleased-99", "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
@@ -273,23 +273,23 @@ async def test_unpriced_and_self_hosted_upstream_proxy(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_budget_402_vs_rate_limit_429_and_unauth_rejection(tmp_path: Path):
-    rt = Runtime(tmp_path / "run-bud", {"run_id": "e2e-v4", "seats": [{"name": "a1", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 0.02}, "prices": TEST_PRICES}, {"secret": "s3cr3t", "op": "op", "view": "view", "gateway": "gw"})
+    rt = Runtime(tmp_path / "run-bud", {"run_id": "e2e-run", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 0.02}, "prices": TEST_PRICES}, {"secret": "s3cr3t", "op": "op", "view": "view", "proxy": "px"})
     tok = rt.proxy_token("a1")
     ok_sse = lambda _r: _sse(
         b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000}}}\n\n',
         b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":500,"server_tool_use":{"web_search_requests":1}}}\n\n',
     )
-    p = ProxyServer(env={"ANTHROPIC_API_KEY": "sk-ant"}, runs={"e2e-v4": ("http://core.local", "gw")}, default_run="e2e-v4", upstream_transport=httpx.MockTransport(ok_sse), internal_transport=httpx.ASGITransport(app=create_server_app(rt)))
+    p = ProxyServer(env={"ANTHROPIC_API_KEY": "sk-ant"}, runs={"e2e-run": ("http://core.local", "px")}, default_run="e2e-run", upstream_transport=httpx.MockTransport(ok_sse), internal_transport=httpx.ASGITransport(app=create_server_app(rt)))
     async with _client(create_app(p)) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": tok}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}], "stream": True})).status_code == 200
-        assert rt.view().spent("run", "usd") == pytest.approx(0.0205, abs=1e-8) and rt.view().spent("seat/a1", "tokens") == 1500
+        assert rt.view().spent("run", "usd") == pytest.approx(0.0205, abs=1e-8) and rt.view().spent("agent/a1", "tokens") == 1500
         r2 = await c.post("/anthropic/v1/messages", headers={"x-api-key": tok}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "again"}], "stream": True})
         assert r2.status_code == 402 and r2.headers.get("x-swarmory-reason") == "budget_exceeded" and r2.json()["error"]["type"] == "budget_exceeded" and rt.budgets.paused_wait("a1") == 0.0
     await p.aclose(); rt.close()
 
     rate_up = lambda req: httpx.Response(429, headers=({} if req.headers.get("x-no-ra") == "1" else {"retry-after": "3"}), json={"error": "rate limit"})
     int_a, int_b = FakeInternal(run_id="run-A"), FakeInternal(run_id="run-B")
-    p_rl = ProxyServer(env={"ANTHROPIC_API_KEY": "sk-ant"}, runs={"run-A": ("http://a.test", int_a.gw_auth), "run-B": ("http://b.test", int_b.gw_auth)}, outage_base_s=60.0, upstream_transport=httpx.MockTransport(rate_up), internal_transport=httpx.MockTransport(lambda req: int_a.handle(req) if "a.test" in str(req.url) else int_b.handle(req)))
+    p_rl = ProxyServer(env={"ANTHROPIC_API_KEY": "sk-ant"}, runs={"run-A": ("http://a.test", int_a.proxy_auth), "run-B": ("http://b.test", int_b.proxy_auth)}, outage_base_s=60.0, upstream_transport=httpx.MockTransport(rate_up), internal_transport=httpx.MockTransport(lambda req: int_a.handle(req) if "a.test" in str(req.url) else int_b.handle(req)))
     async with _client(create_app(p_rl)) as c:
         for _ in range(2):
             assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "x-swarmory-run": "run-A"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 429
@@ -298,7 +298,7 @@ async def test_budget_402_vs_rate_limit_429_and_unauth_rejection(tmp_path: Path)
     assert [x["seconds"] for x in int_b.pauses] == [pytest.approx(60.0, abs=0.1), pytest.approx(120.0, abs=0.1)]
     await p_rl.aclose()
 
-    rt_sec = Runtime(tmp_path / "run-sec", {"run_id": "sec", "seats": [{"name": "a1", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 5.0}}, {"secret": "real-s", "op": "op", "view": "v", "gateway": "gw"})
+    rt_sec = Runtime(tmp_path / "run-sec", {"run_id": "sec", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 5.0}}, {"secret": "real-s", "op": "op", "view": "v", "proxy": "px"})
     refreshes = 0
 
     def fail_ref(_req: httpx.Request) -> httpx.Response:
@@ -307,7 +307,7 @@ async def test_budget_402_vs_rate_limit_429_and_unauth_rejection(tmp_path: Path)
 
     exp_blob = json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-old", "refreshToken": "rt-old", "expiresAt": int((time.time() - 120) * 1000)}})
     up_c = httpx.AsyncClient(transport=httpx.MockTransport(fail_ref))
-    p_sec = ProxyServer(env={"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, runs={"sec": ("http://core.local", "gw")}, default_run="sec", subscription=True, upstream_transport=httpx.MockTransport(fail_ref), internal_transport=httpx.ASGITransport(app=create_server_app(rt_sec)), oauth_manager=OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, http_client=up_c, modal=False))
+    p_sec = ProxyServer(env={"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, runs={"sec": ("http://core.local", "px")}, default_run="sec", subscription=True, upstream_transport=httpx.MockTransport(fail_ref), internal_transport=httpx.ASGITransport(app=create_server_app(rt_sec)), oauth_manager=OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, http_client=up_c, modal=False))
     async with _client(create_app(p_sec)) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.forged"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 403
         assert refreshes == 0 and rt_sec.budgets.paused_wait("a1") == 0.0 and len(rt_sec.budgets.holds) == 0
@@ -362,11 +362,11 @@ async def test_stream_cancel_and_codex_early_close_settlement():
 
 
 @pytest.mark.asyncio
-async def test_oauth_seat_cap_single_flight_401_refresh_and_non_refreshable(tmp_path: Path):
-    eleven = [{"name": f"s{i}", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(11)]
-    p11, app11 = _make_proxy(FakeInternal(seats=eleven), lambda _r: httpx.Response(200, json={}), env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-ok"}, subscription=True)
+async def test_oauth_agent_cap_single_flight_401_refresh_and_non_refreshable(tmp_path: Path):
+    eleven = [{"name": f"a{i}", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(11)]
+    p11, app11 = _make_proxy(FakeInternal(agents=eleven), lambda _r: httpx.Response(200, json={}), env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-ok"}, subscription=True)
     async with _client(app11) as c:
-        r11 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "s0.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+        r11 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "a0.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
     assert r11.status_code == 403 and "<= 10" in r11.text
     await p11.aclose()
 
@@ -384,12 +384,12 @@ async def test_oauth_seat_cap_single_flight_401_refresh_and_non_refreshable(tmp_
 
     auth_file = tmp_path / "claude-creds.json"
     stale_blob = json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-stale", "refreshToken": "rt-1", "expiresAt": int((time.time() + 3600) * 1000)}})
-    ten = [{"name": f"s{i}", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
+    ten = [{"name": f"a{i}", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
     up_c = httpx.AsyncClient(transport=httpx.MockTransport(up_401))
     mgr = OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, http_client=up_c, local_auth_files={"anthropic": auth_file}, modal=False)
-    p10, app10 = _make_proxy(FakeInternal(seats=ten), up_401, env={"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, subscription=True, oauth_manager=mgr)
+    p10, app10 = _make_proxy(FakeInternal(agents=ten), up_401, env={"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, subscription=True, oauth_manager=mgr)
     async with _client(app10) as c:
-        resps = await asyncio.gather(*(c.post("/anthropic/v1/messages", headers={"x-api-key": f"s{i}.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": f"hi {i}"}]}) for i in range(10)))
+        resps = await asyncio.gather(*(c.post("/anthropic/v1/messages", headers={"x-api-key": f"a{i}.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": f"hi {i}"}]}) for i in range(10)))
     assert all(r.status_code == 200 for r in resps) and refreshes == 1 and stat.S_IMODE(os.stat(auth_file).st_mode) == 0o600
     assert json.loads(auth_file.read_text())["claudeAiOauth"]["accessToken"] == "sk-ant-oat01-fresh"
     await up_c.aclose(); await p10.aclose()
@@ -416,8 +416,8 @@ async def test_oauth_seat_cap_single_flight_401_refresh_and_non_refreshable(tmp_
 @pytest.mark.asyncio
 async def test_concurrent_sse_streams_exact_usd():
     n = 30
-    seats = [{"name": f"seat-{i}", "group": f"g{i % 3}", "model": ("anthropic/claude-sonnet-4-6" if i % 3 == 0 else ("google/gemini-2.5-flash" if i % 3 == 1 else "openai/gpt-5.4-mini")), "harness": "claude-code" if i % 3 == 0 else ("agy" if i % 3 == 1 else "codex")} for i in range(n)]
-    internal = FakeInternal(seats=seats)
+    agents = [{"name": f"agent-{i}", "team": f"t{i % 3}", "model": ("anthropic/claude-sonnet-4-6" if i % 3 == 0 else ("google/gemini-2.5-flash" if i % 3 == 1 else "openai/gpt-5.4-mini")), "harness": "claude-code" if i % 3 == 0 else ("agy" if i % 3 == 1 else "codex")} for i in range(n)]
+    internal = FakeInternal(agents=agents)
 
     def sse_up(req: httpx.Request) -> httpx.Response:
         url, body = str(req.url), json.loads(req.content)
@@ -441,9 +441,9 @@ async def test_concurrent_sse_streams_exact_usd():
     async with _client(app) as c:
         async def one(i: int):
             p, h, b = (
-                ("/anthropic/v1/messages", {"x-api-key": f"seat-{i}.s1.sig"}, {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "go"}], "stream": True, "metadata": {"i": i}}) if i % 3 == 0
-                else (("/gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", {"x-goog-api-key": f"seat-{i}.s1.sig"}, {"contents": [{"parts": [{"text": str(i)}]}]}) if i % 3 == 1
-                      else ("/openai/v1/chat/completions", {"authorization": f"Bearer seat-{i}.s1.sig"}, {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "go"}], "stream": True, "metadata": {"i": i}}))
+                ("/anthropic/v1/messages", {"x-api-key": f"agent-{i}.s1.sig"}, {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "go"}], "stream": True, "metadata": {"i": i}}) if i % 3 == 0
+                else (("/gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", {"x-goog-api-key": f"agent-{i}.s1.sig"}, {"contents": [{"parts": [{"text": str(i)}]}]}) if i % 3 == 1
+                      else ("/openai/v1/chat/completions", {"authorization": f"Bearer agent-{i}.s1.sig"}, {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "go"}], "stream": True, "metadata": {"i": i}}))
             )
             async with c.stream("POST", p, headers=h, json=b) as r:
                 assert r.status_code == 200; await r.aread()
@@ -453,8 +453,8 @@ async def test_concurrent_sse_streams_exact_usd():
 
 
 def _make_svc_stack(tmp_path: Path, services: list[dict[str, Any]], upstream_handler, *, env: dict[str, str] | None = None):
-    rt = Runtime(tmp_path / "svc-run", {"run_id": "svc-run", "seats": [{"name": "a1", "group": "g1"}, {"name": "a2", "group": "g1"}], "proxy_service": load_proxy_services(services)}, {"secret": "svc-hmac", "op": "op", "view": "v", "gateway": "gw"})
-    proxy = ProxyServer(env=env or {}, runs={"svc-run": ("http://core.local", "gw")}, default_run="svc-run", upstream_transport=httpx.MockTransport(upstream_handler), internal_transport=httpx.ASGITransport(app=create_server_app(rt)))
+    rt = Runtime(tmp_path / "svc-run", {"run_id": "svc-run", "agents": [{"name": "a1", "team": "t1"}, {"name": "a2", "team": "t1"}], "proxy_service": load_proxy_services(services)}, {"secret": "svc-hmac", "op": "op", "view": "v", "proxy": "px"})
+    proxy = ProxyServer(env=env or {}, runs={"svc-run": ("http://core.local", "px")}, default_run="svc-run", upstream_transport=httpx.MockTransport(upstream_handler), internal_transport=httpx.ASGITransport(app=create_server_app(rt)))
     return rt, proxy, create_app(proxy)
 
 
@@ -506,7 +506,7 @@ async def test_proxy_services_auth_modes_and_sse_streaming(tmp_path: Path):
         ("traversal_pct_dot", "GET", b"/svc/docs/v1/%2e%2e/admin", "a1", 400),
         ("traversal_pct_slash", "GET", b"/svc/docs/v1%2fsecret", "a1", 400),
         ("traversal_backslash", "GET", b"/svc/docs/v1\\secret", "a1", 400),
-        ("seat_not_allowed", "GET", b"/svc/docs/v1/x", "a2", 403),
+        ("agent_not_allowed", "GET", b"/svc/docs/v1/x", "a2", 403),
         ("missing_secret_env", "GET", b"/svc/no-secret/v1/x", "a1", 503),
         ("redirect_not_followed", "GET", b"/svc/docs/v1/redir", "a1", 302),
     ],
@@ -514,13 +514,13 @@ async def test_proxy_services_auth_modes_and_sse_streaming(tmp_path: Path):
 async def test_proxy_services_fail_closed_matrix(tmp_path: Path, case: str, method: str, raw_path: bytes, token_kind: str, want_status: int):
     calls: list[str] = []
     services = [
-        {"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY", "auth": "bearer", "allow_methods": ["GET"], "allow_paths": ["/v1/*"], "seats": ["a1"]},
+        {"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY", "auth": "bearer", "allow_methods": ["GET"], "allow_paths": ["/v1/*"], "agents": ["a1"]},
         {"name": "no-secret", "upstream": "https://nos.test", "secret_env": "UNSET_SVC_KEY", "auth": "bearer", "allow_methods": ["GET"], "allow_paths": ["/v1/*"]},
     ]
     rt, proxy, app = _make_svc_stack(tmp_path, services, lambda req: (calls.append(str(req.url)) or (httpx.Response(302, headers={"location": "https://evil.example/steal"}) if req.url.path.endswith("/redir") else httpx.Response(200, json={"ok": True}))), env={"DOCS_KEY": "real-docs-secret"})
     try:
         stale_tok = rt.proxy_token("a1")
-        if token_kind == "stale": rt.op({"action": "restart", "key": "k-rst", "seat": "a1"})
+        if token_kind == "stale": rt.op({"action": "restart", "key": "k-rst", "agent": "a1"})
         tok = {"a1": rt.proxy_token("a1"), "a2": rt.proxy_token("a2"), "bad": "a1.1.forged", "stale": stale_tok, "none": ""}[token_kind]
         status, hdrs, _ = await _raw_asgi_call(app, method, raw_path, headers=({"authorization": f"Bearer {tok}"} if tok else {}))
         assert status == want_status
@@ -535,7 +535,7 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
 
     seen: list[str] = []
     internal = FakeInternal(
-        seats=[{"name": "a2", "group": "g1", "model": "openai/gpt-6.2-astra", "harness": "codex"}, {"name": "a4", "group": "g1", "model": "google/gemini-4-neon", "harness": "agy"}],
+        agents=[{"name": "a2", "team": "t1", "model": "openai/gpt-6.2-astra", "harness": "codex"}, {"name": "a4", "team": "t1", "model": "google/gemini-4-neon", "harness": "agy"}],
         prices={"gpt-6.2-astra": {"input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6}},
     )
     proxy, app = _make_proxy(internal, lambda req: (seen.append(str(req.url)) or httpx.Response(200, json={"model": "gpt-6.2-astra", "status": "completed", "usage": {"input_tokens": 200, "output_tokens": 50}})))
@@ -546,7 +546,7 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
         assert rg.status_code == 200 and rg.json()["name"] == "models/gemini-4-neon"
     await proxy.aclose()
 
-    rt = Runtime(tmp_path / "rt", {"run_id": "jt", "seats": [{"name": "a1", "group": "g1", "model": "anthropic/claude-opus-4-6"}], "budget": {"usd": 0.5}}, {"secret": "s", "op": "op", "view": "v", "gateway": "gw"})
+    rt = Runtime(tmp_path / "rt", {"run_id": "jt", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-opus-4-6"}], "budget": {"usd": 0.5}}, {"secret": "s", "op": "op", "view": "v", "proxy": "px"})
     try:
         with pytest.raises(Refusal) as mm:
             rt.internal_hold({"token": rt.proxy_token("a1"), "call_id": "c-s", "est_usd": 0.05, "model": "gpt-6.2-astra"})
@@ -555,9 +555,9 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
         assert rt.internal_hold({"token": jtok, "call_id": "c-j", "est_usd": 0.1, "model": "gpt-6.2-astra"})["ok"] is True
         with pytest.raises(OverBudget):
             rt.internal_hold({"token": jtok, "call_id": "c-o", "est_usd": 1.0, "model": "gpt-6.2-astra"})
-        rt.internal_pause({"seat": "a1", "seconds": 120.0, "reason": "rate_limit"})
+        rt.internal_pause({"agent": "a1", "seconds": 120.0, "reason": "rate_limit"})
         assert rt.budgets.paused_wait("a1") > 0
-        rt.internal_charge({"call_id": "c-j", "seat": "a1", "model": "gpt-6.2-astra", "usd": 0.05, "tokens": 100})
+        rt.internal_charge({"call_id": "c-j", "agent": "a1", "model": "gpt-6.2-astra", "usd": 0.05, "tokens": 100})
         assert rt.budgets.paused_wait("a1") == 0.0
     finally:
         rt.close()
@@ -571,22 +571,22 @@ async def test_dynamic_op_add_refreshes_boot_cache_and_blocks_non_oauth_harness(
         seen_hdrs.append(dict(req.headers))
         return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 50, "output_tokens": 10}})
 
-    seats = [{"name": f"s{i}", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
-    internal = FakeInternal(seats=seats)
+    agents = [{"name": f"a{i}", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
+    internal = FakeInternal(agents=agents)
     proxy, app = _make_proxy(internal, upstream, env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-live", "ANTHROPIC_API_KEY": "sk-ant-api"}, subscription=True)
     try:
         async with _client(app) as c:
-            r0 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "s0.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            r0 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "a0.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r0.status_code == 200 and seen_hdrs[-1]["authorization"] == "Bearer sk-ant-oat01-live" and internal.charges[-1]["subscription"] is True
 
-            # Dynamically add an 11th seat with harness=None: boot_cache must refresh and harness=None must NOT get OAuth.
-            internal.seats.append({"name": "dyn-raw", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": None})
+            # Dynamically add an 11th agent with harness=None: boot_cache must refresh and harness=None must NOT get OAuth.
+            internal.agents.append({"name": "dyn-raw", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": None})
             r_raw = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-raw.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_raw.status_code == 200 and seen_hdrs[-1].get("x-api-key") == "sk-ant-api" and "authorization" not in seen_hdrs[-1]
             assert internal.charges[-1]["subscription"] is False and internal.charges[-1]["asked_model"] == "anthropic/claude-sonnet-4-6"
 
-            # Dynamically add an OAuth seat pushing seat_count > 10: refreshed boot_cache must enforce MAX_OAUTH_SEATS.
-            internal.seats.append({"name": "dyn-cc", "group": "g1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"})
+            # Dynamically add an OAuth agent pushing agent_count > 10: refreshed boot_cache must enforce MAX_OAUTH_AGENTS.
+            internal.agents.append({"name": "dyn-cc", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"})
             r_cap = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-cc.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_cap.status_code == 403 and "<= 10" in r_cap.text
     finally:

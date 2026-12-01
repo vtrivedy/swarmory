@@ -8,18 +8,18 @@ import httpx, pytest
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from swarmory.config import NAMES, ConfigError, expand_seats, load_design, load_limits, load_proxy_policy, parse_team_spec
+from swarmory.config import NAMES, ConfigError, expand_agents, load_design, load_limits, load_proxy_policy, parse_agents_spec
 from swarmory.core import AlreadyLocked, BaseExtension, Budgets, EmittedEvent, Event, EventLog, KeyMismatch, OverBudget, Refusal, RouteDirective, RunView, Runtime
-from swarmory.extensions.embargo import EmbargoExtension
+from swarmory.extensions.isolate import IsolateExtension
 from swarmory.paths import check_collisions, check_mode, check_path, in_paths, norm_rel_path
-from swarmory.registry import compute_cid, load_extension, load_object
+from swarmory.registry import compute_config_hash, load_extension, load_object
 from swarmory.server import create_app
 
 CORE_DIR = Path(__file__).resolve().parents[1] / "swarmory" / "core"
-_secrets = lambda: {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "gateway")}
+_secrets = lambda: {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
 _hdr = lambda token: {"Authorization": f"Bearer {token}"}
-_act = lambda rt, seat, action, key, body, **extra: rt.act(seat, json.dumps({"action": action, "key": key, "body": body, **extra}).encode())
-_cfg = lambda seats=None, **extra: {"run_id": "test-run", "cid": "abc123", "seed": "42", "seats": seats or [{"name": "a1", "group": "all"}, {"name": "a2", "group": "all"}], "groups": [{"name": "all"}], "budget": {"usd": 10.0}, **extra}
+_act = lambda rt, agent, action, key, body, **extra: rt.act(agent, json.dumps({"action": action, "key": key, "body": body, **extra}).encode())
+_cfg = lambda agents=None, **extra: {"run_id": "test-run", "config_hash": "abc123", "rng_seed": "42", "agents": agents or [{"name": "a1", "team": "default"}, {"name": "a2", "team": "default"}], "teams": [{"name": "default"}], "budget": {"usd": 10.0}, **extra}
 
 
 @pytest.fixture
@@ -35,50 +35,50 @@ def open_rt():
 
 
 class PingExt(BaseExtension):
-    name, group_scoped = "ping", True
+    name, team_scoped = "ping", True
     actions = {
-        "ping.say": {"text": ("str", 512), "score": ("opt", ("float", -1.0, 100.0)), "urgent": ("opt", ("bool",)), "quiet": ("opt", ("bool",)), "wake_only": ("opt", ("seat",)), "tags": ("opt", ("list", ("str", 32), 256))},
-        "ping.whisper": {"text": ("str", 256), "target": ("seat",)},
+        "ping.say": {"text": ("str", 512), "score": ("opt", ("float", -1.0, 100.0)), "urgent": ("opt", ("bool",)), "quiet": ("opt", ("bool",)), "wake_only": ("opt", ("agent",)), "tags": ("opt", ("list", ("str", 32), 256))},
+        "ping.whisper": {"text": ("str", 256), "target": ("agent",)},
     }
     def __init__(self, *, emit_chain: bool = False):
-        self.emit_chain, self.by_group = emit_chain, defaultdict(list)
-    def state_for(self, group: str | None):
-        return list(self.by_group.get(group or "all", ()))
+        self.emit_chain, self.by_team = emit_chain, defaultdict(list)
+    def state_for(self, team: str | None):
+        return list(self.by_team.get(team or "default", ()))
     def on_event(self, ev: Event) -> None:
         if ev.kind == "a.ping.say":
-            self.by_group[ev.group or "all"].append({"seq": ev.seq, "by": ev.by, "text": ev.body["text"]})
+            self.by_team[ev.team or "default"].append({"seq": ev.seq, "by": ev.by, "text": ev.body["text"]})
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind != "a.ping.say":
             return None
         if ev.body.get("quiet"):
-            return RouteDirective(topics=(f"group:{ev.group or 'all'}",), wake_topics=(), wake_seats=(), suppress_wake=True)
-        return RouteDirective(wake_seats=(ev.body["wake_only"],)) if ev.body.get("wake_only") else None
+            return RouteDirective(topics=(f"team:{ev.team or 'default'}",), wake_topics=(), wake_agents=(), suppress_wake=True)
+        return RouteDirective(wake_agents=(ev.body["wake_only"],)) if ev.body.get("wake_only") else None
     def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind == "a.ping.say" and ev.body.get("urgent"):
-            return [EmittedEvent(kind="ping.alert", body={"from": ev.by, "text": ev.body["text"]}, group=ev.group)]
+            return [EmittedEvent(kind="ping.alert", body={"from": ev.by, "text": ev.body["text"]}, team=ev.team)]
         if self.emit_chain and ev.kind == "ping.alert":
-            return [EmittedEvent(kind="ping.alert2", body={"nested": True}, group=ev.group)]
+            return [EmittedEvent(kind="ping.alert2", body={"nested": True}, team=ev.team)]
         return []
     def snapshot(self, params: dict, view: RunView) -> dict:
-        items = self.state_for(view.viewer_group) if view.viewer_group is not None else [x for v in self.by_group.values() for x in v]
+        items = self.state_for(view.viewer_team) if view.viewer_team is not None else [x for v in self.by_team.values() for x in v]
         return {"count": len(items), "items": items[-5:] if params.get("compact") else items}
 
 
 class ServiceTestExt(BaseExtension):
     name = "svc"
     def __init__(self, *, fail_stop: bool = False):
-        self.started, self.stopped_why, self.allow_tick, self.fail_stop = False, None, True, fail_stop
+        self.started, self.stopped_reason, self.allow_tick, self.fail_stop = False, None, True, fail_stop
     async def on_start(self, rt) -> None:
         self.started = True
-    async def on_stop(self, rt, why: str) -> None:
-        self.stopped_why = why
+    async def on_stop(self, rt, reason: str) -> None:
+        self.stopped_reason = reason
         if self.fail_stop:
             raise RuntimeError("boom on stop")
     def before_tick(self, rt) -> bool:
         return self.allow_tick
     def routes(self, rt) -> list[Route]:
         async def _ping(request):
-            return JSONResponse({"svc": "ok", "seat": rt.auth_seat(request)["name"]})
+            return JSONResponse({"svc": "ok", "agent": rt.auth_agent(request)["name"]})
         return [Route("/svc/ping", _ping, methods=["GET"])]
 
 
@@ -102,24 +102,24 @@ def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
 
         def _worker(tid: int):
             for i in range(20):
-                ev, ins = log.append(f"s-{tid}", "a.ping.say", {"n": i}, key=f"k-{tid}-{i}", group="all", meta={"seen_cursor": i})
+                ev, ins = log.append(f"a-{tid}", "a.ping.say", {"n": i}, key=f"k-{tid}-{i}", team="default", meta={"seen_cursor": i})
                 assert ins
-                log.add_topics([("all", ev.seq, ev.seq)])
+                log.add_topics([("team:default", ev.seq, ev.seq)])
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(_worker, range(8)))
         assert log.last_seq() == 160
 
-        ev1, ins1 = log.append("s-0", "a.ping.say", {"n": 0}, key="k-0-0", group="all")
+        ev1, ins1 = log.append("a-0", "a.ping.say", {"n": 0}, key="k-0-0", team="default")
         assert not ins1 and ev1.body == {"n": 0}
         with pytest.raises(KeyMismatch):
-            log.append("s-0", "a.ping.say", {"n": 999}, key="k-0-0", group="all")
+            log.append("a-0", "a.ping.say", {"n": 999}, key="k-0-0", team="default")
 
         bkp = tmp_path / "backups" / "events.sqlite"
         log.backup_to(bkp)
         assert bkp.is_file() and not bkp.with_name("events.sqlite.tmp").exists()
         with closing(EventLog(bkp, lock_path=tmp_path / "backups" / "restore.lock")) as restored:
-            evs, cur, more = restored.query_topics(("all",), after=0, limit=50)
+            evs, cur, more = restored.query_topics(("team:default",), after=0, limit=50)
             assert restored.last_seq() == 160 and len(evs) == 50 and cur == 50 and more is True and evs[0].meta == {"seen_cursor": 0}
 
         jl = tmp_path / "export.jsonl"
@@ -131,8 +131,8 @@ def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
 
 def test_auth_schema_meta_and_depth1_emit(tmp_path: Path, open_rt):
     rt = open_rt(tmp_path, _cfg(), extensions=[PingExt(emit_chain=True)])
-    t1 = rt.seat_token("a1")
-    assert rt.verify_seat_token(t1)["name"] == "a1"
+    t1 = rt.agent_token("a1")
+    assert rt.verify_agent_token(t1)["name"] == "a1"
     with pytest.raises(Refusal):
         rt.verify_proxy_token(t1)
 
@@ -144,32 +144,32 @@ def test_auth_schema_meta_and_depth1_emit(tmp_path: Path, open_rt):
             _act(rt, "a1", "ping.say", f"bad-{i}", bad)
     for i, bad_name in enumerate(("../evil", "foo/bar", ".dot", "a..b")):
         with pytest.raises(Refusal):
-            rt.op({"action": "add", "key": f"add-{i}", "seat": {"name": bad_name, "group": "all"}})
+            rt.op({"action": "add", "key": f"add-{i}", "agent": {"name": bad_name, "team": "default"}})
 
     kinds = [e.kind for e in rt.log.iter_events()]
     assert "ping.alert" in kinds and "ping.alert2" not in kinds and "sys.deliver" not in kinds
     res = rt.deliver("a2", after=0, limit=50)
     assert res["status"] == "ok" and len(res["events"]) == 2 and all("meta" not in e for e in res["events"])
 
-    rt.op({"action": "restart", "key": "op-r1", "seat": "a1"})
+    rt.op({"action": "restart", "key": "op-r1", "agent": "a1"})
     with pytest.raises(Refusal):
-        rt.verify_seat_token(t1)
-    t2 = rt.seat_token("a1")
-    assert rt.verify_seat_token(t2)["name"] == "a1"
-    rt.op({"action": "remove", "key": "op-rm", "seat": "a1"})
+        rt.verify_agent_token(t1)
+    t2 = rt.agent_token("a1")
+    assert rt.verify_agent_token(t2)["name"] == "a1"
+    rt.op({"action": "remove", "key": "op-rm", "agent": "a1"})
     with pytest.raises(Refusal):
-        rt.verify_seat_token(t2)
+        rt.verify_agent_token(t2)
 
 
 def test_budgets_holds_ttl_overbudget_and_custom_axes(tmp_path: Path, open_rt):
-    b = Budgets({"run": {"usd": 1.0, "checks": 2}, "seat/a1": {"usd": 0.6}}, hold_ttl=60.0, max_inflight=2)
-    b.place_hold("c1", "a1", "all", 0.3, now=1000.0)
-    b.place_hold("c2", "a1", "all", 0.3, now=1000.0)
+    b = Budgets({"run": {"usd": 1.0, "checks": 2}, "agent/a1": {"usd": 0.6}}, hold_ttl=60.0, max_inflight=2)
+    b.place_hold("c1", "a1", "default", 0.3, now=1000.0)
+    b.place_hold("c2", "a1", "default", 0.3, now=1000.0)
     with pytest.raises(Refusal) as exc_429:
-        b.place_hold("c3", "a1", "all", 0.1, now=1000.0)
+        b.place_hold("c3", "a1", "default", 0.1, now=1000.0)
     assert exc_429.value.status == 429 and b.sweep_holds(now=1061.0) == 2
     with pytest.raises(OverBudget) as exc_402:
-        b.place_hold("c4", "a1", "all", 0.7, now=1062.0)
+        b.place_hold("c4", "a1", "default", 0.7, now=1062.0)
     assert exc_402.value.status == 402
 
     rt = open_rt(tmp_path, _cfg(budget={"usd": 0.10, "checks": 2}))
@@ -177,26 +177,26 @@ def test_budgets_holds_ttl_overbudget_and_custom_axes(tmp_path: Path, open_rt):
     rt.charge_axis("a1", "checks", 1, key="chk-2")
     with pytest.raises(OverBudget):
         rt.charge_axis("a1", "checks", 1, key="chk-3")
-    unp = rt.internal_charge({"call_id": "u1", "seat": "a1", "model": "claude-future", "usd": None, "unpriced": True, "tokens": 500})
+    unp = rt.internal_charge({"call_id": "u1", "agent": "a1", "model": "claude-future", "usd": None, "unpriced": True, "tokens": 500})
     assert unp["usd"] is None and unp["unpriced"] is True and rt.status()["unpriced"] == 1
-    rt.internal_charge({"call_id": "c-cap", "seat": "a1", "usd": 0.15, "tokens": 100})
+    rt.internal_charge({"call_id": "c-cap", "agent": "a1", "usd": 0.15, "tokens": 100})
     assert rt.deliver("a1", after=0)["status"] == "budget_spent"
-    rt.op({"action": "budget", "key": "bg-raise", "node": "run", "limits": {"usd": 5.0, "checks": 5}})
+    rt.op({"action": "budget", "key": "bg-raise", "scope": "run", "limits": {"usd": 5.0, "checks": 5}})
     assert rt.deliver("a1", after=0)["status"] == "ok"
 
 
 @pytest.mark.asyncio
-async def test_sutva_embargo_isolation_and_global_steer(tmp_path: Path, open_rt):
-    cfg = _cfg(seats=[{"name": "r1", "group": "red"}, {"name": "b1", "group": "blue"}], groups=[{"name": "red"}, {"name": "blue"}], embargo=True)
-    rt = open_rt(tmp_path, cfg, extensions=[PingExt(), EmbargoExtension()])
+async def test_team_isolation_and_global_steer(tmp_path: Path, open_rt):
+    cfg = _cfg(agents=[{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}], teams=[{"name": "red"}, {"name": "blue"}], isolate=True)
+    rt = open_rt(tmp_path, cfg, extensions=[PingExt(), IsolateExtension()])
     _act(rt, "r1", "ping.say", "r-1", {"text": "secret-red"})
     _act(rt, "b1", "ping.say", "b-1", {"text": "secret-blue"})
     assert [e["body"]["text"] for e in rt.deliver("r1", after=0)["events"]] == ["secret-red"]
     assert [e["body"]["text"] for e in rt.deliver("b1", after=0)["events"]] == ["secret-blue"]
 
-    rv = rt.view(viewer_seat="r1")
-    assert rv.viewer_group == "red" and rv.seats == ("r1",) and rv.groups == ("red",) and [x["text"] for x in rv.ext_state("ping")] == ["secret-red"]
-    for fn in (lambda: rv.group("b1"), lambda: rv.ext_state("ping", group="blue"), lambda: rv.remaining("blue", "usd")):
+    rv = rt.view(viewer_agent="r1")
+    assert rv.viewer_team == "red" and rv.agents == ("r1",) and rv.teams == ("red",) and [x["text"] for x in rv.ext_state("ping")] == ["secret-red"]
+    for fn in (lambda: rv.team("b1"), lambda: rv.ext_state("ping", team="blue"), lambda: rv.remaining("team/blue", "usd")):
         with pytest.raises(PermissionError):
             fn()
     for key, act_name, body, extra in [("x-1", "ping.whisper", {"text": "hi", "target": "b1"}, {}), ("x-2", "ping.say", {"text": "hi"}, {"to": "blue"}), ("x-3", "ping.say", {"text": "hi"}, {"to": "b1"})]:
@@ -204,18 +204,18 @@ async def test_sutva_embargo_isolation_and_global_steer(tmp_path: Path, open_rt)
             _act(rt, "r1", act_name, key, body, **extra)
     assert _act(rt, "r1", "ping.whisper", "x-4", {"text": "ok", "target": "r1"}).body["target"] == "r1"
 
-    rt.internal_charge({"call": "c-r", "seat": "r1", "usd": 0.25, "tokens": 100})
-    rt.internal_charge({"call": "c-b", "seat": "b1", "usd": 0.75, "tokens": 300})
+    rt.internal_charge({"call_id": "c-r", "agent": "r1", "usd": 0.25, "tokens": 100})
+    rt.internal_charge({"call_id": "c-b", "agent": "b1", "usd": 0.75, "tokens": 300})
     rt.op({"action": "steer", "key": "st-all", "text": "wrap up"})
     app = create_app(rt)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-            r_red = (await c.get("/status", headers=_hdr(rt.seat_token("r1")))).json()
-            assert r_red["group"] == "red" and set(r_red["seats"]) == {"r1"} and "last_seq" not in r_red and r_red["spent"]["usd"] == pytest.approx(0.25)
+            r_red = (await c.get("/status", headers=_hdr(rt.agent_token("r1")))).json()
+            assert r_red["team"] == "red" and set(r_red["agents"]) == {"r1"} and "last_seq" not in r_red and r_red["spent"]["usd"] == pytest.approx(0.25)
             r_view = (await c.get("/status", headers=_hdr(rt.view_token))).json()
-            assert set(r_view["seats"]) == {"r1", "b1"} and r_view["spent"]["usd"] == pytest.approx(1.0)
-            for seat in ("r1", "b1"):
-                assert any(e["kind"] == "op.steer" and e["body"]["text"] == "wrap up" for e in (await c.get("/deliver?after=0&wait=0", headers=_hdr(rt.seat_token(seat)))).json()["events"])
+            assert set(r_view["agents"]) == {"r1", "b1"} and r_view["spent"]["usd"] == pytest.approx(1.0)
+            for agent in ("r1", "b1"):
+                assert any(e["kind"] == "op.steer" and e["body"]["text"] == "wrap up" for e in (await c.get("/deliver?after=0&wait=0", headers=_hdr(rt.agent_token(agent)))).json()["events"])
 
 
 def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, open_rt):
@@ -224,8 +224,8 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
         "from swarmory.core import BaseExtension, EmittedEvent\nclass Scorer(BaseExtension):\n"
         "    name, actions = 's3', {'s3.answer': {'val': ('float', 0.0, 1.0)}}\n"
         "    def __init__(self, target=0.75): self.target, self.scores = float(target), {}\n"
-        "    def on_event(self, ev):\n        if ev.kind == 's3.score': self.scores[ev.body['seat']] = ev.body['score']\n"
-        "    def emit(self, ev, view):\n        return [EmittedEvent(kind='s3.score', body={'seat': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, group=ev.group)] if ev.kind == 'a.s3.answer' else []\n",
+        "    def on_event(self, ev):\n        if ev.kind == 's3.score': self.scores[ev.body['agent']] = ev.body['score']\n"
+        "    def emit(self, ev, view):\n        return [EmittedEvent(kind='s3.score', body={'agent': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, team=ev.team)] if ev.kind == 'a.s3.answer' else []\n",
         encoding="utf-8",
     )
     inst, h1 = load_extension({"use": "./scorer.py:Scorer", "target": 0.8}, base_dir=tmp_path)
@@ -233,22 +233,22 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
     _act(rt, "a1", "s3.answer", "ans-1", {"val": 0.75})
     assert inst.scores["a1"] == pytest.approx(0.95)
     ext_file.write_text(ext_file.read_text(encoding="utf-8") + "\n# trailing comment\n", encoding="utf-8")
-    assert load_object("./scorer.py:Scorer", base_dir=tmp_path)[1] == h1 and len(compute_cid({"seat": []}, {"s3": h1})) == 16
+    assert load_object("./scorer.py:Scorer", base_dir=tmp_path)[1] == h1 and len(compute_config_hash({"agent": []}, {"s3": h1})) == 16
 
     kit_cfg = load_design({
-        "kit": "team",
-        "seat": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
+        "kit": "code",
+        "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
         "extension": [{"use": "review", "require_review": True}, {"use": "stagger", "enabled": False}],
         "proxy_service": [{"name": "gh", "upstream": "https://api.github.com/", "secret_env": "GH_TOKEN", "allow_methods": ["GET"], "allow_paths": ["/repos/*"]}],
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
     assert uses.count("review") == 1 and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
-    assert kit_cfg["seats"][0]["private_prompt"] == "Be concise." and kit_cfg["seats"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
+    assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
     assert kit_cfg["proxy_service"][0]["upstream"] == "https://api.github.com"
 
-    blind_cfg = load_design(parse_team_spec("mock:mock=3", kit="eval,blind"))
-    assert blind_cfg["proxy_policy"]["blind"] is True and blind_cfg["proxy_policy"]["force_store_false"] is True and len({s["name"] for s in blind_cfg["seats"]}) == 3
-    names = [s["name"] for s in expand_seats({"seat": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
+    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="eval,no-web"))
+    assert no_web_cfg["proxy_policy"]["no_hosted_tools"] is True and no_web_cfg["proxy_policy"]["force_store_false"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
+    names = [a["name"] for a in expand_agents({"agent": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
     assert names[0] == "ada" and len(set(names)) == 11 and all(n in NAMES for n in names[1:])
     assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
     assert load_proxy_policy({"force_store_false": True, "strip_fields": ["mcp_servers"]}) == {"force_store_false": True, "strip_fields": ["mcp_servers"]}
@@ -259,7 +259,7 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
         {"upstream": "https://example.com", "secret_env": "MODAL_TOKEN_ID"}, {"upstream": "https://example.com", "auth": "none", "allow_paths": ["/../secret"]},
         {"upstream": "https://example.com", "auth": "header:Host", "secret_env": "OK_KEY"}, {"upstream": "https://example.com"},
     )
-    for bad in ({"seat": [{"name": "judge"}]}, {"seat": [{"name": "../escape"}]}, {"seat": [{"name": "s1", "resources": {"cpu": 999}}]}, {"seat": [{"name": "s1", "resources": {"memory": 64}}]}, {"seat": [{"name": "s1", "resources": {"gpu": "bad gpu!"}}]}, *({"proxy_service": [{"name": "s", **spec}]} for spec in bad_ps)):
+    for bad in ({"agent": [{"name": "judge"}]}, {"agent": [{"name": "../escape"}]}, {"agent": [{"name": "a1", "resources": {"cpu": 999}}]}, {"agent": [{"name": "a1", "resources": {"memory": 64}}]}, {"agent": [{"name": "a1", "resources": {"gpu": "bad gpu!"}}]}, *({"proxy_service": [{"name": "s", **spec}]} for spec in bad_ps)):
         with pytest.raises(ConfigError):
             load_design(bad)
 
@@ -275,14 +275,14 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
 @pytest.mark.asyncio
 async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt):
     svc, bkp = ServiceTestExt(fail_stop=True), tmp_path / "bkp"
-    cfg = _cfg(seats=[{"name": "a1", "group": "all", "model": "claude-opus-4-6"}, {"name": "a2", "group": "all", "model": "gpt-5.4"}, {"name": "a3", "group": "all"}], budget={"usd": 0.50})
+    cfg = _cfg(agents=[{"name": "a1", "team": "default", "model": "claude-opus-4-6"}, {"name": "a2", "team": "default", "model": "gpt-5.4"}, {"name": "a3", "team": "default"}], budget={"usd": 0.50})
     rt = open_rt(tmp_path / "run", cfg, extensions=[PingExt(), svc])
     app = create_app(rt, backup_dir=bkp, backup_interval=60.0)
     async with app.router.lifespan_context(app):
         assert svc.started is True
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-            h1, h2, h3, h_op, h_v, h_gw = _hdr(rt.seat_token("a1")), _hdr(rt.seat_token("a2")), _hdr(rt.seat_token("a3")), _hdr(rt.op_token), _hdr(rt.view_token), _hdr(rt.gw_auth)
-            assert (await c.get("/healthz")).json()["ok"] is True and (await c.get("/svc/ping", headers=h1)).json() == {"svc": "ok", "seat": "a1"}
+            h1, h2, h3, h_op, h_v, h_px = _hdr(rt.agent_token("a1")), _hdr(rt.agent_token("a2")), _hdr(rt.agent_token("a3")), _hdr(rt.op_token), _hdr(rt.view_token), _hdr(rt.proxy_auth)
+            assert (await c.get("/healthz")).json()["ok"] is True and (await c.get("/svc/ping", headers=h1)).json() == {"svc": "ok", "agent": "a1"}
 
             poll = asyncio.create_task(c.get("/deliver?after=0&limit=50&wait=5", headers=h2))
             await asyncio.sleep(0.03)
@@ -296,31 +296,31 @@ async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt)
             assert (await c.get(f"/deliver?after={cur3}&wait=0.12", headers=h3)).json()["events"] == []
             assert len((await c.get(f"/deliver?after={cur3}&wait=0", headers=h3)).json()["events"]) == 1
             assert (await c.post("/heartbeat", headers=h1, json={})).json()["ok"] is True
-            assert (await c.get("/view/brief", headers=h2)).json()["sections"]["ping"]["count"] == 2 and (await c.get("/view/ping", headers=h2)).json()["count"] == 2
+            assert (await c.get("/state/overview", headers=h2)).json()["sections"]["ping"]["count"] == 2 and (await c.get("/state/ping", headers=h2)).json()["count"] == 2
 
-            assert (await c.post("/internal/boot", headers=h_gw, json={})).json()["run_id"] == "test-run"
-            assert (await c.post("/internal/hold", headers=h_gw, json={"token": rt.proxy_token("a1"), "call_id": "c1", "est_usd": 0.2, "model": "claude-haiku-4-5"})).status_code == 200
-            assert (await c.post("/internal/hold", headers=h_gw, json={"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})).status_code == 403
-            assert (await c.post("/internal/hold", headers=h_gw, json={"token": rt.proxy_token("a1"), "call_id": "c-big", "est_usd": 5.0, "model": "claude-opus-4-6"})).status_code == 402
-            assert (await c.post("/internal/charge", headers=h_gw, json={"call_id": "c1", "seat": "a1", "model": "claude-opus-4-6", "usd": 0.12, "input": 1000, "output": 200})).json()["tokens"] == 1200
+            assert (await c.post("/internal/boot", headers=h_px, json={})).json()["run_id"] == "test-run"
+            assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c1", "est_usd": 0.2, "model": "claude-haiku-4-5"})).status_code == 200
+            assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})).status_code == 403
+            assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-big", "est_usd": 5.0, "model": "claude-opus-4-6"})).status_code == 402
+            assert (await c.post("/internal/charge", headers=h_px, json={"call_id": "c1", "agent": "a1", "model": "claude-opus-4-6", "usd": 0.12, "input": 1000, "output": 200})).json()["tokens"] == 1200
             assert (await c.post("/turn-end", headers=h1, json={"turn": 1, "check_model": True})).json()["status"] == "ok"
             assert (await c.post("/turn-end", headers=h1, json={"turn": 2, "check_model": True})).json()["status"] == "no_model_answer"
-            assert (await c.post("/internal/pause", headers=h_gw, json={"seat": "a1", "seconds": 0.15, "why": "429"})).status_code == 200
+            assert (await c.post("/internal/pause", headers=h_px, json={"agent": "a1", "seconds": 0.15, "reason": "429"})).status_code == 200
             assert (await c.get("/deliver?after=0&wait=0", headers=h1)).json()["status"] == "paused"
 
             assert (await c.get("/api/status", headers=h_v)).status_code == 200
             for path, body in (("/op", {"action": "stop", "key": "x"}), ("/api/op", {"action": "stop", "key": "x"}), ("/internal/boot", {})):
                 assert (await c.post(path, headers=h_v, json=body)).status_code == 403
             assert (await c.get("/deliver?after=0", headers=_hdr("bad-token"))).status_code in (401, 403)
-            for payload in ({"action": "add", "key": "op-add", "seat": {"name": "a4", "group": "all"}}, {"action": "budget", "key": "op-bg", "node": "run", "limits": {"usd": 20.0}}, {"action": "remove", "key": "op-rm", "seat": "a4"}):
+            for payload in ({"action": "add", "key": "op-add", "agent": {"name": "a4", "team": "default"}}, {"action": "budget", "key": "op-bg", "scope": "run", "limits": {"usd": 20.0}}, {"action": "remove", "key": "op-rm", "agent": "a4"}):
                 assert (await c.post("/op", headers=h_op, json=payload)).status_code == 200
-    assert svc.stopped_why == "shutdown" and (bkp / "events.sqlite").is_file()
+    assert svc.stopped_reason == "shutdown" and (bkp / "events.sqlite").is_file()
 
 
 def test_lockstep_ticks_and_replay_determinism(tmp_path: Path, open_rt):
     sec, svc = _secrets(), ServiceTestExt()
     svc.allow_tick = False
-    cfg = _cfg(tick={"driver": "lockstep", "period": 10}, budget={"usd": 10.0, "ticks": 1}, record_deliveries=True)
+    cfg = _cfg(tick={"driver": "lockstep", "interval_seconds": 10}, budget={"usd": 10.0, "ticks": 1}, record_deliveries=True)
     with closing(Runtime(tmp_path / "run", cfg, sec, extensions=[PingExt(), svc])) as rt:
         _act(rt, "a1", "ping.say", "r1", {"text": "persist"})
         assert len(rt.deliver("a2", after=0)["events"]) == 1 and any(e.kind == "sys.deliver" for e in rt.log.iter_events())
@@ -331,7 +331,7 @@ def test_lockstep_ticks_and_replay_determinism(tmp_path: Path, open_rt):
 
     ping2 = PingExt()
     rt2 = open_rt(tmp_path / "run", cfg, sec, extensions=[ping2])
-    assert rt2.tick == 1 and rt2.ended is True and len(ping2.by_group["all"]) == 1
+    assert rt2.tick == 1 and rt2.ended is True and len(ping2.by_team["default"]) == 1
 
     fresh_dir = tmp_path / "rebuilt"
     with closing(EventLog(fresh_dir / "events.sqlite")) as fresh_log:
@@ -341,27 +341,27 @@ def test_lockstep_ticks_and_replay_determinism(tmp_path: Path, open_rt):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_seats_fast(tmp_path: Path, open_rt):
-    n_seats = 40
-    seats = [{"name": f"s-{i}", "group": f"g-{i % 4}"} for i in range(n_seats)]
-    rt = open_rt(tmp_path / "conc", _cfg(seats=seats, groups=[{"name": f"g-{g}"} for g in range(4)], budget={"usd": 100.0}), extensions=[PingExt()])
+async def test_concurrent_agents_fast(tmp_path: Path, open_rt):
+    n_agents = 40
+    agents = [{"name": f"a-{i}", "team": f"t-{i % 4}"} for i in range(n_agents)]
+    rt = open_rt(tmp_path / "conc", _cfg(agents=agents, teams=[{"name": f"t-{t}"} for t in range(4)], budget={"usd": 100.0}), extensions=[PingExt()])
     app = create_app(rt)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
             async def _step(idx: int) -> int:
-                h = _hdr(rt.seat_token(f"s-{idx}"))
+                h = _hdr(rt.agent_token(f"a-{idx}"))
                 assert (await c.post("/heartbeat", headers=h, json={})).status_code == 200
-                assert (await c.post("/act", headers=h, json={"action": "ping.say", "key": f"c-{idx}", "to": f"g-{idx % 4}", "body": {"text": f"m-{idx}"}})).status_code == 200
+                assert (await c.post("/act", headers=h, json={"action": "ping.say", "key": f"c-{idx}", "to": f"t-{idx % 4}", "body": {"text": f"m-{idx}"}})).status_code == 200
                 dl = await c.get("/deliver?after=0&limit=50&wait=0", headers=h)
                 assert dl.status_code == 200 and dl.json()["status"] == "ok"
                 return len(dl.json()["events"])
 
-            counts = await asyncio.gather(*(_step(i) for i in range(n_seats)))
-            assert len(counts) == n_seats and all(n >= 1 for n in counts)
-            assert all(len(rt.exts.by_name["ping"].by_group[f"g-{g}"]) == 10 for g in range(4))
+            counts = await asyncio.gather(*(_step(i) for i in range(n_agents)))
+            assert len(counts) == n_agents and all(n >= 1 for n in counts)
+            assert all(len(rt.exts.by_name["ping"].by_team[f"t-{t}"]) == 10 for t in range(4))
 
 
-def test_sandbox_config_hooks_midturn_and_zero_limits(tmp_path: Path):
+def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
     from swarmory.config import load_limits, load_sandbox
 
     assert load_sandbox({"image": "ubuntu:24.04", "apt": ["jq"], "pip": ["numpy"], "run": ["echo ok"], "env": {"MY_FLAG": "1"}, "cpu": [0.5, 4.0], "memory": [1024, 8192]})["cpu"] == [0.5, 4.0]
@@ -370,7 +370,7 @@ def test_sandbox_config_hooks_midturn_and_zero_limits(tmp_path: Path):
             load_sandbox(bad)
 
     dt = tmp_path / "design.toml"
-    dt.write_text('kit = "chat"\nhooks_midturn = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[seat]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
+    dt.write_text('kit = "chat"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
     d = load_design(dt)
-    assert d["hooks_midturn"] is True and d["sandbox"]["pip"] == ["scipy"] and d["seats"][0]["args"] == {"cli_args": ["--verbose"]}
-    assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0, "sealed_k": 0}).sealed_k == 0
+    assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}
+    assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0

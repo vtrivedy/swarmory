@@ -30,16 +30,16 @@ class AgyHarness(BaseHarness):
         llm: Endpoint,
         *,
         model: str | None = None,
-        hooks_midturn: bool = False,
+        midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
     ) -> None:
         home, work_path = Path.home() / self.home, Path(work)
         hooks = (
             {"swarmory": {"PreInvocation": [{"type": "command", "command": "swarmory inbox --hook", "timeout": 15}]}}
-            if hooks_midturn
+            if midturn_inbox
             else {}
         )
-        # S1: Suppress auto-loading of target repo GEMINI.md / AGENTS.md / workspace rules.
+        # Suppress auto-loading of target repo GEMINI.md / AGENTS.md / workspace rules.
         exclude = ["GEMINI.md", "AGENTS.md", "GEMINI", "AGENTS"]
         for rules_dir in (work_path / ".agents" / "rules", work_path / ".agent" / "rules"):
             if rules_dir.is_dir():
