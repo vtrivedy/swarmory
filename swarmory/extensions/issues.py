@@ -6,11 +6,10 @@ import heapq
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, EmittedEvent, Event, RunView
-from swarmory.extensions.view import scope_group
+from swarmory.core.extensions import Act, EmittedEvent, Event, RunView
+from swarmory.extensions.view import GroupScopedExtension
 
 RESOLUTIONS = ("done", "wontfix", "duplicate")
-REMOVE_EVENT_KINDS = frozenset({"op.remove", "sys.seat.removed", "sys.seat.remove"})
 
 
 class _GroupIssues:
@@ -28,6 +27,11 @@ class _GroupIssues:
 
     def is_lease_expired(self, issue: dict[str, Any], now: float) -> bool:
         return issue["assignee"] is not None and issue["lease_until"] is not None and now >= issue["lease_until"]
+
+    def _push_lease(self, iid: str, iss: dict[str, Any], until: float) -> None:
+        iss["lease_until"] = until
+        iss["lease_gen"] += 1
+        heapq.heappush(self.lease_heap, (until, iid, iss["lease_gen"]))
 
     def _iter_expired_heap(self, now: float) -> list[str]:
         """Traverse binary min-heap branches with until <= now without skipping valid sibling subtrees."""
@@ -79,20 +83,17 @@ class _GroupIssues:
     def renew_seat(self, seat: str, now: float) -> None:
         for iid in list(self.seat_claims.get(seat, ())):
             iss = self.issues.get(iid)
-            if iss is None or iss["assignee"] != seat or iss["status"] != "open" or self.is_lease_expired(iss, now):
-                continue
-            iss["lease_until"] = now + iss["lease_ttl"]
-            iss["lease_gen"] += 1
-            heapq.heappush(self.lease_heap, (iss["lease_until"], iid, iss["lease_gen"]))
+            if iss is not None and iss["assignee"] == seat and iss["status"] == "open" and not self.is_lease_expired(iss, now):
+                self._push_lease(iid, iss, now + iss["lease_ttl"])
 
     def assign_lease(self, iid: str, seat: str, now: float, ttl: float) -> None:
         iss = self.issues[iid]
         if iss["assignee"] and iss["assignee"] != seat:
             self.seat_claims[iss["assignee"]].discard(iid)
-        iss.update(assignee=seat, claimed_at=now, lease_ttl=ttl, lease_until=now + ttl, lease_gen=iss["lease_gen"] + 1)
+        iss.update(assignee=seat, claimed_at=now, lease_ttl=ttl)
         self.ready_set.discard(iid)
         self.seat_claims[seat].add(iid)
-        heapq.heappush(self.lease_heap, (iss["lease_until"], iid, iss["lease_gen"]))
+        self._push_lease(iid, iss, now + ttl)
 
     def pick_next_ready(self, tags: tuple[str, ...], now: float) -> str | None:
         req = set(tags)
@@ -114,17 +115,16 @@ class _GroupIssues:
         return len(self.ready_set) + sum(1 for iid in self._iter_expired_heap(now) if iid not in self.ready_set)
 
 
-class IssuesExtension(BaseExtension):
+class IssuesExtension(GroupScopedExtension[_GroupIssues]):
     """Leased issue tracker with 300s auto-expiring leases, atomic claim_next, needs DAG, and tags."""
 
     name = "issues"
     needs: tuple[str, ...] = ()
-    group_scoped = True
 
     def __init__(self, lease_seconds: float = 300.0, max_bytes: int = 4096) -> None:
+        super().__init__(_GroupIssues)
         self.lease_seconds = float(lease_seconds)
         self.max_bytes = int(max_bytes)
-        self._groups: dict[str, _GroupIssues] = {}
         self.actions = {
             "issues.open": {"title": ("str", 200), "body": ("opt", ("str", self.max_bytes)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
             "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
@@ -135,21 +135,11 @@ class IssuesExtension(BaseExtension):
             "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
         }
 
-    def _grp(self, group: str | None) -> _GroupIssues:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupIssues()
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupIssues:
-        return self._grp(group)
-
     def ready_count(self, group: str | None, now: float | None = None) -> int:
         return self._grp(group).ready_count(now)
 
     def claimed_issue_for_seq(self, seq: int, group: str | None = None) -> str | None:
-        states = [self._grp(group)] if group is not None else list(self._groups.values())
-        for st in states:
+        for st in self._group_states(group):
             if seq in st.claim_next_by_seq:
                 return st.claim_next_by_seq[seq]
         return None
@@ -172,13 +162,10 @@ class IssuesExtension(BaseExtension):
                 continue
             for iid in list(iids):
                 iss = st.issues.get(iid)
-                if iss is None or iss["assignee"] != seat or iss["status"] != "open":
-                    continue
-                new_until = hb + iss["lease_ttl"]
-                if new_until > (iss["lease_until"] or 0.0):
-                    iss["lease_until"] = new_until
-                    iss["lease_gen"] += 1
-                    heapq.heappush(st.lease_heap, (new_until, iid, iss["lease_gen"]))
+                if iss is not None and iss["assignee"] == seat and iss["status"] == "open":
+                    new_until = hb + iss["lease_ttl"]
+                    if new_until > (iss["lease_until"] or 0.0):
+                        st._push_lease(iid, iss, new_until)
 
     def on_event(self, ev: Event) -> None:
         kind, now = ev.kind, ev.ts
@@ -192,13 +179,11 @@ class IssuesExtension(BaseExtension):
             return
         if kind in ("sys.heartbeat", "sys.turn.end"):
             seat = ev.body.get("seat") or ev.by
-            targets = [self._grp(ev.group)] if ev.group is not None else list(self._groups.values())
-            for st in targets:
+            for st in self._group_states(ev.group):
                 self._sweep_and_renew(st, ev, seat if (ev.group is not None or (seat and seat in st.seat_claims)) else None)
             return
-        if kind in REMOVE_EVENT_KINDS:
-            removed = ev.body.get("seat") or ev.body.get("name") or ev.to
-            if removed:
+        if kind == "op.remove":
+            if removed := (ev.body.get("seat") or ev.body.get("name") or ev.to):
                 for st in self._groups.values():
                     if rel := st.release_seat(removed):
                         st.expired_by_seq[ev.seq] = [(iid, removed) for iid in rel]
@@ -299,7 +284,7 @@ class IssuesExtension(BaseExtension):
         elif kind == "a.issues.release":
             if iss["assignee"] is None:
                 return Refusal("bad_state", f"issue {iid} is not claimed", 409)
-            if iss["assignee"] != act.by and act.by != "operator":
+            if iss["assignee"] != act.by:
                 return Refusal("unauthorized_action", f"only {iss['assignee']} may release {iid}", 403)
         elif kind == "a.issues.close" and iss["status"] == "closed":
             return Refusal("bad_state", f"issue {iid} is already closed", 409)
@@ -317,37 +302,34 @@ class IssuesExtension(BaseExtension):
         elif ev.kind == "a.issues.close":
             if unblocked := self._grp(ev.group).unblocked_by_seq.pop(ev.seq, None):
                 out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.group or "all", group=ev.group, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
+
+        def _append_expired(grp_key: str, expired: list[tuple[str, str]]) -> None:
+            gv = None if grp_key == "_global" else grp_key
+            for iid, prev in expired:
+                out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=gv or "all", group=gv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+
         if ev.kind == "sys.tick":
             for grp_key, st in list(self._groups.items()):
                 self._sync_heartbeats(st, view)
                 if exp := st.expire_leases(ev.ts):
-                    gv = None if grp_key == "_global" else grp_key
-                    for iid, prev in exp:
-                        out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=gv or "all", group=gv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+                    _append_expired(grp_key, exp)
             return out
         groups = [(ev.group or "_global", self._grp(ev.group))] if ev.group else list(self._groups.items())
         for grp_key, st in groups:
             if expired := st.expired_by_seq.pop(ev.seq, None):
-                gv = None if grp_key == "_global" else grp_key
-                for iid, prev in expired:
-                    out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=gv or "all", group=gv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+                _append_expired(grp_key, expired)
         return out
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
+        target_group, groups = self._snapshot_groups(params, view)
         compact = bool(params.get("compact"))
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
         if target_group is not None:
             self._sync_heartbeats(self._grp(target_group), view)
             return self._snapshot_group(target_group, view.now, compact, params)
         out_groups: dict[str, Any] = {}
-        for g in sorted(set(self._groups) | set(view.groups)):
-            if g != "_global":
-                self._sync_heartbeats(self._grp(g), view)
-                out_groups[g] = self._snapshot_group(g, view.now, compact, params)
+        for g in groups:
+            self._sync_heartbeats(self._grp(g), view)
+            out_groups[g] = self._snapshot_group(g, view.now, compact, params)
         return {"groups": out_groups}
 
     def _snapshot_group(self, grp: str, now: float, compact: bool, params: dict[str, Any]) -> dict[str, Any]:

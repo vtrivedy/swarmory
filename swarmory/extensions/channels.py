@@ -7,13 +7,12 @@ import re
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, Event, RouteDirective, RunView
-from swarmory.extensions.view import group_seats, scope_group
+from swarmory.core.extensions import Act, Event, RouteDirective, RunView
+from swarmory.extensions.view import GroupScopedExtension, group_seats
 
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
 BROADCAST_MENTIONS = frozenset({"all", "channel", "here"})
-OPERATOR_SENDERS = frozenset({"operator", "sys"})
 
 
 @dataclass
@@ -44,14 +43,6 @@ class _GroupChannels:
         }
         self.threads: dict[str, _ThreadRecord] = {}
         self.dms: deque[dict[str, Any]] = deque(maxlen=history_limit)
-        self.woke_by_seq: dict[int, int] = {}
-        self._woke_order: deque[int] = deque()
-
-    def record_woke(self, seq: int, count: int) -> None:
-        self.woke_by_seq[seq] = count
-        self._woke_order.append(seq)
-        while len(self._woke_order) > max(256, self.history_limit * 4):
-            self.woke_by_seq.pop(self._woke_order.popleft(), None)
 
 
 def parse_mentions(text: str) -> tuple[bool, tuple[str, ...]]:
@@ -66,41 +57,24 @@ def parse_mentions(text: str) -> tuple[bool, tuple[str, ...]]:
     return broadcast, tuple(targets)
 
 
-class ChannelsExtension(BaseExtension):
-    """Slack-style channels with thread_id, @mentions, non-waking #general, woke_count, and bounded late-join history."""
+class ChannelsExtension(GroupScopedExtension[_GroupChannels]):
+    """Slack-style channels with thread_id, @mentions, non-waking #general, and bounded late-join history."""
 
     name = "channels"
     needs: tuple[str, ...] = ()
-    group_scoped = True
     seat_routing = True
 
     def __init__(self, max_bytes: int = 4096, history_limit: int = 50, general_wakes_all: bool = False) -> None:
         self.max_bytes = int(max_bytes)
         self.history_limit = max(1, int(history_limit))
         self.general_wakes_all = bool(general_wakes_all)
-        self._groups: dict[str, _GroupChannels] = {}
+        super().__init__(lambda: _GroupChannels(self.history_limit))
         self.actions = {
             "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
             "channels.join": {"channel": ("str", 40)},
             "channels.leave": {"channel": ("str", 40)},
             "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
         }
-
-    def _grp(self, group: str | None) -> _GroupChannels:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupChannels(self.history_limit)
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupChannels:
-        return self._grp(group)
-
-    def woke_count_for(self, seq: int, group: str | None = None) -> int:
-        states = [self._grp(group)] if group is not None else list(self._groups.values())
-        for st in states:
-            if seq in st.woke_by_seq:
-                return st.woke_by_seq[seq]
-        return 0
 
     def _members_of(self, st: _GroupChannels, channel: str, seats_in_grp: tuple[str, ...]) -> set[str]:
         rec = st.channels.get(channel)
@@ -112,7 +86,7 @@ class ChannelsExtension(BaseExtension):
         rec = st.channels.get(channel)
         if rec is None:
             return False
-        return True if seat in OPERATOR_SENDERS else (seat not in rec.left if channel == "general" else seat in rec.members)
+        return seat not in rec.left if channel == "general" else seat in rec.members
 
     def on_event(self, ev: Event) -> None:
         if not ev.kind.startswith("a.channels."):
@@ -121,11 +95,11 @@ class ChannelsExtension(BaseExtension):
         if ev.kind == "a.channels.create":
             cname = body["name"]
             if cname not in st.channels:
-                st.channels[cname] = _ChannelRecord(cname, body.get("about") or "", {by} if by not in OPERATOR_SENDERS else set(), messages=deque(maxlen=self.history_limit))
-            elif by not in OPERATOR_SENDERS:
+                st.channels[cname] = _ChannelRecord(cname, body.get("about") or "", {by}, messages=deque(maxlen=self.history_limit))
+            else:
                 st.channels[cname].members.add(by)
                 st.channels[cname].left.discard(by)
-        elif ev.kind == "a.channels.join" and (rec := st.channels.get(body["channel"])) and by not in OPERATOR_SENDERS:
+        elif ev.kind == "a.channels.join" and (rec := st.channels.get(body["channel"])):
             rec.members.add(by)
             rec.left.discard(by)
         elif ev.kind == "a.channels.leave" and (rec := st.channels.get(body["channel"])):
@@ -169,9 +143,8 @@ class ChannelsExtension(BaseExtension):
             if tid and tid in st.threads and st.threads[tid].channel != cname:
                 return Refusal("bad_schema", f"thread {tid!r} belongs to #{st.threads[tid].channel}, not #{cname}")
             return None
-        cname = body["channel"]
-        if cname not in st.channels:
-            return Refusal("not_found", f"unknown channel #{cname}", 404)
+        if body["channel"] not in st.channels:
+            return Refusal("not_found", f"unknown channel #{body['channel']}", 404)
         return None
 
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
@@ -186,7 +159,8 @@ class ChannelsExtension(BaseExtension):
 
         if ev.to is not None and ev.to in seats_set:
             wake_seats = (ev.to,) if ev.to != ev.by else ()
-            self._attach_woke(st, ev.seq, cname, tid, len(wake_seats), is_dm=True)
+            if st.dms and st.dms[-1]["seq"] == ev.seq:
+                st.dms[-1]["woke_count"] = len(wake_seats)
             return RouteDirective(topics=tuple(dict.fromkeys((f"seat:{ev.by}", f"seat:{ev.to}"))), wake_topics=(), wake_seats=wake_seats, suppress_wake=(not wake_seats))
 
         members = self._members_of(st, cname, seats_in_grp)
@@ -196,30 +170,20 @@ class ChannelsExtension(BaseExtension):
         wake_set = set(mentioned)
         if tid and tid in st.threads:
             wake_set.update(p for p in st.threads[tid].participants if p in seats_set and p != ev.by)
-        if cname != "general" or self.general_wakes_all or ev.by in OPERATOR_SENDERS or broadcast:
+        if cname != "general" or self.general_wakes_all or broadcast:
             wake_set.update(s for s in members if s != ev.by)
         wake_seats = tuple(sorted(wake_set))
-        self._attach_woke(st, ev.seq, cname, tid, len(wake_seats), is_dm=False)
+        if (rec := st.channels.get(cname)) and rec.messages and rec.messages[-1]["seq"] == ev.seq:
+            rec.messages[-1]["woke_count"] = len(wake_seats)
         return RouteDirective(topics=topics, wake_topics=(), wake_seats=wake_seats, suppress_wake=(not wake_seats))
 
-    def _attach_woke(self, st: _GroupChannels, seq: int, cname: str, tid: str | None, count: int, *, is_dm: bool) -> None:
-        st.record_woke(seq, count)
-        msgs = st.dms if is_dm else (st.channels[cname].messages if cname in st.channels else None)
-        if msgs and msgs[-1]["seq"] == seq:
-            msgs[-1]["woke_count"] = count
-        if not is_dm and tid and tid in st.threads and st.threads[tid].messages and st.threads[tid].messages[-1]["seq"] == seq:
-            st.threads[tid].messages[-1]["woke_count"] = count
-
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, compact = scope_group(view, params.get("group")), bool(params.get("compact"))
+        target_group, groups = self._snapshot_groups(params, view)
+        compact = bool(params.get("compact"))
         limit = min(self.history_limit, max(1, int(params.get("limit") or (10 if compact else self.history_limit))))
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
         if target_group is not None:
             return self._snapshot_group(target_group, view, compact, params.get("channel"), params.get("thread_id"), limit)
-        return {"groups": {g: self._snapshot_group(g, view, compact, params.get("channel"), params.get("thread_id"), limit) for g in sorted(set(self._groups) | set(view.groups)) if g != "_global"}}
+        return {"groups": {g: self._snapshot_group(g, view, compact, params.get("channel"), params.get("thread_id"), limit) for g in groups}}
 
     def _snapshot_group(self, grp: str, view: RunView, compact: bool, ch_flt: str | None, th_flt: str | None, limit: int) -> dict[str, Any]:
         st, seats_in_grp = self._grp(grp), group_seats(view, grp)
