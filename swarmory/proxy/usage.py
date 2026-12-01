@@ -34,72 +34,57 @@ MAX_EVENT_BYTES = 4 << 20
 MAX_RECORD_TEXT_CHARS = 256_000
 
 
-def _anthropic_entry(
+def _price_entry(
     inp: float,
     out: float,
+    cache_read: float | None = None,
     *,
-    over_200k: tuple[float, float] | None = None,
+    anthropic: bool = False,
+    over_200k: tuple[float, ...] | None = None,
 ) -> dict[str, float]:
     e: dict[str, float] = {
         "input_cost_per_token": inp / 1e6,
         "output_cost_per_token": out / 1e6,
-        "cache_read_input_token_cost": (inp * 0.1) / 1e6,
-        "cache_creation_input_token_cost": (inp * 1.25) / 1e6,
-        "cache_creation_input_token_cost_above_1hr": (inp * 2.0) / 1e6,
-        "web_search_cost_per_request": 0.01,
+        "cache_read_input_token_cost": ((inp * 0.1) if anthropic else float(cache_read or 0.0)) / 1e6,
     }
+    if anthropic:
+        e["cache_creation_input_token_cost"] = (inp * 1.25) / 1e6
+        e["cache_creation_input_token_cost_above_1hr"] = (inp * 2.0) / 1e6
+        e["web_search_cost_per_request"] = 0.01
     if over_200k is not None:
-        oi, oo = over_200k
-        e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
-        e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
-        e["cache_read_input_token_cost_above_200k_tokens"] = (oi * 0.1) / 1e6
-        e["cache_creation_input_token_cost_above_200k_tokens"] = (oi * 1.25) / 1e6
-        e["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] = (oi * 2.0) / 1e6
-    return e
-
-
-def _token_entry(
-    inp: float,
-    out: float,
-    cache_read: float,
-    *,
-    over_200k: tuple[float, float, float] | None = None,
-) -> dict[str, float]:
-    e: dict[str, float] = {
-        "input_cost_per_token": inp / 1e6,
-        "output_cost_per_token": out / 1e6,
-        "cache_read_input_token_cost": cache_read / 1e6,
-    }
-    if over_200k is not None:
-        oi, oo, ocr = over_200k
+        oi, oo = over_200k[0], over_200k[1]
+        ocr = (oi * 0.1) if anthropic else over_200k[2]
         e["input_cost_per_token_above_200k_tokens"] = oi / 1e6
         e["output_cost_per_token_above_200k_tokens"] = oo / 1e6
         e["cache_read_input_token_cost_above_200k_tokens"] = ocr / 1e6
+        if anthropic:
+            e["cache_creation_input_token_cost_above_200k_tokens"] = (oi * 1.25) / 1e6
+            e["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] = (oi * 2.0) / 1e6
     return e
 
 
-# Compact embedded offline fallback (~16 active models across Anthropic, OpenAI, Gemini).
+# Compact embedded offline fallback (~19 active models across Anthropic, OpenAI, Gemini).
 # Live pricing is refreshed asynchronously from LiteLLM's model_prices_and_context_window.json.
 FALLBACK_PRICES: dict[str, dict[str, float]] = {
-    "claude-opus-4-6": _anthropic_entry(5.0, 25.0),
-    "claude-opus-4-5": _anthropic_entry(5.0, 25.0),
-    "claude-opus-5-5": _anthropic_entry(4.0, 20.0),
-    "claude-sonnet-4-6": _anthropic_entry(3.0, 15.0, over_200k=(6.0, 22.5)),
-    "claude-sonnet-4-5": _anthropic_entry(3.0, 15.0, over_200k=(6.0, 22.5)),
-    "claude-haiku-4-5": _anthropic_entry(1.0, 5.0),
-    "claude-3-5-sonnet": _anthropic_entry(3.0, 15.0),
-    "gpt-5.4": _token_entry(2.5, 15.0, 0.25),
-    "gpt-5.4-mini": _token_entry(0.75, 4.5, 0.075),
-    "gpt-6-astra": _token_entry(2.5, 15.0, 0.25),
-    "gpt-6.1-sol": _token_entry(2.0, 10.0, 0.2),
-    "gpt-6.2-astra": _token_entry(2.5, 15.0, 0.25),
-    "gpt-4.1": _token_entry(2.0, 8.0, 0.5),
-    "o3": _token_entry(2.0, 8.0, 0.5),
-    "o4-mini": _token_entry(1.1, 4.4, 0.275),
-    "gemini-2.5-pro": _token_entry(1.25, 10.0, 0.125, over_200k=(2.5, 15.0, 0.25)),
-    "gemini-2.5-flash": _token_entry(0.3, 2.5, 0.03),
-    "gemini-3-pro": _token_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
-    "gemini-4-neon": _token_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
+    "claude-opus-4-6": _price_entry(5.0, 25.0, anthropic=True),
+    "claude-opus-4-5": _price_entry(5.0, 25.0, anthropic=True),
+    "claude-opus-5-5": _price_entry(4.0, 20.0, anthropic=True),
+    "claude-sonnet-4-6": _price_entry(3.0, 15.0, anthropic=True, over_200k=(6.0, 22.5)),
+    "claude-sonnet-4-5": _price_entry(3.0, 15.0, anthropic=True, over_200k=(6.0, 22.5)),
+    "claude-haiku-4-5": _price_entry(1.0, 5.0, anthropic=True),
+    "claude-3-5-sonnet": _price_entry(3.0, 15.0, anthropic=True),
+    "gpt-5.4": _price_entry(2.5, 15.0, 0.25),
+    "gpt-5.4-mini": _price_entry(0.75, 4.5, 0.075),
+    "gpt-6-astra": _price_entry(2.5, 15.0, 0.25),
+    "gpt-6.1-sol": _price_entry(2.0, 10.0, 0.2),
+    "gpt-6.2-astra": _price_entry(2.5, 15.0, 0.25),
+    "gpt-4.1": _price_entry(2.0, 8.0, 0.5),
+    "o3": _price_entry(2.0, 8.0, 0.5),
+    "o4-mini": _price_entry(1.1, 4.4, 0.275),
+    "gemini-2.5-pro": _price_entry(1.25, 10.0, 0.125, over_200k=(2.5, 15.0, 0.25)),
+    "gemini-2.5-flash": _price_entry(0.3, 2.5, 0.03),
+    "gemini-3-pro": _price_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
+    "gemini-4-neon": _price_entry(2.0, 12.0, 0.2, over_200k=(4.0, 18.0, 0.4)),
 }
 
 
@@ -140,68 +125,47 @@ def _default_pricing_cache_path() -> Path:
     if p := os.environ.get("SWARMORY_PRICING_CACHE"):
         return Path(p).expanduser()
     xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
-    return base / "swarmory" / "pricing_cache.json"
+    return (Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "swarmory" / "pricing_cache.json"
 
 
 def _num(val: Any) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
 
-def _extract_litellm_entry(mobj: dict[str, Any]) -> dict[str, float] | None:
-    if _num(mobj.get("input_cost_per_token")) is None or _num(mobj.get("output_cost_per_token")) is None:
-        return None
-    entry: dict[str, float] = {}
-    for k, v in mobj.items():
-        if k == "web_search_cost_per_request" or PRICE_KEY_RE.match(k):
-            if (num := _num(v)) is not None:
-                entry[k] = num
-    return entry if "input_cost_per_token" in entry and "output_cost_per_token" in entry else None
-
-
-def _bare_litellm_key(mid: str, provider: str) -> str:
-    if mid.startswith(f"{provider}/"):
-        return mid[len(provider) + 1 :]
-    if provider == "vertex_ai-language-models" and mid.startswith("vertex_ai/"):
-        return mid[len("vertex_ai/") :]
-    return strip_provider(mid)
-
-
 def parse_litellm(data: dict[str, Any]) -> dict[str, dict[str, float]]:
-    """Filter & normalize LiteLLM model_prices_and_context_window.json to native providers only.
-
-    Strictly filters to `litellm_provider in ("anthropic", "openai", "gemini", "vertex_ai-language-models")`,
-    preferring exact native provider rows (`anthropic`/`openai`/`gemini`) before `vertex_ai-language-models`
-    so bare model names never collide across providers.
-    """
+    """Filter & normalize LiteLLM model_prices_and_context_window.json to native providers only."""
     out: dict[str, dict[str, float]] = {}
     if not isinstance(data, dict):
         return out
-
     primary: list[tuple[int, str, str, dict[str, float]]] = []
     vertex: list[tuple[str, dict[str, float]]] = []
-
     for mid, mobj in data.items():
         if mid == "sample_spec" or not isinstance(mobj, dict):
             continue
         prov = mobj.get("litellm_provider")
         if prov not in ALLOWED_LITELLM_PROVIDERS:
             continue
-        bare = _bare_litellm_key(mid, prov)
+        if mid.startswith(f"{prov}/"):
+            bare = mid[len(prov) + 1 :]
+        elif prov == "vertex_ai-language-models" and mid.startswith("vertex_ai/"):
+            bare = mid[len("vertex_ai/") :]
+        else:
+            bare = strip_provider(mid)
         if not bare or "/" in bare or bare.startswith("ft:") or ":" in bare:
             continue
-        entry = _extract_litellm_entry(mobj)
-        if entry is None:
+        entry = {
+            k: num
+            for k, v in mobj.items()
+            if (k == "web_search_cost_per_request" or PRICE_KEY_RE.match(k)) and (num := _num(v)) is not None
+        }
+        if "input_cost_per_token" not in entry or "output_cost_per_token" not in entry:
             continue
         if prov in PRIMARY_LITELLM_PROVIDERS:
-            # Prefer exact bare key or exact `<provider>/<bare>` over other variants.
             rank = 0 if mid == bare else (1 if mid == f"{prov}/{bare}" else 2)
             primary.append((rank, bare, mid, entry))
         else:
             vertex.append((bare, entry))
-
-    primary.sort(key=lambda item: (item[0], item[2]))
-    for _rank, bare, _mid, entry in primary:
+    for _rank, bare, _mid, entry in sorted(primary, key=lambda item: (item[0], item[2])):
         out.setdefault(bare, entry)
     for bare, entry in vertex:
         out.setdefault(bare, entry)
@@ -216,8 +180,7 @@ def load_cached_pricing(cache_path: Path | None = None) -> tuple[dict[str, dict[
     try:
         cached = json.loads(cpath.read_text(encoding="utf-8"))
         if isinstance(cached, dict) and isinstance(cached.get("models"), dict):
-            models = {k: dict(v) for k, v in cached["models"].items() if isinstance(v, dict)}
-            return models, float(cached.get("fetched_at", 0.0))
+            return {k: dict(v) for k, v in cached["models"].items() if isinstance(v, dict)}, float(cached.get("fetched_at", 0.0))
     except Exception:
         pass
     return {}, 0.0
@@ -229,9 +192,7 @@ def merge_pricing_tables(
 ) -> dict[str, dict[str, Any]]:
     """Replace per-model pricing entries atomically (never partial-merging stale token/cache rates)."""
     out = {k: dict(v) for k, v in base.items() if isinstance(v, dict)}
-    if not updates:
-        return out
-    for k, v in updates.items():
+    for k, v in (updates or {}).items():
         if not isinstance(v, dict):
             continue
         entry = dict(v)
@@ -256,51 +217,42 @@ async def refresh_pricing_cache(
     env_override = (os.environ.get("SWARMORY_PROXY_PRICES") or "").strip()
     src = (url or env_override or LITELLM_PRICES_URL).strip()
     stale, fetched_at = load_cached_pricing(cpath)
-
     if not force and not url and not env_override and stale and (time.time() - fetched_at) < ttl_seconds:
         return stale
 
     raw_data: dict[str, Any] | None = None
-    if src.startswith(("http://", "https://")):
-        own = client is None
-        http = client or httpx.AsyncClient(http2=False, timeout=timeout, follow_redirects=True)
-        try:
-            resp = await http.get(src, headers={"User-Agent": "swarmory/0.5"})
-            if resp.status_code == 200:
-                obj = resp.json()
-                if isinstance(obj, dict):
-                    raw_data = obj
-        except Exception:
-            raw_data = None
-        finally:
-            if own:
-                await http.aclose()
-    else:
-        path = Path(src[len("file://") :] if src.startswith("file://") else src).expanduser()
-        try:
-            text = await asyncio.to_thread(path.read_text, encoding="utf-8")
-            obj = json.loads(text)
-            if isinstance(obj, dict):
-                raw_data = obj
-        except Exception:
-            raw_data = None
-
-    if raw_data is not None:
-        parsed = parse_litellm(raw_data)
-        if parsed:
-            payload = json.dumps({"fetched_at": time.time(), "source": src, "models": parsed}, separators=(",", ":"))
-
-            def _write_cache() -> None:
-                cpath.parent.mkdir(parents=True, exist_ok=True)
-                tmp = cpath.with_suffix(".tmp")
-                tmp.write_text(payload, encoding="utf-8")
-                tmp.replace(cpath)
-
+    try:
+        if src.startswith(("http://", "https://")):
+            own = client is None
+            http = client or httpx.AsyncClient(http2=False, timeout=timeout, follow_redirects=True)
             try:
-                await asyncio.to_thread(_write_cache)
-            except OSError:
-                pass
-            return parsed
+                resp = await http.get(src, headers={"User-Agent": "swarmory/0.5"})
+                obj = resp.json() if resp.status_code == 200 else None
+            finally:
+                if own:
+                    await http.aclose()
+        else:
+            path = Path(src.removeprefix("file://")).expanduser()
+            obj = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+        if isinstance(obj, dict):
+            raw_data = obj
+    except Exception:
+        raw_data = None
+
+    if raw_data is not None and (parsed := parse_litellm(raw_data)):
+        payload = json.dumps({"fetched_at": time.time(), "source": src, "models": parsed}, separators=(",", ":"))
+
+        def _write_cache() -> None:
+            cpath.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cpath.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(cpath)
+
+        try:
+            await asyncio.to_thread(_write_cache)
+        except OSError:
+            pass
+        return parsed
     return stale
 
 
@@ -321,9 +273,7 @@ def load_pricing_catalog(
         cached, _ = load_cached_pricing(cache_path)
         if cached:
             base = merge_pricing_tables(base, cached)
-    if overrides:
-        base = merge_pricing_tables(base, overrides)
-    return base
+    return merge_pricing_tables(base, overrides) if overrides else base
 
 
 def lookup_price(prices: dict[str, dict[str, Any]], model: str, asked_model: str = "") -> dict[str, Any] | None:
@@ -388,10 +338,7 @@ def estimate_usd(
     self_hosted: bool = False,
 ) -> float:
     """Pre-call hold estimate (returns 0.0 for self-hosted or unpriced models; never fabricates $0.01)."""
-    if self_hosted:
-        return 0.0
-    entry = lookup_price(prices, model)
-    if entry is None:
+    if self_hosted or (entry := lookup_price(prices, model)) is None:
         return 0.0
     rate = float(entry.get("input_cost_per_token") or 0.0)
     est = max(avg_usd, (body_len / 4.0) * rate)
@@ -431,35 +378,23 @@ class UsageSummary:
 class _ResponseRecorder:
     """Opt-in compact response accumulator for `--record-llm`."""
 
-    text_parts: list[str] = field(default_factory=list)
-    text_len: int = 0
-    reasoning_parts: list[str] = field(default_factory=list)
-    reasoning_len: int = 0
+    parts: dict[str, list[str]] = field(default_factory=lambda: {"text": [], "reasoning": []})
+    lens: dict[str, int] = field(default_factory=lambda: {"text": 0, "reasoning": 0})
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     raw_non_stream: dict[str, Any] | None = None
 
     def add_text(self, s: str, *, reasoning: bool = False) -> None:
-        if not s:
+        key = "reasoning" if reasoning else "text"
+        if not s or self.lens[key] >= MAX_RECORD_TEXT_CHARS:
             return
-        cur = self.reasoning_len if reasoning else self.text_len
-        if cur >= MAX_RECORD_TEXT_CHARS:
-            return
-        piece = s[: MAX_RECORD_TEXT_CHARS - cur]
-        if reasoning:
-            self.reasoning_parts.append(piece)
-            self.reasoning_len += len(piece)
-        else:
-            self.text_parts.append(piece)
-            self.text_len += len(piece)
+        piece = s[: MAX_RECORD_TEXT_CHARS - self.lens[key]]
+        self.parts[key].append(piece)
+        self.lens[key] += len(piece)
 
     def build(self) -> dict[str, Any]:
         if self.raw_non_stream is not None:
             return self.raw_non_stream
-        out: dict[str, Any] = {}
-        if self.text_parts:
-            out["text"] = "".join(self.text_parts)
-        if self.reasoning_parts:
-            out["reasoning"] = "".join(self.reasoning_parts)
+        out: dict[str, Any] = {k: "".join(v) for k, v in self.parts.items() if v}
         if self.tool_calls:
             out["tool_calls"] = self.tool_calls
         return out
@@ -476,7 +411,7 @@ class UsageExtractor:
         self._json_buf, self._json_depth = bytearray(), 0
         self._json_in_str = self._json_escape = self._json_discard = False
         self._json_in_array = self._json_root_seen = False
-        self._ant = [0, 0, 0, 0, 0, 0, 0]  # in, cached, cc, 5m, 1h, out, web_searches
+        self._ant_cc = self._ant_5m = 0
         self.summary = UsageSummary()
         self._rec = _ResponseRecorder() if record else None
 
@@ -484,15 +419,11 @@ class UsageExtractor:
         if not chunk:
             return
         if not self._mode_decided:
-            stripped = chunk.lstrip()
-            if not stripped:
+            if not (stripped := chunk.lstrip()):
                 return
             self._is_sse = stripped.startswith((b"data:", b"event:", b":"))
             self._mode_decided = True
-        if self._is_sse:
-            self._feed_sse(chunk)
-        else:
-            self._feed_json(chunk)
+        (self._feed_sse if self._is_sse else self._feed_json)(chunk)
 
     def finish(self) -> UsageSummary:
         if self._is_sse and self._sse_buf and not self._sse_discard:
@@ -501,11 +432,6 @@ class UsageExtractor:
         elif not self._is_sse and self._json_buf and not self._json_discard:
             self._parse_obj(bytes(self._json_buf), non_stream=not self._json_in_array)
             self._json_buf.clear()
-        if self.protocol == "anthropic":
-            a = self._ant
-            self.summary.input, self.summary.cached, self.summary.written_1h = a[0], a[1], a[4]
-            self.summary.written = a[3] if a[3] else max(0, a[2] - a[4])
-            self.summary.output, self.summary.web_searches = a[5], a[6]
         return self.summary
 
     def recorded_response(self) -> dict[str, Any]:
@@ -540,8 +466,7 @@ class UsageExtractor:
         payload = s[5:].strip()
         if payload == b"[DONE]":
             self.summary.completed = True
-            return
-        if payload:
+        elif payload:
             self._parse_obj(payload)
 
     def _append_json(self, seg: bytes) -> None:
@@ -554,67 +479,52 @@ class UsageExtractor:
             self._json_discard = True
 
     def _feed_json(self, chunk: bytes) -> None:
-        """C-accelerated incremental JSON object/array scanner (avoids byte-by-byte Python loops)."""
+        """C-accelerated incremental JSON object/array scanner (O(single event) memory)."""
         pos, n = 0, len(chunk)
         while pos < n:
             if self._json_depth == 0:
-                m = _JSON_STRUCT_RE.search(chunk, pos)
-                if m is None:
+                if (m := _JSON_STRUCT_RE.search(chunk, pos)) is None:
                     return
-                b = chunk[m.start()]
-                pos = m.start() + 1
+                b, pos = chunk[m.start()], m.start() + 1
                 if b == 0x5B and not self._json_root_seen:  # '['
-                    self._json_root_seen = True
-                    self._json_in_array = True
+                    self._json_root_seen = self._json_in_array = True
                 elif b == 0x5D and self._json_in_array:  # ']'
-                    self._json_in_array = False
-                    self.summary.completed = True
+                    self._json_in_array, self.summary.completed = False, True
                 elif b == 0x7B:  # '{'
-                    self._json_root_seen = True
-                    self._json_depth = 1
+                    self._json_root_seen, self._json_depth = True, 1
                     self._json_in_str = self._json_escape = self._json_discard = False
                     self._json_buf = bytearray(b"{")
                 continue
 
-            obj_start = pos
+            if self._json_in_str and self._json_escape:
+                self._json_escape = False
+                self._append_json(chunk[pos : pos + 1])
+                pos += 1
+                continue
+
+            pat = _JSON_STR_RE if self._json_in_str else _JSON_STRUCT_RE
+            if (m := pat.search(chunk, pos)) is None:
+                self._append_json(chunk[pos:])
+                return
+            end, b = m.start() + 1, chunk[m.start()]
+            self._append_json(chunk[pos:end])
+            pos = end
             if self._json_in_str:
-                if self._json_escape:
-                    self._json_escape = False
-                    pos += 1
-                    self._append_json(chunk[obj_start:pos])
-                    continue
-                m = _JSON_STR_RE.search(chunk, pos)
-                if m is None:
-                    self._append_json(chunk[obj_start:])
-                    return
-                end = m.start() + 1
-                self._append_json(chunk[obj_start:end])
-                b = chunk[m.start()]
-                pos = end
                 if b == 0x5C:  # '\'
                     self._json_escape = True
                 else:  # '"'
                     self._json_in_str = False
-            else:
-                m = _JSON_STRUCT_RE.search(chunk, pos)
-                if m is None:
-                    self._append_json(chunk[obj_start:])
-                    return
-                end = m.start() + 1
-                self._append_json(chunk[obj_start:end])
-                b = chunk[m.start()]
-                pos = end
-                if b == 0x22:  # '"'
-                    self._json_in_str = True
-                elif b == 0x7B:  # '{'
-                    self._json_depth += 1
-                elif b == 0x7D:  # '}'
-                    self._json_depth -= 1
-                    if self._json_depth == 0:
-                        if not self._json_discard:
-                            self._parse_obj(bytes(self._json_buf), non_stream=not self._json_in_array)
-                        self._json_buf.clear()
-                        self._json_discard = False
+            elif b == 0x22:  # '"'
+                self._json_in_str = True
+            elif b == 0x7B:  # '{'
+                self._json_depth += 1
+            elif b == 0x7D:  # '}'
+                self._json_depth -= 1
+                if self._json_depth == 0:
+                    if not self._json_discard:
+                        self._parse_obj(bytes(self._json_buf), non_stream=not self._json_in_array)
+                    self._json_buf.clear()
+                    self._json_discard = False
 
     def _parse_obj(self, raw: bytes, *, non_stream: bool = False) -> None:
         try:
@@ -637,26 +547,25 @@ class UsageExtractor:
         if isinstance(msg.get("model"), str) and msg["model"]:
             self.summary.model = msg["model"]
         delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else None
-        stop = (delta.get("stop_reason") if delta else None) or msg.get("stop_reason")
-        if isinstance(stop, str) and stop:
-            self.summary.finish_reason = stop
-            self.summary.completed = True
+        if isinstance(stop := (delta.get("stop_reason") if delta else None) or msg.get("stop_reason"), str) and stop:
+            self.summary.finish_reason, self.summary.completed = stop, True
         if ev.get("type") == "message_stop" or non_stream:
             self.summary.completed = True
 
-        a = self._ant
+        s = self.summary
         for u in (msg.get("usage"), ev.get("usage")):
             if not isinstance(u, dict):
                 continue
-            a[0] = max(a[0], _as_int(u.get("input_tokens")))
-            a[1] = max(a[1], _as_int(u.get("cache_read_input_tokens")))
-            a[2] = max(a[2], _as_int(u.get("cache_creation_input_tokens")))
-            a[5] = max(a[5], _as_int(u.get("output_tokens")))
+            s.input = max(s.input, _as_int(u.get("input_tokens")))
+            s.cached = max(s.cached, _as_int(u.get("cache_read_input_tokens")))
+            self._ant_cc = max(self._ant_cc, _as_int(u.get("cache_creation_input_tokens")))
+            s.output = max(s.output, _as_int(u.get("output_tokens")))
             if isinstance(cc := u.get("cache_creation"), dict):
-                a[3] = max(a[3], _as_int(cc.get("ephemeral_5m_input_tokens")))
-                a[4] = max(a[4], _as_int(cc.get("ephemeral_1h_input_tokens")))
+                self._ant_5m = max(self._ant_5m, _as_int(cc.get("ephemeral_5m_input_tokens")))
+                s.written_1h = max(s.written_1h, _as_int(cc.get("ephemeral_1h_input_tokens")))
             if isinstance(stu := u.get("server_tool_use"), dict):
-                a[6] = max(a[6], _as_int(stu.get("web_search_requests")))
+                s.web_searches = max(s.web_searches, _as_int(stu.get("web_search_requests")))
+            s.written = self._ant_5m or max(0, self._ant_cc - s.written_1h)
 
         if self._rec is not None and self._rec.raw_non_stream is None:
             if delta:
@@ -674,8 +583,7 @@ class UsageExtractor:
         choices = ev.get("choices") if isinstance(ev.get("choices"), list) else []
         first = choices[0] if choices and isinstance(choices[0], dict) else None
         if first and isinstance(fr := first.get("finish_reason"), str) and fr:
-            self.summary.finish_reason = fr
-            self.summary.completed = True
+            self.summary.finish_reason, self.summary.completed = fr, True
         elif isinstance(st := resp.get("status"), str) and st in ("completed", "incomplete", "failed"):
             self.summary.finish_reason = st
             if st == "completed":
@@ -685,27 +593,25 @@ class UsageExtractor:
 
         u = resp.get("usage") or ev.get("usage") or (first.get("usage") if first else None)
         if isinstance(u, dict) and u:
-            pdet = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+            pdet = u.get("input_tokens_details") or u.get("prompt_tokens_details")
             pdet = pdet if isinstance(pdet, dict) else {}
+            odet = u.get("output_tokens_details") or u.get("completion_tokens_details")
+            odet = odet if isinstance(odet, dict) else {}
             cached = _first_int(pdet.get("cached_tokens"), u.get("cached_tokens"))
             written = _first_int(u.get("cache_write_tokens"), pdet.get("cache_write_tokens"), u.get("cache_creation_input_tokens"))
             total_prompt = _first_int(u.get("input_tokens"), u.get("prompt_tokens"))
-            fresh = max(0, total_prompt - cached - written)
-            odet = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
-            odet = odet if isinstance(odet, dict) else {}
-            self.summary.input, self.summary.cached, self.summary.written = fresh, cached, written
+            self.summary.input, self.summary.cached, self.summary.written = max(0, total_prompt - cached - written), cached, written
             self.summary.output = _first_int(u.get("output_tokens"), u.get("completion_tokens"))
             self.summary.reasoning = _first_int(odet.get("reasoning_tokens"), u.get("reasoning_tokens"))
 
         if self._rec is not None and self._rec.raw_non_stream is None:
-            if first:
-                if isinstance(delta := first.get("delta"), dict):
-                    if isinstance(delta.get("content"), str):
-                        self._rec.add_text(delta["content"])
-                    if isinstance(rc := delta.get("reasoning_content") or delta.get("reasoning"), str):
-                        self._rec.add_text(rc, reasoning=True)
-                    if isinstance(delta.get("tool_calls"), list):
-                        self._rec.tool_calls.extend(tc for tc in delta["tool_calls"] if isinstance(tc, dict))
+            if first and isinstance(delta := first.get("delta"), dict):
+                if isinstance(delta.get("content"), str):
+                    self._rec.add_text(delta["content"])
+                if isinstance(rc := delta.get("reasoning_content") or delta.get("reasoning"), str):
+                    self._rec.add_text(rc, reasoning=True)
+                if isinstance(delta.get("tool_calls"), list):
+                    self._rec.tool_calls.extend(tc for tc in delta["tool_calls"] if isinstance(tc, dict))
             if ev.get("type") == "response.output_text.delta" and isinstance(ev.get("delta"), str):
                 self._rec.add_text(ev["delta"])
 
@@ -718,8 +624,7 @@ class UsageExtractor:
         first = cands[0] if cands and isinstance(cands[0], dict) else None
         if first:
             if isinstance(fr := first.get("finishReason"), str) and fr:
-                self.summary.finish_reason = fr
-                self.summary.completed = True
+                self.summary.finish_reason, self.summary.completed = fr, True
             if self._rec is not None:
                 for p in ((first.get("content") or {}).get("parts") or ()):
                     if isinstance(p, dict):
