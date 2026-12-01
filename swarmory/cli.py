@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from swarmory.client import Refused, SeatClient, build_op_payload, post_op, read_seat_token, resolve_op_target
 from swarmory.config import KITS_DIR, load_design, load_mission, parse_team_spec
 from swarmory.core import Runtime
-from swarmory.reader import connect_sqlite_ro, fold_run_state
+from swarmory.reader import connect_sqlite_ro, effective_seat_state, fold_run_state
 from swarmory.registry import compute_cid, load_extensions
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.traces import export_trajectories
@@ -122,20 +122,21 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
 def build_status_report(run_dir: Path) -> dict[str, Any]:
     f, now = fold_run_state(run_dir), time.time()
     seats, mp = f["seats"], f["main_pulse"]
-    paused = [s for s, i in seats.items() if i["paused_until"] > now and i["state"] != "removed"]
-    errs = [s for s, i in seats.items() if i["last_error"] and i["state"] != "removed"]
+    seat_views = {s: (i, *effective_seat_state(i, now)) for s, i in sorted(seats.items())}
+    paused = [s for s, (_i, st, _w) in seat_views.items() if st == "paused"]
+    errs = [s for s, (i, st, _w) in seat_views.items() if i["last_error"] and st != "removed"]
     if f["ended"]: health, reasons = "ended", [f"run ended ({f['end_why']})"]
     elif paused: health, reasons = "paused", [f"{len(paused)} seat(s) paused on upstream backoff"]
     elif errs: health, reasons = "degraded", [f"{len(errs)} seat(s) reported refusals/errors"]
-    else: health, reasons = "healthy", [f"{sum(i['state'] != 'removed' for i in seats.values())} active seat(s)"]
+    else: health, reasons = "healthy", [f"{sum(st != 'removed' for _i, st, _w in seat_views.values())} active seat(s)"]
     if mp["lands"]: reasons.append(f"{mp['lands']} landed commit(s) on main")
     if mp["conflicts"]: reasons.append(f"{mp['conflicts']} merge conflict(s)")
     return {
         "run_id": f["run_id"], "health": health, "reasons": reasons, "tick": f["tick"], "ended": f["ended"],
         "end_why": f["end_why"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"], "main_pulse": mp,
-        "seats": {s: {"group": i["group"], "model": i["model"], "state": "paused" if (i["paused_until"] > now and i["state"] != "removed") else i["state"],
-                      "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"], "unpriced": i.get("unpriced", 0), "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1), "last_error": i["last_error"]}
-                  for s, i in sorted(seats.items())},
+        "seats": {s: {"group": i["group"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                      "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
+                  for s, (i, st, wait_s) in seat_views.items()},
     }
 
 
@@ -164,8 +165,12 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
     out.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if (db := run / "events.sqlite").is_file():
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as sc, sqlite3.connect(str(out / "events.sqlite")) as dc:
-            sc.backup(dc)
+        sc = connect_sqlite_ro(db)
+        try:
+            with sqlite3.connect(str(out / "events.sqlite")) as dc:
+                sc.backup(dc)
+        finally:
+            sc.close()
         copied.append("events.sqlite")
     for sub in ("traces", "llm_calls", "store.git", "mission", "ext"):
         if (run / sub).is_dir():

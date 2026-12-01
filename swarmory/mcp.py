@@ -15,6 +15,7 @@ from typing import Any
 
 from swarmory.cli import build_status_report, git_apply_run, git_diff_run
 from swarmory.client import build_op_payload, post_op, read_live_meta, resolve_op_target
+from swarmory.reader import has_event_source
 from swarmory.selftest import run_try_checks
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.viewer.server import ViewerState
@@ -231,7 +232,7 @@ class SwarmoryMCPServer:
         if not root.is_dir():
             return {"out": str(root), "runs": []}
         dirs = sorted(
-            (p for p in root.iterdir() if p.is_dir() and ((p / "events.sqlite").is_file() or (p / "live.json").is_file())),
+            (p for p in root.iterdir() if p.is_dir() and has_event_source(p)),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )[:max(1, min(100, limit))]

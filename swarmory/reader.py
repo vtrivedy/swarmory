@@ -49,6 +49,25 @@ def load_run_config(run_dir: Path) -> dict[str, Any]:
     return {}
 
 
+def has_event_source(run_dir: Path) -> bool:
+    """True when `run_dir` has a local `events.sqlite` or a `live.json` remote pointer."""
+    run = Path(run_dir)
+    return (run / "events.sqlite").is_file() or (run / "live.json").is_file()
+
+
+def is_embargoed(cfg: dict[str, Any]) -> bool:
+    return bool(cfg.get("embargo")) or any(
+        isinstance(e, dict) and e.get("use") == "embargo" for e in (cfg.get("extension") or ())
+    )
+
+
+def effective_seat_state(info: dict[str, Any], now: float) -> tuple[str, float]:
+    """Compute live/offline `(state, paused_wait_s)` for a folded seat record."""
+    wait = max(0.0, float(info.get("paused_until") or 0.0) - now)
+    state = "paused" if (wait > 0.0 and info["state"] != "removed") else info["state"]
+    return state, round(wait, 1)
+
+
 def connect_sqlite_ro(db: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """Open SQLite read-only, falling back to `immutable=1` when the parent directory is read-only (WAL -shm)."""
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, check_same_thread=check_same_thread)
@@ -121,6 +140,11 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         seats[s["name"]] = {"name": s["name"], "group": s.get("group", "all"), "model": s.get("model", ""), "harness": s.get("harness", ""),
                             "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
 
+    def _touch(sn: str, ts: float, *, clear_error: bool = True) -> None:
+        seats[sn]["last_act_ts"] = ts
+        if clear_error and seats[sn]["paused_until"] <= ts:
+            seats[sn]["last_error"] = None
+
     for ev in events:
         kind, b = ev.kind, ev.body
         tick = max(tick, ev.tick)
@@ -141,7 +165,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 seats[sn]["tokens"] += toks
                 if is_unpriced:
                     seats[sn]["unpriced"] += 1
-                seats[sn]["last_act_ts"] = ev.ts
+                _touch(sn, ev.ts, clear_error=False)
         elif kind == "sys.boot":
             run_id, cid = b.get("run_id") or run_id, b.get("cid") or cid
             for s in b.get("seats") or (): _add_seat(s, ev.ts)
@@ -151,9 +175,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         elif kind == "sys.turn.end":
             turns += 1
             if (sn := b.get("seat")) in seats:
-                seats[sn]["turn"], seats[sn]["last_act_ts"] = max(seats[sn]["turn"], int(b.get("turn", 0))), ev.ts
-                if b.get("status", "ok") == "ok" and seats[sn]["paused_until"] <= ev.ts:
-                    seats[sn]["last_error"] = None
+                seats[sn]["turn"] = max(seats[sn]["turn"], int(b.get("turn", 0)))
+                _touch(sn, ev.ts, clear_error=(b.get("status", "ok") == "ok"))
         elif kind == "sys.refusal" and b.get("seat") in seats: seats[b["seat"]]["last_error"] = f"{b.get('kind')}: {b.get('text')}"
         elif kind == "sys.end": ended, end_why = True, b.get("why", "completed")
         elif kind == "meter.pause":
@@ -170,16 +193,12 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             messages += 1
             speakers.add(ev.by)
             if ev.by in seats:
-                seats[ev.by]["last_act_ts"] = ev.ts
-                if seats[ev.by]["paused_until"] <= ev.ts:
-                    seats[ev.by]["last_error"] = None
+                _touch(ev.by, ev.ts)
             if ev.to in (None, "all") and not b.get("to") and b.get("channel", "general") == "general": broadcasts += 1
             ch_recent.append({"seq": ev.seq, "by": ev.by, "channel": b.get("channel", "general"), "text": b.get("text", ""), "thread_id": b.get("thread_id")})
         elif kind.startswith("a.") and ev.by in seats:
             speakers.add(ev.by)
-            seats[ev.by]["last_act_ts"] = ev.ts
-            if seats[ev.by]["paused_until"] <= ev.ts:
-                seats[ev.by]["last_error"] = None
+            _touch(ev.by, ev.ts)
         if kind in ("judge.score", "judge.verdict") and b.get("landed"):
             lands += 1
             if b.get("tip"):
@@ -220,6 +239,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         sections["pages"] = pages_snap
     return {
         "run_id": run_id, "cid": cid, "tick": tick, "ended": ended, "end_why": end_why, "last_seq": last_seq,
+        "embargo": is_embargoed(cfg), "has_git": store_dir.is_dir(),
         "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "seats": seats,
         "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
         "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,

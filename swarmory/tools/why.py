@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import Any
 
-from swarmory.reader import iter_sqlite_events, load_run_config, read_event_topics
+from swarmory.reader import is_embargoed, iter_sqlite_events, load_run_config, read_event_topics
 
 
 def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any]:
@@ -35,9 +35,8 @@ def why_event(run_dir: Path, seat: str, seq: int | None = None) -> dict[str, Any
     grp = seat_group.get(seat, "all")
     all_groups = sorted(set(seat_group.values()) or {"all"})
     all_topics = {t for ts in topics_by_seq.values() for t, _ in ts}
-    ext_uses = {e.get("use") for e in (cfg.get("extension") or []) if isinstance(e, dict)}
     if cfg:
-        embargoed = bool(cfg.get("embargo")) or ("embargo" in ext_uses)
+        embargoed = is_embargoed(cfg)
     else:
         group_topics = {t for t in all_topics if t.startswith("group:")}
         embargoed = len(group_topics) > 1 and "all" not in all_topics

@@ -4,23 +4,30 @@ import hmac
 import os
 from pathlib import Path
 import re
-import sqlite3
 import subprocess
 import time
-from typing import Any
+from typing import Any, Callable
 
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from swarmory.reader import connect_sqlite_ro, fold_run_state, iter_sqlite_events, load_run_config
+from swarmory.reader import (
+    connect_sqlite_ro,
+    effective_seat_state,
+    fold_run_state,
+    has_event_source,
+    iter_sqlite_events,
+    load_run_config,
+)
 from swarmory.traces import TraceStore
 
 VIEW_HTML_PATH = Path(__file__).with_name("view.html")
 SHA_QUERY_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_PATCH_BYTES = 256 * 1024
+_TOPICS_SQL = "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic"
 
 
 def _bearer(request: Request) -> str:
@@ -43,10 +50,27 @@ def _git(store: Path, *args: str) -> str | None:
 
 def _brief_title(text: str) -> str:
     for line in (text or "").splitlines():
-        s = line.strip().lstrip("#").strip()
-        if s:
+        if s := line.strip().lstrip("#").strip():
             return s[:120]
     return ""
+
+
+def _parse_commit_hdr(hdr: list[str]) -> dict[str, Any]:
+    sha, parents_s, author, ct_s, subj = hdr[:5]
+    return {
+        "sha": sha, "short": sha[:8], "parents": parents_s.split() if parents_s else [],
+        "author": author, "ts": int(ct_s) if ct_s.isdigit() else 0, "subject": subj,
+    }
+
+
+def _parse_numstat(lines: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ln in lines:
+        if "\t" not in ln:
+            continue
+        a_s, d_s, *rest = ln.split("\t", 2)
+        out.append({"path": rest[0] if rest else "", "add": int(a_s) if a_s.isdigit() else 0, "del": int(d_s) if d_s.isdigit() else 0, "binary": a_s == "-"})
+    return out
 
 
 class ViewerState:
@@ -136,31 +160,25 @@ class ViewerState:
         }
 
     def _build_offline_summary(self) -> dict[str, Any]:
-        if not (self.run_dir / "events.sqlite").is_file():
+        if not has_event_source(self.run_dir):
             return {"mode": "offline", "run_id": self.run_dir.name, "cid": "", "tick": 0, "ended": False, "last_seq": 0,
                     "spent": {"usd": 0.0, "tokens": 0}, "budget_usd": None, "groups": ["all"], "embargo": False,
                     "has_git": (self.run_dir / "store.git").is_dir(),
                     "main_pulse": {"tips": {}, "lands": 0, "pushes": 0}, "seats": [], "sections": {}}
-        f = fold_run_state(self.run_dir)
-        cfg = load_run_config(self.run_dir)
-        now = time.time()
-        seats_out = [
-            {
+        f, now = fold_run_state(self.run_dir), time.time()
+        seats_out = []
+        for name, i in sorted(f["seats"].items()):
+            state, wait_s = effective_seat_state(i, now)
+            seats_out.append({
                 "name": name, "group": i["group"], "model": i["model"], "harness": i["harness"],
-                "state": "paused" if (i["paused_until"] > now and i["state"] != "removed") else i["state"],
-                "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
-                "heartbeat_age_s": None, "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1),
-            }
-            for name, i in sorted(f["seats"].items())
-        ]
+                "state": state, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                "heartbeat_age_s": None, "paused_wait_s": wait_s,
+            })
         groups = sorted({s["group"] for s in seats_out} or {"all"})
-        ext_uses = {e.get("use") for e in (cfg.get("extension") or []) if isinstance(e, dict)}
-        embargo = bool(cfg.get("embargo")) or ("embargo" in ext_uses)
         return {
             "mode": "offline", "run_id": f["run_id"], "cid": f["cid"], "tick": f["tick"], "ended": f["ended"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
-            "groups": groups, "embargo": embargo,
-            "has_git": (self.run_dir / "store.git").is_dir(),
+            "groups": groups, "embargo": f["embargo"], "has_git": f["has_git"],
             "main_pulse": f["main_pulse"], "seats": seats_out, "sections": f["sections"],
         }
 
@@ -187,26 +205,31 @@ class ViewerState:
             return None if ext is None else (ext.snapshot(params, self.runtime.view()) if hasattr(ext, "snapshot") else {})
         return self.summary()["sections"].get(name)
 
+    async def async_view_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        if self.runtime is not None:
+            ext = self.runtime.exts.by_name.get(name)
+            if ext is None:
+                return None
+            view = self.runtime.view()
+            if fn := getattr(ext, "async_snapshot", None):
+                return await fn(params, view)
+            return await asyncio.to_thread(ext.snapshot, params, view) if hasattr(ext, "snapshot") else {}
+        return (await asyncio.to_thread(self.summary))["sections"].get(name)
+
     def _topics_for_range(self, min_seq: int, max_seq: int) -> dict[int, list[str]]:
-        out: dict[int, list[str]] = {}
+        bounds = (int(min_seq), int(max_seq))
         if self.runtime is not None:
             with self.runtime.log.lock:
-                rows = self.runtime.log.conn.execute(
-                    "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic",
-                    (int(min_seq), int(max_seq)),
-                ).fetchall()
-        else:
-            db = self.run_dir / "events.sqlite"
-            if not db.is_file():
-                return out
+                rows = self.runtime.log.conn.execute(_TOPICS_SQL, bounds).fetchall()
+        elif (db := self.run_dir / "events.sqlite").is_file():
             conn = connect_sqlite_ro(db)
             try:
-                rows = conn.execute(
-                    "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic",
-                    (int(min_seq), int(max_seq)),
-                ).fetchall()
+                rows = conn.execute(_TOPICS_SQL, bounds).fetchall()
             finally:
                 conn.close()
+        else:
+            return {}
+        out: dict[int, list[str]] = {}
         for eseq, topic in rows:
             out.setdefault(int(eseq), []).append(str(topic))
         return out
@@ -217,7 +240,7 @@ class ViewerState:
             evs = self.runtime.log.iter_events(after=after, limit=lim)
             last_seq = self.runtime.log.last_seq()
         else:
-            if not (self.run_dir / "events.sqlite").is_file():
+            if not has_event_source(self.run_dir):
                 return {"events": [], "last_seq": 0}
             evs, last_seq = iter_sqlite_events(self.run_dir, after=after, limit=lim)
         topics_map = self._topics_for_range(evs[0].seq, evs[-1].seq) if evs else {}
@@ -272,25 +295,16 @@ class ViewerState:
                 hdr = lines[0].split("\x1f")
                 if len(hdr) < 5:
                     continue
-                sha, parents_s, author, ct_s, subj = hdr[0], hdr[1], hdr[2], hdr[3], hdr[4]
+                sha = hdr[0]
                 if sha in seen:
                     if br not in seen[sha]["branches"]:
                         seen[sha]["branches"].append(br)
                     continue
-                files, add, dele = 0, 0, 0
-                for fl in lines[1:]:
-                    if "\t" not in fl:
-                        continue
-                    a_s, d_s, *_ = fl.split("\t")
-                    files += 1
-                    if a_s.isdigit():
-                        add += int(a_s)
-                    if d_s.isdigit():
-                        dele += int(d_s)
+                stats = _parse_numstat(lines[1:])
                 seen[sha] = {
-                    "sha": sha, "short": sha[:8], "parents": parents_s.split() if parents_s else [],
-                    "author": author, "ts": int(ct_s) if ct_s.isdigit() else 0, "subject": subj,
-                    "branch": br, "branches": [br], "files": files, "add": add, "del": dele,
+                    **_parse_commit_hdr(hdr),
+                    "branch": br, "branches": [br], "files": len(stats),
+                    "add": sum(x["add"] for x in stats), "del": sum(x["del"] for x in stats),
                 }
         ordered = sorted(seen.values(), key=lambda c: c["ts"], reverse=True)[:lim]
         res = {"commits": ordered, "branches": branches, "seat_heads": seat_heads, "seed": seed}
@@ -309,23 +323,19 @@ class ViewerState:
         parts = meta_out.rstrip("\n").split("\x1f", 5)
         if len(parts) < 5:
             return None
-        full_sha, parents_s, author, ct_s, subj = parts[:5]
-        body = parts[5].strip() if len(parts) > 5 else ""
+        info = _parse_commit_hdr(parts)
+        full_sha = info["sha"]
         ns_out = _git(store, "show", "--format=", "--numstat", "-m", "--first-parent", full_sha) or ""
-        files = []
-        for ln in ns_out.splitlines():
-            if "\t" not in ln:
-                continue
-            a_s, d_s, path = ln.split("\t", 2)
-            files.append({"path": path, "add": int(a_s) if a_s.isdigit() else 0, "del": int(d_s) if d_s.isdigit() else 0, "binary": a_s == "-"})
         patch = _git(store, "show", "--format=", "--patch", "--no-color", "-m", "--first-parent", full_sha) or ""
         truncated = len(patch.encode("utf-8", errors="replace")) > MAX_PATCH_BYTES
         if truncated:
             patch = patch[:MAX_PATCH_BYTES] + "\n... [diff truncated at 256 KB] ..."
         return {
-            "sha": full_sha, "short": full_sha[:8], "parents": parents_s.split() if parents_s else [],
-            "author": author, "ts": int(ct_s) if ct_s.isdigit() else 0,
-            "subject": subj, "body": body, "files": files, "patch": patch, "truncated": truncated,
+            **info,
+            "body": parts[5].strip() if len(parts) > 5 else "",
+            "files": _parse_numstat(ns_out.splitlines()),
+            "patch": patch,
+            "truncated": truncated,
         }
 
     def close(self) -> None:
@@ -334,37 +344,14 @@ class ViewerState:
 
 
 def viewer_routes(state: ViewerState) -> list[Route]:
+    def _get(fn: Callable[[Request], Any]):
+        async def _h(request: Request) -> Response:
+            state.check_auth(request)
+            return JSONResponse(await asyncio.to_thread(fn, request))
+        return _h
+
     async def handle_index(_request: Request) -> Response:
         return HTMLResponse(await asyncio.to_thread(state.ui_path.read_text, encoding="utf-8"))
-
-    async def handle_meta(request: Request) -> Response:
-        state.check_auth(request)
-        return JSONResponse(await asyncio.to_thread(state.meta))
-
-    async def handle_brief(request: Request) -> Response:
-        state.check_auth(request)
-        return JSONResponse({"text": await asyncio.to_thread(state.brief_text)})
-
-    async def handle_summary(request: Request) -> Response:
-        state.check_auth(request)
-        return JSONResponse(await asyncio.to_thread(state.summary))
-
-    async def handle_status(request: Request) -> Response:
-        state.check_auth(request)
-        return JSONResponse(await asyncio.to_thread(state.status_dict))
-
-    async def handle_events(request: Request) -> Response:
-        state.check_auth(request)
-        after = max(0, int(request.query_params.get("after", "0")))
-        limit = min(2000, max(1, int(request.query_params.get("limit", "100"))))
-        return JSONResponse(await asyncio.to_thread(state.events_page, after=after, limit=limit))
-
-    async def handle_commits(request: Request) -> Response:
-        state.check_auth(request)
-        qp = request.query_params
-        branch = qp.get("branch") or None
-        limit = min(1000, max(1, int(qp.get("limit", "500"))))
-        return JSONResponse(await asyncio.to_thread(state.commits, branch=branch, limit=limit))
 
     async def handle_commit(request: Request) -> Response:
         state.check_auth(request)
@@ -374,40 +361,10 @@ def viewer_routes(state: ViewerState) -> list[Route]:
             return JSONResponse({"error": "not_found", "detail": f"commit {sha!r} not found"}, status_code=404)
         return JSONResponse(detail)
 
-    async def handle_traces(request: Request) -> Response:
-        state.check_auth(request)
-        qp = request.query_params
-        res = await asyncio.to_thread(
-            state.traces.search,
-            q=qp.get("q") or None,
-            seat=qp.get("seat") or None,
-            kind=qp.get("kind") or None,
-            after=max(0, int(qp.get("after", "0"))),
-            limit=min(500, max(1, int(qp.get("limit", "50")))),
-        )
-        return JSONResponse(res)
-
-    async def handle_agent_trace(request: Request) -> Response:
-        state.check_auth(request)
-        seat = request.path_params["seat"]
-        qp = request.query_params
-        res = await asyncio.to_thread(
-            state.traces.seat_trace,
-            seat,
-            after=max(0, int(qp.get("after", "0"))),
-            limit=min(2000, max(1, int(qp.get("limit", "1000")))),
-        )
-        return JSONResponse(res)
-
-    async def handle_view_brief(request: Request) -> Response:
-        state.check_auth(request)
-        s = await asyncio.to_thread(state.summary)
-        return JSONResponse({"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "seats": [x["name"] for x in s["seats"]], "groups": s.get("groups", ["all"]), "sections": s["sections"]})
-
     async def handle_view_ext(request: Request) -> Response:
         state.check_auth(request)
         name = request.path_params["ext"]
-        snap = await asyncio.to_thread(state.view_ext, name, dict(request.query_params))
+        snap = await state.async_view_ext(name, dict(request.query_params))
         if snap is None:
             return JSONResponse({"error": "not_found", "detail": f"unknown extension {name!r}"}, status_code=404)
         return JSONResponse(snap)
@@ -416,18 +373,22 @@ def viewer_routes(state: ViewerState) -> list[Route]:
         state.check_auth(request)
         return JSONResponse({"error": "read_only", "detail": "viewer API is read-only"}, status_code=403)
 
+    def _view_brief(_r: Request) -> dict[str, Any]:
+        s = state.summary()
+        return {"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "seats": [x["name"] for x in s["seats"]], "groups": s.get("groups", ["all"]), "sections": s["sections"]}
+
     return [
         Route("/", handle_index, methods=["GET"]),
-        Route("/api/meta", handle_meta, methods=["GET"]),
-        Route("/api/brief", handle_brief, methods=["GET"]),
-        Route("/api/summary", handle_summary, methods=["GET"]),
-        Route("/api/status", handle_status, methods=["GET"]),
-        Route("/api/events", handle_events, methods=["GET"]),
-        Route("/api/commits", handle_commits, methods=["GET"]),
+        Route("/api/meta", _get(lambda _r: state.meta()), methods=["GET"]),
+        Route("/api/brief", _get(lambda _r: {"text": state.brief_text()}), methods=["GET"]),
+        Route("/api/summary", _get(lambda _r: state.summary()), methods=["GET"]),
+        Route("/api/status", _get(lambda _r: state.status_dict()), methods=["GET"]),
+        Route("/api/events", _get(lambda r: state.events_page(after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "100")))))), methods=["GET"]),
+        Route("/api/commits", _get(lambda r: state.commits(branch=r.query_params.get("branch") or None, limit=min(1000, max(1, int(r.query_params.get("limit", "500")))))), methods=["GET"]),
         Route("/api/commit", handle_commit, methods=["GET"]),
-        Route("/api/traces", handle_traces, methods=["GET"]),
-        Route("/api/agent/{seat}/trace", handle_agent_trace, methods=["GET"]),
-        Route("/api/view/brief", handle_view_brief, methods=["GET"]),
+        Route("/api/traces", _get(lambda r: state.traces.search(q=r.query_params.get("q") or None, seat=r.query_params.get("seat") or None, kind=r.query_params.get("kind") or None, after=max(0, int(r.query_params.get("after", "0"))), limit=min(500, max(1, int(r.query_params.get("limit", "50")))))), methods=["GET"]),
+        Route("/api/agent/{seat}/trace", _get(lambda r: state.traces.seat_trace(r.path_params["seat"], after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "1000")))))), methods=["GET"]),
+        Route("/api/view/brief", _get(_view_brief), methods=["GET"]),
         Route("/api/view/{ext}", handle_view_ext, methods=["GET"]),
         Route("/api/{path:path}", handle_write_forbidden, methods=["POST", "PUT", "PATCH", "DELETE"]),
     ]
