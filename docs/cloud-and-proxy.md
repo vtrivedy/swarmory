@@ -54,7 +54,7 @@ If the `server` container restarts mid-run, it restores the latest atomic snapsh
 
 ### Seed hygiene and skills
 
-- Before building `store.git`, Swarmory strips `.env`, `*.pem`, `*.key`, symlinks, and repo-level `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` from the staged seed copy so secrets and unrelated agent instructions do not leak into the swarm. Pass `--keep-agent-docs` to preserve agent docs.
+- Before building `store.git`, Swarmory keeps all normal project files (including `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) and strips only secrets (`.env`, `.env.*`, `*.pem`, `*.key`) and out-of-tree symlinks. Pass `--strip-agent-docs` if running on a third-party repo whose `AGENTS.md`/`CLAUDE.md` conflicts with your brief.
 - Skills placed in `skills/*/SKILL.md` or `.agents/skills/*/SKILL.md` inside your repo link automatically into every agent's isolated `.claude/skills`, `.agents/skills`, and `.gemini/config/skills` directories at startup.
 
 ### Harbor jobs (`jobs` Extension)

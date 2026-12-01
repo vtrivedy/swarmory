@@ -2168,7 +2168,7 @@ button.drow:hover { background: var(--hover); }
 
   /* ---------- VIEW 10: Auto-Rendered Custom Extension Panel & Dynamic Pages ---------- */
   const PAGE_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
-  const PAGE_BRIDGE_SCRIPT = `<script>(function(){let s=0;const p=new Map(),u=new Set();window.addEventListener("message",function(e){const d=e.data;if(!d||typeof d!=="object")return;if(d.type==="swarmory:resp"&&p.has(d.id)){const h=p.get(d.id);p.delete(d.id);d.error?h.reject(new Error(d.error)):h.resolve(d.result);}else if(d.type==="swarmory:update"){u.forEach(function(fn){try{fn(d);}catch(_){}});}});function call(m,a){return new Promise(function(resolve,reject){const id=++s;p.set(id,{resolve,reject});window.parent.postMessage({type:"swarmory:req",id:id,method:m,params:a||{}},"*");});}window.swarmory={meta:function(){return call("meta");},state:function(ext){return call("state",{ext:ext});},events:function(opts){return call("events",opts||{});},file:function(path,commit){return call("file",{path:path,commit:commit||null});},propose:function(req){return call("propose",req||{});},onUpdate:function(fn){if(typeof fn==="function")u.add(fn);return function(){u.delete(fn);};}};})();<\/script>`;
+  const PAGE_BRIDGE_SCRIPT = `<script>(function(){let s=0;const p=new Map(),u=new Set();window.addEventListener("message",function(e){const d=e.data;if(!d||typeof d!=="object")return;if(d.type==="swarmory:resp"&&p.has(d.id)){const h=p.get(d.id);p.delete(d.id);d.error?h.reject(new Error(d.error)):h.resolve(d.result);}else if(d.type==="swarmory:update"){u.forEach(function(fn){try{fn(d);}catch(_){}});}});function call(m,a){return new Promise(function(resolve,reject){const id=++s;p.set(id,{resolve,reject});window.parent.postMessage({type:"swarmory:req",id:id,method:m,params:a||{}},"*");});}window.swarmory={meta:function(){return call("meta");},state:function(ext){return call("state",{ext:ext});},commits:function(opts){return call("commits",opts||{});},events:function(opts){return call("events",opts||{});},file:function(path,commit){return call("file",{path:path,commit:commit||null});},propose:function(req){return call("propose",req||{});},onUpdate:function(fn){if(typeof fn==="function")u.add(fn);return function(){u.delete(fn);};}};})();<\/script>`;
   const PAGE_INJECT = PAGE_CSP_META + PAGE_BRIDGE_SCRIPT;
 
   let activePageFrameKey = null;
@@ -2276,6 +2276,11 @@ button.drow:hover { background: var(--hover); }
         const ext = String(p.ext || "").trim();
         const raw = M && M.sections ? M.sections[ext] : null;
         reply(ext === "pages" ? sanitizeSnapForJson(raw) : (raw ?? null));
+      } else if (d.method === "commits") {
+        const lim = Math.min(200, Math.max(1, Number(p.limit || 50)));
+        const qs = new URLSearchParams({ limit: String(lim) });
+        if (p.branch) qs.set("branch", String(p.branch));
+        reply(await api(`/api/commits?${qs.toString()}`));
       } else if (d.method === "events") {
         let list = M ? M.feedEvents : [];
         if (p.kind) {
@@ -2291,7 +2296,10 @@ button.drow:hover { background: var(--hover); }
         if (!fp) { reply(null, "path required"); return; }
         const qs = new URLSearchParams({ path: fp });
         if (p.commit) qs.set("commit", String(p.commit));
-        reply(await api(`/api/file?${qs.toString()}`));
+        const res = await api(`/api/file?${qs.toString()}`);
+        let parsed = null;
+        try { parsed = JSON.parse(res.content); } catch {}
+        reply({ ...res, json: parsed });
       } else if (d.method === "propose") {
         const action = String(p.action || "").trim();
         if (!["steer", "stop", "budget"].includes(action)) {

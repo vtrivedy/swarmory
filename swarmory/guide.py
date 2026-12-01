@@ -320,9 +320,16 @@ def generate_guide(
     for verb, heading, bullets in (
         ("judge.submit", "## Judge Submission", ("- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",)),
         ("pages.publish", "## Human Interface Pages", (
-            '- Publish or update a live page for the human operator: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
-            "- Keep a pinned `dashboard` page updated at key milestones (progress, charts, artifacts, open decisions) so the human does not have to dig through raw chat.",
-            "- HTML pages run inside a sandboxed viewer frame with a live `window.swarmory` bridge: `await swarmory.meta()`, `await swarmory.state('git'|'issues'|'jobs'|...)`, `await swarmory.events({kind, limit})`, `await swarmory.file('path/in/repo')`, `swarmory.onUpdate(fn)` (re-runs on live events & timeline scrubs), and `swarmory.propose({action:'steer', target:'all', message:'...', label:'...'})` (opens a human confirmation bar).",
+            '- Publish or update a live visual page for the human operator: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
+            "- Keep one pinned `dashboard` page updated at key milestones (progress, charts, artifacts, results) so the human gets a clean visual overview instead of digging through raw chat. Coordinate via issues/channels so one owner maintains `dashboard` while teammates update data files (e.g. `metrics.json`) or publish specialized slugs.",
+            "- HTML pages run inside a sandboxed viewer iframe (inline CSS/JS only; no external network) with a live `window.swarmory` bridge returning these shapes:",
+            "  - `await swarmory.meta()` → `{run_id, mode, tick, ended, spent: {usd, tokens}, budget_usd, teams, agents: [{name, team, model, state, turn, usd, tokens}], can_steer}`",
+            "  - `await swarmory.state(ext)` → extension snapshot (`issues` → `{counts, issues}`, `git` → `{branch, tip, total_lands, total_pushes, agent_heads}`, `channels` → `{channels}`, `jobs` → `{jobs}`)",
+            "  - `await swarmory.commits({limit?})` → `{commits: [{sha, short, author, ts, subject, branch, files, add, del}], branches, agent_heads}`",
+            "  - `await swarmory.events({kind?, agent?, team?, limit?})` → `[{seq, ts, tick, by, kind, to, team, body}]`",
+            "  - `await swarmory.file('path/in/repo')` → `{path, commit, size, content, json}` (`json` is auto-parsed when the file is valid JSON)",
+            "  - `swarmory.onUpdate(fn)` → re-runs automatically on live updates & timeline scrubs",
+            "  - Optional: `swarmory.propose({action:'steer', target:'all', message:'...', label:'...'})` opens a human confirmation bar in the viewer (use only when a decision genuinely needs human choice).",
         )),
         ("compute.resize", "## Hardware", (
             '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',

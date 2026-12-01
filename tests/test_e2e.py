@@ -378,19 +378,20 @@ def test_cli_config_budget_and_s10_seed_stripping(tmp_path: Path):
     try:
         assert brief == long_goal + "\n" and (rdir / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n" and (eff_seed / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n"
         assert (eff_seed / "app.py").is_file() and (eff_seed / "ok_link.py").is_symlink()
-        for stripped in (".env", ".env.local", "cert.pem", "priv.key", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/CLAUDE.md", "escape_link.txt"):
+        assert all((eff_seed / f).is_file() for f in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/CLAUDE.md"))
+        for stripped in (".env", ".env.local", "cert.pem", "priv.key", "escape_link.txt"):
             assert not (eff_seed / stripped).exists() and not (eff_seed / stripped).is_symlink()
     finally:
         if staged:
             shutil.rmtree(staged, ignore_errors=True)
 
-    _, _, eff_keep, _, _, staged_keep = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "default", "--keep-agent-docs", "--out", str(tmp_path / "r5")]))
+    _, _, eff_strip, _, _, staged_strip = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "default", "--strip-agent-docs", "--out", str(tmp_path / "r5")]))
     try:
-        assert all((eff_keep / f).is_file() for f in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"))
-        assert not (eff_keep / ".env").exists() and not (eff_keep / "priv.key").exists() and not (eff_keep / "escape_link.txt").is_symlink()
+        for stripped in (".env", ".env.local", "cert.pem", "priv.key", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/CLAUDE.md", "escape_link.txt"):
+            assert not (eff_strip / stripped).exists() and not (eff_strip / stripped).is_symlink()
     finally:
-        if staged_keep:
-            shutil.rmtree(staged_keep, ignore_errors=True)
+        if staged_strip:
+            shutil.rmtree(staged_strip, ignore_errors=True)
 
 
 def test_mcp_stdio_end_to_end(tmp_path: Path):

@@ -44,19 +44,19 @@ def _canonical_hash_design(cfg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in cfg.items() if k not in _CONFIG_HASH_EPHEMERAL_KEYS}
 
 
-def _is_stripped_seed_file(name: str, *, keep_agent_docs: bool = False) -> bool:
+def _is_stripped_seed_file(name: str, *, strip_agent_docs: bool = False) -> bool:
     low = name.lower()
     if low in _ENV_SAFE_NAMES:
         return False
     if low == ".env" or low.startswith(".env.") or low.endswith(".pem") or low.endswith(".key"):
         return True
-    return (not keep_agent_docs) and (name.upper() in _AGENT_DOC_NAMES)
+    return strip_agent_docs and (name.upper() in _AGENT_DOC_NAMES)
 
 
-def _copy_seed_entry(fp: Path, dst_fp: Path, src_resolved: Path, *, keep_agent_docs: bool) -> None:
+def _copy_seed_entry(fp: Path, dst_fp: Path, src_resolved: Path, *, strip_agent_docs: bool) -> None:
     if fp.is_symlink():
         tgt = fp.resolve(strict=False)
-        if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
+        if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, strip_agent_docs=strip_agent_docs):
             return
         dst_fp.parent.mkdir(parents=True, exist_ok=True)
         if dst_fp.exists() or dst_fp.is_symlink():
@@ -67,8 +67,8 @@ def _copy_seed_entry(fp: Path, dst_fp: Path, src_resolved: Path, *, keep_agent_d
         shutil.copy2(fp, dst_fp)
 
 
-def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = False) -> None:
-    """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs."""
+def _copy_seed_tree(src_root: Path, dst_root: Path, *, strip_agent_docs: bool = False) -> None:
+    """Copy a seed repository while stripping secrets and out-of-tree symlinks (and optionally agent docs)."""
     src_resolved = src_root.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
     if (src_resolved / ".git").exists():
@@ -83,11 +83,11 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
                 rel_p = Path(raw_rel.decode("utf-8", errors="surrogateescape"))
                 if rel_p.is_absolute() or ".." in rel_p.parts or ".git" in rel_p.parts:
                     continue
-                if _is_stripped_seed_file(rel_p.name, keep_agent_docs=keep_agent_docs):
+                if _is_stripped_seed_file(rel_p.name, strip_agent_docs=strip_agent_docs):
                     continue
                 fp = src_resolved / rel_p
                 if (fp.exists() or fp.is_symlink()) and not (fp.is_dir() and not fp.is_symlink()):
-                    _copy_seed_entry(fp, dst_root / rel_p, src_resolved, keep_agent_docs=keep_agent_docs)
+                    _copy_seed_entry(fp, dst_root / rel_p, src_resolved, strip_agent_docs=strip_agent_docs)
             return
     for cur_dir, dirs, files in os.walk(src_resolved, followlinks=False):
         cur_path = Path(cur_dir)
@@ -99,13 +99,13 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
                 continue
             dp = cur_path / d
             if dp.is_symlink():
-                _copy_seed_entry(dp, target_dir / d, src_resolved, keep_agent_docs=keep_agent_docs)
+                _copy_seed_entry(dp, target_dir / d, src_resolved, strip_agent_docs=strip_agent_docs)
             else:
                 keep_dirs.append(d)
         dirs[:] = keep_dirs
         for fname in files:
-            if not _is_stripped_seed_file(fname, keep_agent_docs=keep_agent_docs):
-                _copy_seed_entry(cur_path / fname, target_dir / fname, src_resolved, keep_agent_docs=keep_agent_docs)
+            if not _is_stripped_seed_file(fname, strip_agent_docs=strip_agent_docs):
+                _copy_seed_entry(cur_path / fname, target_dir / fname, src_resolved, strip_agent_docs=strip_agent_docs)
 
 
 def build_status_report(run_dir: Path) -> dict[str, Any]:
@@ -234,7 +234,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     if any(e.get("use") == "git" for e in design.get("extension") or ()) and (seed_src is not None or brief_text is not None):
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
         if seed_src is not None and seed_src.is_dir():
-            _copy_seed_tree(seed_src, staged_seed, keep_agent_docs=bool(getattr(args, "keep_agent_docs", False)))
+            _copy_seed_tree(seed_src, staged_seed, strip_agent_docs=bool(getattr(args, "strip_agent_docs", False)))
         if brief_text is not None:
             (staged_seed / "BRIEF.md").write_text(brief_text, encoding="utf-8")
         eff_seed = staged_seed
@@ -576,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 agents)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
         ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
-        ("--keep-agent-docs", {"action": "store_true", "help": "Keep target repo AGENTS.md/CLAUDE.md/GEMINI.md in staged seed copy"}),
+        ("--strip-agent-docs", {"action": "store_true", "help": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy (kept by default)"}),
         ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
     ):
         pr.add_argument(f, **kw)
