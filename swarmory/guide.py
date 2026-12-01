@@ -8,27 +8,14 @@ from typing import Any, Iterable
 
 _YAML_BLOCK_MARKERS = ("|", ">", "|-", ">-", "|+", ">+")
 SKILL_SEARCH_ROOTS = ("skills", ".agents/skills")
-BUILTIN_DOCUMENTED_VERBS = frozenset({
-    "channels.create",
-    "channels.join",
-    "channels.leave",
-    "channels.send",
-    "issues.open",
-    "issues.claim",
-    "issues.claim_next",
-    "issues.release",
-    "issues.comment",
-    "issues.close",
-    "issues.reopen",
-    "git.land",
-    "review.ask",
-    "review.approve",
-    "jobs.run",
-    "jobs.cancel",
-    "judge.submit",
-    "pages.publish",
-    "compute.resize",
-})
+_READ_DOCS: tuple[tuple[str, str], ...] = (
+    ("issues", "`swarmory read issues` (open, claimed, blocked, and closed issues)"),
+    ("channels", "`swarmory read channels` (channels, members, and recent messages)"),
+    ("jobs", "`swarmory read jobs` (queued, running, and completed verification jobs)"),
+    ("review", "`swarmory read review` (review requests and approvals)"),
+    ("pages", "`swarmory read pages` (published HTML and Markdown review pages)"),
+    ("compute", "`swarmory read compute` (seat CPU, memory, and GPU allocations)"),
+)
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
@@ -153,7 +140,16 @@ def generate_guide(
     all_actions = _collect_actions(ext_list, actions)
     allowed = set(seat["actions"]) if seat.get("actions") is not None else None
     enabled_verbs = {v: sc for v, sc in all_actions.items() if allowed is None or v in allowed}
-    has_verb = enabled_verbs.__contains__
+    documented: set[str] = set()
+
+    def use_verb(v: str) -> bool:
+        if v in enabled_verbs:
+            documented.add(v)
+            return True
+        return False
+
+    def has_prefix(prefix: str) -> bool:
+        return any(v.startswith(prefix) for v in enabled_verbs)
 
     name = str(seat["name"])
     group = str(seat.get("group", "all"))
@@ -226,20 +222,10 @@ def generate_guide(
                 f"landing={t.get('landing', 'replace')} paths=[{paths}]{needs}"
             )
 
-    # Reading state
-    read_cmds = ["`swarmory read brief` (run overview)"]
-    if "issues" in ext_names or any(v.startswith("issues.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read issues` (open, claimed, blocked, and closed issues)")
-    if "channels" in ext_names or any(v.startswith("channels.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read channels` (channels, members, and recent messages)")
-    if "jobs" in ext_names or any(v.startswith("jobs.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read jobs` (queued, running, and completed verification jobs)")
-    if "review" in ext_names or any(v.startswith("review.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read review` (review requests and approvals)")
-    if "pages" in ext_names or any(v.startswith("pages.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read pages` (published HTML and Markdown review pages)")
-    if "compute" in ext_names or any(v.startswith("compute.") for v in enabled_verbs):
-        read_cmds.append("`swarmory read compute` (seat CPU, memory, and GPU allocations)")
+    read_cmds = [
+        "`swarmory read brief` (run overview)",
+        *(desc for ext, desc in _READ_DOCS if ext in ext_names or has_prefix(f"{ext}.")),
+    ]
     lines += [
         "",
         "## Reading State",
@@ -248,10 +234,9 @@ def generate_guide(
         "- Check unread events delivered to your seat: `swarmory inbox`.",
     ]
 
-    # Communication (channels)
-    if any(v.startswith("channels.") for v in enabled_verbs):
+    if has_prefix("channels."):
         lines += ["", "## Communication", ""]
-        if has_verb("channels.send"):
+        if use_verb("channels.send"):
             lines += [
                 "- **`#general` is quiet:** Posting in `#general` does **not** wake sleeping teammates unless you include `@<teammate>` or `@all`.",
                 '  - Post an update: `swarmory act channels.send --channel general --text "Parser tests pass."`',
@@ -260,47 +245,34 @@ def generate_guide(
                 '  - `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`',
                 "- **Focused threads:** Add `--thread_id <id>` to group replies and wake thread participants.",
             ]
-        if has_verb("channels.create") or has_verb("channels.join"):
-            lines += [
-                "- **Topic channels** (recommended for teams of 10+ agents; posting to a topic channel wakes its members):",
-            ]
-            if has_verb("channels.create"):
-                lines.append('  - Create: `swarmory act channels.create --name backend --about "API & storage work"`')
-            if has_verb("channels.join"):
-                lines.append("  - Join: `swarmory act channels.join --channel backend`")
-            if has_verb("channels.leave"):
-                lines.append("  - Leave: `swarmory act channels.leave --channel backend`")
+        topic_lines = [
+            ln for v, ln in (
+                ("channels.create", '  - Create: `swarmory act channels.create --name backend --about "API & storage work"`'),
+                ("channels.join", "  - Join: `swarmory act channels.join --channel backend`"),
+                ("channels.leave", "  - Leave: `swarmory act channels.leave --channel backend`"),
+            ) if use_verb(v)
+        ]
+        if topic_lines:
+            lines += ["- **Topic channels** (recommended for teams of 10+ agents; posting to a topic channel wakes its members):", *topic_lines]
 
-    # Issues
-    if any(v.startswith("issues.") for v in enabled_verbs):
+    if has_prefix("issues."):
         lines += [
             "",
             "## Issues",
             "",
             "- Claim an issue before editing shared files so teammates don't duplicate work. Leases auto-renew while you are active.",
         ]
-        if has_verb("issues.open"):
+        if use_verb("issues.open"):
             lines.append('- Open: `swarmory act issues.open --title "Short title" --body "Scope and files" [--tags tag1,tag2] [--needs i1] [--priority 10]`')
-        if has_verb("issues.claim") or has_verb("issues.claim_next"):
-            parts = []
-            if has_verb("issues.claim"):
-                parts.append("`swarmory act issues.claim --id i1`")
-            if has_verb("issues.claim_next"):
-                parts.append("`swarmory act issues.claim_next [--tags tag1]`")
-            lines.append(f"- Claim: {' or '.join(parts)}")
-        if has_verb("issues.comment"):
+        if claim_parts := [p for v, p in (("issues.claim", "`swarmory act issues.claim --id i1`"), ("issues.claim_next", "`swarmory act issues.claim_next [--tags tag1]`")) if use_verb(v)]:
+            lines.append(f"- Claim: {' or '.join(claim_parts)}")
+        if use_verb("issues.comment"):
             lines.append('- Comment: `swarmory act issues.comment --id i1 --text "Update or commit SHA"`')
-        if has_verb("issues.close"):
+        if use_verb("issues.close"):
             lines.append('- Close: `swarmory act issues.close --id i1 [--resolution done|wontfix|duplicate] [--note "Summary"]`')
-        if has_verb("issues.release") or has_verb("issues.reopen"):
-            parts = []
-            if has_verb("issues.release"):
-                parts.append('`swarmory act issues.release --id i1 [--note "Reason"]`')
-            if has_verb("issues.reopen"):
-                parts.append('`swarmory act issues.reopen --id i1 [--note "Reason"]`')
-            lines.append(f"- Handoff / reopen: {' · '.join(parts)}")
+        if handoff_parts := [p for v, p in (("issues.release", '`swarmory act issues.release --id i1 [--note "Reason"]`'), ("issues.reopen", '`swarmory act issues.reopen --id i1 [--note "Reason"]`')) if use_verb(v)]:
+            lines.append(f"- Handoff / reopen: {' · '.join(handoff_parts)}")
 
-    # Git workflow (strictly omitted unless git_repo is active)
     if has_git:
         lines += [
             "",
@@ -310,66 +282,53 @@ def generate_guide(
             "- Commit focused changes (stage files by name; never commit build caches, scratch outputs, or secrets).",
             f"- Push your work to your personal seat ref: `git push origin HEAD:refs/seats/{name}/head`",
         ]
-        if has_verb("git.land"):
+        if use_verb("git.land"):
             lines.append(
                 f'- Land onto `{branch}`: `swarmory act git.land [--commit <sha|HEAD>] [--branch {branch}] [--message "Summary"]` '
                 "(`--commit` is optional and defaults to your latest pushed commit / `HEAD`)."
             )
         lines.append("- If `git pull --rebase` hits a conflict, resolve it, `git add <files>`, `git rebase --continue`, re-run checks, and push again (never end a turn mid-rebase).")
 
-    # Peer review
-    if any(v.startswith("review.") for v in enabled_verbs):
+    if has_prefix("review."):
         lines += ["", "## Peer Review", ""]
         if has_git:
             lines.append("- Fetch teammate commits before reviewing: `git fetch origin` (fetches teammate seat branches at `origin/seats/<name>/head`).")
-        if has_verb("review.ask"):
-            lines.append('- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`')
-        if has_verb("review.approve"):
-            lines.append('- Submit verdict: `swarmory act review.approve --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`')
+        for v, ln in (
+            ("review.ask", '- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`'),
+            ("review.approve", '- Submit verdict: `swarmory act review.approve --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`'),
+        ):
+            if use_verb(v):
+                lines.append(ln)
 
-    # Verification jobs
-    if any(v.startswith("jobs.") for v in enabled_verbs):
+    if has_prefix("jobs."):
         lines += [
             "",
             "## Verification Jobs",
             "",
             "- Commit and push your task before queueing a job (`jobs.run` executes against your pinned commit or landed branch).",
         ]
-        if has_verb("jobs.run"):
+        if use_verb("jobs.run"):
             lines += [
                 "- Oracle / nop check: `swarmory act jobs.run --path tasks/my-task --agent oracle --attempts 1` (or `--agent nop`)",
                 "- Model trial or custom config: `swarmory act jobs.run --path tasks/my-task --agent claude-code --model claude-haiku-4-5 --attempts 3 [--env modal|docker]` or `--config configs/harbor.yaml`",
             ]
-        if has_verb("jobs.cancel"):
+        if use_verb("jobs.cancel"):
             lines.append("- Cancel a queued/running job: `swarmory act jobs.cancel --job_id j1`")
         lines.append("- Inspect rollouts and artifacts from `harbor serve`: `swarmory read jobs --job_id j1` (lists rollouts), `--rollout <id>` (result + artifact map), `--artifact <name> [--tail 8000]` (downloads scrubbed log/trajectory)")
 
-    # Judge submission
-    if has_verb("judge.submit"):
-        lines += [
-            "",
-            "## Judge Submission",
-            "",
-            "- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",
-        ]
-
-    if has_verb("pages.publish"):
-        lines += [
-            "",
-            "## Review Pages",
-            "",
+    for verb, heading, bullets in (
+        ("judge.submit", "## Judge Submission", ("- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",)),
+        ("pages.publish", "## Review Pages", (
             '- Publish a review page: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
             "- Use `--body` for short inline text or `--path` for a committed repository file pushed to your seat ref.",
-        ]
-
-    if has_verb("compute.resize"):
-        lines += [
-            "",
-            "## Hardware",
-            "",
+        )),
+        ("compute.resize", "## Hardware", (
             '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',
             "- Push all git work before resizing. Your container respawns with the requested hardware, and local uncommitted files do not persist.",
-        ]
+        )),
+    ):
+        if use_verb(verb):
+            lines += ["", heading, "", *bullets]
 
     if visible_services:
         lines += [
@@ -382,12 +341,9 @@ def generate_guide(
             svc_name = str(svc["name"])
             methods = ", ".join(svc.get("allow_methods") or ("GET", "HEAD"))
             paths = ", ".join(svc.get("allow_paths") or ("/*",))
-            lines.append(
-                f"- `{svc_name}`: base URL `$SWARMORY_PROXY_URL/svc/{svc_name}`, methods `{methods}`, paths `{paths}`"
-            )
+            lines.append(f"- `{svc_name}`: base URL `$SWARMORY_PROXY_URL/svc/{svc_name}`, methods `{methods}`, paths `{paths}`")
 
-    # Custom / external extension actions (not covered by built-in sections above)
-    custom_actions = [(v, sc) for v, sc in sorted(enabled_verbs.items()) if v not in BUILTIN_DOCUMENTED_VERBS]
+    custom_actions = [(v, sc) for v, sc in sorted(enabled_verbs.items()) if v not in documented]
     if custom_actions:
         lines += ["", "## Additional Actions", ""]
         for action, schema in custom_actions:
