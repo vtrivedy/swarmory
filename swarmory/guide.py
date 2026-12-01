@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -357,34 +356,3 @@ def generate_guide(
         lines += ["", skills_section]
 
     return "\n".join(lines) + "\n"
-
-
-def write_guides(
-    folder: Path | str,
-    seats: Iterable[dict[str, Any]],
-    *,
-    extensions: Iterable[Any] = (),
-    actions: dict[str, dict[str, Any]] | None = None,
-    mission: dict[str, Any] | None = None,
-    design: dict[str, Any] | None = None,
-    skills: Iterable[tuple[str, str, str]] | None = None,
-) -> dict[str, str]:
-    ext_list = list(extensions)
-    gdir = Path(folder) / "guides"
-    gdir.mkdir(parents=True, exist_ok=True)
-    seat_list = list(seats)
-    skill_list = list(skills) if skills is not None else None
-    hashes: dict[str, str] = {}
-    for seat in seat_list:
-        text = generate_guide(
-            seat,
-            extensions=ext_list,
-            actions=actions,
-            mission=mission,
-            design=design,
-            seats=seat_list,
-            skills=skill_list,
-        )
-        (gdir / f"{seat['name']}.md").write_text(text, encoding="utf-8")
-        hashes[str(seat["name"])] = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return hashes

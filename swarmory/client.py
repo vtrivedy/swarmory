@@ -38,14 +38,14 @@ def read_seat_token(env: dict[str, str] | None = None) -> str:
     default_file = Path("/run/swarmory/token")
     if default_file.is_file():
         return default_file.read_text(encoding="utf-8").strip()
-    if tok := (e.get("SWARMORY_SEAT_TOKEN") or e.get("SWARMORY_TOKEN") or "").strip():
+    if tok := (e.get("SWARMORY_TOKEN") or "").strip():
         return tok
     if sdir := (e.get("SWARMORY_DIR") or "").strip():
         sf = Path(sdir) / ".seat_token"
         if sf.is_file():
             if tok := sf.read_text(encoding="utf-8").strip():
                 return tok
-    raise KeyError("missing SWARMORY_SEAT_TOKEN / SWARMORY_TOKEN / SWARMORY_TOKEN_FILE")
+    raise KeyError("missing SWARMORY_TOKEN / SWARMORY_TOKEN_FILE")
 
 
 class CursorStore:

@@ -171,13 +171,21 @@ def _pkg_norm(spec: str) -> str:
     return re.sub(r"[-_.]+", "-", m.group(1).lower()) if m else ""
 
 
-def server_image(package_dir: Path | None = None, modal_mod: Any = None, *, sandbox: dict[str, Any] | None = None) -> Any:
-    from swarmory.extensions.jobs import HARBOR_VERSION
-
+def server_image(
+    package_dir: Path | None = None,
+    modal_mod: Any = None,
+    *,
+    sandbox: dict[str, Any] | None = None,
+    include_harbor: bool = False,
+) -> Any:
     m = _modal(modal_mod)
     extra_pip = [str(p) for p in ((sandbox or {}).get("pip") or ()) if str(p).strip()]
     extra_names = {_pkg_norm(p) for p in extra_pip}
-    base_pip = [spec for spec in (*_SERVER_BASE_PIP, HARBOR_VERSION) if _pkg_norm(spec) not in extra_names]
+    base_specs = _SERVER_BASE_PIP
+    if include_harbor:
+        from swarmory.extensions.jobs import HARBOR_VERSION
+        base_specs = (*_SERVER_BASE_PIP, HARBOR_VERSION)
+    base_pip = [spec for spec in base_specs if _pkg_norm(spec) not in extra_names]
     base = (
         m.Image.debian_slim(python_version="3.12")
         .apt_install("git", "ca-certificates", "procps")
@@ -305,6 +313,7 @@ def create_modal_app(
     proxy_max_inputs: int = 100,
     package_dir: Path | None = None,
     sandbox: dict[str, Any] | None = None,
+    include_harbor: bool = False,
     modal_mod: Any = None,
 ) -> dict[str, Any]:
     """Build 1 Modal App registering the 2 disjoint @app.asgi_app functions (`proxy` and `server`)."""
@@ -330,7 +339,7 @@ def create_modal_app(
         **PROXY_SIZE,
     }
     server_kw: dict[str, Any] = {
-        "image": server_image(package_dir=package_dir, modal_mod=m, sandbox=sandbox),
+        "image": server_image(package_dir=package_dir, modal_mod=m, sandbox=sandbox, include_harbor=include_harbor),
         "secrets": [s_secret],
         "volumes": {DATA_DIR: vol},
         "max_containers": 1,
@@ -942,11 +951,13 @@ async def run_modal_swarm(
         if codex_json:
             base_proxy_env["CODEX_AUTH_JSON"] = codex_json
 
+    has_jobs = any(isinstance(e, dict) and e.get("use") == "jobs" for e in (run_cfg.get("extension") or ()))
+
     async def _deploy_stack(p_env: dict[str, str], s_env: dict[str, str]) -> tuple[str, str]:
         built = create_modal_app(
             app_name=app_nm, volume_name=vol_nm,
             proxy_secret=m.Secret.from_dict(p_env), server_secret=m.Secret.from_dict(s_env),
-            oauth_mode=subscription, sandbox=sandbox_cfg or None, modal_mod=m,
+            oauth_mode=subscription, sandbox=sandbox_cfg or None, include_harbor=has_jobs, modal_mod=m,
         )
         await built["app"].deploy.aio()
         return (await built["server"].get_web_url.aio()).rstrip("/"), (await built["proxy"].get_web_url.aio()).rstrip("/")

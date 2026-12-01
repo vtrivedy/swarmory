@@ -199,18 +199,16 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         _attach_active_render(out, active_entry)
         return out
 
-    def build_snapshot(
-        self,
-        *,
-        group: str | None = None,
-        known_groups: set[str] | None = None,
-        compact: bool = False,
-        store_path: Path | None = None,
-    ) -> dict[str, Any]:
-        eff_store = store_path if store_path is not None else self._store_path
+    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+        target_group = scope_group(view, params.get("group"))
+        compact = bool(params.get("compact"))
+        eff_store = self._store_path
+        if eff_store is None and view.has_ext("git_repo"):
+            git_ext = view.ext("git_repo")
+            if getattr(git_ext, "_store_path", None) is not None:
+                eff_store = self._store_path = git_ext.store_path
         populated = sorted(g for g, st in self._groups.items() if g != "_global" and st.pages)
-        all_groups = sorted((set(self._groups) | set(known_groups or ())) - {"_global"})
-        target_group = group
+        all_groups = sorted((set(self._groups) | set(view.groups)) - {"_global"})
         if target_group is None:
             if len(populated) == 1:
                 target_group = populated[0]
@@ -252,15 +250,3 @@ class PagesExtension(GroupScopedExtension[_GroupPages]):
         }
         _attach_active_render(out, active_entry)
         return out
-
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
-        store_path = self._store_path
-        if store_path is None and view.has_ext("git_repo"):
-            git_ext = view.ext("git_repo")
-            if getattr(git_ext, "_store_path", None) is not None:
-                store_path = self._store_path = git_ext.store_path
-        return self.build_snapshot(
-            group=target_group, known_groups=set(view.groups),
-            compact=bool(params.get("compact")), store_path=store_path,
-        )

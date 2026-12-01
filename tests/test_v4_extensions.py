@@ -209,6 +209,13 @@ async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
                 assert (rc == 0) is ok
             assert git_ext.has_push("alice", sha_a, group="all")
 
+            # max_push_bytes=0 disables push size cap (must not reject with HTTP 413)
+            git_ext.max_push_bytes = 0
+            (work / "zero_cap.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run([*gcfg, "add", "zero_cap.txt"], check=True)
+            subprocess.run([*gcfg, "commit", "-q", "-m", "zero cap"], check=True)
+            assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/seats/alice/head"], capture_output=True)).returncode == 0
+
             base_tip = git_ext.branch_tip("main")
             assert base_tip is not None
             assert_refusal(rt, "bob", "git.land", "l-unp", {"commit": make_commit(git_ext.store_path, base_tip, {"x.txt": b"x\n"}, author="bob")}, "not_pushed")
@@ -227,6 +234,9 @@ async def test_team_kit_git_land_conflict_review_and_guards(tmp_path: Path):
 
             await land_new("alice", sha_c1, {"evil": b"/etc/passwd"}, "l-sym", mode="120000")
             assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.conflict" and "disallowed_mode" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
+
+            await land_new("alice", sha_c1, {"readme.md": b"clash\n"}, "l-col")
+            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.conflict" and "path_collision" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
 
             review_ext.require_review = True
             sha_r1 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"v1\n"}, author="alice")
@@ -699,9 +709,12 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
             ln = int(self.headers.get("Content-Length") or "0")
             body = json.loads(self.rfile.read(ln) or b"{}")
             if self.path == "/jobs/submit":
+                agent_name = (body.get("config", {}).get("agents") or [{}])[0].get("name")
+                if agent_name == "conflict409":
+                    self._send(409, b"conflict plain text", "text/plain")
+                    return
                 state["counter"] += 1
                 hid = f"hj{state['counter']}"
-                agent_name = (body.get("config", {}).get("agents") or [{}])[0].get("name")
                 is_held = agent_name == "slow"
                 state["jobs"][hid] = {"id": hid, "state": "running" if is_held else "finished", "config": body.get("config")}
                 rid = f"r_{agent_name}_{state['counter']}"
@@ -847,57 +860,22 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                 rt.act("a1", act_bytes("jobs.cancel", "c3", {"job_id": "j2"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
                 assert "hj3" in state["canceled"]
+
+                # HTTP 409 with non-JSON body returns structured error instead of UnboundLocalError
+                rt.act("a1", act_bytes("jobs.run", "k409", {"path": "t1", "agent": "conflict409", "env": "modal"}))
+                await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
+                c409 = [e for e in rt.log.iter_events() if e.kind == "jobs.completed" and e.body.get("id") == "j3"]
+                assert len(c409) == 1 and c409[0].body["ok"] is False and "409" in c409[0].body["result"]["error"]
     finally:
         srv.shutdown()
         srv.server_close()
 
 
-@pytest.mark.asyncio
-async def test_extension_bug_fixes_push_zero_collision_409_modal_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Regressions: max_push_bytes=0 unlimited, cross-tree case collision, jobs 409 non-JSON, Modal [sandbox] forwarding, review _global exclusion."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
+def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regressions: ReviewExtension excludes _global from multi-group snapshots; Modal [sandbox] forwarded."""
     from swarmory.extensions import JudgeExtension, ReviewExtension
     from swarmory.extensions.git_repo import _sandbox_verify_tree
 
-    # 1. max_push_bytes=0 allows pushes (not HTTP 413) & cross-tree case collision is rejected on land
-    seed = make_seed(tmp_path, {"README.md": "hello\n"})
-    git_ext, rev_ext = GitRepoExtension(seed_path=seed, max_push_bytes=0), ReviewExtension()
-    with open_rt(tmp_path / "run-zero", base_cfg(["alice"], seed_path=str(seed)), [git_ext, rev_ext]) as rt:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(rt), host="127.0.0.1", port=port, log_level="error"))
-        srv_task = asyncio.create_task(server.serve())
-        try:
-            for _ in range(100):
-                if server.started:
-                    break
-                await asyncio.sleep(0.03)
-            assert server.started
-            work = tmp_path / "clone-zero"
-            git_url = f"http://alice:{rt.seat_token('alice')}@127.0.0.1:{port}/git"
-            assert (await asyncio.to_thread(subprocess.run, ["git", "clone", "-q", git_url, str(work)], capture_output=True)).returncode == 0
-            (work / "ok.txt").write_text("hi\n", encoding="utf-8")
-            gcfg = ["git", "-C", str(work), "-c", "user.name=alice", "-c", "user.email=alice@swarmory"]
-            subprocess.run([*gcfg, "add", "ok.txt"], check=True)
-            subprocess.run([*gcfg, "commit", "-q", "-m", "ok"], check=True)
-            assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", "HEAD:refs/seats/alice/head"], capture_output=True)).returncode == 0
-
-            # Cross-tree case collision: adding readme.md when README.md already exists in old_tip
-            tip = git_ext.branch_tip("main")
-            assert tip is not None
-            sha_col = make_commit(git_ext.store_path, tip, {"readme.md": b"clash\n"}, author="alice")
-            push_commit(rt, git_ext, "alice", sha_col)
-            rt.act("alice", act_bytes("git.land", "l-col", {"commit": sha_col}))
-            await git_ext.drain()
-            assert git_ext.branch_tip("main") == tip
-            assert any(e.kind == "git.conflict" and "path_collision" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
-        finally:
-            server.should_exit = True
-            await srv_task
-
-    # 2. ReviewExtension excludes _global from multi-group snapshots
     cfg_mg = {"groups": [{"name": "g1"}, {"name": "g2"}], "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}]}
     rev_mg = ReviewExtension()
     with open_rt(tmp_path / "run-rev", cfg_mg, [rev_mg]) as rt_mg:
@@ -905,42 +883,12 @@ async def test_extension_bug_fixes_push_zero_collision_409_modal_sandbox(tmp_pat
         snap = rev_mg.snapshot({}, rt_mg.view())
         assert "_global" not in snap["groups"] and {"g1", "g2"} <= set(snap["groups"])
 
-    # 3. jobs.py HTTP 409 with non-JSON body returns structured error instead of UnboundLocalError
-    class _Err409(BaseHTTPRequestHandler):
-        def log_message(self, *_a): pass
-        def do_POST(self):
-            ln = int(self.headers.get("Content-Length") or "0")
-            self.rfile.read(ln)
-            body = b"conflict plain text"
-            self.send_response(409); self.send_header("Content-Type", "text/plain"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Err409)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        tseed = make_seed(tmp_path, {"t1/task.toml": '[environment]\nnetwork_mode = "public"\n'}, name="seed409")
-        jobs_409 = JobsExtension(harbor_url=f"http://127.0.0.1:{srv.server_port}", poll_interval=0.05)
-        with open_rt(tmp_path / "run-409", base_cfg(["alice"], seed_path=str(tseed)), [GitRepoExtension(seed_path=tseed), jobs_409]) as rt409:
-            app409 = create_app(rt409)
-            async with app409.router.lifespan_context(app409):
-                rt409.act("alice", act_bytes("jobs.run", "k409", {"path": "t1", "agent": "oracle", "env": "docker"}))
-                await asyncio.wait_for(jobs_409.drain(), timeout=5.0)
-                done = [e for e in rt409.log.iter_events() if e.kind == "jobs.completed"]
-                assert len(done) == 1 and done[0].body["ok"] is False and "409" in done[0].body["result"]["error"]
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # 4. JudgeExtension & git_repo._sandbox_verify_tree forward [sandbox] config to make_sandbox("modal", ...)
     seen_calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr("swarmory.sandboxes.make_sandbox", lambda kind, **kw: (seen_calls.append((kind, kw)) or object()))
     monkeypatch.setattr("swarmory.sandboxes.local.verify_tree_cmd", lambda _sb, _r, _t, _c, timeout=60.0: (True, "ok"))
     sb_cfg = {"image": "python:3.12-slim", "pip": ["numpy"]}
     j_ext = JudgeExtension(sandbox_kind="modal")
-    j_ext._modal_app = "test-app"
-    j_ext._sandbox_cfg = sb_cfg
+    j_ext._modal_app, j_ext._sandbox_cfg = "test-app", sb_cfg
     j_ext._get_sandbox()
     _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="modal", modal_app="test-app", sandbox_cfg=sb_cfg)
-    assert seen_calls == [
-        ("modal", {"app_name": "test-app", "sandbox": sb_cfg}),
-        ("modal", {"app_name": "test-app", "sandbox": sb_cfg}),
-    ]
+    assert seen_calls == [("modal", {"app_name": "test-app", "sandbox": sb_cfg})] * 2

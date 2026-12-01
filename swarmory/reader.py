@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 import urllib.request
 
@@ -110,34 +111,60 @@ def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
     return out
 
 
+class _OfflineRunView:
+    """Minimal read-only RunView adapter for offline extension `.snapshot()` calls."""
+
+    viewer_seat: str | None = None
+    viewer_group: str | None = None
+
+    def __init__(self, seats: dict[str, dict[str, Any]], groups: set[str], *, now: float, embargoed: bool, heartbeats: dict[str, float], exts: dict[str, Any]) -> None:
+        self._seats, self.seats, self.groups = seats, tuple(sorted(seats)), tuple(sorted(groups))
+        self.now, self.is_embargoed, self._heartbeats, self._exts = now, embargoed, heartbeats, exts
+
+    def group(self, seat: str) -> str: return str(self._seats[seat].get("group", "all"))
+    def last_heartbeat(self, seat: str) -> float | None: return self._heartbeats.get(seat)
+    def has_ext(self, name: str) -> bool: return name in self._exts
+    def ext(self, name: str) -> Any: return self._exts.get(name)
+
+
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
     """Single offline replay pass producing seats, spend, main_pulse, channels, issues, pages, and scores."""
+    from swarmory.extensions.channels import ChannelsExtension
     from swarmory.extensions.issues import IssuesExtension
     from swarmory.extensions.pages import PagesExtension
 
     run = Path(run_dir).resolve()
     cfg = load_run_config(run)
     events, last_seq = iter_sqlite_events(run)
-    iss_cfg = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "issues"), {})
+    ext_cfgs = {e["use"]: e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
+    ch_cfg, iss_cfg, pages_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("pages", {})
+    channels_ext = ChannelsExtension(
+        history_limit=int(ch_cfg.get("history_limit", 50)),
+        general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
+    )
     issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
-    pages_cfg = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "pages"), {})
     store_dir = run / "store.git"
     pages_ext = PagesExtension(
         max_pages=int(pages_cfg.get("max_pages", 32)),
         max_page_bytes=int(pages_cfg.get("max_page_bytes", 262144)),
         store_path=store_dir if store_dir.is_dir() else None,
     )
+    fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "pages": pages_ext}
     seats: dict[str, dict[str, Any]] = {}
+    groups: set[str] = {g["name"] for g in (cfg.get("groups") or ()) if isinstance(g, dict) and g.get("name")}
+    heartbeats: dict[str, float] = {}
     limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
     spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
     tick, ended, end_why, run_id, cid = 0, False, None, cfg.get("run_id") or run.name, cfg.get("cid", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
-    speakers, ch_recent, scores, best_score, cutoff_seq = set(), [], [], {}, None
+    speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
     ext_activity: dict[str, dict[str, Any]] = {}
     _BUILTIN_NS = frozenset({"sys", "op", "meter", "channels", "issues", "pages", "git", "git_repo"})
 
     def _add_seat(s: dict[str, Any], ts: float) -> None:
-        seats[s["name"]] = {"name": s["name"], "group": s.get("group", "all"), "model": s.get("model", ""), "harness": s.get("harness", ""),
+        grp = s.get("group", "all")
+        groups.add(grp)
+        seats[s["name"]] = {"name": s["name"], "group": grp, "model": s.get("model", ""), "harness": s.get("harness", ""),
                             "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
 
     def _touch(sn: str, ts: float, *, clear_error: bool = True) -> None:
@@ -168,7 +195,11 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 _touch(sn, ev.ts, clear_error=False)
         elif kind == "sys.boot":
             run_id, cid = b.get("run_id") or run_id, b.get("cid") or cid
+            groups.update(b.get("groups") or ())
             for s in b.get("seats") or (): _add_seat(s, ev.ts)
+        elif kind == "sys.heartbeat":
+            if sn := (b.get("seat") or ev.by):
+                heartbeats[sn] = ev.ts
         elif kind == "op.add": _add_seat(b["seat"], ev.ts)
         elif kind == "op.remove" and b.get("seat") in seats: seats[b["seat"]]["state"] = "removed"
         elif kind == "op.budget": limits.setdefault(b["node"], {}).update({k: float(v) for k, v in (b.get("limits") or {}).items()})
@@ -195,7 +226,6 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             if ev.by in seats:
                 _touch(ev.by, ev.ts)
             if ev.to in (None, "all") and not b.get("to") and b.get("channel", "general") == "general": broadcasts += 1
-            ch_recent.append({"seq": ev.seq, "by": ev.by, "channel": b.get("channel", "general"), "text": b.get("text", ""), "thread_id": b.get("thread_id")})
         elif kind.startswith("a.") and ev.by in seats:
             speakers.add(ev.by)
             _touch(ev.by, ev.ts)
@@ -218,23 +248,25 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             rec["recent"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "to": ev.to, "kind": kind, "body": b})
             if len(rec["recent"]) > 50:
                 del rec["recent"][:-50]
-        issues_ext.on_event(ev)
-        pages_ext.on_event(ev)
+        last_ts = ev.ts
+        for ext in fold_exts.values():
+            ext.on_event(ev)
 
-    if events:
-        last_ts = events[-1].ts
-        for st in getattr(issues_ext, "_groups", {}).values():
-            st.expire_leases(last_ts)
-    all_iss = [iss for st in getattr(issues_ext, "_groups", {}).values() for iss in st.issues.values()]
-    counts = {"total": len(all_iss), "open": sum(i["status"] == "open" for i in all_iss),
-              "claimed": sum(i["status"] == "open" and bool(i.get("assignee")) for i in all_iss), "closed": sum(i["status"] == "closed" for i in all_iss)}
+    view = _OfflineRunView(
+        seats,
+        groups,
+        now=last_ts if last_ts is not None else time.time(),
+        embargoed=is_embargoed(cfg),
+        heartbeats=heartbeats,
+        exts=fold_exts,
+    )
     sections: dict[str, Any] = {
-        "channels": {"recent": ch_recent[-50:]},
-        "issues": {"counts": counts, "issues": all_iss},
+        "channels": channels_ext.snapshot({}, view),
+        "issues": issues_ext.snapshot({}, view),
         "git_repo": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
         **ext_activity,
     }
-    pages_snap = pages_ext.build_snapshot()
+    pages_snap = pages_ext.snapshot({}, view)
     if pages_snap.get("count", 0) > 0:
         sections["pages"] = pages_snap
     return {

@@ -14,7 +14,7 @@ from swarmory.config import (
 )
 from swarmory.core import Runtime
 from swarmory.extensions import BUILTIN_EXTENSIONS
-from swarmory.guide import discover_skills, format_skills_section, generate_guide, write_guides
+from swarmory.guide import discover_skills, format_skills_section, generate_guide
 from swarmory.harnesses import AgyHarness, ClaudeCodeHarness, CodexHarness, Endpoint, MockHarness, get_harness
 from swarmory.server import create_app
 from swarmory.worker import SKILL_DIRS, SeatWorker, format_brief, link_skills
@@ -184,7 +184,7 @@ def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Pat
     ])
     wdir = tmp_path / "seat-wake"
     wdir.mkdir()
-    w = SeatWorker(env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir), "SWARMORY_SEAT": "ada", "SWARMORY_RESUME": "0"}, client=wc, idle_nudge_seconds=0.0)  # type: ignore[arg-type]
+    w = SeatWorker(env={"SWARMORY_HARNESS": "mock", "SWARMORY_DIR": str(wdir), "SWARMORY_SEAT": "ada", "SWARMORY_RESUME": "0"}, client=wc)  # type: ignore[arg-type]
     assert w.allow_resume is False
     prompts: list[str] = []
     w.run_session = lambda _t, p: (prompts.append(p), w.resumable.write_text("1", encoding="utf-8"), (0, [], None, ""))[2]  # type: ignore[method-assign]
@@ -329,7 +329,6 @@ async def test_generate_guide_extensions_proxy_services_and_http(tmp_path: Path)
     )
     assert "- Group: `alpha`" in multi and "other-team-seat" not in multi and "admin-only" not in multi
     assert all(x in multi for x in ("refs/seats/researcher-1/head", "swarmory act git.land", "## Review Pages", "pages.publish", "swarmory read pages", "## Hardware", "compute.resize", "swarmory read compute", "## Proxied Services", "$SWARMORY_PROXY_URL/svc/exa"))
-    assert set(write_guides(tmp_path, [seat, {"name": "judge", "group": "alpha"}], extensions=[channels])) == {"researcher-1", "judge"} and (tmp_path / "guides" / "judge.md").is_file()
 
     rt = Runtime(tmp_path / "guide-http", {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "alice"}, {"name": "bob"}], "proxy_service": [{"name": "exa", "seats": ["alice"], "allow_methods": ["POST"], "allow_paths": ["/search"]}]}, SECRETS, extensions=[channels, pages, compute])
     app = create_app(rt)

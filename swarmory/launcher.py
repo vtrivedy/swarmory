@@ -98,7 +98,6 @@ def build_seat_env(
     proxy_url: str,
     seat_token: str,
     proxy_token: str,
-    guide: str,
     deadline: float,
     has_git: bool | None = None,
     tick_driver: str | None = None,
@@ -109,12 +108,12 @@ def build_seat_env(
     driver = str((cfg.get("tick") or {}).get("driver", "wall")) if tick_driver is None else tick_driver
     env: dict[str, str] = {
         "SWARMORY_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
-        "SWARMORY_TOKEN": seat_token, "SWARMORY_SEAT_TOKEN": seat_token, "SWARMORY_PROXY_TOKEN": proxy_token,
+        "SWARMORY_TOKEN": seat_token, "SWARMORY_PROXY_TOKEN": proxy_token,
         "SWARMORY_SEAT": seat["name"], "SWARMORY_GROUP": seat.get("group", "all"),
         "SWARMORY_BRANCH": seat.get("branch", "main"),
         "SWARMORY_HARNESS": str(seat.get("harness") or ""), "SWARMORY_MODEL": str(seat.get("model") or ""),
         "SWARMORY_PROVIDER": str(seat.get("provider") or ""),
-        "SWARMORY_HAS_GIT": "1" if git_on else "0", "SWARMORY_GUIDE": guide,
+        "SWARMORY_HAS_GIT": "1" if git_on else "0", "SWARMORY_GUIDE": f"{server_url}/guide",
         "SWARMORY_ARGS": json.dumps(seat.get("args") or {}),
         "SWARMORY_RESUME": "0" if seat.get("resume") is False else "1",
         "SWARMORY_SETUP": json.dumps(seat.get("setup")) if seat.get("setup") is not None else "",
@@ -150,7 +149,7 @@ def build_modal_seat_spec(
     forbidden_env = forbidden_proxy_env(cfg)
     modal_env = build_seat_env(
         seat, cfg, server_url=server_url, proxy_url=proxy_url, seat_token=seat_token, proxy_token=proxy_token,
-        guide=f"{server_url}/guide", deadline=deadline, has_git=has_git, tick_driver=tick_driver,
+        deadline=deadline, has_git=has_git, tick_driver=tick_driver,
         reset_to=reset_to, fresh_session=fresh_session,
     )
     check_seat_env(modal_env, extra_forbidden=forbidden_env)
@@ -361,7 +360,7 @@ class AsyncLauncher:
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
 
-    def _write_local_seat_files(self, seat: dict[str, Any]) -> tuple[Path, Path, Path | None]:
+    def _write_local_seat_files(self, seat: dict[str, Any]) -> tuple[Path, Path]:
         name = seat["name"]
         sdir = self.seats_root / name
         shome = sdir / "home"
@@ -372,11 +371,7 @@ class AsyncLauncher:
         with os.fdopen(os.open(tok_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
             fh.write(self.rt.seat_token(name))
         os.chmod(tok_file, 0o600)
-        guide_file: Path | None = None
-        if (src := self.rt.folder / "guides" / f"{name}.md").is_file():
-            guide_file = sdir / "guide.md"
-            shutil.copyfile(src, guide_file)
-        return sdir, tok_file, guide_file
+        return sdir, tok_file
 
     def _compute_overrides(self, name: str) -> dict[str, Any]:
         ext = self.rt.exts.by_name.get("compute")
@@ -403,15 +398,15 @@ class AsyncLauncher:
             )
 
         forbidden_env = forbidden_proxy_env(self.rt.config)
-        sdir, tok_file, guide_file = self._write_local_seat_files(seat)
+        sdir, tok_file = self._write_local_seat_files(seat)
         local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
         local_env.update(filter_sandbox_env((self.rt.config.get("sandbox") or {}).get("env"), extra_forbidden=forbidden_env))
         local_env.update(
             build_seat_env(
                 seat, self.rt.config, server_url=self.server_url, proxy_url=self.proxy_url,
                 seat_token=self.rt.seat_token(name), proxy_token=self.rt.proxy_token(name),
-                guide=str(guide_file) if guide_file else f"{self.server_url}/guide", deadline=deadline,
-                has_git=has_git, tick_driver=self.rt.tick_driver, reset_to=reset_to, fresh_session=fresh_session,
+                deadline=deadline, has_git=has_git, tick_driver=self.rt.tick_driver,
+                reset_to=reset_to, fresh_session=fresh_session,
             ),
             HOME=str(sdir / "home"), SWARMORY_DIR=str(sdir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),

@@ -293,14 +293,11 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         return JSONResponse(ext.snapshot(dict(req.query_params), view) if hasattr(ext, "snapshot") else {})
 
     async def handle_guide(req: Request) -> Response:
+        from swarmory.guide import generate_guide
         si = srt.auth_seat(req)
-        if (gf := srt.folder / "guides" / f"{si['name']}.md").is_file():
-            text = gf.read_text(encoding="utf-8")
-        else:
-            from swarmory.guide import generate_guide
-            v = runtime.view(viewer_seat=si["name"])
-            vis_seats = [runtime.seats[s] for s in v.seats if s in runtime.seats]
-            text = generate_guide(si, extensions=runtime.exts.list, actions=runtime.exts.actions, mission=runtime.config.get("mission"), design=runtime.config, seats=vis_seats)
+        v = runtime.view(viewer_seat=si["name"])
+        vis_seats = [runtime.seats[s] for s in v.seats if s in runtime.seats]
+        text = generate_guide(si, extensions=runtime.exts.list, actions=runtime.exts.actions, mission=runtime.config.get("mission"), design=runtime.config, seats=vis_seats)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_brief_md(req: Request) -> Response:

@@ -36,7 +36,6 @@ SANDBOX_FORBIDDEN_ENV: frozenset[str] = frozenset({"HOME", "PYTHONPATH", "PATH"}
 
 ALLOWED_SEAT_TOKENS: frozenset[str] = frozenset({
     "SWARMORY_TOKEN",
-    "SWARMORY_SEAT_TOKEN",
     "SWARMORY_PROXY_TOKEN",
 })
 

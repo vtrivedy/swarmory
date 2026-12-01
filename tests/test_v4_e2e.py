@@ -87,16 +87,28 @@ def test_builtin_verb_schemas_exact_parity():
 
 
 @pytest.mark.asyncio
-async def test_agent_cli_stdlib_only(tmp_path: Path):
+async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from swarmory.client import SeatClient
+    from swarmory.mcp import SwarmoryMCPServer
+
+    class AsyncSnapExt(BaseExtension):
+        name = "async_ext"
+
+        async def async_snapshot(self, params, view) -> dict:
+            await asyncio.sleep(0)
+            return {"async": True, "item": params.get("item"), "seats": list(view.seats)}
+
     design = load_design({"kit": "chat", "group": [{"name": "all", "branch": "main"}], "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
-    with closing(Runtime(tmp_path / "run", {**design, "run_id": "agent-cli", "cid": compute_cid(design, hashes)}, _secrets(), extensions=exts)) as rt:
+    exts.append(AsyncSnapExt())
+    with closing(Runtime(tmp_path / "run", {**design, "run_id": "agent-cli", "cid": compute_cid(design, hashes), "brief": "# Live Brief\nCheck."}, _secrets(), extensions=exts)) as rt:
         srv = uvicorn.Server(uvicorn.Config(create_app(rt), host="127.0.0.1", port=0, log_level="warning"))
         srv_task = asyncio.create_task(srv.serve())
         try:
             while not srv.started:
                 await asyncio.sleep(0.02)
             port = srv.servers[0].sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}"
             blocker = (
                 "import sys\nclass _B:\n"
                 "    def find_spec(self, n, *a):\n"
@@ -107,8 +119,8 @@ async def test_agent_cli_stdlib_only(tmp_path: Path):
                 (tmp_path / d).mkdir()
             env_a = {
                 "PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT),
-                "SWARMORY_URL": f"http://127.0.0.1:{port}", "SWARMORY_SEAT": "alice",
-                "SWARMORY_SEAT_TOKEN": rt.seat_token("alice"), "SWARMORY_DIR": str(tmp_path / "alice_dir"), "SWARMORY_HARNESS": "claude-code",
+                "SWARMORY_URL": url, "SWARMORY_SEAT": "alice",
+                "SWARMORY_TOKEN": rt.seat_token("alice"), "SWARMORY_DIR": str(tmp_path / "alice_dir"), "SWARMORY_HARNESS": "claude-code",
             }
 
             async def _run(args: list[str], *, env: dict[str, str] = env_a, stdin: str | None = None) -> str:
@@ -123,9 +135,32 @@ async def test_agent_cli_stdlib_only(tmp_path: Path):
             assert await _run(["git-credential", "get"], stdin=f"protocol=http\nhost=127.0.0.1:{port}\n\n") == f"username=alice\npassword={rt.seat_token('alice')}\n"
             assert await _run(["git-credential", "get"], stdin="protocol=https\nhost=evil.example.com\n\n") == ""
 
-            env_b = {**env_a, "SWARMORY_SEAT": "bob", "SWARMORY_SEAT_TOKEN": rt.seat_token("bob"), "SWARMORY_DIR": str(tmp_path / "bob_dir")}
+            env_b = {**env_a, "SWARMORY_SEAT": "bob", "SWARMORY_TOKEN": rt.seat_token("bob"), "SWARMORY_DIR": str(tmp_path / "bob_dir")}
             assert "hi @bob" in json.loads(await _run(["inbox", "--hook"], env=env_b))["hookSpecificOutput"]["additionalContext"]
             assert (await _run(["inbox", "--hook"], env=env_b)).strip() == ""
+
+            # /api/view/{ext} awaits async_snapshot, SeatClient.fetch_text reads /brief.md, and live.json-only CLI/MCP/Viewer fallback works
+            async with httpx.AsyncClient(base_url=url) as hc:
+                assert (await hc.get("/api/view/async_ext?item=42", headers=_hdr(rt.view_token))).json() == {"async": True, "item": "42", "seats": ["alice", "bob"]}
+            assert "Live Brief" in await asyncio.to_thread(SeatClient(url, rt.seat_token("alice"), "alice").fetch_text, "/brief.md")
+
+            live_runs = tmp_path / "remote_runs"
+            live_dir = live_runs / "agent-cli"
+            live_dir.mkdir(parents=True)
+            (live_dir / "live.json").write_text(json.dumps({"run_id": "agent-cli", "url": url, "op_token": rt.op_token, "view_token": rt.view_token}), encoding="utf-8")
+            assert await asyncio.to_thread(cli_main, ["steer", "from cli", "--run", str(live_dir), "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["kind"] == "op.steer"
+
+            mcp = SwarmoryMCPServer()
+            assert (await asyncio.to_thread(mcp.call_tool, "swarmory_steer", {"run": str(live_dir), "text": "from mcp"}))["kind"] == "op.steer"
+            assert any(r["run_id"] == "agent-cli" for r in (await asyncio.to_thread(mcp.call_tool, "swarmory_runs", {"out": str(live_runs)}))["runs"])
+            with closing(ViewerState(run_dir=live_dir)) as vs:
+                sm = await asyncio.to_thread(vs.summary, force=True)
+                evp = await asyncio.to_thread(vs.events_page, after=0, limit=50)
+                assert sm["run_id"] == "agent-cli" and len(sm["seats"]) == 2
+                assert sm["sections"]["channels"]["channels"]["general"]["total_messages"] == 1
+                assert sm["sections"]["issues"]["counts"]["total"] == 1 and sm["sections"]["issues"]["counts"]["ready"] == 1
+                assert any(e["body"].get("text") == "from mcp" for e in evp["events"])
         finally:
             srv.should_exit = True
             await srv_task
@@ -205,6 +240,9 @@ async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
         st = build_status_report(ro_dir)
         assert st["health"] == "healthy" and st["seats"]["r1"]["last_error"] is None and st["seats"]["r1"]["unpriced"] == 1
         assert why_event(ro_dir, "r1")["embargo"] is True
+        assert "events.sqlite" in export_run_bundle(ro_dir, tmp_path / "ro_bundle", fmt="bundle")["files"]
+        assert export_run_bundle(ro_dir, tmp_path / "ro_traj.jsonl", fmt="trajectories")["trajectories"] >= 0
+        assert (fork_run(ro_dir, 1, tmp_path / "ro_forks") / "events.sqlite").is_file()
     finally:
         os.chmod(ro_dir, 0o755)
 
@@ -409,75 +447,3 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
         proc.stdin.close()
         proc.wait(timeout=10)
         assert proc.returncode == 0, proc.stderr.read().decode("utf-8", errors="replace")
-
-
-@pytest.mark.asyncio
-async def test_live_json_viewer_async_snapshot_op_transport_and_ro_export(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    """Regressions for unified op transport, ViewerState/MCP live.json fallback, /api/view/{ext} async_snapshot, and RO export/fork."""
-    from swarmory.client import SeatClient
-    from swarmory.mcp import SwarmoryMCPServer
-
-    class AsyncSnapExt(BaseExtension):
-        name = "async_ext"
-
-        async def async_snapshot(self, params, view) -> dict:
-            await asyncio.sleep(0)
-            return {"async": True, "item": params.get("item"), "seats": list(view.seats)}
-
-    design = load_design({"kit": "chat", "group": [{"name": "all"}], "seat": [{"name": "alice", "group": "all"}, {"name": "bob", "group": "all"}]}, kits_dir=KITS_DIR)
-    exts, hashes = load_extensions(design["extension"])
-    exts.append(AsyncSnapExt())
-    server_dir = tmp_path / "server_run"
-    with closing(Runtime(server_dir, {**design, "run_id": "live-reg", "cid": compute_cid(design, hashes), "brief": "# Live Brief\nCheck."}, _secrets(), extensions=exts)) as rt:
-        app = create_app(rt)
-        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
-        srv_task = asyncio.create_task(srv.serve())
-        try:
-            while not srv.started:
-                await asyncio.sleep(0.02)
-            url = f"http://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}"
-
-            # 1) /api/view/{ext} awaits async_snapshot on live ViewerState
-            async with httpx.AsyncClient(base_url=url) as hc:
-                snap = (await hc.get("/api/view/async_ext?item=42", headers=_hdr(rt.view_token))).json()
-                assert snap == {"async": True, "item": "42", "seats": ["alice", "bob"]}
-
-            # 2) SeatClient.fetch_text reads /brief.md cleanly
-            brief_txt = await asyncio.to_thread(SeatClient(url, rt.seat_token("alice"), "alice").fetch_text, "/brief.md")
-            assert "Live Brief" in brief_txt
-
-            # 3) Unified op transport (CLI + MCP) and ViewerState/MCP live.json-only fallback (no local events.sqlite)
-            live_runs = tmp_path / "remote_runs"
-            live_dir = live_runs / "live-reg"
-            live_dir.mkdir(parents=True)
-            (live_dir / "live.json").write_text(
-                json.dumps({"run_id": "live-reg", "url": url, "op_token": rt.op_token, "view_token": rt.view_token}),
-                encoding="utf-8",
-            )
-
-            assert await asyncio.to_thread(cli_main, ["steer", "from cli", "--run", str(live_dir), "--json"]) == 0
-            assert json.loads(capsys.readouterr().out)["kind"] == "op.steer"
-
-            mcp = SwarmoryMCPServer()
-            st_res = await asyncio.to_thread(mcp.call_tool, "swarmory_steer", {"run": str(live_dir), "text": "from mcp"})
-            assert st_res["kind"] == "op.steer"
-            listed = await asyncio.to_thread(mcp.call_tool, "swarmory_runs", {"out": str(live_runs)})
-            assert any(r["run_id"] == "live-reg" for r in listed["runs"])
-
-            with closing(ViewerState(run_dir=live_dir)) as vs:
-                sm = await asyncio.to_thread(vs.summary, force=True)
-                evp = await asyncio.to_thread(vs.events_page, after=0, limit=50)
-                assert sm["run_id"] == "live-reg" and len(sm["seats"]) == 2
-                assert any(e["body"].get("text") == "from mcp" for e in evp["events"])
-        finally:
-            srv.should_exit = True
-            await srv_task
-
-    # 4) Read-only (0o555) run directory works for bundle export, trajectory export, and fork
-    os.chmod(server_dir, 0o555)
-    try:
-        assert "events.sqlite" in export_run_bundle(server_dir, tmp_path / "ro_bundle", fmt="bundle")["files"]
-        assert export_run_bundle(server_dir, tmp_path / "ro_traj.jsonl", fmt="trajectories")["trajectories"] >= 0
-        assert (fork_run(server_dir, 1, tmp_path / "ro_forks") / "events.sqlite").is_file()
-    finally:
-        os.chmod(server_dir, 0o755)

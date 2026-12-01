@@ -288,7 +288,6 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
             return 0
 
-        from swarmory.guide import write_guides
         from swarmory.launcher import AsyncLauncher
         from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
         from swarmory.sandboxes import make_sandbox
@@ -296,7 +295,6 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "gateway")}
         rt = Runtime(run_dir, cfg, sec, extensions=exts)
-        write_guides(run_dir, list(rt.seats.values()), extensions=exts, actions=rt.exts.actions, mission=cfg.get("mission"), design=cfg)
         server_app = create_app(rt)
         srv, srv_task, server_url = await _start_local_uvicorn(server_app)
 

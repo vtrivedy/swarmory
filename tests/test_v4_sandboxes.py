@@ -368,12 +368,14 @@ def test_modal_server_image_honors_sandbox_pip_and_harbor_override():
     from swarmory.sandboxes.modal import server_image
 
     fake = _FakeModalModule()
-    default_img = server_image(modal_mod=fake)
-    default_pips = ",".join(s for s in default_img.steps if s.startswith("pip:"))
-    assert "harbor[modal]==0.27.0" in default_pips and "starlette>=0.40" in default_pips
+    default_pips = ",".join(s for s in server_image(modal_mod=fake).steps if s.startswith("pip:"))
+    assert "harbor[modal]" not in default_pips and "starlette>=0.40" in default_pips
+
+    jobs_pips = ",".join(s for s in server_image(modal_mod=fake, include_harbor=True).steps if s.startswith("pip:"))
+    assert "harbor[modal]==0.27.0" in jobs_pips and "starlette>=0.40" in jobs_pips
 
     sb = {"pip": ["harbor[modal]==0.23.0", "modal==1.6.1", "dockerfile-parse==2.0.1", "Pillow==12.3.0"]}
-    built = create_modal_app(sandbox=sb, modal_mod=fake)
+    built = create_modal_app(sandbox=sb, include_harbor=True, modal_mod=fake)
     srv_img = built["server"]["kwargs"]["image"]
     srv_pips = ",".join(s for s in srv_img.steps if s.startswith("pip:"))
     assert "harbor[modal]==0.23.0" in srv_pips and "harbor[modal]==0.27.0" not in srv_pips
@@ -417,10 +419,11 @@ def test_modal_agent_image_resolution_local_large_stderr_and_codex_auth(tmp_path
     assert resolve_codex_auth({"HOME": str(tmp_path / "home")}, allow_default_home=False)[1] is None
     assert resolve_codex_auth({"CODEX_HOME": str(codex_dir)}, allow_default_home=False)[1] is None
 
-    # Local AsyncLauncher falls back to server /guide URL when guides/<seat>.md does not exist (e.g. op.add)
+    # Local AsyncLauncher always points SWARMORY_GUIDE to the server /guide endpoint
     rt = Runtime(tmp_path / "guide-fb", {"run_id": "r-g", "groups": [{"name": "all"}], "seats": [{"name": "a1", "harness": "mock"}]}, SECRETS)
     try:
         spec = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:8080").build_seat_spec(rt.seats["a1"])
         assert spec["env"]["SWARMORY_GUIDE"] == "http://127.0.0.1:8080/guide"
+        assert "SWARMORY_SEAT_TOKEN" not in spec["env"] and spec["env"]["SWARMORY_TOKEN"] == rt.seat_token("a1")
     finally:
         rt.close()

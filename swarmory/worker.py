@@ -65,7 +65,7 @@ def parse_cli_args(raw: str) -> list[str]:
 
 
 def _clean_env(env: dict[str, str]) -> dict[str, str]:
-    drop = {"PYTHONPATH", "SWARMORY_TOKEN", "SWARMORY_SEAT_TOKEN", "SWARMORY_PROXY_TOKEN"}
+    drop = {"PYTHONPATH", "SWARMORY_TOKEN", "SWARMORY_PROXY_TOKEN"}
     return {k: v for k, v in env.items() if k not in drop}
 
 
@@ -181,7 +181,6 @@ class SeatWorker:
         trace_flush_interval: float = 2.0,
         retry_base_s: float = RETRY_BASE_S,
         check_model: bool | None = None,
-        idle_nudge_seconds: float | None = None,
     ):
         self.env = dict(os.environ if env is None else env)
         self.client = client or SeatClient.from_env(self.env)
@@ -209,8 +208,6 @@ class SeatWorker:
         self.reset_to = self.env.get("SWARMORY_RESET_TO") or None
         self.fresh_on_start = _env_bool(self.env, "SWARMORY_FRESH_SESSION", False)
         self.heartbeat_interval, self.trace_flush_interval, self.retry_base_s = float(heartbeat_interval), float(trace_flush_interval), float(retry_base_s)
-        raw_nudge = self.env.get("SWARMORY_IDLE_NUDGE_SECONDS", "")
-        self.idle_nudge_seconds = max(0.0, float(raw_nudge or 0.0) if idle_nudge_seconds is None else float(idle_nudge_seconds))
         self.check_model = (self.harness.name != "mock") if check_model is None else bool(check_model)
         self.running: subprocess.Popen[Any] | None = None
         self._turn_counter = 0
@@ -280,7 +277,7 @@ class SeatWorker:
         if self.seat:
             env.setdefault("SWARMORY_SEAT", self.seat)
         if getattr(self.client, "token", ""):
-            env["SWARMORY_TOKEN"] = env["SWARMORY_SEAT_TOKEN"] = self.client.token
+            env["SWARMORY_TOKEN"] = self.client.token
         bdir = str(self._ensure_cli_shim())
         cur = env.get("PATH") or os.environ.get("PATH") or "/usr/bin:/bin"
         if cur.split(os.pathsep)[0] != bdir:
@@ -558,7 +555,6 @@ class SeatWorker:
 
         hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.seat}", daemon=True)
         hb_t.start()
-        last_turn_at = time.monotonic()
         deferred_events: list[dict[str, Any]] = []
         stagger_wait = False
         try:
@@ -613,20 +609,13 @@ class SeatWorker:
                         if not has_waking and not extra:
                             if non_self:
                                 deferred_events = (deferred_events + non_self)[-50:]
-                            if self.idle_nudge_seconds <= 0.0 or (time.monotonic() - last_turn_at) < self.idle_nudge_seconds:
-                                continue
-                            deliver_evs, deferred_events = deferred_events, []
-                            nudge = f"No new team events for {int(self.idle_nudge_seconds)}s. Check open issues or git status if anything remains, otherwise wait."
-                            ev_text = format_events(deliver_evs)
-                            pending_prompt = f"{ev_text}\n\n{nudge}".strip() if ev_text else nudge
-                        else:
-                            deliver_evs, deferred_events = deferred_events + non_self, []
-                            ev_text = format_events(deliver_evs)
-                            pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
+                            continue
+                        deliver_evs, deferred_events = deferred_events + non_self, []
+                        ev_text = format_events(deliver_evs)
+                        pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
                     extra = ""
-                    last_turn_at = time.monotonic()
 
                 code, events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
                 if self.left() <= 0:
