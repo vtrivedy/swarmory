@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from swarmory.harnesses.agy import AgyHarness
-from swarmory.harnesses.base import Endpoint, Harness
+from swarmory.harnesses.base import BaseHarness, Endpoint, Harness
 from swarmory.harnesses.claude_code import ClaudeCodeHarness
 from swarmory.harnesses.codex import CodexHarness
 from swarmory.harnesses.mock import MockHarness
@@ -28,6 +28,7 @@ def get_harness(name: str) -> Harness:
 __all__ = [
     "AgyHarness",
     "BUILTIN_HARNESSES",
+    "BaseHarness",
     "ClaudeCodeHarness",
     "CodexHarness",
     "Endpoint",

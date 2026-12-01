@@ -1,4 +1,4 @@
-"""Harness protocol and shared stream-parsing helpers (stdlib only)."""
+"""Harness protocol, BaseHarness defaults, and shared stream-parsing helpers (stdlib only)."""
 
 from __future__ import annotations
 
@@ -14,13 +14,7 @@ POST_TOOL_HOOK = {
     "PostToolUse": [
         {
             "matcher": "*",
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": "swarmory inbox --hook",
-                    "timeout": 15,
-                }
-            ],
+            "hooks": [{"type": "command", "command": "swarmory inbox --hook", "timeout": 15}],
         }
     ]
 }
@@ -51,6 +45,7 @@ class Harness(Protocol):
         *,
         model: str | None = None,
         hooks_midturn: bool = False,
+        config: dict[str, Any] | None = None,
     ) -> None: ...
 
     def env(self, llm: Endpoint) -> dict[str, str]: ...
@@ -75,13 +70,78 @@ class Harness(Protocol):
     def inbox(self, text: str) -> dict[str, Any]: ...
 
 
-def hook_context(text: str) -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": text,
-        }
-    }
+class BaseHarness:
+    """Shared defaults for built-in CLI harnesses."""
+
+    name: str = ""
+    cli: str = ""
+    providers: tuple[str, ...] = ()
+    home: str = ""
+    conversations: str | None = None
+    can_resume: bool = True
+    hooks: bool = False
+    sandboxed: dict[str, str] = {}
+
+    def setup(
+        self,
+        work: Path | str,
+        llm: Endpoint,
+        *,
+        model: str | None = None,
+        hooks_midturn: bool = False,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        return None
+
+    def inbox(self, text: str) -> dict[str, Any]:
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
+
+    def _parser_state(self) -> Any:
+        return None
+
+    def _parse_event(self, raw: dict[str, Any], out: list[dict[str, Any]], state: Any) -> None:
+        out.append(other_event(raw))
+
+    def make_parser(self) -> Callable[[str], list[dict[str, Any]]]:
+        state = self._parser_state()
+
+        def parse_line(line: str) -> list[dict[str, Any]]:
+            raw = decode_json_line(line)
+            if raw is None:
+                return []
+            out: list[dict[str, Any]] = []
+            self._parse_event(raw, out, state)
+            return out
+
+        return parse_line
+
+    def parse(self, lines: Iterable[str]) -> list[dict[str, Any]]:
+        parser = self.make_parser()
+        return [ev for line in lines for ev in parser(line)]
+
+    def terminal_error(self, events: Sequence[dict[str, Any]]) -> str | None:
+        """Return the last terminal error text if any error event or errored usage summary occurred."""
+        err: str | None = None
+        for ev in events:
+            if ev.get("kind") == "error":
+                err = str(ev.get("text") or "harness error")
+            elif ev.get("kind") == "usage" and ev.get("error"):
+                err = err or "provider reported error result"
+        return err
+
+    def used_tokens(self, events: Sequence[dict[str, Any]]) -> int:
+        return sum(
+            val
+            for ev in events
+            if ev.get("kind") == "usage"
+            for key in ("input", "cached", "written", "written_1h", "output")
+            if isinstance(val := ev.get(key), int) and not isinstance(val, bool) and val > 0
+        )
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
 def decode_json_line(line: str) -> dict[str, Any] | None:
@@ -97,9 +157,7 @@ def decode_json_line(line: str) -> dict[str, Any] | None:
 
 def cut(val: Any, limit: int = MAX_TEXT_CHARS) -> str:
     s = ANSI_RE.sub("", val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
-    if len(s) <= limit:
-        return s
-    return s[:limit] + f"\n… {len(s) - limit:,} more characters"
+    return s if len(s) <= limit else f"{s[:limit]}\n… {len(s) - limit:,} more characters"
 
 
 def short(val: Any) -> Any:
@@ -115,13 +173,11 @@ def short(val: Any) -> Any:
 def text_of(content: Any) -> str:
     if isinstance(content, str):
         return content
-    parts: list[str] = []
-    for block in content if isinstance(content, list) else ():
-        if isinstance(block, dict):
-            if block.get("type") == "text":
-                parts.append(str(block.get("text") or ""))
-            else:
-                parts.append(f"[{block.get('type', 'block')}]")
+    parts = [
+        str(b.get("text") or "") if b.get("type") == "text" else f"[{b.get('type', 'block')}]"
+        for b in (content if isinstance(content, list) else ())
+        if isinstance(b, dict)
+    ]
     return "\n".join(p for p in parts if p)
 
 
@@ -129,26 +185,3 @@ def other_event(raw: dict[str, Any]) -> dict[str, Any]:
     sub = raw.get("subtype")
     kind_label = f"{raw.get('type')}/{sub}" if sub else str(raw.get("type"))
     return {"kind": "other", "type": kind_label, "text": cut(json.dumps(raw, ensure_ascii=False), 600)}
-
-
-def sum_usage_tokens(events: Sequence[dict[str, Any]]) -> int:
-    total = 0
-    for ev in events:
-        if ev.get("kind") != "usage":
-            continue
-        for key in ("input", "cached", "written", "written_1h", "output"):
-            val = ev.get(key)
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                total += val
-    return total
-
-
-def first_terminal_error(events: Sequence[dict[str, Any]]) -> str | None:
-    """Return the last terminal error text if any error event or errored usage summary occurred."""
-    err: str | None = None
-    for ev in events:
-        if ev.get("kind") == "error":
-            err = str(ev.get("text") or "harness error")
-        elif ev.get("kind") == "usage" and ev.get("error"):
-            err = err or "provider reported error result"
-    return err
