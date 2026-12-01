@@ -185,7 +185,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as sc, sqlite3.connect(str(out / "events.sqlite")) as dc:
             sc.backup(dc)
         copied.append("events.sqlite")
-    for sub in ("traces", "llm_calls", "jobs", "store.git", "mission", "ext"):
+    for sub in ("traces", "llm_calls", "store.git", "mission", "ext"):
         if (run / sub).is_dir():
             shutil.copytree(run / sub, out / sub, dirs_exist_ok=True)
             copied.append(sub)

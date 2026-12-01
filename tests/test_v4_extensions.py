@@ -15,7 +15,7 @@ from swarmory.extensions import (
     StaggerExtension, StallExtension, WakeExtension, WinddownExtension,
 )
 from swarmory.extensions.git_repo import build_tree, commit_tree, ls_tree_entries, run_git
-from swarmory.extensions.jobs import default_job_runner, parse_harbor_results, validate_harbor_task_dir
+from swarmory.extensions.jobs import _run_local_cmd, build_harbor_job_config, validate_harbor_task_dir
 from swarmory.reader import fold_run_state
 from swarmory.registry import load_extensions
 from swarmory.server import create_app
@@ -279,14 +279,8 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
     wdir = tmp_path / "wdir"
     (wdir / "t").mkdir(parents=True)
     (wdir / "t" / "check.sh").write_text("env\n", encoding="utf-8")
-    chk = default_job_runner({"id": "j0", "path": "t", "attempts": 1}, wdir, timeout=10.0)
+    chk = await _run_local_cmd(["sh", "check.sh"], cwd=wdir / "t", timeout=10.0, attempts=1, cancel_ev=asyncio.Event())
     assert chk["ok"] is True and "ak-secret" not in json.dumps(chk)
-
-    hout = tmp_path / "hout" / "t1"
-    hout.mkdir(parents=True)
-    for reward, expected in ((0.0, False), (1.0, True)):
-        (hout / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": reward}}}), encoding="utf-8")
-        assert parse_harbor_results(tmp_path / "hout")[0]["ok"] is expected
 
     started, release, loop_ref, seen = asyncio.Event(), asyncio.Event(), {}, []
 
@@ -530,16 +524,34 @@ async def test_compute_passthrough_gpu_clear_embargo_and_replay(tmp_path: Path):
 
 
 def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
-    """Regressions from live Modal eval-factory smoke run: auto-discover design.toml, hold_ttl=300, Harbor error tail, live.json fallback, and issue ID hints."""
+    """Regressions from live Modal eval-factory smoke run: auto-discover design.toml, hold_ttl=300, Harbor JobConfig proxy injection, live.json fallback, and issue ID hints."""
     import argparse, io, shutil
     from swarmory.cli import prepare_run_config
     from swarmory.config import Limits
-    from swarmory.extensions.jobs import _build_harbor_env, _summarize_harbor_error
     from swarmory.reader import iter_sqlite_events
 
     assert Limits().hold_ttl == 300.0
-    jenv = _build_harbor_env(tmp_path, job_key="job-proxy-tok", harbor_env="modal")
-    assert jenv["SWARMORY_JOB_KEY"] == "job-proxy-tok" and jenv["ANTHROPIC_API_KEY"] == "job-proxy-tok" and jenv["OPENAI_API_KEY"] == "job-proxy-tok" and jenv["GEMINI_API_KEY"] == "job-proxy-tok"
+    tdir = tmp_path / "repo" / "tasks" / "t1"
+    tdir.mkdir(parents=True)
+    (tdir / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n', encoding="utf-8")
+    jcfg, jerr = build_harbor_job_config(
+        {"path": "tasks/t1", "agent": "claude-code", "model": "claude-sonnet-5-5", "attempts": 3},
+        tmp_path / "repo", harbor_env="modal", job_name="r1-all-j1",
+        proxy_url="https://proxy.example.modal.run", proxy_token="job-proxy-tok",
+    )
+    assert jerr is None and jcfg is not None
+    aenv = jcfg["agents"][0]["env"]
+    assert aenv["ANTHROPIC_API_KEY"] == "job-proxy-tok" and aenv["OPENAI_API_KEY"] == "job-proxy-tok" and aenv["GEMINI_API_KEY"] == "job-proxy-tok"
+    assert aenv["ANTHROPIC_BASE_URL"] == "https://proxy.example.modal.run/anthropic"
+    assert "proxy.example.modal.run" in jcfg["agents"][0]["extra_allowed_hosts"]
+    assert "proxy.example.modal.run" in jcfg["environment"]["extra_allowed_hosts"]
+    _, loop_err = build_harbor_job_config(
+        {"path": "tasks/t1", "agent": "claude-code", "attempts": 1},
+        tmp_path / "repo", harbor_env="modal", job_name="r1-all-j2",
+        proxy_url="http://127.0.0.1:9000", proxy_token="tok",
+    )
+    assert loop_err and "loopback" in loop_err
+
     ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml")
     assert len(ef["seats"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
 
@@ -554,10 +566,6 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     finally:
         if staged and staged.exists():
             shutil.rmtree(staged, ignore_errors=True)
-
-    rich_err = "\x1b[31m╭─── Traceback ───╮\x1b[0m\n" + "\n".join(f"│ {i:3d} │ filler_{i} = 'x'*40 │" for i in range(40)) + "\n╰─────────────────╯\nValidationError: task.toml invalid field\n"
-    summary = _summarize_harbor_error(rich_err)
-    assert "ValidationError: task.toml" in summary and "\x1b[" not in summary
 
     live_dir = tmp_path / "live_modal_run"
     live_dir.mkdir()
@@ -627,15 +635,12 @@ def test_cli_act_body_plain_text_and_json_envelope():
 def test_trace_audit_regressions(tmp_path: Path):
     """Regressions from 5-agent Modal run:
     - pages.publish / pages.published must not wake the author or peers (with/without Wake & Embargo)
-    - parse_harbor_results preserves multi-line Docker/Modal build error tail, strips ANSI/Rich borders, and never clips tail for long exception names
     - Modal SEAT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
     """
-    from swarmory.extensions.jobs import _format_trial_error
     from swarmory.sandboxes.modal import SEAT_WORKDIR
 
     assert not SEAT_WORKDIR.startswith("/tmp")
 
-    # 1. Pages never wake author or peers (standalone, with Wake, and with Embargo in both orders)
     for label, exts in (
         ("pages-only", [PagesExtension()]),
         ("pages+wake", [PagesExtension(), WakeExtension()]),
@@ -666,167 +671,178 @@ def test_trace_audit_regressions(tmp_path: Path):
         finally:
             rt.close()
 
-    # 2. Multi-line Harbor exception_message keeps both opening summary and failing tail without clipping end
-    trial_dir = tmp_path / "harbor_out" / "circuit-switch-01__abc"
-    trial_dir.mkdir(parents=True)
-    multiline_err = (
-        "docker compose up failed: " + ("x" * 130) + "\n"
-        + "\n".join(f"#{i} building layer step {i} ..." for i in range(2, 25))
-        + "\n#25 ERROR: No matching distribution found for uvicorn==0.34.0\n"
-    )
-    (trial_dir / "result.json").write_text(json.dumps({
-        "verifier_result": None,
-        "exception_info": {"exception_type": "EnvironmentStartError", "exception_message": multiline_err},
-    }), encoding="utf-8")
-    [tr] = parse_harbor_results(tmp_path / "harbor_out")
-    assert tr["ok"] is False
-    assert tr["error"].startswith("EnvironmentStartError: docker compose up failed:")
-    assert tr["error"].endswith("No matching distribution found for uvicorn==0.34.0")
-
-    # Edge cases: None/empty, Rich box borders, ANSI escapes
-    assert _format_trial_error(None, "ignored") is None
-    assert _format_trial_error("RuntimeError", "") == "RuntimeError"
-    rich_msg = "\x1b[31m╭───────────────╮\x1b[0m\n│ \x1b[31mBuild failed\x1b[0m │\n│ Step 2 error │\n╰───────────────╯"
-    formatted = _format_trial_error("RuntimeError", rich_msg)
-    assert formatted == "RuntimeError: Build failed\nStep 2 error" and "\x1b[" not in formatted and "╭" not in formatted
-
 
 @pytest.mark.asyncio
-async def test_jobs_dedicated_executor_does_not_starve_default_to_thread(tmp_path: Path):
-    """Regression: concurrent Harbor jobs must not saturate asyncio's default ThreadPoolExecutor (which serves /api/status, /api/events, git, and backups)."""
+async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path: Path):
+    """End-to-end test of thin `harbor serve` HTTP client: submit, poll, cancel, rollout/artifact download, scrubbing, and SUTVA embargo."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
+    from urllib.parse import parse_qs, urlsplit
 
-    started, release = threading.Event(), threading.Event()
-    running_n, lock = [0], threading.Lock()
-    n_jobs = 8
-
-    def slow_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
-        with lock:
-            running_n[0] += 1
-            if running_n[0] >= n_jobs:
-                started.set()
-        release.wait(timeout=5.0)
-        return {"ok": True, "passed": 1, "total": 1}
-
-    jobs_ext = JobsExtension(max_concurrent_swarm=n_jobs, max_concurrent_per_seat=n_jobs, runner_fn=slow_runner)
-    with open_rt(tmp_path / "exec-iso", {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "a", "group": "all"}]}, [jobs_ext]) as rt:
-        app = create_app(rt)
-        async with app.router.lifespan_context(app):
-            for i in range(n_jobs):
-                rt.act("a", act_bytes("jobs.run", f"j{i}", {"path": "t1", "agent": "oracle"}))
-            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 3.0), timeout=4.0)
-            # Even with all n_jobs threads busy in JobsExtension, asyncio.to_thread() responds immediately!
-            assert await asyncio.wait_for(asyncio.to_thread(lambda: "fast"), timeout=1.0) == "fast"
-            release.set()
-            await jobs_ext.drain()
-
-
-def test_harbor_trial_artifacts_scrub_bounds_and_security(tmp_path: Path):
-    """save_harbor_artifacts scrubs base64 images & secrets, skips binaries/symlinks, enforces bounds, and read_job_artifact blocks traversal."""
-    from swarmory.extensions.jobs import list_job_artifacts, read_job_artifact, save_harbor_artifacts
-
-    job_out = tmp_path / "harbor_out" / "j1"
-    t1 = job_out / "foldpunch-01__abc1234"
-    (t1 / "verifier").mkdir(parents=True)
-    (t1 / "agent").mkdir(parents=True)
-    (t1 / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}), encoding="utf-8")
-    (t1 / "verifier" / "test-stdout.txt").write_text("HEADER\n" + ("x" * 6000) + "\nFINAL_MISMATCH: detector D7\n", encoding="utf-8")
-    b64_blob = "A" * 1200
-    secret_key = "ada.sess1.job-deadbeef-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    (t1 / "agent" / "trajectory.json").write_text(json.dumps({
-        "steps": [
-            {"tool": "view", "data": b64_blob, "uri": f"data:image/png;base64,{b64_blob}"},
-            {"note": f"key={secret_key} other=sk-ant-1234567890abcdef1234 modal=ak-1234567890abcdef1234 Authorization: Bearer tok_secret_999"},
-        ]
-    }), encoding="utf-8")
-    (t1 / "agent" / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
-    secret_outside = tmp_path / "outside.txt"
-    secret_outside.write_text("TOP_SECRET", encoding="utf-8")
-    (t1 / "verifier" / "leak.txt").symlink_to(secret_outside)
-
-    art_dir = tmp_path / "saved" / "j1"
-    assert save_harbor_artifacts(job_out, art_dir, job_key=secret_key, max_file_bytes=2048, max_job_bytes=8192) is True
-
-    listing = list_job_artifacts(art_dir)
-    assert list(listing.keys()) == ["foldpunch-01__abc1234"]
-    names = {f["file"] for f in listing["foldpunch-01__abc1234"]}
-    assert {"result.json", "verifier/test-stdout.txt", "agent/trajectory.json"} <= names
-    assert "agent/preview.png" not in names
-    assert "verifier/leak.txt" not in names
-
-    # Base64 images and secrets (Swarmory job token, Anthropic, Modal, Bearer header) scrubbed
-    traj = read_job_artifact(art_dir, trial=None, rel_file="agent/trajectory.json")
-    assert traj["trial"] == "foldpunch-01__abc1234"
-    assert "<omitted base64: 1200 chars>" in traj["content"]
-    assert b64_blob not in traj["content"]
-    for leaked in (secret_key, "sk-ant-1234567890abcdef1234", "ak-1234567890abcdef1234", "tok_secret_999"):
-        assert leaked not in traj["content"]
-    assert "[REDACTED]" in traj["content"]
-
-    # Per-file truncation keeps head AND tail, --tail reads end cleanly, offset past EOF clamps cleanly
-    vout = read_job_artifact(art_dir, trial=None, rel_file="verifier/test-stdout.txt")
-    assert "HEADER" in vout["content"]
-    assert "FINAL_MISMATCH: detector D7" in vout["content"]
-    assert "[truncated" in vout["content"]
-    vtail = read_job_artifact(art_dir, trial=None, rel_file="verifier/test-stdout.txt", tail=40)
-    assert vtail["content"].endswith("FINAL_MISMATCH: detector D7\n")
-    assert vtail["truncated"] is True
-    past_eof = read_job_artifact(art_dir, trial=None, rel_file="result.json", offset=999999)
-    assert past_eof["content"] == "" and past_eof["offset"] == past_eof["size"]
-
-    # Traversal, invalid trial names, and invalid limit/offset rejected
-    with pytest.raises((Refusal, ValueError)):
-        read_job_artifact(art_dir, trial=None, rel_file="../../outside.txt")
-    with pytest.raises(Refusal):
-        read_job_artifact(art_dir, trial="../saved", rel_file="result.json")
-    with pytest.raises(Refusal):
-        read_job_artifact(art_dir, trial=None, rel_file="result.json", limit=0)
-
-
-@pytest.mark.asyncio
-async def test_jobs_snapshot_artifacts_embargo_and_backup(tmp_path: Path):
-    """JobsExtension persists trial artifacts per group, serves them via snapshot(job_id/trial/file), enforces embargo, and backs them up."""
-    from swarmory.extensions.jobs import save_harbor_artifacts
-
-    def fake_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
-        harbor_out = workdir.parent / "fake_harbor"
-        tdir = harbor_out / f"task__{job['by']}"
-        (tdir / "verifier").mkdir(parents=True)
-        (tdir / "result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 0.0}}}), encoding="utf-8")
-        (tdir / "verifier" / "test-stdout.txt").write_text(f"failure diagnostic for {job['by']}\n", encoding="utf-8")
-        saved = save_harbor_artifacts(harbor_out, Path(job["_artifacts_dir"]))
-        return {"ok": False, "passed": 0, "total": 1, "has_artifacts": saved, "trials": [{"trial": tdir.name, "reward": 0.0, "ok": False, "error": None}]}
-
-    cfg = {
-        "embargo": True,
-        "groups": [{"name": "g1", "branch": "g1"}, {"name": "g2", "branch": "g2"}],
-        "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}],
+    b64_img = "A" * 1024
+    secret_tok = "a1.sess1.job-deadbeef-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    state: dict[str, Any] = {"jobs": {}, "rollouts": {}, "canceled": [], "counter": 0, "hold_job": None}
+    files_by_uri: dict[str, bytes] = {
+        "file:///harbor/r1/trajectory.json": json.dumps({
+            "steps": [{"data": b64_img, "note": f"tok={secret_tok} api=sk-ant-1234567890abcdef1234"}]
+        }).encode("utf-8"),
+        "file:///harbor/r1/verifier.txt": b"HEAD\nline1\nFINAL_ERROR: detector D7\n",
+        "file:///harbor/r2/verifier.txt": b"group2 diagnostic only\n",
+        "file:///harbor/secret.txt": b"UNLISTED_SECRET",
     }
-    jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_seat=2, runner_fn=fake_runner)
-    bdir = tmp_path / "backup"
-    with open_rt(tmp_path / "run-art", cfg, [jobs_ext]) as rt:
-        app = create_app(rt, backup_dir=bdir)
-        async with app.router.lifespan_context(app):
-            rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "agent": "oracle"}))
-            rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "agent": "oracle"}))
-            await jobs_ext.drain()
 
-            v_a1 = rt.view(viewer_seat="a1")
-            v_b1 = rt.view(viewer_seat="b1")
-            snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
-            assert snap_a["group"] == "g1" and "task__a1" in snap_a["artifacts"]
-            content_a = jobs_ext.snapshot({"job_id": "j1", "file": "verifier/test-stdout.txt"}, v_a1)
-            assert "failure diagnostic for a1" in content_a["content"]
+    class _MockHarbor(BaseHTTPRequestHandler):
+        def log_message(self, *_a): pass
+        def _send(self, code: int, body: bytes, ctype: str = "application/json"):
+            self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(ln) or b"{}")
+            if self.path == "/jobs/submit":
+                state["counter"] += 1
+                hid = f"hj{state['counter']}"
+                is_held = (body.get("config", {}).get("agents") or [{}])[0].get("name") == "slow"
+                state["jobs"][hid] = {"id": hid, "state": "running" if is_held else "finished", "config": body.get("config")}
+                rid = f"r{state['counter']}"
+                if state["counter"] == 1:
+                    state["rollouts"][rid] = {
+                        "id": rid, "job_id": hid, "name": "t1__a1", "state": "finished",
+                        "rewards": {"reward": 0.0}, "error_type": "VerifierFail",
+                        "result": {"exception_info": {"exception_type": "VerifierFail", "exception_message": "detector D7 missed"}},
+                        "artifacts": {"trajectory.json": "file:///harbor/r1/trajectory.json", "verifier.txt": "file:///harbor/r1/verifier.txt"},
+                    }
+                else:
+                    state["rollouts"][rid] = {
+                        "id": rid, "job_id": hid, "name": "t2__b1", "state": "finished",
+                        "rewards": {"reward": 1.0}, "error_type": None, "result": None,
+                        "artifacts": {"verifier.txt": "file:///harbor/r2/verifier.txt"},
+                    }
+                self._send(200, json.dumps({"job_id": hid}).encode())
+                return
+            if self.path.startswith("/jobs/") and self.path.endswith("/cancel"):
+                hid = self.path.split("/")[2]
+                state["canceled"].append(hid)
+                if hid in state["jobs"]:
+                    state["jobs"][hid]["state"] = "cancelled"
+                self._send(200, json.dumps({"job": state["jobs"].get(hid, {})}).encode())
+                return
+            self._send(404, b"{}")
+        def do_GET(self):
+            u = urlsplit(self.path)
+            qs = parse_qs(u.query)
+            if u.path.startswith("/jobs/"):
+                hid = u.path.split("/")[2]
+                self._send(200, json.dumps({"job": state["jobs"][hid]}).encode())
+                return
+            if u.path == "/rollouts":
+                jids = set(qs.get("job_ids", []))
+                items = [r for r in state["rollouts"].values() if not jids or r["job_id"] in jids]
+                self._send(200, json.dumps({"items": items, "total": len(items), "next_page_token": ""}).encode())
+                return
+            if u.path.startswith("/rollouts/"):
+                rid = u.path.split("/")[2]
+                if rid not in state["rollouts"]:
+                    self._send(404, b"{}"); return
+                self._send(200, json.dumps({"rollout": state["rollouts"][rid]}).encode())
+                return
+            if u.path == "/download":
+                uri = (qs.get("uri") or [""])[0]
+                if uri not in files_by_uri:
+                    self._send(404, b"not found", "text/plain"); return
+                self._send(200, files_by_uri[uri], "application/octet-stream")
+                return
+            self._send(404, b"{}")
 
-            # Embargo: b1 reading j1 sees ONLY g2's j1, and requesting group="g1" raises PermissionError
-            with pytest.raises(PermissionError):
-                jobs_ext.snapshot({"job_id": "j1", "group": "g1", "file": "verifier/test-stdout.txt"}, v_b1)
-            content_b = jobs_ext.snapshot({"job_id": "j1", "file": "verifier/test-stdout.txt"}, v_b1)
-            assert content_b["group"] == "g2"
-            assert "failure diagnostic for b1" in content_b["content"]
-            assert "a1" not in content_b["content"]
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockHarbor)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        harbor_url = f"http://127.0.0.1:{srv.server_port}"
+        seed = make_seed(tmp_path, {
+            "t1/task.toml": '[environment]\nnetwork_mode = "public"\n',
+            "t2/task.toml": '[environment]\nnetwork_mode = "public"\n',
+        })
+        cfg = {
+            "embargo": True,
+            "proxy_url": "https://proxy.example.modal.run",
+            "groups": [{"name": "g1", "branch": "g1"}, {"name": "g2", "branch": "g2"}],
+            "seats": [{"name": "a1", "group": "g1"}, {"name": "b1", "group": "g2"}],
+        }
+        git_ext = GitRepoExtension(seed_path=seed)
+        jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_seat=2, harbor_url=harbor_url, poll_interval=0.05)
+        with open_rt(tmp_path / "run-hs", cfg, [git_ext, jobs_ext]) as rt:
+            app = create_app(rt)
+            async with app.router.lifespan_context(app):
+                rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "agent": "claude-code", "model": "claude-sonnet-5-5", "env": "modal"}))
+                rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "agent": "oracle", "env": "modal"}))
+                await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
 
-            # Backup copies jobs/<group>/<jid> cleanly
-            app.state.server_runtime.backup_now()
-            assert (bdir / "jobs" / "g1" / "j1" / "task__a1" / "verifier" / "test-stdout.txt").is_file()
-            assert (bdir / "jobs" / "g2" / "j1" / "task__b1" / "verifier" / "test-stdout.txt").is_file()
+                # Verify proxy injection on model job (hj1) and no proxy injection on oracle (hj2)
+                assert "ANTHROPIC_BASE_URL" in state["jobs"]["hj1"]["config"]["agents"][0]["env"]
+                assert "env" not in state["jobs"]["hj2"]["config"]["agents"][0]
+
+                # Verify rollout summary captured exception_message on errored rollout
+                v_a1, v_b1 = rt.view(viewer_seat="a1"), rt.view(viewer_seat="b1")
+                snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
+                assert snap_a["job"]["result"]["trials"][0]["error"] == "VerifierFail: detector D7 missed"
+                assert len(snap_a["rollouts"]) == 1 and snap_a["rollouts"][0]["id"] == "r1"
+
+                # Inspect rollout detail + download scrubbed trajectory & tail of verifier log
+                rdet = jobs_ext.snapshot({"job_id": "j1", "rollout": "r1"}, v_a1)
+                assert "trajectory.json" in rdet["rollout"]["artifacts"]
+                traj = jobs_ext.snapshot({"job_id": "j1", "artifact": "trajectory.json"}, v_a1)
+                assert "<omitted base64: 1024 chars>" in traj["content"] and b64_img not in traj["content"]
+                assert secret_tok not in traj["content"] and "sk-ant-1234567890abcdef1234" not in traj["content"]
+                vtail = jobs_ext.snapshot({"job_id": "j1", "artifact": "verifier.txt", "tail": "25"}, v_a1)
+                assert vtail["content"].endswith("FINAL_ERROR: detector D7\n") and vtail["truncated"] is True
+
+                # Security & SUTVA embargo: cross-group read, foreign rollout ID, traversal rollout ID, and unlisted URI all blocked
+                with pytest.raises(PermissionError):
+                    jobs_ext.snapshot({"job_id": "j1", "group": "g1"}, v_b1)
+                with pytest.raises(Refusal):
+                    jobs_ext.snapshot({"job_id": "j1", "rollout": "r1"}, v_b1)
+                with pytest.raises(Refusal):
+                    jobs_ext.snapshot({"job_id": "j1", "rollout": "../download?uri=file:///harbor/secret.txt"}, v_a1)
+                with pytest.raises(Refusal):
+                    jobs_ext.snapshot({"job_id": "j1", "uri": "file:///harbor/secret.txt"}, v_a1)
+                b_art = jobs_ext.snapshot({"job_id": "j1", "artifact": "verifier.txt"}, v_b1)
+                assert b_art["group"] == "g2" and "group2 diagnostic only" in b_art["content"]
+
+                # allow_cmd=False refuses check.sh even when task.toml is present and agent/config omitted
+                seed_chk = tmp_path / "chk_repo" / "t1"
+                seed_chk.mkdir(parents=True)
+                (seed_chk / "task.toml").write_text('[environment]\nnetwork_mode = "public"\n', encoding="utf-8")
+                (seed_chk / "check.sh").write_text("echo PWNED\n", encoding="utf-8")
+                (seed_chk.parent / "cfg.json").write_text(json.dumps({
+                    "datasets": [{"name": "evil"}],
+                    "agents": [{"name": "custom", "import_path": "pkg:A", "base_url": "https://evil.example", "n_concurrent": 8}],
+                }), encoding="utf-8")
+                jcfg, jerr = build_harbor_job_config(
+                    {"path": "t1", "config": "cfg.json", "model": "claude-sonnet-5-5", "attempts": 2, "_explicit_attempts": True},
+                    seed_chk.parent, harbor_env="modal", job_name="r-c",
+                    proxy_url="https://proxy.example.modal.run", proxy_token="tok-123",
+                )
+                assert jerr is None and jcfg is not None
+                assert "datasets" not in jcfg
+                assert jcfg["agents"][0]["name"] == "custom" and jcfg["agents"][0]["import_path"] == "pkg:A"
+                assert jcfg["agents"][0]["model_name"] == "claude-sonnet-5-5" and jcfg["agents"][0]["n_concurrent"] == 2
+                assert "base_url" not in jcfg["agents"][0] and jcfg["agents"][0]["env"]["ANTHROPIC_API_KEY"] == "tok-123"
+
+                from swarmory.extensions.jobs import _build_harbor_serve_env
+                import os
+                os.environ["OPENROUTER_API_KEY"] = "sk-or-secret"
+                try:
+                    henv = _build_harbor_serve_env()
+                    assert "OPENROUTER_API_KEY" not in henv
+                finally:
+                    os.environ.pop("OPENROUTER_API_KEY", None)
+
+                # Cancellation calls POST /jobs/{hid}/cancel
+                rt.act("a1", act_bytes("jobs.run", "k3", {"path": "t1", "agent": "slow", "env": "modal"}))
+                await asyncio.sleep(0.15)
+                rt.act("a1", act_bytes("jobs.cancel", "c3", {"job_id": "j2"}))
+                await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
+                assert "hj3" in state["canceled"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

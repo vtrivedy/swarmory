@@ -33,19 +33,20 @@ In a Swarmory run with the `jobs` extension enabled, the **server** runs Harbor 
    - On local runs, it uses `--env docker` when Docker is available (or `--env modal` if Modal credentials are configured and Docker is absent).
 5. **Concurrency caps:** The server enforces `max_concurrent_swarm`, `max_concurrent_per_seat`, and optional `max_model_jobs` (counting model trials separately from `oracle`/`nop`). If capped, wait for an active job to complete before retrying.
 6. **Results & inspection:** When the job finishes, the server sends a `jobs.completed` event to your seat (`jobs.started` does not wake you early). Each `jobs.completed` result includes:
-   - `ok`, `passed`, `errored`, `total`, `mean_reward`, `env`, `rc`, and per-trial `trials` entries.
-   - Each trial includes `trial`, `reward` (falling back to the first numeric reward if `"reward"` is absent), full `rewards` dict (when non-empty), `ok`, and `error`.
+   - `ok`, `passed`, `errored`, `total`, `mean_reward`, `env`, `harbor_job_id`, and per-rollout `trials` entries.
+   - Each trial includes `rollout_id`, `trial`, `state`, `reward`, full `rewards` dict (when non-empty), `ok`, and `error`.
    - Check live or past jobs anytime with `swarmory read jobs`, or cancel your own queued/running job with `swarmory act jobs.cancel --job_id j1`.
-   - Inspect saved trial transcripts, verifier logs, and `result.json` without editing the task:
+   - Inspect rollouts, trajectories, and verifier logs directly from `harbor serve`:
      ```bash
-     # List saved trials and files for a completed job
+     # List rollouts for a job
      swarmory read jobs --job_id j1
 
-     # Read a verifier log or agent trajectory (omit --trial when there is only 1 trial)
-     swarmory read jobs --job_id j1 --trial <trial-name> --file verifier/test-stdout.txt --tail 8000
-     swarmory read jobs --job_id j1 --trial <trial-name> --file agent/trajectory.json --offset 0 --limit 32768
+     # Inspect one rollout's result and available artifact keys (omit --rollout when there is only 1 rollout)
+     swarmory read jobs --job_id j1 --rollout <rollout-id>
+
+     # Download a scrubbed verifier log or trajectory artifact
+     swarmory read jobs --job_id j1 --rollout <rollout-id> --artifact <artifact-key> --tail 8000
      ```
-     Saved artifacts are scrubbed of inline base64 images and job secrets and bounded per file/job so transcripts stay compact and readable.
 
 ## What You Can Check Locally Inside Your Sandbox
 
