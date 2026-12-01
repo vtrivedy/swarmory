@@ -22,8 +22,9 @@ from urllib.parse import urlsplit
 import httpx
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, Event, RunView
-from swarmory.extensions.view import scope_group
+from swarmory.core.extensions import Act, Event, RunView
+from swarmory.extensions.git_repo import commit_error_refusal
+from swarmory.extensions.view import GroupScopedExtension, schedule_on_loop, unwrap_runtime
 from swarmory.paths import check_path
 
 HARBOR_VERSION = "harbor[modal]==0.27.0"
@@ -77,30 +78,23 @@ def _build_harbor_serve_env() -> dict[str, str]:
 
 
 def _is_model_job(agent: str | None, model: str | None, config: str | None = None) -> bool:
-    if model:
-        return True
-    if agent:
-        return str(agent).lower() not in MODEL_FREE_AGENTS
-    return bool(config)
+    return bool(model) or (str(agent).lower() not in MODEL_FREE_AGENTS if agent else bool(config))
 
 
 def _agents_need_model(agents: Any) -> bool:
     if not isinstance(agents, list) or not agents:
         return False
-    for ag in agents:
-        if not isinstance(ag, dict):
-            return True
-        name = str(ag.get("name") or "").lower()
-        if ag.get("model_name") or ag.get("import_path") or (name and name not in MODEL_FREE_AGENTS):
-            return True
-    return False
+    return any(
+        not isinstance(ag, dict)
+        or bool(ag.get("model_name") or ag.get("import_path"))
+        or (bool(name := str(ag.get("name") or "").lower()) and name not in MODEL_FREE_AGENTS)
+        for ag in agents
+    )
 
 
 def _resolve_harbor_env(job: dict[str, Any], default_env: str | None = None) -> str:
-    if chosen := job.get("env"):
+    if chosen := (job.get("env") or default_env):
         return str(chosen)
-    if default_env:
-        return default_env
     if os.environ.get("SWARMORY_MODAL_APP") or os.environ.get("MODAL_ENVIRONMENT") or (
         not shutil.which("docker") and (os.environ.get("MODAL_TOKEN_ID") or (Path.home() / ".modal.toml").is_file())
     ):
@@ -160,6 +154,13 @@ def _load_job_config_file(cfg_path: Path) -> dict[str, Any]:
     return data
 
 
+def _add_allowed_host(d: dict[str, Any], host: str) -> None:
+    hosts = list(d.get("extra_allowed_hosts") or ())
+    if host not in hosts:
+        hosts.append(host)
+    d["extra_allowed_hosts"] = hosts
+
+
 def build_harbor_job_config(
     job: dict[str, Any],
     workdir: Path,
@@ -171,13 +172,14 @@ def build_harbor_job_config(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Build a `harbor serve` JobConfig dict from a job request + extracted repo workdir."""
     attempts = max(1, int(job.get("attempts") or 1))
+    root = workdir.resolve()
     target = (workdir / job["path"]).resolve()
-    if not target.is_relative_to(workdir.resolve()) or not target.exists():
+    if not target.is_relative_to(root) or not target.exists():
         return None, f"path {job['path']!r} not found"
     cfg_path: Path | None = None
     if cfg_rel := job.get("config"):
         cfg_path = (workdir / cfg_rel).resolve()
-        if not cfg_path.is_relative_to(workdir.resolve()) or not cfg_path.is_file():
+        if not cfg_path.is_relative_to(root) or not cfg_path.is_file():
             return None, f"config {cfg_rel!r} not found in repo"
     if val_err := validate_harbor_task_dir(target, cfg_path):
         return None, val_err
@@ -189,47 +191,41 @@ def build_harbor_job_config(
             cfg = _load_job_config_file(cfg_path)
         except Exception as exc:
             return None, f"invalid config {cfg_path.name!r}: {exc}"
-        cfg["job_name"] = job_name
-        cfg.pop("datasets", None)
-        cfg["tasks"] = [{"path": str(tf.parent)} for tf in task_files]
-        env_cfg = dict(cfg.get("environment") or {})
-        if job.get("env") or "type" not in env_cfg:
-            env_cfg["type"] = harbor_env
-        cfg["environment"] = env_cfg
-        if explicit_attempts:
-            n_conc = min(attempts, 8)
-            cfg["n_attempts"] = attempts
-            cfg["n_concurrent_trials"] = n_conc
-            for ag in cfg.get("agents") or ():
-                if isinstance(ag, dict) and isinstance(ag.get("n_concurrent"), int) and ag["n_concurrent"] > n_conc:
-                    ag["n_concurrent"] = n_conc
-        if job.get("agent") or job.get("model"):
-            existing = [dict(a) for a in (cfg.get("agents") or ()) if isinstance(a, dict)]
-            if existing and not job.get("agent"):
-                for ag in existing:
-                    ag["model_name"] = str(job["model"])
-                cfg["agents"] = existing
-            else:
-                acfg: dict[str, Any] = {}
-                if job.get("agent"):
-                    acfg["name"] = str(job["agent"])
-                if job.get("model"):
-                    acfg["model_name"] = str(job["model"])
-                cfg["agents"] = [acfg]
     else:
         if not job.get("agent"):
             return None, "specify --agent or --config for Harbor jobs"
-        acfg = {"name": str(job["agent"])}
-        if job.get("model"):
-            acfg["model_name"] = str(job["model"])
-        cfg = {
-            "job_name": job_name,
-            "n_attempts": attempts,
-            "n_concurrent_trials": min(attempts, 8),
-            "environment": {"type": harbor_env},
-            "tasks": [{"path": str(tf.parent)} for tf in task_files],
-            "agents": [acfg],
-        }
+        cfg = {}
+        explicit_attempts = True
+
+    cfg["job_name"] = job_name
+    cfg.pop("datasets", None)
+    cfg["tasks"] = [{"path": str(tf.parent)} for tf in task_files]
+    env_cfg = dict(cfg.get("environment") or {})
+    if job.get("env") or "type" not in env_cfg:
+        env_cfg["type"] = harbor_env
+    cfg["environment"] = env_cfg
+
+    if explicit_attempts:
+        n_conc = min(attempts, 8)
+        cfg["n_attempts"] = attempts
+        cfg["n_concurrent_trials"] = n_conc
+        for ag in cfg.get("agents") or ():
+            if isinstance(ag, dict) and isinstance(ag.get("n_concurrent"), int) and ag["n_concurrent"] > n_conc:
+                ag["n_concurrent"] = n_conc
+
+    if job.get("agent") or job.get("model"):
+        existing = [dict(a) for a in (cfg.get("agents") or ()) if isinstance(a, dict)]
+        if existing and not job.get("agent"):
+            for ag in existing:
+                ag["model_name"] = str(job["model"])
+            cfg["agents"] = existing
+        else:
+            acfg: dict[str, Any] = {}
+            if job.get("agent"):
+                acfg["name"] = str(job["agent"])
+            if job.get("model"):
+                acfg["model_name"] = str(job["model"])
+            cfg["agents"] = [acfg]
 
     eff_env = str((cfg.get("environment") or {}).get("type") or harbor_env)
     if _agents_need_model(cfg.get("agents")) and proxy_url and proxy_token:
@@ -237,34 +233,21 @@ def build_harbor_job_config(
         if eff_env == "modal" and parsed.hostname in LOOPBACK_HOSTS:
             return None, "Modal Harbor trials cannot reach loopback SWARMORY_PROXY_URL; use --env docker or deployed proxy"
         if eff_env == "docker" and parsed.hostname in LOOPBACK_HOSTS:
-            netloc = "host.docker.internal" + (f":{parsed.port}" if parsed.port else "")
-            parsed = parsed._replace(netloc=netloc)
+            parsed = parsed._replace(netloc="host.docker.internal" + (f":{parsed.port}" if parsed.port else ""))
         base_url = parsed.geturl().rstrip("/")
-        env_inject: dict[str, str] = {}
-        for route, bases, key_vars in HARBOR_GATEWAY_ROUTES:
-            for base_var in bases:
-                env_inject[base_var] = f"{base_url}{route}"
-            for key_var in key_vars:
-                env_inject[key_var] = proxy_token
+        env_inject = {
+            **{bv: f"{base_url}{route}" for route, bases, _ in HARBOR_GATEWAY_ROUTES for bv in bases},
+            **{kv: proxy_token for _, _, kvs in HARBOR_GATEWAY_ROUTES for kv in kvs},
+        }
         for ag in cfg.get("agents") or ():
             if not isinstance(ag, dict):
                 continue
             ag.pop("base_url", None)
-            aenv = dict(ag.get("env") or {})
-            aenv.update(env_inject)
-            ag["env"] = aenv
+            ag["env"] = {**dict(ag.get("env") or {}), **env_inject}
             if parsed.hostname:
-                hosts = list(ag.get("extra_allowed_hosts") or ())
-                if parsed.hostname not in hosts:
-                    hosts.append(parsed.hostname)
-                ag["extra_allowed_hosts"] = hosts
+                _add_allowed_host(ag, parsed.hostname)
         if parsed.hostname:
-            env_cfg = dict(cfg.get("environment") or {})
-            ehosts = list(env_cfg.get("extra_allowed_hosts") or ())
-            if parsed.hostname not in ehosts:
-                ehosts.append(parsed.hostname)
-            env_cfg["extra_allowed_hosts"] = ehosts
-            cfg["environment"] = env_cfg
+            _add_allowed_host(cfg["environment"], parsed.hostname)
     return cfg, None
 
 
@@ -274,22 +257,20 @@ def _scrub_artifact_text(raw: str) -> str:
     return _SECRET_SCRUB_RE.sub("[REDACTED]", text)
 
 
+def _scrub_exc_dict(obj: Any) -> Any:
+    if isinstance(obj, dict) and obj.get("exception_message"):
+        return {**obj, "exception_message": _scrub_artifact_text(str(obj["exception_message"]))}
+    return obj
+
+
 def _scrub_rollout_detail(detail: dict[str, Any]) -> dict[str, Any]:
     out = dict(detail)
     if isinstance(out.get("artifacts"), dict):
         out["artifacts"] = {k: v for k, v in out["artifacts"].items() if not str(k).endswith("/")}
-    for field in ("storage_error",):
-        if isinstance(out.get(field), dict) and out[field].get("exception_message"):
-            se = dict(out[field])
-            se["exception_message"] = _scrub_artifact_text(str(se["exception_message"]))
-            out[field] = se
-    if isinstance(out.get("result"), dict):
-        res = dict(out["result"])
-        if isinstance(res.get("exception_info"), dict) and res["exception_info"].get("exception_message"):
-            ei = dict(res["exception_info"])
-            ei["exception_message"] = _scrub_artifact_text(str(ei["exception_message"]))
-            res["exception_info"] = ei
-        out["result"] = res
+    if "storage_error" in out:
+        out["storage_error"] = _scrub_exc_dict(out["storage_error"])
+    if isinstance(out.get("result"), dict) and "exception_info" in out["result"]:
+        out["result"] = {**out["result"], "exception_info": _scrub_exc_dict(out["result"]["exception_info"])}
     return out
 
 
@@ -298,23 +279,16 @@ def _summarize_rollout(r: dict[str, Any], detail: dict[str, Any] | None = None) 
     reward = rewards.get("reward")
     if reward is None and rewards:
         reward = next((v for v in rewards.values() if isinstance(v, (int, float)) and not isinstance(v, bool)), None)
-    err_type = r.get("error_type")
-    err: str | None = str(err_type) if err_type else None
+    err: str | None = str(r["error_type"]) if r.get("error_type") else None
     if detail and isinstance(detail.get("result"), dict):
         exc = detail["result"].get("exception_info") or {}
         msg = _scrub_artifact_text(str(exc.get("exception_message") or "").strip())
-        if exc.get("exception_type") and msg:
-            err = f"{exc['exception_type']}: {msg[-400:]}"
-        elif exc.get("exception_type"):
-            err = str(exc["exception_type"])
+        if exc.get("exception_type"):
+            err = f"{exc['exception_type']}: {msg[-400:]}" if msg else str(exc["exception_type"])
     ok = (not err) and isinstance(reward, (int, float)) and not isinstance(reward, bool) and float(reward) >= 1.0
     rec: dict[str, Any] = {
-        "rollout_id": r.get("id"),
-        "trial": r.get("name") or r.get("id"),
-        "state": r.get("state"),
-        "reward": reward,
-        "ok": ok,
-        "error": err,
+        "rollout_id": r.get("id"), "trial": r.get("name") or r.get("id"),
+        "state": r.get("state"), "reward": reward, "ok": ok, "error": err,
     }
     if rewards:
         rec["rewards"] = rewards
@@ -355,8 +329,7 @@ async def _run_local_cmd(
         finally:
             cancel_task.cancel()
         out, err = out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
-        rc = int(proc.returncode or 0)
-        ok = rc == 0
+        rc, ok = int(proc.returncode or 0), int(proc.returncode or 0) == 0
         rec: dict[str, Any] = {"attempt": idx + 1, "ok": ok, "rc": rc, "out": out[-1500:]}
         if err:
             rec["err"] = err[-2000:]
@@ -365,33 +338,32 @@ async def _run_local_cmd(
         trials.append(rec)
         passed += int(ok)
     res: dict[str, Any] = {"ok": bool(trials) and passed == len(trials), "passed": passed, "total": len(trials), "env": "local", "trials": trials}
-    if not res["ok"]:
-        if first_fail := next((t.get("error") for t in trials if t.get("error")), None):
-            res["error"] = first_fail
+    if not res["ok"] and (first_fail := next((t.get("error") for t in trials if t.get("error")), None)):
+        res["error"] = first_fail
     return res
+
+
+def _parse_pos_int(raw: Any, name: str, default: int | None = None) -> int:
+    if raw in (None, "") and default is not None:
+        return default
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise Refusal("bad_schema", f"{name} must be an integer") from None
+    if n <= 0:
+        raise Refusal("bad_schema", f"{name} must be a positive integer")
+    return n
 
 
 def _slice_artifact_text(text: str, params: dict[str, Any]) -> tuple[int, str, bool]:
     total = len(text)
-    raw_tail, raw_limit = params.get("tail"), params.get("limit")
-    if raw_tail not in (None, ""):
-        try:
-            n = int(raw_tail)
-        except (TypeError, ValueError):
-            raise Refusal("bad_schema", "tail must be an integer") from None
-        if n <= 0:
-            raise Refusal("bad_schema", "tail must be a positive integer")
-        start = max(0, total - min(MAX_READ_LIMIT, n))
+    if params.get("tail") not in (None, ""):
+        n = min(MAX_READ_LIMIT, _parse_pos_int(params.get("tail"), "tail"))
+        start = max(0, total - n)
         chunk = text[start:]
     else:
-        try:
-            n = DEFAULT_READ_LIMIT if raw_limit in (None, "") else int(raw_limit)
-        except (TypeError, ValueError):
-            raise Refusal("bad_schema", "limit must be an integer") from None
-        if n <= 0:
-            raise Refusal("bad_schema", "limit must be a positive integer")
-        start = 0
-        chunk = text[: min(MAX_READ_LIMIT, n)]
+        n = min(MAX_READ_LIMIT, _parse_pos_int(params.get("limit"), "limit", DEFAULT_READ_LIMIT))
+        start, chunk = 0, text[:n]
     return start, chunk, (start > 0) or (start + len(chunk) < total)
 
 
@@ -399,18 +371,15 @@ class _GroupJobs:
     def __init__(self) -> None:
         self.counter: int = 0
         self.jobs: dict[str, dict[str, Any]] = {}
-        self.seq_to_jid: dict[int, str] = {}
-        self.active_by_seat: dict[str, int] = defaultdict(int)
         self.active_total: int = 0
         self.active_model_jobs: int = 0
 
 
-class JobsExtension(BaseExtension):
+class JobsExtension(GroupScopedExtension[_GroupJobs]):
     """Opt-in async `harbor serve` client (plus optional `allow_cmd`) with concurrency caps and group scoping."""
 
     name = "jobs"
     needs: tuple[str, ...] = ()
-    group_scoped = True
 
     def __init__(
         self,
@@ -426,6 +395,7 @@ class JobsExtension(BaseExtension):
         poll_interval: float = 2.0,
         runner_fn: Callable[[dict[str, Any], Path, float], dict[str, Any]] | None = None,
     ) -> None:
+        super().__init__(_GroupJobs)
         self.max_attempts = max(1, int(max_attempts))
         self.max_concurrent_swarm = max(1, int(max_concurrent_swarm))
         self.max_concurrent_per_seat = max(1, int(max_concurrent_per_seat))
@@ -437,7 +407,6 @@ class JobsExtension(BaseExtension):
         self.harbor_api_key = str(harbor_api_key) if harbor_api_key else None
         self.poll_interval = max(0.02, float(poll_interval))
         self.runner_fn = runner_fn
-        self._groups: dict[str, _GroupJobs] = {}
         self._active_swarm: int = 0
         self._active_model_swarm: int = 0
         self._active_per_seat: dict[str, int] = defaultdict(int)
@@ -466,15 +435,6 @@ class JobsExtension(BaseExtension):
             },
             "jobs.cancel": {"job_id": ("str", 64)},
         }
-
-    def _grp(self, group: str | None) -> _GroupJobs:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupJobs()
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupJobs:
-        return self._grp(group)
 
     def _effective_harbor_url(self) -> str | None:
         if self.harbor_url:
@@ -507,9 +467,7 @@ class JobsExtension(BaseExtension):
                     proc.wait(timeout=2.0)
 
     async def _stop_harbor_proc(self) -> None:
-        proc = self._harbor_proc
-        self._harbor_proc = None
-        self._managed_harbor_url = None
+        proc, self._harbor_proc, self._managed_harbor_url = self._harbor_proc, None, None
         if proc is not None:
             await asyncio.to_thread(self._terminate_harbor_proc_sync, proc)
 
@@ -541,8 +499,7 @@ class JobsExtension(BaseExtension):
                         if proc.poll() is not None:
                             raise RuntimeError(f"managed `harbor serve` exited early (rc={proc.returncode})")
                         with contextlib.suppress(Exception):
-                            r = await probe.get(f"{url}/openapi.json")
-                            if r.status_code == 200:
+                            if (await probe.get(f"{url}/openapi.json")).status_code == 200:
                                 self._managed_harbor_url = url
                                 return url
                         await asyncio.sleep(0.15)
@@ -551,43 +508,27 @@ class JobsExtension(BaseExtension):
                 await self._stop_harbor_proc()
                 raise
 
-    def _decrement_active(self, grp_st: _GroupJobs, job: dict[str, Any]) -> None:
-        seat = job["by"]
-        grp_st.active_by_seat[seat] = max(0, grp_st.active_by_seat[seat] - 1)
-        grp_st.active_total = max(0, grp_st.active_total - 1)
-        self._active_per_seat[seat] = max(0, self._active_per_seat[seat] - 1)
-        self._active_swarm = max(0, self._active_swarm - 1)
-        if job.get("is_model_job"):
-            grp_st.active_model_jobs = max(0, grp_st.active_model_jobs - 1)
-            self._active_model_swarm = max(0, self._active_model_swarm - 1)
+    def _adjust_active(self, grp_st: _GroupJobs, seat: str, is_model_job: bool, delta: int) -> None:
+        grp_st.active_total = max(0, grp_st.active_total + delta)
+        self._active_per_seat[seat] = max(0, self._active_per_seat[seat] + delta)
+        self._active_swarm = max(0, self._active_swarm + delta)
+        if is_model_job:
+            grp_st.active_model_jobs = max(0, grp_st.active_model_jobs + delta)
+            self._active_model_swarm = max(0, self._active_model_swarm + delta)
 
-    def _resolve_job_commit(self, seat: str, raw_commit: str | None, group: str | None, git_ext: Any = None) -> tuple[str | None, str | None]:
+    def _resolve_commit(self, seat: str, raw_commit: str | None, group: str | None, git_ext: Any = None) -> tuple[str | None, str | None]:
         ge = git_ext or (self._sync_rt.exts.by_name.get("git_repo") if self._sync_rt else None)
         if ge is None:
             return raw_commit, None
-        c = (raw_commit or "").strip()
-        if c:
-            sha, err = ge.resolve_seat_commit(seat, c, group=group)
-            if sha is not None:
-                return sha, None
-            cl = c.lower()
-            for cand in (ge.branch_tip(ge.group_branch(group)), ge.seed_sha()):
-                if cand and (cand == cl or (len(cl) >= 7 and cand.startswith(cl))):
-                    return cand, None
-            return None, err or "not_pushed"
-        sha, _ = ge.resolve_seat_commit(seat, None, group=group)
-        if sha is not None:
-            return sha, None
-        return ge.branch_tip(ge.group_branch(group)) or ge.seed_sha(), None
+        return ge.resolve_seat_commit(seat, raw_commit, group=group, fallback_to_branch=True)
 
     def on_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._grp(ev.group), ev.body
         if kind == "a.jobs.run":
             st.counter += 1
             jid = f"j{st.counter}"
-            st.seq_to_jid[ev.seq] = jid
             is_mj = _is_model_job(body.get("agent"), body.get("model"), body.get("config"))
-            pinned_commit, _ = self._resolve_job_commit(ev.by, body.get("commit"), ev.group)
+            pinned_commit, _ = self._resolve_commit(ev.by, body.get("commit"), ev.group)
             gkey = ev.group or "_global"
             self._explicit_attempts[f"{gkey}:{jid}"] = body.get("attempts") is not None
             st.jobs[jid] = {
@@ -598,27 +539,13 @@ class JobsExtension(BaseExtension):
                 "attempts": int(body.get("attempts") or 1), "is_model_job": is_mj,
                 "status": "queued", "harbor_job_id": None, "result": None,
             }
-            st.active_by_seat[ev.by] += 1
-            st.active_total += 1
-            self._active_per_seat[ev.by] += 1
-            self._active_swarm += 1
-            if is_mj:
-                st.active_model_jobs += 1
-                self._active_model_swarm += 1
-            if self._loop is not None and not self._loop.is_closed() and self._sync_rt is not None:
-                try:
-                    running = asyncio.get_running_loop()
-                except RuntimeError:
-                    running = None
-                self._schedule_job(gkey, jid) if running is self._loop else self._loop.call_soon_threadsafe(self._schedule_job, gkey, jid)
-            else:
+            self._adjust_active(st, ev.by, is_mj, +1)
+            if not (self._sync_rt is not None and schedule_on_loop(self._loop, self._schedule_job, gkey, jid)):
                 self._pending_jobs.append((gkey, jid))
         elif kind == "a.jobs.cancel" and (job := st.jobs.get(body["job_id"])) and job["status"] in ("queued", "running"):
             job["status"] = "canceled"
-            self._decrement_active(st, job)
-            tkey = f"{ev.group or '_global'}:{body['job_id']}"
-            if self._loop is not None and not self._loop.is_closed():
-                self._loop.call_soon_threadsafe(self._signal_cancel, tkey)
+            self._adjust_active(st, job["by"], bool(job.get("is_model_job")), -1)
+            schedule_on_loop(self._loop, self._signal_cancel, f"{ev.group or '_global'}:{body['job_id']}")
         elif kind == "jobs.started" and (job := st.jobs.get(body.get("id", ""))) and job["status"] == "queued":
             job["status"] = "running"
             if hid := body.get("harbor_job_id"):
@@ -627,7 +554,7 @@ class JobsExtension(BaseExtension):
             job["status"], job["result"] = body.get("status", "done"), body.get("result")
             if isinstance(job["result"], dict) and job["result"].get("harbor_job_id"):
                 job["harbor_job_id"] = job["result"]["harbor_job_id"]
-            self._decrement_active(st, job)
+            self._adjust_active(st, job["by"], bool(job.get("is_model_job")), -1)
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.jobs."):
@@ -642,13 +569,9 @@ class JobsExtension(BaseExtension):
             if body.get("cmd") and not self.allow_cmd:
                 return Refusal("unauthorized_action", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
             if body.get("commit") and view.has_ext("git_repo"):
-                sha, err = self._resolve_job_commit(act.by, body.get("commit"), act.group, git_ext=view.ext("git_repo"))
+                sha, err = self._resolve_commit(act.by, body.get("commit"), act.group, git_ext=view.ext("git_repo"))
                 if sha is None:
-                    if err == "bad_schema":
-                        return Refusal("bad_schema", "commit must be a 7-40 char hex SHA or HEAD")
-                    if err == "ambiguous":
-                        return Refusal("bad_schema", f"short commit {body['commit']!r} is ambiguous; pass full 40-char SHA")
-                    return Refusal("not_pushed", f"commit {str(body['commit'])[:12]} was not pushed by seat {act.by!r}")
+                    return commit_error_refusal(err, body.get("commit"), act.by)
             if self._active_per_seat[act.by] >= self.max_concurrent_per_seat:
                 return Refusal("too_many_jobs", f"seat {act.by!r} reached max concurrent jobs ({self.max_concurrent_per_seat})", 429)
             if (st.active_total if view.is_embargoed else self._active_swarm) >= self.max_concurrent_swarm:
@@ -661,7 +584,7 @@ class JobsExtension(BaseExtension):
         job = st.jobs.get(body["job_id"])
         if job is None:
             return Refusal("not_found", f"unknown job {body['job_id']!r}", 404)
-        if job["by"] != act.by and act.by != "operator":
+        if job["by"] != act.by:
             return Refusal("unauthorized_action", f"only {job['by']} may cancel {job['id']}", 403)
         if job["status"] not in ("queued", "running"):
             return Refusal("bad_state", f"job {job['id']} is already {job['status']}", 409)
@@ -692,9 +615,7 @@ class JobsExtension(BaseExtension):
         if git_ext is not None and getattr(git_ext, "_store_path", None) is not None:
             from swarmory.extensions.git_repo import extract_tree_to_dir
 
-            ref_sha = job.get("commit")
-            if not ref_sha:
-                ref_sha, _ = self._resolve_job_commit(job["by"], None, job.get("group"), git_ext=git_ext)
+            ref_sha = job.get("commit") or self._resolve_commit(job["by"], None, job.get("group"), git_ext=git_ext)[0]
             if ref_sha:
                 extract_tree_to_dir(git_ext.store_path, ref_sha, dest)
 
@@ -711,8 +632,7 @@ class JobsExtension(BaseExtension):
                 break
             body = rr.json()
             rollouts.extend(body.get("items") or ())
-            page_token = body.get("next_page_token") or None
-            if not page_token:
+            if not (page_token := body.get("next_page_token") or None):
                 break
         return rollouts
 
@@ -724,75 +644,78 @@ class JobsExtension(BaseExtension):
         assert self._http is not None
         jid = job["id"]
         job_name = f"{run_id}-{grp_key}-{jid}-{job['seq']}"
+
+        def _fail(error: str, *, hid: str | None = None, canceled: bool = False, **extra: Any) -> dict[str, Any]:
+            out: dict[str, Any] = {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "error": error, **extra}
+            if hid:
+                out["harbor_job_id"] = hid
+            if canceled:
+                out["canceled"] = True
+            return out
+
         cfg, err = build_harbor_job_config(job, workdir, harbor_env=harbor_env, job_name=job_name, proxy_url=proxy_url, proxy_token=proxy_tok)
         if err or cfg is None:
             emit_started(None)
-            return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "error": err or "invalid job config"}
+            return _fail(err or "invalid job config")
         if cancel_ev.is_set():
-            return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "canceled": True, "error": "canceled"}
+            return _fail("canceled", canceled=True)
 
         base = await self._ensure_harbor_url()
         if cancel_ev.is_set():
-            return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "canceled": True, "error": "canceled"}
+            return _fail("canceled", canceled=True)
         sub = await self._http.post(
-            f"{base}/jobs/submit",
-            json={"config": cfg},
-            headers=self._harbor_headers({"Idempotency-Key": job_name}),
-            timeout=60.0,
+            f"{base}/jobs/submit", json={"config": cfg},
+            headers=self._harbor_headers({"Idempotency-Key": job_name}), timeout=60.0,
         )
         if sub.status_code == 409:
-            with contextlib.suppress(ValueError):
+            try:
                 existing_id = sub.json().get("job_id")
-                if existing_id:
-                    harbor_job_id = str(existing_id)
-                else:
-                    emit_started(None)
-                    return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "error": f"harbor submit conflict (409): {sub.text[:300]}"}
+            except ValueError:
+                existing_id = None
+            if not existing_id:
+                emit_started(None)
+                return _fail(f"harbor submit conflict (409): {sub.text[:300]}")
+            harbor_job_id = str(existing_id)
         elif sub.status_code >= 400:
             emit_started(None)
-            return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "error": f"harbor submit failed ({sub.status_code}): {sub.text[:300]}"}
+            return _fail(f"harbor submit failed ({sub.status_code}): {sub.text[:300]}")
         else:
             harbor_job_id = str(sub.json()["job_id"])
         job["harbor_job_id"] = harbor_job_id
         emit_started(harbor_job_id)
 
-        deadline = time.monotonic() + self.timeout_seconds
-        transient_errs = 0
+        deadline, transient_errs = time.monotonic() + self.timeout_seconds, 0
         while True:
             if cancel_ev.is_set():
                 await self._cancel_harbor_job(harbor_job_id)
-                return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "canceled": True, "error": "canceled"}
+                return _fail("canceled", hid=harbor_job_id, canceled=True)
             if time.monotonic() >= deadline:
                 await self._cancel_harbor_job(harbor_job_id)
-                return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "error": f"timed out after {self.timeout_seconds}s"}
+                return _fail(f"timed out after {self.timeout_seconds}s", hid=harbor_job_id)
             try:
                 jr = await self._http.get(f"{base}/jobs/{harbor_job_id}", headers=self._harbor_headers(), timeout=15.0)
             except httpx.HTTPError as exc:
                 transient_errs += 1
                 if transient_errs >= 5:
-                    return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "error": f"harbor poll failed: {exc}"}
+                    return _fail(f"harbor poll failed: {exc}", hid=harbor_job_id)
                 jr = None
             if jr is not None:
                 if jr.status_code == 200:
                     transient_errs = 0
-                    jdata = jr.json().get("job") or {}
-                    if str(jdata.get("state") or "").lower() in TERMINAL_JOB_STATES:
+                    if str((jr.json().get("job") or {}).get("state") or "").lower() in TERMINAL_JOB_STATES:
                         break
                 elif 400 <= jr.status_code < 500:
-                    return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "error": f"harbor poll rejected ({jr.status_code}): {jr.text[:200]}"}
+                    return _fail(f"harbor poll rejected ({jr.status_code}): {jr.text[:200]}", hid=harbor_job_id)
                 else:
                     transient_errs += 1
                     if transient_errs >= 5:
-                        return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "error": f"harbor poll server error ({jr.status_code})"}
-            try:
+                        return _fail(f"harbor poll server error ({jr.status_code})", hid=harbor_job_id)
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(cancel_ev.wait(), timeout=self.poll_interval)
-            except asyncio.TimeoutError:
-                pass
 
         rollouts = await self._list_rollouts_async(base, harbor_job_id)
-        leaf_rollouts = [r for r in rollouts if not (r.get("retry_ids") or ())]
         trials: list[dict[str, Any]] = []
-        for r in leaf_rollouts:
+        for r in (r for r in rollouts if not (r.get("retry_ids") or ())):
             detail: dict[str, Any] | None = None
             if r.get("error_type") and r.get("id"):
                 dr = await self._http.get(f"{base}/rollouts/{r['id']}", headers=self._harbor_headers(), timeout=15.0)
@@ -801,19 +724,18 @@ class JobsExtension(BaseExtension):
             trials.append(_summarize_rollout(r, detail))
 
         if not trials:
-            return {"ok": False, "passed": 0, "total": job["attempts"], "env": harbor_env, "harbor_job_id": harbor_job_id, "trials": [], "error": "Harbor finished with no rollouts"}
+            return _fail("Harbor finished with no rollouts", hid=harbor_job_id, trials=[])
         passed = sum(1 for t in trials if t["ok"])
         errored = sum(1 for t in trials if t.get("error"))
         num_rewards = [float(t["reward"]) for t in trials if isinstance(t.get("reward"), (int, float)) and not isinstance(t.get("reward"), bool)]
-        mean_reward = (sum(num_rewards) / len(num_rewards)) if num_rewards else None
         ok = passed == len(trials)
         res_h: dict[str, Any] = {
             "ok": ok, "passed": passed, "errored": errored, "total": len(trials),
-            "mean_reward": mean_reward, "env": harbor_env, "harbor_job_id": harbor_job_id, "trials": trials,
+            "mean_reward": (sum(num_rewards) / len(num_rewards)) if num_rewards else None,
+            "env": harbor_env, "harbor_job_id": harbor_job_id, "trials": trials,
         }
         if not ok:
-            first_fail = next((t["error"] for t in trials if t.get("error")), None)
-            res_h["error"] = first_fail or f"{passed}/{len(trials)} trials passed"
+            res_h["error"] = next((t["error"] for t in trials if t.get("error")), None) or f"{passed}/{len(trials)} trials passed"
         return res_h
 
     async def _run_job(self, grp_key: str, jid: str) -> None:
@@ -831,10 +753,7 @@ class JobsExtension(BaseExtension):
         harbor_env = _resolve_harbor_env(job, eff_default_env)
         run_id = str(self._sync_rt.config.get("run_id") or self._sync_rt.folder.name)
         proxy_url = self._sync_rt.config.get("proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or ""
-        if seat in self._sync_rt.sessions:
-            proxy_tok = self._sync_rt.job_proxy_token(seat, jid) if hasattr(self._sync_rt, "job_proxy_token") else self._sync_rt.proxy_token(seat)
-        else:
-            proxy_tok = ""
+        proxy_tok = self._sync_rt.job_proxy_token(seat, jid) if seat in self._sync_rt.sessions else ""
         started_emitted = False
 
         def _emit_started(harbor_job_id: str | None = None) -> None:
@@ -857,11 +776,7 @@ class JobsExtension(BaseExtension):
                         await asyncio.to_thread(self._prepare_workdir, job, work)
                         if cancel_ev.is_set():
                             return
-                        jpayload = {
-                            **dict(job), "_allow_cmd": self.allow_cmd,
-                            "_explicit_attempts": self._explicit_attempts.get(tkey, False),
-                            "_default_env": eff_default_env, "_proxy_url": proxy_url, "_proxy_token": proxy_tok,
-                        }
+                        jpayload = {**job, "_explicit_attempts": self._explicit_attempts.get(tkey, False)}
                         target = (work / job["path"]).resolve()
                         wants_cmd = bool(job.get("cmd"))
                         is_harbor = target.is_dir() and any(p.is_file() for p in target.rglob("task.toml"))
@@ -907,7 +822,7 @@ class JobsExtension(BaseExtension):
             self._explicit_attempts.pop(tkey, None)
 
     async def on_start(self, rt: Any) -> None:
-        self._sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+        self._sync_rt = unwrap_runtime(rt)
         self._loop = asyncio.get_running_loop()
         self._swarm_sem = asyncio.Semaphore(self.max_concurrent_swarm)
         self._harbor_lock = asyncio.Lock()
@@ -944,39 +859,55 @@ class JobsExtension(BaseExtension):
         self._tasks.clear()
         self._cancel_events.clear()
 
-    def _resolve_snapshot_job(self, params: dict[str, Any], view: RunView) -> tuple[str | None, str | None, dict[str, Any] | None]:
-        target_group = scope_group(view, params.get("group"))
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
+    def _harbor_sync_get(self, path: str, params: dict[str, Any] | None = None) -> httpx.Response:
+        url = self._effective_harbor_url()
+        if not url:
+            raise Refusal("not_found", "no harbor serve instance available for this run", 404)
+        try:
+            return httpx.get(f"{url}{path}", params=params, headers=self._harbor_headers(), timeout=15.0)
+        except httpx.HTTPError as exc:
+            raise Refusal("unavailable", f"harbor serve unreachable: {exc}", 502) from None
+
+    def _list_rollouts_sync(self, hid: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        tok: str | None = None
+        while True:
+            qp: dict[str, Any] = {"job_ids": hid, "page_size": 100}
+            if tok:
+                qp["page_token"] = tok
+            rr = self._harbor_sync_get("/rollouts", qp)
+            if rr.status_code != 200:
+                break
+            b = rr.json()
+            items.extend(b.get("items") or ())
+            if not (tok := b.get("next_page_token") or None):
+                break
+        return items
+
+    def _resolve_snapshot_job(
+        self, params: dict[str, Any], target_group: str | None, groups: list[str],
+    ) -> tuple[str | None, dict[str, Any] | None]:
         jid = str(params.get("job_id") or "").strip()
         if not jid:
-            return target_group, None, None
+            return None, None
         if target_group is not None:
-            job = self._grp(target_group).jobs.get(jid)
-            if job is None:
+            if (job := self._grp(target_group).jobs.get(jid)) is None:
                 raise Refusal("not_found", f"unknown job {jid!r}", 404)
-            return target_group, target_group, job
-        cand_groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-        if "_global" in self._groups:
-            cand_groups.append("_global")
+            return target_group, job
+        cand_groups = [*groups, *(["_global"] if "_global" in self._groups else [])]
         matches = [(g, self._groups[g].jobs[jid]) for g in cand_groups if g in self._groups and jid in self._groups[g].jobs]
         if len(matches) > 1:
             raise Refusal("bad_schema", f"job_id {jid!r} exists in multiple groups; pass --group <name>")
         if not matches:
             raise Refusal("not_found", f"unknown job {jid!r}", 404)
-        return None, matches[0][0], matches[0][1]
+        return matches[0]
 
     def _validate_rollout_id(self, rid: str) -> str:
         if not _SAFE_ID_RE.match(rid) or ".." in rid:
             raise Refusal("bad_schema", f"invalid rollout id {rid!r}")
         return rid
 
-    def _build_job_detail_response(
-        self, found_grp: str, job: dict[str, Any], params: dict[str, Any],
-        get_fn: Callable[[str, dict[str, Any] | None], httpx.Response],
-    ) -> dict[str, Any]:
+    def _build_job_detail_response(self, found_grp: str, job: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         jid, hid = job["id"], job.get("harbor_job_id")
         want_rollout = str(params.get("rollout") or "").strip()
         want_artifact = str(params.get("artifact") or "").strip()
@@ -986,30 +917,13 @@ class JobsExtension(BaseExtension):
                 raise Refusal("not_found", f"no harbor rollouts recorded for job {jid!r}", 404)
             return {"group": found_grp, "job": job, "rollouts": []}
 
-        def _all_rollouts() -> list[dict[str, Any]]:
-            items: list[dict[str, Any]] = []
-            tok: str | None = None
-            while True:
-                qp: dict[str, Any] = {"job_ids": hid, "page_size": 100}
-                if tok:
-                    qp["page_token"] = tok
-                rr = get_fn("/rollouts", qp)
-                if rr.status_code != 200:
-                    break
-                b = rr.json()
-                items.extend(b.get("items") or ())
-                tok = b.get("next_page_token") or None
-                if not tok:
-                    break
-            return items
-
         if not want_rollout and not want_artifact and not want_uri:
-            return {"group": found_grp, "job": job, "rollouts": _all_rollouts()}
+            return {"group": found_grp, "job": job, "rollouts": self._list_rollouts_sync(hid)}
 
         if want_rollout:
             rid = self._validate_rollout_id(want_rollout)
         else:
-            items = _all_rollouts()
+            items = self._list_rollouts_sync(hid)
             if len(items) == 1:
                 rid = self._validate_rollout_id(str(items[0]["id"]))
             elif not items:
@@ -1017,7 +931,7 @@ class JobsExtension(BaseExtension):
             else:
                 raise Refusal("bad_schema", f"multiple rollouts found ({', '.join(str(x['id']) for x in items[:6])}); pass --rollout <id>")
 
-        dr = get_fn(f"/rollouts/{rid}", None)
+        dr = self._harbor_sync_get(f"/rollouts/{rid}")
         if dr.status_code != 200:
             raise Refusal("not_found", f"unknown rollout {rid!r}", 404)
         detail = _scrub_rollout_detail(dr.json().get("rollout") or {})
@@ -1038,7 +952,7 @@ class JobsExtension(BaseExtension):
                 raise Refusal("not_found", f"uri does not belong to rollout {rid!r}", 404)
             uri = want_uri
 
-        dl = get_fn("/download", {"uri": uri})
+        dl = self._harbor_sync_get("/download", {"uri": uri})
         if dl.status_code != 200:
             raise Refusal("not_found", f"failed to download artifact ({dl.status_code})", 404)
         text = _scrub_artifact_text(dl.content.decode("utf-8", errors="replace"))
@@ -1048,27 +962,31 @@ class JobsExtension(BaseExtension):
             "size": len(text), "offset": start, "truncated": truncated, "content": chunk,
         }
 
-    def _harbor_sync_get(self, path: str, params: dict[str, Any] | None = None) -> httpx.Response:
-        url = self._effective_harbor_url()
-        if not url:
-            raise Refusal("not_found", "no harbor serve instance available for this run", 404)
-        try:
-            return httpx.get(f"{url}{path}", params=params, headers=self._harbor_headers(), timeout=15.0)
-        except httpx.HTTPError as exc:
-            raise Refusal("unavailable", f"harbor serve unreachable: {exc}", 502) from None
-
     async def async_snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         if str(params.get("job_id") or "").strip():
             return await asyncio.to_thread(self.snapshot, params, view)
         return self.snapshot(params, view)
 
+    def _snapshot_group(self, grp: str, compact: bool) -> dict[str, Any]:
+        st = self._grp(grp)
+        items = [{"id": j["id"], "by": j["by"], "path": j["path"], "commit": j.get("commit"), "status": j["status"]} for j in list(st.jobs.values())[-20:]] if compact else list(st.jobs.values())
+        return {
+            "group": grp, "active_total": st.active_total, "active_model_jobs": st.active_model_jobs,
+            "max_concurrent_swarm": self.max_concurrent_swarm, "max_concurrent_per_seat": self.max_concurrent_per_seat,
+            "max_model_jobs": self.max_model_jobs, "jobs": items,
+        }
+
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group, found_grp, job = self._resolve_snapshot_job(params, view)
+        target_group, groups = self._snapshot_groups(params, view)
+        found_grp, job = self._resolve_snapshot_job(params, target_group, groups)
         if job is not None and found_grp is not None:
-            return self._build_job_detail_response(found_grp, job, params, self._harbor_sync_get)
+            return self._build_job_detail_response(found_grp, job, params)
         compact = bool(params.get("compact"))
         if target_group is not None:
-            st = self._grp(target_group)
-            items = [{"id": j["id"], "by": j["by"], "path": j["path"], "commit": j.get("commit"), "status": j["status"]} for j in list(st.jobs.values())[-20:]] if compact else list(st.jobs.values())
-            return {"group": target_group, "active_total": st.active_total, "active_model_jobs": st.active_model_jobs, "max_concurrent_swarm": self.max_concurrent_swarm, "max_concurrent_per_seat": self.max_concurrent_per_seat, "max_model_jobs": self.max_model_jobs, "jobs": items}
-        return {"active_swarm": self._active_swarm, "active_model_swarm": self._active_model_swarm, "max_concurrent_swarm": self.max_concurrent_swarm, "max_concurrent_per_seat": self.max_concurrent_per_seat, "max_model_jobs": self.max_model_jobs, "groups": {g: self.snapshot({"group": g, "compact": compact}, view) for g in sorted(set(self._groups) | set(view.groups)) if g != "_global"}}
+            return self._snapshot_group(target_group, compact)
+        return {
+            "active_swarm": self._active_swarm, "active_model_swarm": self._active_model_swarm,
+            "max_concurrent_swarm": self.max_concurrent_swarm, "max_concurrent_per_seat": self.max_concurrent_per_seat,
+            "max_model_jobs": self.max_model_jobs,
+            "groups": {g: self._snapshot_group(g, compact) for g in groups},
+        }

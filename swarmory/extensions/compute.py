@@ -8,8 +8,8 @@ import math
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, BaseExtension, Event, RunView
-from swarmory.extensions.view import group_seats, scope_group
+from swarmory.core.extensions import Act, Event, RunView
+from swarmory.extensions.view import GroupScopedExtension, group_seats, schedule_on_loop
 from swarmory.sandboxes.base import parse_resources
 
 logger = logging.getLogger(__name__)
@@ -27,12 +27,11 @@ class _GroupCompute:
         self.seats: dict[str, _SeatCompute] = {}
 
 
-class ComputeExtension(BaseExtension):
+class ComputeExtension(GroupScopedExtension[_GroupCompute]):
     """Direct hardware resize extension (`compute.resize`) with per-run ceilings and async seat restart reconciliation."""
 
     name = "compute"
     needs: tuple[str, ...] = ()
-    group_scoped = True
 
     actions = {
         "compute.resize": {
@@ -51,6 +50,7 @@ class ComputeExtension(BaseExtension):
         allowed_gpus: list[str] | tuple[str, ...] | None = None,
         max_resizes_per_seat: int = 10,
     ) -> None:
+        super().__init__(_GroupCompute)
         if isinstance(max_cpu, bool) or not isinstance(max_cpu, (int, float)) or not math.isfinite(max_cpu) or float(max_cpu) <= 0:
             raise ValueError(f"max_cpu must be a positive finite number, got {max_cpu!r}")
         if type(max_memory) is not int or max_memory <= 0:
@@ -75,20 +75,10 @@ class ComputeExtension(BaseExtension):
                 norm_gpus.add(item.strip().upper())
             self.allowed_gpus = frozenset(norm_gpus)
 
-        self._groups: dict[str, _GroupCompute] = {}
         self._seat_resources: dict[str, dict[str, Any]] = {}
         self._server_rt: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
-
-    def _grp(self, group: str | None) -> _GroupCompute:
-        key = group or "_global"
-        if key not in self._groups:
-            self._groups[key] = _GroupCompute()
-        return self._groups[key]
-
-    def state_for(self, group: str | None) -> _GroupCompute:
-        return self._grp(group)
 
     def resources_for(self, seat: str) -> dict[str, Any]:
         return dict(self._seat_resources.get(seat) or {})
@@ -108,7 +98,7 @@ class ComputeExtension(BaseExtension):
             return Refusal("limit_exceeded", f"requested cpu {parsed['cpu']} exceeds max_cpu {self.max_cpu}", 403)
         if "memory" in parsed and parsed["memory"] > self.max_memory:
             return Refusal("limit_exceeded", f"requested memory {parsed['memory']} MiB exceeds max_memory {self.max_memory} MiB", 403)
-        if "gpu" in parsed and parsed["gpu"] is not None:
+        if parsed.get("gpu") is not None:
             if not self.allow_gpu:
                 return Refusal("gpu_disabled", "GPU requests are disabled for this run", 403)
             if self.allowed_gpus is not None and parsed["gpu"].upper() not in self.allowed_gpus:
@@ -148,31 +138,17 @@ class ComputeExtension(BaseExtension):
         except ValueError:
             return
 
-        st = self._grp(ev.group)
-        seat_st = st.seats.setdefault(ev.by, _SeatCompute())
-        for k, v in parsed.items():
-            seat_st.resources[k] = v
+        seat_st = self._grp(ev.group).seats.setdefault(ev.by, _SeatCompute())
+        seat_st.resources.update(parsed)
         seat_st.resizes += 1
         seat_st.history.append({
-            "seq": ev.seq,
-            "ts": ev.ts,
-            "tick": ev.tick,
-            "cpu": parsed.get("cpu"),
-            "memory": parsed.get("memory"),
-            "gpu": parsed.get("gpu") if "gpu" in parsed else None,
-            "reason": ev.body.get("reason"),
+            "seq": ev.seq, "ts": ev.ts, "tick": ev.tick,
+            "cpu": parsed.get("cpu"), "memory": parsed.get("memory"),
+            "gpu": parsed.get("gpu") if "gpu" in parsed else None, "reason": ev.body.get("reason"),
         })
         self._seat_resources[ev.by] = dict(seat_st.resources)
-
-        if self._loop is not None and not self._loop.is_closed() and self._server_rt is not None:
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-            if running is self._loop:
-                self._schedule_restart(ev.by, ev.seq)
-            else:
-                self._loop.call_soon_threadsafe(self._schedule_restart, ev.by, ev.seq)
+        if self._server_rt is not None:
+            schedule_on_loop(self._loop, self._schedule_restart, ev.by, ev.seq)
 
     async def on_start(self, rt: Any) -> None:
         self._server_rt = rt
@@ -201,9 +177,8 @@ class ComputeExtension(BaseExtension):
 
     def _snapshot_group(self, grp: str, view: RunView, compact: bool) -> dict[str, Any]:
         st = self._grp(grp)
-        seat_names = sorted(set(group_seats(view, grp)) | set(st.seats))
         seats_out: dict[str, Any] = {}
-        for seat in seat_names:
+        for seat in sorted(set(group_seats(view, grp)) | set(st.seats)):
             rec = st.seats.get(seat)
             entry: dict[str, Any] = {
                 "resources": self._effective_seat_resources(seat, view, rec),
@@ -215,22 +190,16 @@ class ComputeExtension(BaseExtension):
         return seats_out
 
     def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_group = scope_group(view, params.get("group"))
+        target_group, groups = self._snapshot_groups(params, view)
         compact = bool(params.get("compact"))
         ceilings: dict[str, Any] = {
-            "max_cpu": self.max_cpu,
-            "max_memory": self.max_memory,
-            "allow_gpu": self.allow_gpu,
+            "max_cpu": self.max_cpu, "max_memory": self.max_memory, "allow_gpu": self.allow_gpu,
             "allowed_gpus": sorted(self.allowed_gpus) if self.allowed_gpus is not None else None,
             "max_resizes_per_seat": self.max_resizes_per_seat,
         }
-        if target_group is None:
-            groups = sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")
-            if len(groups) == 1:
-                target_group = groups[0]
         if target_group is not None:
             return {"group": target_group, **ceilings, "seats": self._snapshot_group(target_group, view, compact)}
-        by_group = {g: self._snapshot_group(g, view, compact) for g in sorted(g for g in (set(self._groups) | set(view.groups)) if g != "_global")}
+        by_group = {g: self._snapshot_group(g, view, compact) for g in groups}
         all_seats: dict[str, Any] = {}
         for gseats in by_group.values():
             all_seats.update(gseats)

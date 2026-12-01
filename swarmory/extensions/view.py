@@ -1,18 +1,17 @@
-"""Indexed RunView helpers and SUTVA scope guards for Swarmory v4 extensions."""
+"""SUTVA scope guards, group-scoped extension base, and async dispatch helpers."""
 from __future__ import annotations
 
-import hashlib
-from typing import Any
+import asyncio
+from collections.abc import Callable, Iterable
+from typing import Any, Generic, TypeVar
 
-from swarmory.core.extensions import RunView
+from swarmory.core.extensions import BaseExtension, RunView
+
+T = TypeVar("T")
 
 
 def scope_group(view: RunView, requested: str | None = None) -> str | None:
-    """Enforce SUTVA viewer_group scope for snapshot/query parameters.
-
-    When `view.viewer_group` is set, cross-group reads raise `PermissionError`
-    and omitted group filters default strictly to `view.viewer_group`.
-    """
+    """Enforce SUTVA viewer_group scope for snapshot/query parameters."""
     vg = view.viewer_group
     if vg is not None:
         if requested is not None and requested != vg:
@@ -31,20 +30,75 @@ def group_seats(view: RunView, group: str | None) -> tuple[str, ...]:
     return tuple(s for s in view.seats if view.group(s) == target)
 
 
-def seeded_draw(seed: Any, *unit: Any) -> float:
-    """Deterministic unit-interval PRNG draw in [0.0, 1.0)."""
-    msg = f"{seed}:{'/'.join(map(str, unit))}".encode("utf-8")
-    return int.from_bytes(hashlib.sha256(msg).digest()[:8], "big") / (1 << 64)
+def snapshot_groups(
+    view: RunView,
+    requested: str | None,
+    existing: Iterable[str] = (),
+) -> tuple[str | None, list[str]]:
+    """Resolve snapshot target group or sorted non-global groups under SUTVA scope."""
+    target = scope_group(view, requested)
+    if target is not None:
+        return target, []
+    groups = sorted((set(existing) | set(view.groups)) - {"_global"})
+    return (groups[0] if len(groups) == 1 else None), groups
 
 
-class IndexedRunView(RunView):
-    """Thin indexed RunView subclass with convenience helpers for O(1) extensions."""
-
-    def scoped_group(self, requested: str | None = None) -> str | None:
-        return scope_group(self, requested)
-
-    def seats_in_group(self, group: str | None = None) -> tuple[str, ...]:
-        return group_seats(self, group)
+def unwrap_runtime(rt: Any) -> Any:
+    """Return the underlying synchronous Runtime from a ServerRuntime or Runtime."""
+    return getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
 
 
-__all__ = ["RunView", "IndexedRunView", "scope_group", "group_seats", "seeded_draw"]
+def schedule_on_loop(
+    loop: asyncio.AbstractEventLoop | None,
+    fn: Callable[..., Any],
+    *args: Any,
+) -> bool:
+    """Invoke `fn(*args)` on `loop` from either the loop thread or another thread."""
+    if loop is None or loop.is_closed():
+        return False
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        fn(*args)
+    else:
+        loop.call_soon_threadsafe(fn, *args)
+    return True
+
+
+class GroupScopedExtension(BaseExtension, Generic[T]):
+    """Base class for extensions with isolated per-group state and SUTVA-scoped snapshots."""
+
+    group_scoped = True
+    _state_factory: Callable[[], T]
+
+    def __init__(self, state_factory: Callable[[], T]) -> None:
+        self._state_factory = state_factory
+        self._groups: dict[str, T] = {}
+
+    def _grp(self, group: str | None) -> T:
+        key = group or "_global"
+        if key not in self._groups:
+            self._groups[key] = self._state_factory()
+        return self._groups[key]
+
+    def state_for(self, group: str | None) -> T:
+        return self._grp(group)
+
+    def _group_states(self, group: str | None = None) -> list[T]:
+        return [self._grp(group)] if group is not None else list(self._groups.values())
+
+    def _snapshot_groups(self, params: dict[str, Any], view: RunView) -> tuple[str | None, list[str]]:
+        return snapshot_groups(view, params.get("group"), self._groups)
+
+
+__all__ = [
+    "RunView",
+    "GroupScopedExtension",
+    "scope_group",
+    "group_seats",
+    "snapshot_groups",
+    "unwrap_runtime",
+    "schedule_on_loop",
+]
