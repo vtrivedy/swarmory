@@ -30,7 +30,7 @@ from swarmory.proxy.credentials import (
     OAuthManager,
     OAuthNonRefreshableError,
     OAuthRefreshError,
-    OpenAICompatRoute,
+    Route,
     SignedRequest,
     resolve_route,
 )
@@ -527,7 +527,7 @@ class ProxyServer:
     def _is_self_hosted(self, route: Any, *, use_sub: bool) -> bool:
         if use_sub and route.login_var:
             return False
-        return bool(route.self_hosted) or (isinstance(route, OpenAICompatRoute) and bool(self.upstream_proxy))
+        return bool(route.self_hosted) or (route.protocol == "openai" and bool(self.upstream_proxy))
 
     async def _sign_route(
         self, route: Any, *, use_sub: bool, seat_count: int, force_refresh: bool = False, failed_token: str | None = None

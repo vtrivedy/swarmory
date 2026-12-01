@@ -6,9 +6,9 @@ from swarmory.proxy.credentials import (
     OAuthManager,
     OAuthNonRefreshableError,
     OAuthRefreshError,
-    OpenAICompatRoute,
     Route,
     SignedRequest,
+    resolve_codex_auth,
     resolve_route,
 )
 from swarmory.proxy.server import ProxyServer, create_app
@@ -39,7 +39,6 @@ __all__ = [
     "OAuthManager",
     "OAuthNonRefreshableError",
     "OAuthRefreshError",
-    "OpenAICompatRoute",
     "ProxyServer",
     "Route",
     "SignedRequest",
@@ -54,6 +53,7 @@ __all__ = [
     "parse_litellm",
     "price_usage",
     "refresh_pricing_cache",
+    "resolve_codex_auth",
     "split_model",
     "strip_provider",
 ]
