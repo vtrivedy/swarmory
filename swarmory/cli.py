@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from swarmory.config import KITS_DIR, load_design, load_mission, load_proxy_policy, parse_team_spec
+from swarmory.client import Refused, SeatClient, build_op_payload, post_op, read_seat_token, resolve_op_target
+from swarmory.config import KITS_DIR, load_design, load_mission, parse_team_spec
 from swarmory.core import Runtime
-from swarmory.reader import fold_run_state
+from swarmory.reader import connect_sqlite_ro, effective_seat_state, fold_run_state
 from swarmory.registry import compute_cid, load_extensions
 from swarmory.tools import compare_runs, fork_run, why_event
 from swarmory.traces import export_trajectories
@@ -52,6 +53,20 @@ def _is_stripped_seed_file(name: str, *, keep_agent_docs: bool = False) -> bool:
     return (not keep_agent_docs) and (name.upper() in _AGENT_DOC_NAMES)
 
 
+def _copy_seed_entry(fp: Path, dst_fp: Path, src_resolved: Path, *, keep_agent_docs: bool) -> None:
+    if fp.is_symlink():
+        tgt = fp.resolve(strict=False)
+        if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
+            return
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        if dst_fp.exists() or dst_fp.is_symlink():
+            dst_fp.unlink()
+        os.symlink(os.readlink(fp), dst_fp)
+    elif fp.is_file():
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fp, dst_fp)
+
+
 def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = False) -> None:
     """Copy a seed repository while stripping secrets, out-of-tree symlinks, and target agent docs (S10)."""
     src_resolved = src_root.resolve()
@@ -71,26 +86,12 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
                 if _is_stripped_seed_file(rel_p.name, keep_agent_docs=keep_agent_docs):
                     continue
                 fp = src_resolved / rel_p
-                if not fp.exists() and not fp.is_symlink():
-                    continue
-                if fp.is_dir() and not fp.is_symlink():
-                    continue
-                dst_fp = dst_root / rel_p
-                dst_fp.parent.mkdir(parents=True, exist_ok=True)
-                if fp.is_symlink():
-                    tgt = fp.resolve(strict=False)
-                    if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
-                        continue
-                    if dst_fp.exists() or dst_fp.is_symlink():
-                        dst_fp.unlink()
-                    os.symlink(os.readlink(fp), dst_fp)
-                elif fp.is_file():
-                    shutil.copy2(fp, dst_fp)
+                if (fp.exists() or fp.is_symlink()) and not (fp.is_dir() and not fp.is_symlink()):
+                    _copy_seed_entry(fp, dst_root / rel_p, src_resolved, keep_agent_docs=keep_agent_docs)
             return
     for cur_dir, dirs, files in os.walk(src_resolved, followlinks=False):
         cur_path = Path(cur_dir)
-        rel = cur_path.relative_to(src_resolved)
-        target_dir = dst_root / rel
+        target_dir = dst_root / cur_path.relative_to(src_resolved)
         target_dir.mkdir(parents=True, exist_ok=True)
         keep_dirs: list[str] = []
         for d in dirs:
@@ -98,62 +99,33 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, keep_agent_docs: bool = F
                 continue
             dp = cur_path / d
             if dp.is_symlink():
-                tgt = dp.resolve(strict=False)
-                if tgt.is_relative_to(src_resolved) and tgt.exists() and not _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
-                    os.symlink(os.readlink(dp), target_dir / d)
-                continue
-            keep_dirs.append(d)
+                _copy_seed_entry(dp, target_dir / d, src_resolved, keep_agent_docs=keep_agent_docs)
+            else:
+                keep_dirs.append(d)
         dirs[:] = keep_dirs
         for fname in files:
-            if _is_stripped_seed_file(fname, keep_agent_docs=keep_agent_docs):
-                continue
-            fp = cur_path / fname
-            dst_fp = target_dir / fname
-            if fp.is_symlink():
-                tgt = fp.resolve(strict=False)
-                if not tgt.is_relative_to(src_resolved) or not tgt.exists() or _is_stripped_seed_file(tgt.name, keep_agent_docs=keep_agent_docs):
-                    continue
-                os.symlink(os.readlink(fp), dst_fp)
-            else:
-                shutil.copy2(fp, dst_fp)
-
-
-def _resolve_op_target(args: argparse.Namespace) -> tuple[str, str]:
-    url, token = getattr(args, "url", None) or os.environ.get("SWARMORY_URL", ""), getattr(args, "token", None) or os.environ.get("SWARMORY_OP_TOKEN", "")
-    if getattr(args, "run", None) and (lf := Path(args.run) / "live.json").is_file():
-        d = json.loads(lf.read_text(encoding="utf-8"))
-        url, token = url or str(d.get("url") or d.get("server_url") or ""), token or str(d.get("op_token") or "")
-    if not url or not token:
-        raise SystemExit("error: specify --run <dir> with live.json or --url and --token")
-    return url.rstrip("/"), token
-
-
-def _post_op(url: str, token: str, payload: dict[str, Any]) -> dict[str, Any]:
-    import httpx
-    with httpx.Client(timeout=30.0) as client:
-        r = client.post(f"{url}/op", headers={"Authorization": f"Bearer {token}"}, json=payload)
-        if r.status_code >= 400:
-            raise SystemExit(f"op refused ({r.status_code}): {r.text}")
-        return r.json()
+            if not _is_stripped_seed_file(fname, keep_agent_docs=keep_agent_docs):
+                _copy_seed_entry(cur_path / fname, target_dir / fname, src_resolved, keep_agent_docs=keep_agent_docs)
 
 
 def build_status_report(run_dir: Path) -> dict[str, Any]:
     f, now = fold_run_state(run_dir), time.time()
     seats, mp = f["seats"], f["main_pulse"]
-    paused = [s for s, i in seats.items() if i["paused_until"] > now and i["state"] != "removed"]
-    errs = [s for s, i in seats.items() if i["last_error"] and i["state"] != "removed"]
+    seat_views = {s: (i, *effective_seat_state(i, now)) for s, i in sorted(seats.items())}
+    paused = [s for s, (_i, st, _w) in seat_views.items() if st == "paused"]
+    errs = [s for s, (i, st, _w) in seat_views.items() if i["last_error"] and st != "removed"]
     if f["ended"]: health, reasons = "ended", [f"run ended ({f['end_why']})"]
     elif paused: health, reasons = "paused", [f"{len(paused)} seat(s) paused on upstream backoff"]
     elif errs: health, reasons = "degraded", [f"{len(errs)} seat(s) reported refusals/errors"]
-    else: health, reasons = "healthy", [f"{sum(i['state'] != 'removed' for i in seats.values())} active seat(s)"]
+    else: health, reasons = "healthy", [f"{sum(st != 'removed' for _i, st, _w in seat_views.values())} active seat(s)"]
     if mp["lands"]: reasons.append(f"{mp['lands']} landed commit(s) on main")
     if mp["conflicts"]: reasons.append(f"{mp['conflicts']} merge conflict(s)")
     return {
         "run_id": f["run_id"], "health": health, "reasons": reasons, "tick": f["tick"], "ended": f["ended"],
         "end_why": f["end_why"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"], "main_pulse": mp,
-        "seats": {s: {"group": i["group"], "model": i["model"], "state": "paused" if (i["paused_until"] > now and i["state"] != "removed") else i["state"],
-                      "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"], "unpriced": i.get("unpriced", 0), "paused_wait_s": round(max(0.0, i["paused_until"] - now), 1), "last_error": i["last_error"]}
-                  for s, i in sorted(seats.items())},
+        "seats": {s: {"group": i["group"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                      "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
+                  for s, (i, st, wait_s) in seat_views.items()},
     }
 
 
@@ -182,8 +154,12 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
     out.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if (db := run / "events.sqlite").is_file():
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as sc, sqlite3.connect(str(out / "events.sqlite")) as dc:
-            sc.backup(dc)
+        sc = connect_sqlite_ro(db)
+        try:
+            with sqlite3.connect(str(out / "events.sqlite")) as dc:
+                sc.backup(dc)
+        finally:
+            sc.close()
         copied.append("events.sqlite")
     for sub in ("traces", "llm_calls", "store.git", "mission", "ext"):
         if (run / sub).is_dir():
@@ -197,15 +173,13 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 
 def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path | None, Path | None, str | None, Path | None]:
-    auto_design: Path | None = None
     if not args.design and not args.team:
         for raw_dir in (getattr(args, "mission", None), getattr(args, "path", None)):
             if raw_dir:
                 cand = Path(raw_dir).resolve()
                 cand_dir = cand if cand.is_dir() else cand.parent
                 if (cand_dir / "design.toml").is_file():
-                    auto_design = cand_dir / "design.toml"
-                    args.design = str(auto_design)
+                    args.design = str(cand_dir / "design.toml")
                     break
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
     elif args.team: design = load_design(parse_team_spec(args.team, kit=args.kit), kits_dir=KITS_DIR)
@@ -273,11 +247,19 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     return cfg, run_dir, eff_seed, mission_dir, brief_text, staged_seed
 
 
+async def _start_local_uvicorn(app: Any) -> tuple[Any, asyncio.Task[Any], str]:
+    import uvicorn
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    task = asyncio.create_task(srv.serve())
+    while not srv.started:
+        await asyncio.sleep(0.02)
+    return srv, task, f"http://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}"
+
+
 async def _run_swarm_async(args: argparse.Namespace) -> int:
     from swarmory.launcher import PreflightError, preflight
     cfg, run_dir, seed_path, mission_dir, brief_text, staged_seed = prepare_run_config(args)
-    eff_seconds = cfg.get("seconds") or (cfg.get("budget") or {}).get("seconds") or 300
-    cfg["seconds"] = eff_seconds
+    eff_seconds = int(cfg["seconds"])
     try:
         try:
             pf = preflight(cfg, sandbox_kind=args.sandbox, subscription=args.subscription, upstream_proxy=args.upstream_proxy,
@@ -306,7 +288,6 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
             return 0
 
-        import uvicorn
         from swarmory.guide import write_guides
         from swarmory.launcher import AsyncLauncher
         from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
@@ -317,17 +298,11 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         rt = Runtime(run_dir, cfg, sec, extensions=exts)
         write_guides(run_dir, list(rt.seats.values()), extensions=exts, actions=rt.exts.actions, mission=cfg.get("mission"), design=cfg)
         server_app = create_app(rt)
-        srv = uvicorn.Server(uvicorn.Config(server_app, host="127.0.0.1", port=0, log_level="warning"))
-        srv_task = asyncio.create_task(srv.serve())
-        while not srv.started: await asyncio.sleep(0.02)
-        server_url = f"http://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}"
+        srv, srv_task, server_url = await _start_local_uvicorn(server_app)
 
         proxy = ProxyServer(runs={cfg["run_id"]: (server_url, rt.gw_auth)}, default_run=cfg["run_id"], subscription=args.subscription,
                             upstream_proxy=args.upstream_proxy, record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None)
-        px_srv = uvicorn.Server(uvicorn.Config(create_proxy_app(proxy), host="127.0.0.1", port=0, log_level="warning"))
-        px_task = asyncio.create_task(px_srv.serve())
-        while not px_srv.started: await asyncio.sleep(0.02)
-        proxy_url = f"http://127.0.0.1:{px_srv.servers[0].sockets[0].getsockname()[1]}"
+        px_srv, px_task, proxy_url = await _start_local_uvicorn(create_proxy_app(proxy))
         rt.config["proxy_url"] = proxy_url
 
         (run_dir / "live.json").write_text(json.dumps({"run_id": cfg["run_id"], "url": server_url, "proxy_url": proxy_url, "op_token": rt.op_token, "view_token": rt.view_token}, indent=2), encoding="utf-8")
@@ -386,19 +361,22 @@ def _cmd_mcp(_args: argparse.Namespace) -> int:
 
 
 def _cmd_op_simple(args: argparse.Namespace) -> int:
-    url, token = _resolve_op_target(args)
-    if args.cmd == "steer": payload = {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": args.text, "to": args.to}
-    elif args.cmd == "stop": payload = {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": args.why}
-    elif args.cmd == "budget":
-        if not (lims := {k: float(v) for k, v in (("usd", args.usd), ("tokens", args.tokens)) if v is not None}):
-            raise SystemExit("error: specify --usd and/or --tokens")
-        payload = {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": args.node, "limits": lims}
-    elif args.seat_cmd == "add":
-        seat = {"name": args.name, "group": args.group, **{k: getattr(args, k) for k in ("harness", "model") if getattr(args, k)}}
-        payload = {"action": "add", "key": f"add-{args.name}-{secrets.token_hex(3)}", "seat": seat}
-    elif args.seat_cmd == "remove": payload = {"action": "remove", "key": f"rm-{args.name}-{secrets.token_hex(3)}", "seat": args.name}
-    else: payload = {"action": "restart", "key": f"rs-{args.name}-{secrets.token_hex(3)}", "seat": args.name, "reset_to": args.reset_to, "fresh_session": bool(args.fresh_session)}
-    ev = _post_op(url, token, payload)
+    try:
+        url, token = resolve_op_target(
+            run=getattr(args, "run", None),
+            url=getattr(args, "url", None),
+            token=getattr(args, "token", None),
+            use_env=True,
+        )
+        action = args.seat_cmd if args.cmd == "seat" else args.cmd
+        payload = build_op_payload(action, **vars(args))
+        ev = post_op(url, token, payload)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
+    except Refused as exc:
+        raise SystemExit(f"op refused ({exc.status}): {exc.error}" + (f" ({exc.detail})" if exc.detail else "")) from None
+    except ConnectionError as exc:
+        raise SystemExit(f"error: {exc}") from None
     print(json.dumps(ev) if args.json else f"{payload['action']} seq={ev['seq']}")
     return 0
 
@@ -440,18 +418,28 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_try_checks() -> Any:
-    from swarmory.selftest import run_try_checks
-    return run_try_checks()
-
-
 def _cmd_try(args: argparse.Namespace) -> int:
-    res = asyncio.run(_run_try_checks())
+    from swarmory.selftest import run_try_checks
+    res = asyncio.run(run_try_checks())
     if args.json: print(json.dumps(res, indent=2))
     else:
         for c in res["checks"]: print(f"[{'PASS' if c['ok'] else 'FAIL'}] {c['name']}")
         print(f"{sum(c['ok'] for c in res['checks'])}/{len(res['checks'])} PASS  Digest: {res['digest']}")
     return 0 if res["ok"] else 1
+
+
+def _parse_extra_flags(extra: list[str], cmd: str) -> dict[str, list[str]]:
+    pairs: dict[str, list[str]] = {}
+    i = 0
+    while i < len(extra):
+        if not (tok := extra[i]).startswith("--"):
+            raise SystemExit(f"unexpected argument {tok!r} for swarmory {cmd}")
+        kp = tok[2:]
+        if "=" in kp: fn, fv, i = *kp.split("=", 1), i + 1
+        elif i + 1 < len(extra) and not extra[i + 1].startswith("--"): fn, fv, i = kp, extra[i + 1], i + 2
+        else: fn, fv, i = kp, "true", i + 1
+        pairs.setdefault(fn.replace("-", "_"), []).append(fv)
+    return pairs
 
 
 def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
@@ -490,15 +478,7 @@ def _parse_act_body(action: str, raw_json_body: str | None, raw_body: str | None
         if not isinstance(parsed, dict):
             raise SystemExit("error: --json-body must be a JSON object")
         body.update(parsed)
-    pairs: dict[str, list[str]] = {}
-    i = 0
-    while i < len(extra):
-        if not (tok := extra[i]).startswith("--"): raise SystemExit(f"unexpected argument {tok!r} for swarmory act")
-        kp = tok[2:]
-        if "=" in kp: fn, fv, i = *kp.split("=", 1), i + 1
-        elif i + 1 < len(extra) and not extra[i + 1].startswith("--"): fn, fv, i = kp, extra[i + 1], i + 2
-        else: fn, fv, i = kp, "true", i + 1
-        pairs.setdefault(fn.replace("-", "_"), []).append(fv)
+    pairs = _parse_extra_flags(extra, "act")
     if raw_body is not None:
         if raw_json_body is not None:
             if "body" in schema or not schema:
@@ -538,7 +518,6 @@ def _parse_act_body(action: str, raw_json_body: str | None, raw_body: str | None
 
 
 def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
-    from swarmory.client import Refused, SeatClient
     body = _parse_act_body(args.action, getattr(args, "json_body", None), args.body, extra)
     try: print(json.dumps(SeatClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.on)))
     except Refused as exc:
@@ -548,27 +527,12 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
 
 
 def _cmd_read(args: argparse.Namespace, extra: list[str]) -> int:
-    from swarmory.client import Refused, SeatClient
     ext = (args.ext or "").strip()
     if not ext or "/" in ext or "\\" in ext or ".." in ext:
         raise SystemExit(f"error: invalid extension name {ext!r}")
-    params: dict[str, str] = {}
-    i = 0
-    while i < len(extra):
-        if not (tok := extra[i]).startswith("--"):
-            raise SystemExit(f"unexpected argument {tok!r} for swarmory read")
-        kp = tok[2:]
-        if "=" in kp:
-            fn, fv, i = *kp.split("=", 1), i + 1
-        elif i + 1 < len(extra) and not extra[i + 1].startswith("--"):
-            fn, fv, i = kp, extra[i + 1], i + 2
-        else:
-            fn, fv, i = kp, "true", i + 1
-        params[fn.replace("-", "_")] = fv
+    params = {k: vals[-1] for k, vals in _parse_extra_flags(extra, "read").items()}
     try:
-        client = SeatClient.from_env()
-        data = client.view_brief() if ext == "brief" else client.view(ext, params or None)
-        print(json.dumps(data, indent=2))
+        print(json.dumps(SeatClient.from_env().view(ext, params or None), indent=2))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
         return 1
@@ -576,7 +540,6 @@ def _cmd_read(args: argparse.Namespace, extra: list[str]) -> int:
 
 
 def _cmd_git_credential(args: argparse.Namespace) -> int:
-    from swarmory.client import read_seat_token
     if (args.op or "get").strip().lower() != "get": return 0
     attrs = {k.strip(): v.strip() for ln in sys.stdin.read().splitlines() if "=" in ln for k, v in (ln.split("=", 1),)}
     if (surl := os.environ.get("SWARMORY_URL", "")) and attrs.get("host"):
@@ -589,7 +552,6 @@ def _cmd_git_credential(args: argparse.Namespace) -> int:
 
 
 def _cmd_inbox(args: argparse.Namespace) -> int:
-    from swarmory.client import SeatClient
     client = SeatClient.from_env()
     res = client.deliver(after=args.after, limit=args.limit, wait=0.0 if args.hook else float(args.wait))
     events = res.get("events") or []

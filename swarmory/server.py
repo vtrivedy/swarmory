@@ -280,15 +280,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         seat, raw = srt.auth_seat(req)["name"], await req.body()
         if len(raw) > MAX_TRACE_BYTES:
             return _err(413, "too_large", "trace chunk exceeds limit")
-        ct, turn, fname = (req.headers.get("content-type") or "").lower(), req.query_params.get("turn"), req.query_params.get("file")
-        if "application/json" in ct and raw.startswith(b"{"):
-            try:
-                obj = json.loads(raw)
-                if isinstance(obj, dict) and ("chunk" in obj or "lines" in obj):
-                    chunk = obj["chunk"] if "chunk" in obj else "\n".join(json.dumps(x) if isinstance(x, dict) else str(x) for x in obj["lines"])
-                    return JSONResponse(srt.traces.append_jsonl(seat, chunk, turn=obj.get("turn"), file=obj.get("file")))
-            except ValueError:
-                pass
+        turn, fname = req.query_params.get("turn"), req.query_params.get("file")
         return JSONResponse(srt.traces.append_jsonl(seat, raw, turn=int(turn) if turn else None, file=fname))
 
     async def handle_view_ext(req: Request) -> Response:
@@ -313,11 +305,10 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
 
     async def handle_brief_md(req: Request) -> Response:
         srt.auth_view(req)
-        if (bf := srt.folder / "BRIEF.md").is_file():
-            return Response(content=bf.read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8")
-        if brief_txt := runtime.config.get("brief"):
-            return Response(content=str(brief_txt), media_type="text/markdown; charset=utf-8")
-        return _err(404, "not_found", "no BRIEF.md configured")
+        text = srt.viewer.brief_text()
+        if not text and not (srt.folder / "BRIEF.md").is_file():
+            return _err(404, "not_found", "no BRIEF.md configured")
+        return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_op(req: Request) -> Response:
         srt.auth_op(req)

@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from swarmory.reader import connect_sqlite_ro
+
 
 def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, group_filter: str | None = None) -> None:
     if not repo_dir.is_dir():
@@ -80,7 +82,7 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
             shutil.copy2(src / fname, dest / fname)
 
     # Snapshot SQLite cleanly into dest/events.sqlite and truncate > at_seq + drop sys.end
-    src_conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+    src_conn = connect_sqlite_ro(src_db)
     dst_db = dest / "events.sqlite"
     dst_conn = sqlite3.connect(str(dst_db))
     try:

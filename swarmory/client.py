@@ -7,18 +7,17 @@ import json
 import os
 import secrets
 import shutil
-import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
+_T = TypeVar("_T")
 
 
 class Refused(Exception):
@@ -116,7 +115,6 @@ class SeatClient:
         cursor_path: Path | str | None = None,
         timeout: float = 60.0,
         max_retries: int = 8,
-        check_parent: bool = False,
     ):
         self.url = url.rstrip("/")
         self.token = token
@@ -124,13 +122,11 @@ class SeatClient:
         self.group = group
         self.timeout = float(timeout)
         self.max_retries = max(1, int(max_retries))
-        self._check_parent = check_parent
-        self._parent_pid = os.getppid()
         self._cursor_store = CursorStore(Path(cursor_path)) if cursor_path else None
         self._seen_cursor = self._cursor_store.read() if self._cursor_store else 0
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None, *, check_parent: bool = False) -> SeatClient:
+    def from_env(cls, env: dict[str, str] | None = None) -> SeatClient:
         e = os.environ if env is None else env
         url = e["SWARMORY_URL"]
         token = read_seat_token(e)
@@ -138,11 +134,7 @@ class SeatClient:
         group = e.get("SWARMORY_GROUP") or "all"
         run_dir = e.get("SWARMORY_DIR")
         cursor_path = Path(run_dir) / ".seen_cursor" if run_dir else None
-        return cls(url, token, seat, group=group, cursor_path=cursor_path, check_parent=check_parent)
-
-    def _alive(self) -> None:
-        if self._check_parent and os.getppid() != self._parent_pid:
-            sys.exit(0)
+        return cls(url, token, seat, group=group, cursor_path=cursor_path)
 
     def seen_cursor(self) -> int:
         if self._cursor_store is not None:
@@ -156,17 +148,17 @@ class SeatClient:
             self._seen_cursor = max(self._seen_cursor, int(seq))
         return self._seen_cursor
 
-    def _request_raw(
+    def _open_with_retry(
         self,
         method: str,
         path: str,
         *,
+        on_response: Callable[[Any], _T],
         data: bytes | None = None,
         content_type: str | None = None,
         timeout: float | None = None,
         token: str | None = None,
-    ) -> bytes:
-        self._alive()
+    ) -> _T:
         hdrs = {"Authorization": f"Bearer {token or self.token}"}
         if content_type:
             hdrs["Content-Type"] = content_type
@@ -176,7 +168,7 @@ class SeatClient:
             req = urllib.request.Request(self.url + path, data=data, method=method, headers=hdrs)
             try:
                 with OPENER.open(req, timeout=eff_timeout) as resp:
-                    return resp.read()
+                    return on_response(resp)
             except urllib.error.HTTPError as err:
                 raw = err.read() or b"{}"
                 try:
@@ -189,16 +181,37 @@ class SeatClient:
                     str(parsed.get("detail") or ""),
                 )
                 if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
-                    self._alive()
                     time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
                     continue
                 raise ref from None
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
                 last_err = exc
-                self._alive()
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
         raise ConnectionError(f"swarmory server unreachable ({method} {path}): {last_err}")
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        content_type: str | None = None,
+        timeout: float | None = None,
+        token: str | None = None,
+    ) -> bytes:
+        return self._open_with_retry(
+            method,
+            path,
+            on_response=lambda resp: resp.read(),
+            data=data,
+            content_type=content_type,
+            timeout=timeout,
+            token=token,
+        )
+
+    def fetch_text(self, path: str, *, timeout: float | None = None) -> str:
+        return self._request_raw("GET", path, timeout=timeout).decode("utf-8", errors="replace")
 
     def _request_json(
         self,
@@ -312,55 +325,31 @@ class SeatClient:
         return self._request_json("GET", f"/view/{ext}{qs}")
 
     def view_brief(self) -> dict[str, Any]:
-        return self._request_json("GET", "/view/brief")
+        return self.view("brief")
 
     def download_seed_bundle(self, dest: Path | str) -> Path:
-        self._alive()
         out = Path(dest)
         out.parent.mkdir(parents=True, exist_ok=True)
-        hdrs = {"Authorization": f"Bearer {self.token}"}
-        last_err: Exception | None = None
-        for attempt in range(self.max_retries):
-            req = urllib.request.Request(self.url + "/seed.bundle", method="GET", headers=hdrs)
-            fd, tmp = -1, ""
+
+        def _save(resp: Any) -> Path:
+            fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
             try:
-                with OPENER.open(req, timeout=120.0) as resp:
-                    fd, tmp = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
-                    with os.fdopen(fd, "wb") as fh:
-                        fd = -1
-                        shutil.copyfileobj(resp, fh, length=65536)
-                    os.replace(tmp, out)
-                    return out
-            except urllib.error.HTTPError as err:
-                raw = err.read() or b"{}"
-                try:
-                    parsed = json.loads(raw)
-                except ValueError:
-                    parsed = {"error": raw.decode("utf-8", errors="replace")}
-                ref = Refused(
-                    err.code,
-                    str(parsed.get("error") or err.reason or "refused"),
-                    str(parsed.get("detail") or ""),
-                )
-                if err.code in TRANSIENT_HTTP_CODES and attempt + 1 < self.max_retries:
-                    self._alive()
-                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
-                    continue
-                raise ref from None
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-                last_err = exc
-                self._alive()
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(0.05 * (2 ** min(attempt, 5)), 1.0))
-            finally:
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    shutil.copyfileobj(resp, fh, length=65536)
+                os.replace(tmp, out)
+                return out
+            except Exception:
                 if fd >= 0:
                     os.close(fd)
-                if tmp and os.path.exists(tmp):
+                if os.path.exists(tmp):
                     try:
                         os.unlink(tmp)
                     except OSError:
                         pass
-        raise ConnectionError(f"swarmory server unreachable (GET /seed.bundle): {last_err}")
+                raise
+
+        return self._open_with_retry("GET", "/seed.bundle", on_response=_save, timeout=120.0)
 
     def status(self) -> dict[str, Any]:
         return self._request_json("GET", "/status")
@@ -371,14 +360,67 @@ class SeatClient:
     def git_remote(self) -> str:
         return f"{self.url}/git"
 
-    def git(self, repo: Path | str, *args: str, check: bool = True) -> str | None:
-        self._alive()
-        proc = subprocess.run(
-            ["git", "-c", f"http.extraHeader=Authorization: Bearer {self.token}", *args],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-        )
-        if check and proc.returncode != 0:
-            raise RuntimeError(f"git {args[0]}: {proc.stderr.strip()}")
-        return proc.stdout.strip() if proc.returncode == 0 else None
+
+def read_live_meta(run_dir: Path | str) -> dict[str, Any]:
+    """Read live server metadata from `<run_dir>/live.json`, returning `{}` if absent/corrupt."""
+    lf = Path(run_dir) / "live.json"
+    if not lf.is_file():
+        return {}
+    try:
+        data = json.loads(lf.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def resolve_op_target(
+    *,
+    run: Path | str | None = None,
+    url: str | None = None,
+    token: str | None = None,
+    use_env: bool = False,
+) -> tuple[str, str]:
+    """Resolve live operator `(url, op_token)` from explicit args, env, and/or `<run>/live.json`."""
+    eff_url = (url or (os.environ.get("SWARMORY_URL", "") if use_env else "")).strip()
+    eff_tok = (token or (os.environ.get("SWARMORY_OP_TOKEN", "") if use_env else "")).strip()
+    if run:
+        live = read_live_meta(run)
+        eff_url = eff_url or str(live.get("url") or live.get("server_url") or "").strip()
+        eff_tok = eff_tok or str(live.get("op_token") or "").strip()
+    if not eff_url or not eff_tok:
+        if run and not use_env:
+            raise ValueError(f"no live server metadata in {Path(run) / 'live.json'}")
+        raise ValueError("specify --run <dir> with live.json or --url and --token")
+    return eff_url.rstrip("/"), eff_tok
+
+
+def build_op_payload(action: str, **kwargs: Any) -> dict[str, Any]:
+    """Build a canonical `/op` request payload shared by CLI and MCP."""
+    if action == "steer":
+        return {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(kwargs["text"]), "to": kwargs.get("to")}
+    if action == "stop":
+        return {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "why": str(kwargs.get("why") or "operator")}
+    if action == "budget":
+        lims = {k: float(kwargs[k]) for k in ("usd", "tokens") if kwargs.get(k) is not None}
+        if not lims:
+            raise ValueError("specify --usd and/or --tokens")
+        return {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "node": str(kwargs.get("node") or "run"), "limits": lims}
+    if action == "add":
+        name = str(kwargs["name"])
+        seat = {"name": name, "group": str(kwargs.get("group") or "all"), **{k: kwargs[k] for k in ("harness", "model") if kwargs.get(k)}}
+        return {"action": "add", "key": f"add-{name}-{secrets.token_hex(3)}", "seat": seat}
+    if action == "remove":
+        name = str(kwargs["name"])
+        return {"action": "remove", "key": f"rm-{name}-{secrets.token_hex(3)}", "seat": name}
+    if action == "restart":
+        name = str(kwargs["name"])
+        return {
+            "action": "restart", "key": f"rs-{name}-{secrets.token_hex(3)}", "seat": name,
+            "reset_to": kwargs.get("reset_to"), "fresh_session": bool(kwargs.get("fresh_session", False)),
+        }
+    raise ValueError(f"unknown operator action: {action!r}")
+
+
+def post_op(url: str, token: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+    """POST an operator action to `<url>/op` via stdlib SeatClient (ignores ambient HTTP_PROXY)."""
+    return SeatClient(url, token, "op", timeout=timeout, max_retries=1).op(payload)
