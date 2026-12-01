@@ -689,3 +689,33 @@ def test_trace_audit_regressions(tmp_path: Path):
     rich_msg = "\x1b[31m╭───────────────╮\x1b[0m\n│ \x1b[31mBuild failed\x1b[0m │\n│ Step 2 error │\n╰───────────────╯"
     formatted = _format_trial_error("RuntimeError", rich_msg)
     assert formatted == "RuntimeError: Build failed\nStep 2 error" and "\x1b[" not in formatted and "╭" not in formatted
+
+
+@pytest.mark.asyncio
+async def test_jobs_dedicated_executor_does_not_starve_default_to_thread(tmp_path: Path):
+    """Regression: concurrent Harbor jobs must not saturate asyncio's default ThreadPoolExecutor (which serves /api/status, /api/events, git, and backups)."""
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    running_n, lock = [0], threading.Lock()
+    n_jobs = 8
+
+    def slow_runner(job: dict[str, Any], workdir: Path, timeout: float) -> dict[str, Any]:
+        with lock:
+            running_n[0] += 1
+            if running_n[0] >= n_jobs:
+                started.set()
+        release.wait(timeout=5.0)
+        return {"ok": True, "passed": 1, "total": 1}
+
+    jobs_ext = JobsExtension(max_concurrent_swarm=n_jobs, max_concurrent_per_seat=n_jobs, runner_fn=slow_runner)
+    with open_rt(tmp_path / "exec-iso", {"groups": [{"name": "all", "branch": "main"}], "seats": [{"name": "a", "group": "all"}]}, [jobs_ext]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            for i in range(n_jobs):
+                rt.act("a", act_bytes("jobs.run", f"j{i}", {"path": "t1", "agent": "oracle"}))
+            assert await asyncio.wait_for(asyncio.to_thread(started.wait, 3.0), timeout=4.0)
+            # Even with all n_jobs threads busy in JobsExtension, asyncio.to_thread() responds immediately!
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: "fast"), timeout=1.0) == "fast"
+            release.set()
+            await jobs_ext.drain()

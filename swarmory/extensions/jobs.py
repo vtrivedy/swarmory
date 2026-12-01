@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import os
@@ -473,6 +474,7 @@ class JobsExtension(BaseExtension):
         self._active_model_swarm: int = 0
         self._active_per_seat: dict[str, int] = defaultdict(int)
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._pool: ThreadPoolExecutor | None = None
         self._sync_rt: Any = None
         self._swarm_sem: asyncio.Semaphore | None = None
         self._seat_sems: dict[str, asyncio.Semaphore] = {}
@@ -694,13 +696,14 @@ class JobsExtension(BaseExtension):
                 with tempfile.TemporaryDirectory(prefix=f"sw-job-{jid}-") as td:
                     work = Path(td) / "work"
                     try:
-                        await asyncio.to_thread(self._prepare_workdir, job, work)
+                        loop = self._loop or asyncio.get_running_loop()
+                        await loop.run_in_executor(self._pool, self._prepare_workdir, job, work)
                         jpayload = {
                             **dict(job), "_allow_cmd": self.allow_cmd, "_explicit_attempts": self._explicit_attempts.get(tkey, False),
                             "_default_env": eff_default_env, "_proxy_url": proxy_url, "_proxy_token": proxy_tok,
                             "_modal_tag": modal_tag, "_cancel_event": cancel_ev, "_register_proc": _reg_proc,
                         }
-                        res = await asyncio.to_thread(self.runner_fn, jpayload, work, self.timeout_seconds)
+                        res = await loop.run_in_executor(self._pool, self.runner_fn, jpayload, work, self.timeout_seconds)
                         status = "done" if res.get("ok") else "failed"
                     except asyncio.CancelledError:
                         cancel_ev.set()
@@ -725,6 +728,8 @@ class JobsExtension(BaseExtension):
         self._sync_rt = getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
         self._loop = asyncio.get_running_loop()
         self._swarm_sem = asyncio.Semaphore(self.max_concurrent_swarm)
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=max(4, self.max_concurrent_swarm), thread_name_prefix="swarmory-jobs")
         pending = list(self._pending_jobs)
         self._pending_jobs.clear()
         for grp_key, jid in pending:
@@ -746,8 +751,12 @@ class JobsExtension(BaseExtension):
             task.cancel()
         if self._tasks:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
-        for tag in active_tags:
-            await asyncio.to_thread(_sweep_harbor_modal_sandboxes, tag)
+        if active_tags:
+            loop = self._loop or asyncio.get_running_loop()
+            await asyncio.gather(*(loop.run_in_executor(self._pool, _sweep_harbor_modal_sandboxes, tag) for tag in active_tags), return_exceptions=True)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
         self._tasks.clear()
         self._cancel_events.clear()
         self._procs.clear()
