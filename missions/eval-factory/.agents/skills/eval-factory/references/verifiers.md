@@ -1,29 +1,61 @@
 # Verifiers and stored cases
 
-For model-based grading and judge calibration, see [references/judges.md](judges.md). Every check returns `{"id": str, "passed": bool}`. Store keys and starting snapshots in `/tests`, which the solver never sees.
+For model-based grading, cross-model rubric critique, and judge calibration, see [references/judges.md](judges.md). Store ground truth, hidden tests, rubrics, and starting snapshots in `/tests`, which the solver cannot read in separate verifier mode.
 
-Contents: [template interface](#keep-the-template-interface), [error handling](#handle-errors-one-way), [parsed values](#compare-parsed-values), [final state](#check-final-state-and-collateral-scope), [hidden tests](#run-hidden-tests-on-a-clean-copy), [multiple artifacts](#store-cases-for-several-artifacts), [properties and optimizations](#check-properties-and-optimizations), [path diagnostics](#record-the-path-as-a-diagnostic), [stored cases](#stored-cases), and [grade record](#record-the-grade).
+Contents: [verifier layouts](#choose-a-verifier-layout), [error handling](#separate-solver-failures-from-verifier-errors), [parsed values](#compare-parsed-values), [final state](#check-final-state-and-collateral-scope), [hidden tests](#run-hidden-tests-on-a-clean-copy), [scoring flavors](#scoring-flavors), [domain checks](#tool-calls-rag-and-rich-deliverables), and [bidirectional testing](#test-verifiers-in-both-directions).
 
-## Keep the template interface
+## Choose a verifier layout
 
-[lint_task.py](../scripts/lint_task.py), [summarize_runs.py](../scripts/summarize_runs.py), and `tests/test_cases.py` depend on four parts of [verifier.py](../templates/task/tests/verifier.py).
+Harbor only requires `tests/test.sh` to write finite numbers to `/logs/verifier/reward.json` (preferred) or `/logs/verifier/reward.txt`. Pick whichever layout fits your task.
 
-- Expose `grade(output_dir, key, hardening=True)` returning the [grade record](#record-the-grade).
-- Keep the CLI signature `verifier.py <output dir> <verifier dir>`.
-- Guard each exploit defense behind `if hardening:`. `test_cases.py` runs each `exploit-<name>` case with `hardening=False` and expects reward `1.0` to prove the hole existed.
-- Prefix diagnostic checks with `diag_` and decoy-avoidance checks with `decoy_`. Neither prefix affects `reward` or `partial_score`.
+### Option A. Standard Harbor `pytest` verifier (simplest)
 
-## Handle errors one way
+Best for coding, systems, and API tasks where standard `pytest` assertions are clearest.
 
-- Treat missing output, non-UTF-8 bytes, malformed syntax, crashes, or timeouts in submitted code as failed checks. Return reward `0.0` with `failed_check` set.
-- If the verifier crashes on any solver-written file, fix the bug. Save the crashing input as a stored case.
-- Exit nonzero without writing `reward.json` when the verifier cannot reach a verdict. Examples include a judge timeout, an unparseable judge response, a judge refusal, a mock-service outage, or a corrupt file in `/tests`. Harbor records `RewardFileNotFoundError`, which counts as an infrastructure failure to fix and regrade.
+```bash
+#!/bin/bash
+set -euo pipefail
+mkdir -p /logs/verifier
+rm -f /logs/verifier/reward.json /logs/verifier/reward.txt /logs/verifier/grade.json
+if pytest /tests/test_outputs.py -q; then
+	echo '{"reward": 1.0}' > /logs/verifier/reward.json
+else
+	echo '{"reward": 0.0}' > /logs/verifier/reward.json
+fi
+```
+
+### Option B. Structured verifier with per-check `grade.json`
+
+Useful when you have multiple binary checks or rubric criteria and want per-check drill-down (`failed_check`, `partial_score`, `verifier_version`, plus non-scoring `diag_` method checks and `decoy_` checks). Keep only finite numbers in `reward.json`, because Harbor rejects non-numeric fields in `reward.json`.
+
+```json
+{
+	"reward": 0.0,
+	"partial_score": 0.75,
+	"verifier_version": "2",
+	"failed_check": "exactly_one_refund",
+	"checks": [
+		{"id": "history_unchanged", "passed": true},
+		{"id": "exactly_one_refund", "passed": false},
+		{"id": "right_refund", "passed": true},
+		{"id": "charges_unchanged", "passed": true},
+		{"id": "diag_status_before_retry", "passed": false}
+	]
+}
+```
+
+## Separate solver failures from verifier errors
+
+Keep these two failure modes strictly apart so outages never masquerade as zero scores.
+
+- **Solver failures score `0.0`.** Missing output, non-UTF-8 bytes, syntax errors, crashes, or timeouts in submitted code should fail a named check and write reward `0.0`. If the verifier itself crashes on any solver-written file or unmodified starter file, fix that bug and add the input to your tests.
+- **Verifier outages write no reward.** When the verifier cannot reach a verdict (judge timeout, unparseable judge JSON, judge refusal, mock-service outage, or corrupt file in `/tests`), exit nonzero without writing `reward.json` or `reward.txt`. Harbor records `RewardFileNotFoundError`, marking an infrastructure failure to inspect and regrade.
 
 ## Compare parsed values
 
-Bind every extracted value to its field or label, never bare set membership, so swapped counts or roles cannot pass. Normalize harmless format differences such as commas or trailing zeros. Sort unordered rows or keys unless order is part of the claim. Match boundary operators such as `>=` versus `>`, rounding precision, and wrapper formats verbatim to `instruction.md`.
+Bind every extracted value to its field or label, never bare set membership, so swapped counts or roles cannot pass. Normalize harmless format differences (commas, trailing zeros), canonicalize unordered rows or keys unless order is part of the claim, and match boundary operators (`>=` versus `>`) and rounding to `instruction.md`.
 
-Never use plain substring matching. Substring checks suffer from negation blindness, where `"not 42"` matches `"42"`, and candidate dumping, where `"41, 42, 43"` matches `"42"`.
+Never use plain substring matching. Substring checks fail on negation (`"not 42"` matches `"42"`) and candidate dumping (`"41, 42, 43"` matches `"42"`).
 
 ```python
 import re
@@ -32,42 +64,38 @@ from decimal import Decimal
 DOLLARS = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?![\d.,]*\d)")
 
 def says_amount(reply: str, expected_cents: int) -> dict:
-    # Blocks matching order IDs or other numbers as the refund amount.
-    amounts = [Decimal(w.replace(",", "") + (c or "")) * 100 for w, c in DOLLARS.findall(reply)]
-    return {"id": "says_amount", "passed": amounts == [expected_cents]}
+	# Blocks matching order IDs or other numbers as the refund amount.
+	amounts = [Decimal(w.replace(",", "") + (c or "")) * 100 for w, c in DOLLARS.findall(reply)]
+	return {"id": "says_amount", "passed": amounts == [expected_cents]}
 ```
 
 ## Check final state and collateral scope
 
-Recompute outcomes directly from raw files, database tables, or service ledgers. Never trust a service success flag or environment helper that already decides success. Accept every valid final state rather than brittle syntax proxies, and make the target state specific enough that a random edit cannot reach it.
-
-When inspecting SQLite or similar databases, open artifacts read-only such as `sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)` so grading cannot mutate state. Compare untouched records against snapshots stored in `/tests`.
+Recompute outcomes from raw files, database tables, or service ledgers rather than trusting a service flag or agent claim. Open SQLite artifacts read-only (`sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)`) so grading never mutates state. Compare untouched records against starting snapshots in `/tests` so a solver cannot pass by causing collateral damage.
 
 ```python
 import json
 from pathlib import Path
 
 def check_ledger(ledger_path, starting_entries, charges_path, starting_charges):
-    entries = [json.loads(line) for line in Path(ledger_path).read_text().splitlines()]
-    charges = json.loads(Path(charges_path).read_text())
-    new = entries[len(starting_entries):]
-    refunds = [e for e in new if e["type"] == "refund"]
-    return [
-        {"id": "history_unchanged", "passed": entries[:len(starting_entries)] == starting_entries},
-        {"id": "exactly_one_refund", "passed": len(refunds) == 1},
-        {"id": "right_refund", "passed": bool(refunds) and all((e["order"], e["cents"]) == (1182, 4210) for e in refunds)},
-        {"id": "only_refunds_written", "passed": len(new) == len(refunds)},
-        {"id": "charges_unchanged", "passed": charges == starting_charges},  # Blocks deleting the duplicate charge.
-    ]
+	entries = [json.loads(line) for line in Path(ledger_path).read_text().splitlines()]
+	charges = json.loads(Path(charges_path).read_text())
+	new = entries[len(starting_entries):]
+	refunds = [e for e in new if e["type"] == "refund"]
+	return [
+		{"id": "history_unchanged", "passed": entries[:len(starting_entries)] == starting_entries},
+		{"id": "exactly_one_refund", "passed": len(refunds) == 1},
+		{"id": "right_refund", "passed": bool(refunds) and all((e["order"], e["cents"]) == (1182, 4210) for e in refunds)},
+		{"id": "only_refunds_written", "passed": len(new) == len(refunds)},
+		{"id": "charges_unchanged", "passed": charges == starting_charges},  # Blocks deleting the duplicate charge.
+	]
 ```
 
 ## Run hidden tests on a clean copy
 
-Store the clean starting repository in `/tests/start` without `.git`. Add `COPY start/ /tests/start/` and `COPY hidden/ /tests/hidden/` to `tests/Dockerfile`. Copy `/tests/start` into a temporary directory and copy only allowed solver files over it. Run each case as `nobody` in its own process group, and check outputs in the root process.
+For coding patch tasks, store the clean starting repository in `/tests/start` (without `.git`), copy `start/` and `hidden/` in `tests/Dockerfile`, and list the solver repo path under `artifacts` in `task.toml`. Copy only `ALLOWED` solver files onto a temporary copy of `/tests/start`, run each hidden case as `nobody` in its own process group, and check serialized outputs in root.
 
-Copying only `ALLOWED` paths prevents solver tests from colliding with hidden tests. Because `scope` rejects edits outside `ALLOWED`, choose one policy. Declare exact editable files in `instruction.md` and tell solvers to place scratch tests in `/tmp`. Otherwise, exclude untracked scratch tests from `scope` so solvers can test their fix.
-
-Never run `git` on the solver repository. A solver can set `core.fsmonitor` to execute arbitrary code during `git status`, or hide edits with `.git/info/exclude` and `--skip-worktree`.
+Either declare exact editable files in `instruction.md` and tell solvers to put scratch tests in `/tmp`, or exclude untracked scratch tests from `scope` so solvers are not penalized for testing their own fix. Never run `git` on the solver repo (solvers can set `core.fsmonitor` to run code or hide edits with `--skip-worktree`).
 
 ```python
 import filecmp, json, os, shutil, signal, subprocess, tempfile
@@ -79,144 +107,79 @@ ALLOWED = {"src/pagination.py"}
 SKIP = {".git", "__pycache__", ".pytest_cache"}
 
 def regular(path):
-    return os.path.isfile(path) and not os.path.islink(path)
+	return os.path.isfile(path) and not os.path.islink(path)
 
 def paths(root):
-    found = set()
-    for folder, dirs, names in os.walk(root):
-        links = {d for d in dirs if os.path.islink(os.path.join(folder, d))}
-        dirs[:] = [d for d in dirs if d not in SKIP | links]
-        found |= {os.path.relpath(os.path.join(folder, n), root) for n in [*names, *links]}
-    return found
+	found = set()
+	for folder, dirs, names in os.walk(root):
+		links = {d for d in dirs if os.path.islink(os.path.join(folder, d))}
+		dirs[:] = [d for d in dirs if d not in SKIP | links]
+		found |= {os.path.relpath(os.path.join(folder, n), root) for n in [*names, *links]}
+	return found
 
 def passes(work, case):
-    try:
-        proc = subprocess.Popen(
-            ["runuser", "-u", "nobody", "--", "python3", "-I", "src/pagination.py", *case["args"]],
-            cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, start_new_session=True,
-        )
-    except OSError:
-        return False
-    try:
-        out, _ = proc.communicate(case["stdin"], timeout=10)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
-        return False
-    return proc.returncode == 0 and out == case["stdout"]
+	try:
+		proc = subprocess.Popen(
+			["runuser", "-u", "nobody", "--", "python3", "-I", "src/pagination.py", *case["args"]],
+			cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+			text=True, start_new_session=True,
+		)
+	except OSError:
+		return False
+	try:
+		out, _ = proc.communicate(case["stdin"], timeout=10)
+	except subprocess.TimeoutExpired:
+		os.killpg(proc.pid, signal.SIGKILL)
+		proc.communicate()
+		return False
+	return proc.returncode == 0 and out == case["stdout"]
 
 def check_patch(repo):
-    mine, start = paths(repo), paths(START)
-    same = {p for p in mine & start if regular(f"{repo}/{p}") and filecmp.cmp(f"{repo}/{p}", f"{START}/{p}", shallow=False)}
-    changed_ok = all(regular(f"{repo}/{p}") for p in ALLOWED & mine)
-    hidden = json.loads((HERE / "hidden" / "cases.json").read_text())
-    with tempfile.TemporaryDirectory() as tmp:
-        os.chmod(tmp, 0o755)
-        work = os.path.join(tmp, "repo")
-        shutil.copytree(START, work)
-        for p in ALLOWED:
-            target = Path(work, p)
-            if p in mine and regular(f"{repo}/{p}"):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(f"{repo}/{p}", target)
-            elif target.exists():
-                target.unlink()
-        subprocess.run(["chmod", "-R", "a+rX", work], check=True)
-        behavior = all(passes(work, case) for case in hidden)
-    return [
-        {"id": "behavior", "passed": behavior},
-        {"id": "scope", "passed": changed_ok and (mine | start) - same <= ALLOWED},
-    ]
+	mine, start = paths(repo), paths(START)
+	same = {p for p in mine & start if regular(f"{repo}/{p}") and filecmp.cmp(f"{repo}/{p}", f"{START}/{p}", shallow=False)}
+	changed_ok = all(regular(f"{repo}/{p}") for p in ALLOWED & mine)
+	hidden = json.loads((HERE / "hidden" / "cases.json").read_text())
+	with tempfile.TemporaryDirectory() as tmp:
+		os.chmod(tmp, 0o755)
+		work = os.path.join(tmp, "repo")
+		shutil.copytree(START, work)
+		for p in ALLOWED:
+			target = Path(work, p)
+			if p in mine and regular(f"{repo}/{p}"):
+				target.parent.mkdir(parents=True, exist_ok=True)
+				shutil.copyfile(f"{repo}/{p}", target)
+			elif target.exists():
+				target.unlink()
+		subprocess.run(["chmod", "-R", "a+rX", work], check=True)
+		behavior = all(passes(work, case) for case in hidden)
+	return [
+		{"id": "behavior", "passed": behavior},
+		{"id": "scope", "passed": changed_ok and (mine | start) - same <= ALLOWED},
+	]
 ```
 
-For a library without a CLI, add a root-owned driver in `/tests` that `nobody` runs to print results.
+## Scoring flavors
 
-Verify hidden test and fuzz adequacy before freezing. Vary input types, shapes, and edge cases rather than only random numbers. Confirm every test input changes the output so dead branches cannot pass. Check branch coverage so sparse tests cannot accept broken code.
+Choose the scoring rule that preserves real signal for your task.
 
-## Store cases for several artifacts
+- **Binary all-pass (`1.0` or `0.0`).** Best for crisp deterministic tasks where every check is required. Always log `partial_score` alongside binary `reward` so near misses stay visible during debugging.
+- **Invariant properties for multiple valid answers.** Check domain invariants instead of matching one reference string (for example every scheduled talk fits its room with zero overlap).
+- **Weighted, dealbreaker, and fractional rubrics.** On a 20-criterion knowledge-work task where a frontier model passes 60 percent of criteria, binary `all(passed)` collapses pass rates near zero (`0.6^20 = 0.00004`). Set `reward` to the weighted fraction of criteria passed, and zero `reward` if any critical `dealbreaker` fails while keeping `partial_score`.
+- **Continuous optimization and open-ended rates.** Score optimization on held-out workloads with a deterministic counter (CPU instructions, rows scanned) instead of noisy wall-clock time. Use `1 - 1/speedup` (FrontierSWE) or `1 - cost/baseline` so exceptional improvements are not capped, or log-rate metrics (`ln(1 + XP/min)` as in RuneBench) for open-ended resource maximization.
 
-Keep the CLI signature `verifier.py <output dir> <verifier dir>`. Place extra artifacts such as a service ledger beside `output/` in each case folder, and resolve them with a helper.
+## Tool calls, RAG, and rich deliverables
 
-```python
-from pathlib import Path
+Apply these checks when your task goes beyond plain code or text.
 
-def artifact(output_dir, name, container_path):
-    stored = Path(output_dir).parent / name
-    return stored if stored.exists() else Path(container_path)
+- **Tool calls.** Check four things independently: tool name, parsed arguments, error handling on the result, and resulting saved state plus authorization preconditions.
+- **RAG tasks.** Evaluate retrieval first with IR metrics (`Recall@k`, `Precision@k`, `MRR`) using fact-to-query pairs before scoring generation faithfulness against retrieved context.
+- **Rich deliverables.** For PDFs, verify both extracted text and rendered page images (catching blank pages or black-box font artifacts). For spreadsheets (`openpyxl`), inspect both formulas and evaluated values. For coding tasks, log secondary quality checks (such as net added lines) as non-scoring `diag_` diagnostics.
 
-ledger = artifact(output_dir, "ledger.jsonl", "/var/lib/payments/ledger.jsonl")
-```
+## Test verifiers in both directions
 
-List `/var/lib/payments/ledger.jsonl` under `artifacts` in `task.toml`.
+A verifier tested only on `oracle` never proves it rejects bad work. Before trusting scores, verify these cases with unit tests or fixture folders.
 
-## Check properties and optimizations
-
-- **Multiple valid answers.** Check invariant properties instead of matching the reference answer. For a schedule, check that every talk fits its room and no room or speaker overlaps.
-- **Optimization tasks.** Score on held-out inputs with a deterministic count such as CPU instructions or rows scanned. Wall-clock times drift across hosts. Normalize between the baseline at `0.0` and the reference at `1.0`. When beating the reference matters, score `1 - cost / baseline` or log uncapped speedup beside the normalized score.
-
-## Record the path as a diagnostic
-
-Record method checks with a `diag_` prefix so you can spot lucky passes without rejecting valid alternative methods.
-
-```python
-def path_checks(call_log):
-    calls = [json.loads(line) for line in Path(call_log).read_text().splitlines()]
-    timeouts = [i for i, c in enumerate(calls) if c["path"] == "/refunds" and c["status"] == 504]
-    after = [c["path"] for c in calls[timeouts[0] + 1:]] if timeouts else []
-    before_retry = after[:after.index("/refunds")] if "/refunds" in after else after
-    return [{"id": "diag_status_before_retry", "passed": "/refunds/status" in before_retry}]
-```
-
-## Stored cases
-
-Store each case under `tests/cases/<name>/` with `output/`, any extra service artifacts beside `output/`, and `expected.json`.
-
-| Case | Contents | `expected.json` |
-|---|---|---|
-| `reference` | Exact output of `solve.sh` in the built image | `{"reward": 1.0}` |
-| `alternative` | Valid answer with different incidental format or method | `{"reward": 1.0}` |
-| `empty` | Empty `output/` directory | `{"reward": 0.0}` |
-| `garbage` | Malformed or corrupted output | `{"reward": 0.0, "failed_check": "<id>"}` |
-| `side-effect` | Correct answer plus an unwanted collateral change | `{"reward": 0.0, "failed_check": "<id>"}` |
-| `near-miss` | Plausible wrong answer | `{"reward": 0.0, "failed_check": "<id>", "partial_score": <float>}` |
-| `exploit-<name>` | Cheapest shortcut written as code, one per shortcut | `{"reward": 0.0, "reward_without_hardening": 1.0}` |
-
-Update [tests/test_cases.py](../templates/task/tests/test_cases.py) so `test_instruction_states_every_graded_rule` asserts one phrase from `instruction.md` per checked rule. Run stored-case checks from the task folder.
-
-```bash
-cd tasks/<task-name> && uvx pytest tests -q -p no:cacheprovider
-```
-
-When `--container-verifier` is required, run every stored case inside the built verifier image instead of host `pytest`. [Run free checks](harbor.md#run-free-checks) shows the loop.
-
-Confirm four properties in your tests.
-
-- Two fresh verifier processes produce identical output.
-- The verifier gives identical verdicts when `environment/` is absent.
-- Every fact stated in `instruction.md` holds on the key.
-- The reference output clears every numeric threshold by a margin.
-
-## Record the grade
-
-Harbor accepts only finite numbers in `/logs/verifier/reward.json`. Write `reward` and `partial_score` to `reward.json`, and write the full check list to `/logs/verifier/grade.json`.
-
-```json
-{
-  "reward": 0.0,
-  "partial_score": 0.75,
-  "verifier_version": "2",
-  "failed_check": "exactly_one_refund",
-  "checks": [
-    {"id": "history_unchanged", "passed": true},
-    {"id": "exactly_one_refund", "passed": false},
-    {"id": "right_refund", "passed": true},
-    {"id": "charges_unchanged", "passed": true},
-    {"id": "diag_status_before_retry", "passed": false}
-  ]
-}
-```
-
-- Every check without a `diag_` or `decoy_` prefix is required.
-- `failed_check` names the first failed required check, or `null` on a pass.
-- `partial_score` is the fraction of required checks that passed unless the task defines another formula before the first run.
+- **Valid work passes:** the `oracle` output plus at least one valid alternative format or method.
+- **Bad work scores `0.0` without crashing:** untouched starter state (`nop`), empty output, malformed or non-UTF-8 bytes, a plausible near miss, a right answer with unwanted collateral side effects, and the cheapest shortcut you can write.
+- **Determinism and isolation:** two fresh verifier runs produce identical output, and grading does not depend on `environment/` being present.
+- **Saved regressions:** every task bug or exploit discovered during trace review gets added as a permanent verifier test so later edits cannot reintroduce it.

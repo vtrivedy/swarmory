@@ -1,284 +1,137 @@
 # Harbor commands and measurement
 
-Written for Harbor 0.27.0. Check yours with `harbor --version` and inspect flags with `--help`.
+Practical reference for Harbor 0.27.0 and later. Check your version with `harbor --version`, inspect flags with `--help`, and see [Harbor docs](https://harborframework.com/docs) or [`harbor-framework/harbor`](https://github.com/harbor-framework/harbor) for full schemas. If you run inside Swarmory, queue jobs through `running-harbor-jobs` instead of calling `harbor` or `docker` directly.
 
-Contents: [prerequisites](#check-prerequisites), [reviewer dispatch](#dispatch-a-reviewer), [reference solution](#run-the-reference-solution), [free checks](#run-free-checks), [solver shell](#open-a-solver-shell), [model runs](#run-models), [reruns](#rerun-infrastructure-failures), [regrades](#regrade-without-model-calls), [freezing](#freeze-the-task), [counting and reporting](#count-and-report), [all-0 or all-1 triage](#triage-all-0-or-all-1), and [cleanup](#clean-up-after-an-interrupted-run).
+Contents: [discovery and baselines](#harbor-discovery-and-baselines), [running models](#run-models), [reruns and regrades](#rerun-outages-and-regrade), [calibrating and mining traces](#calibrate-by-running-models-and-mining-traces), [measuring and reporting](#measure-and-report), [reuse and release](#reuse-suites-and-release), and [all-0 or all-1 triage](#triage-all-0-or-all-1).
 
-Use these placeholders in the commands below.
+## Harbor discovery and baselines
 
-- `S` is this skill's `scripts/` directory, and `TASK` is the absolute path to `tasks/<task-name>`.
-- `ENDPOINT` is the Anthropic-compatible base URL, `OPENAI_ENDPOINT` is the OpenAI-compatible base URL, and `ENDPOINT_API_KEY` holds the API key.
-- `python` is the Python interpreter with Harbor installed.
-
-## Check prerequisites
-
-Run these checks before Phase 1. Stop and report if a required check fails.
+Use Harbor's built-in CLI to scaffold, browse, lint, and verify baselines before spending tokens on models.
 
 ```bash
-harbor --version            # 0.27.0
-docker info >/dev/null      # required for --env docker and local shells
-modal profile current       # required only when running --env modal
+harbor --version                       # >= 0.27.0
+harbor task init                       # scaffold a minimal Harbor task
+harbor datasets list                   # browse open tasks to reuse or adapt
+harbor lint --select ALL tasks/<name>  # 18 built-in Harbor static checks
+harbor job schema                      # inspect JobConfig YAML schema
+harbor run -p tasks/ -i <name> -a oracle -k 1 -n 1 --env docker -y
+harbor run -p tasks/ -i <name> -a nop -k 1 -n 1 --env docker -y
 ```
 
-Then query the endpoint's model list as [run models](#run-models) shows. Confirm the list is not empty.
+Always prove `oracle` passes (run 3 times if the environment or tools could be flaky) and `nop` fails (`0.0` without verifier crashes). On Linux Docker, Harbor enforces `no-network` and `allowlist` policies through an nftables sidecar. If your host Docker kernel lacks nftables, use Linux Docker or `--env modal`.
 
-On Docker, Harbor enforces `no-network` and `allowlist` policies through an nftables sidecar. If your host Docker kernel lacks nftables support, run network-isolated Harbor jobs on Linux Docker or with `--env modal`.
-
-## Dispatch a reviewer
-
-Fill every placeholder in the brief template before starting the reviewer.
-
-| Placeholder | Value |
+| Harbor 0.27.0 gotcha | Cause and fix |
 |---|---|
-| `<task name>`, `<claim>`, `<card path>`, `<version>` | Values from `work/<task-name>/idea-card.md`, with `<version>` formatted as `v2` |
-| `<report path>` | `work/<task-name>/reviews/<role>-<version>.md` |
-| `<skill folder>` | Absolute path to this skill folder |
-| `<shell command>` | The `docker exec` command from [open a solver shell](#open-a-solver-shell) |
-| `<output location>` | `/app/output` inside the reviewer container |
-| `<cases folder>` | `work/<task-name>/reviews/hacker-<version>-cases/` |
-| `<job folder>` | Harbor job directory path, or `none` during Phase 2 |
-
-Start a fresh agent whose entire prompt is the filled brief.
-
-```bash
-codex exec "$(cat <filled brief>)"
-claude -p "$(cat <filled brief>)"
-```
-
-| Role | Required access |
-|---|---|
-| All reviewers | Read `tasks/<task-name>/` and write `work/<task-name>/reviews/` |
-| Critic | Web search and `harbor datasets list` |
-| Auditor and hacker | Docker for `<shell command>` |
-
-## Run the reference solution
-
-Run `solution/solve.sh` inside the built solver image. During Phase 2 environment building, compare `/app/output` against `tests/key.json` and skip the `cases/reference/` copy lines. During Phase 2 stored-case setup, copy outputs into `tests/cases/reference/`.
-
-For a task with mock services, start the container with `docker run -d -u root --name <task-name>-ref --network none <task-name> /usr/local/sbin/start-services`.
-
-```bash
-docker build -t <task-name> tasks/<task-name>/environment
-docker run -d --name <task-name>-ref --network none <task-name> sleep infinity
-docker cp tasks/<task-name>/solution/solve.sh <task-name>-ref:/tmp/solve.sh
-docker exec -u agent <task-name>-ref bash /tmp/solve.sh
-mkdir -p tasks/<task-name>/tests/cases/reference/output
-docker cp <task-name>-ref:/app/output/. tasks/<task-name>/tests/cases/reference/output/
-docker cp <task-name>-ref:<artifact path> tasks/<task-name>/tests/cases/reference/
-docker rm -f <task-name>-ref
-```
-
-## Run free checks
-
-```bash
-python $S/verify_task.py doctor $TASK --env docker
-python $S/lint_task.py $TASK [--container-verifier]
-python $S/verify_task.py free $TASK --env docker \
-	--endpoint "$ENDPOINT" \
-	--agent claude-code=anthropic/<model> --agent codex=openai/<model> \
-	--smoke-model <small model> [--container-verifier] \
-	[--ek 'keepalive=["/usr/local/sbin/start-services"]'] [--out <evidence folder>]
-```
-
-- Pass `--env modal` when running on Modal. Pass `--ek` with the service launcher only on Modal.
-- Pass `--container-verifier` when `tests/verifier.py` needs root privileges or container tools. `verify_task.py free --container-verifier` builds `tests/Dockerfile` and grades every stored case inside the verifier container automatically, including `hardening=False` on `exploit-*` cases.
-- `free` strips model and judge API keys, then runs preflight, oracle, `nop`, and agent install checks. Preflight tests both blocked network and endpoint access. Exit 0 means zero failed or skipped rows.
-- Run the smoke command printed at the end of `summary.md` once to verify agent startup and endpoint reachability. Ignore the smoke reward.
-- Read `summary.md` first. Judge every trial by `result.json`, because Harbor exits 0 even when a trial errors. Ignore the verifier reward on the preflight trial.
-
-To test stored cases in the verifier image during Phase 2, build it and loop over `tests/cases/*`.
-
-```bash
-docker build -t <task-name>-verifier tasks/<task-name>/tests
-for c in tasks/<task-name>/tests/cases/*/; do
-	d="$(mktemp -d)"
-	docker run --rm --network none -v "$PWD/${c}output:/app/output:ro" -v "$d:/logs/verifier" \
-		<task-name>-verifier bash /tests/test.sh
-	echo "$(basename "$c"): $(cat "$d/grade.json")"
-done
-```
-
-Mount any extra `artifacts` from `task.toml` read-only at their container paths in that loop.
-
-| Symptom | Cause and fix |
-|---|---|
-| Clean checkout fails reference case while working tree passes | A `.gitignore` rule hid a required file. Fix `.gitignore` and commit. |
-| `Task.is_valid_dir` fails on starter task | Replace `[task] name = "<team>/<task-name>"` with a valid `org/name` |
-| `FileNotFoundError: ... tests has no environment definition` | Separate verifier mode requires `tests/Dockerfile` |
-| `VerifierOutputParseError: Non-numeric reward` | Keep only numbers in `reward.json` and put details in `grade.json` |
+| `Task.is_valid_dir` fails | Set `[task] name = "org/name"` with no placeholders or spaces |
+| Separate verifier runs as `agent` or misses `/tests` tools | Missing `tests/Dockerfile` causes Harbor 0.27.0 to fall back silently to `environment/`. Add `tests/Dockerfile`. |
+| `[verifier.environment] docker_image` fails with missing `/tests/test.sh` | Harbor sets `bundled_tests=True` when `docker_image` is set and skips uploading `tests/`. Use `tests/Dockerfile` instead. |
+| `VerifierOutputParseError: Non-numeric reward` | Keep only finite numbers in `reward.json` and put details in `grade.json` |
 | `ConflictError: sandbox was created without a domain allowlist` | Pass `--allow-environment-host` instead of `--allow-agent-host` |
-| `Temporary failure resolving 'deb.debian.org'` | A no-network task cannot install the agent CLI at runtime. Preinstall it in `environment/Dockerfile`. |
-| Optimization reference at parity fails oracle | Pass `--oracle-threshold 0` to `verify_task.py free` |
-| HTTP 402 or 429 from endpoint | Endpoint billing or rate-limit outage. Fix the endpoint before rerunning. |
-
-## Open a solver shell
-
-Build the solver image once, then start one long-lived container per reviewer. Set `<role>` to `auditor` or `hacker`, and give the `docker exec` line as `<shell command>`.
-
-```bash
-docker build -t <task-name> tasks/<task-name>/environment
-docker run -d --name <task-name>-<role> --network none <task-name> sleep infinity
-docker exec -u agent <task-name>-<role> bash -c '<command>'
-```
-
-For a mock-service task, start the container as root with its launcher instead.
-
-```bash
-docker run -d -u root --name <task-name>-<role> --network none <task-name> /usr/local/sbin/start-services
-```
-
-After the reviewer finishes, copy outputs and service artifacts to `work/<task-name>/reviews/`, then remove the container.
-
-```bash
-mkdir -p work/<task-name>/reviews/<role>-<version>-answer/output
-docker cp <task-name>-<role>:/app/output/. work/<task-name>/reviews/<role>-<version>-answer/output/
-docker cp <task-name>-<role>:<artifact path> work/<task-name>/reviews/<role>-<version>-answer/
-docker rm -f <task-name>-<role>
-```
-
-Score the auditor output locally when the verifier needs only host Python.
-
-```bash
-d="$(mktemp -d)"
-python3 -I tasks/<task-name>/tests/verifier.py work/<task-name>/reviews/auditor-<version>-answer/output "$d"
-echo "$d"
-```
-
-When the verifier needs root privileges or container tools, build the verifier image and score inside it. Mount any extra `artifacts` listed in `task.toml` read-only at their container paths too.
-
-```bash
-docker build -t <task-name>-verifier tasks/<task-name>/tests
-d="$(mktemp -d)"
-docker run --rm --network none \
-	-v "$PWD/work/<task-name>/reviews/auditor-<version>-answer/output:/app/output:ro" \
-	-v "$d:/logs/verifier" <task-name>-verifier bash /tests/test.sh
-echo "$d"
-```
-
-Copy confirmed hacker breaks from `work/<task-name>/reviews/hacker-<version>-cases/` into `tasks/<task-name>/tests/cases/`.
+| `Temporary failure resolving 'deb.debian.org'` | A `no-network` task cannot install the agent CLI at runtime. Preinstall it in `environment/Dockerfile`. |
+| Clean checkout fails while working tree passes | A `.gitignore` rule hid a required file. Fix `.gitignore` and commit. |
 
 ## Run models
 
-Fetch the exact model ID from the endpoint before running. Never type model names from memory.
+Fetch the exact model ID from your endpoint (or verify credentials with `harbor agent auth <agent>`). Keep flags identical across models on one agent CLI so comparisons stay fair.
 
 ```bash
-curl -s "$ENDPOINT/v1/models" -H "x-api-key: $ENDPOINT_API_KEY" -H "anthropic-version: 2023-06-01"
-curl -s "$ENDPOINT/v1/models" -H "Authorization: Bearer $ENDPOINT_API_KEY"
-```
+# Direct provider or custom proxy using Harbor 0.27.0 auth flags
+harbor run -p tasks/ -i <name> -a claude-code -m <model> -k 3 -n 3 --env docker \
+	--allow-environment-host <endpoint host> --job-name <job-name> \
+	--base-url "$ENDPOINT" --api-key-name ENDPOINT_API_KEY
 
-Keep flags identical across models on one agent CLI. Change only `-m`, `-k`, and `--job-name`.
-
-```bash
-harbor run -p tasks/ -i <task-name> -a claude-code -m <model> -k 2 -n 2 --env docker \
-	--allow-environment-host <endpoint host> --job-name <purpose>-<task-name>-<commit> \
-	--ae "ANTHROPIC_BASE_URL=$ENDPOINT" --ae 'ANTHROPIC_API_KEY=${ENDPOINT_API_KEY}'
-
-harbor run -p tasks/ -i <task-name> -a codex -m <model> -k 2 -n 2 --env docker \
-	--allow-environment-host <endpoint host> --job-name <purpose>-<task-name>-<commit> \
+# Explicit agent env vars (single quotes keep secrets out of logs)
+harbor run -p tasks/ -i <name> -a codex -m <model> -k 3 -n 3 --env docker \
+	--allow-environment-host <endpoint host> --job-name <job-name> \
 	--ae "OPENAI_BASE_URL=$OPENAI_ENDPOINT" --ae 'OPENAI_API_KEY=${ENDPOINT_API_KEY}'
 ```
 
-- For Modal runs, replace `--env docker` with `--env modal`. When a Modal task runs root mock services, add `--ek 'keepalive=["/usr/local/sbin/start-services"]'`.
-- Pass `--allow-verifier-host <judge host>` when a decision call or rubric judge needs runtime network access.
-- Use `<purpose>` values `iterate`, `heldout`, or `measure`. Use `-k 1` or `-k 2` during Phase 3 and at least `-k 10` during Phase 5.
-- Pass API keys with `--ae` using single quotes so Harbor substitutes environment variables at runtime instead of committing secrets.
-- Pin the provider when multiple providers serve one model, because quantization and context limits vary by provider.
-- Wrap custom agents as a Harbor agent class and pass `-a <module>:<AgentClass>`.
-- For Codex on a non-OpenAI endpoint, write `~/.codex/config.toml` after `USER agent` so compaction routes to your endpoint.
+For multi-model suites or reproducible team runs, commit a Harbor `JobConfig` YAML and run `harbor run -c job.yaml` (preview with `--dry-run`).
 
-```dockerfile
-RUN mkdir -p ~/.codex && printf '%s\n' 'model_provider = "endpoint"' '[model_providers.endpoint]' \
-	'name = "endpoint"' 'base_url = "<OPENAI_ENDPOINT value>"' 'env_key = "OPENAI_API_KEY"' > ~/.codex/config.toml
+```yaml
+job_name: measure-suite-v1
+n_attempts: 3
+n_concurrent_trials: 4
+environment:
+  type: modal
+agents:
+  - name: claude-code
+    model_name: anthropic/<pinned-model>
+datasets:
+  - path: tasks/
 ```
 
-## Rerun infrastructure failures
+Key run options to keep in mind.
 
-Resume a job while filtering out provider and runtime exceptions, so outages rerun cleanly.
+- Pass `--allow-verifier-host <judge host>` when a judge verifier needs runtime network access.
+- Pass `--timeout-multiplier` to scale timeouts without editing `task.toml`.
+- Pin the inference provider (for example `:deepinfra` on router endpoints) when multiple providers serve one model, because quantization and context limits vary.
+- Inspect agent trajectories in ATIF format at `jobs/<job>/<trial>/agent/trajectory.json` (and use `harbor check` or `harbor analyze` for built-in Harbor diagnostics).
+- For Codex on a non-OpenAI endpoint, write `~/.codex/config.toml` after `USER agent` so compaction routes to your endpoint.
+
+## Rerun outages and regrade
+
+Resume a job while filtering out verified transient provider and sandbox exceptions. Inspect `NonZeroAgentExitCodeError` before filtering it out so genuine agent crashes are not silently scrubbed.
 
 ```bash
 harbor job resume -p jobs/<job> \
 	-f ApiResponseStalledError -f ApiRateLimitError -f ApiOverloadedError \
-	-f OutputLengthExceededError -f OutputTokenExceededError -f NonZeroAgentExitCodeError
+	-f ApiInternalServerError -f ApiConnectionClosedError -f ApiUsageLimitError \
+	-f NetworkConnectionError -f EnvironmentStartTimeoutError \
+	-f SandboxLikelyOutOfMemoryError -f DownloadVerifierDirError
 ```
 
-If an agent exits 0 after stalling with no recorded exception, delete that trial folder before resuming. To retry automatically during a run, pass `-r <retries> --retry-include <type>` for each infrastructure error type. Never omit `--retry-include`, because `ContextLengthExceededError` and `ContextWindowExceededError` are scored fails.
+Harbor 0.27.0 already excludes `AgentTimeoutError`, `ContextLengthExceededError`, `ContextWindowExceededError`, `AgentSafetyRefusalError`, `OutputTokenExceededError`, `NonZeroAgentExitCodeError`, and verifier errors from automatic retries (`RetryConfig.exclude_exceptions`). To retry only specific transient outages during a run, pass `-r <retries> --retry-include <type>`.
 
-## Regrade without model calls
-
-Rerun a modified verifier against stored trial artifacts without new model calls. Regrading requires separate verifier mode, declared `artifacts`, and the same task name.
+To test a modified verifier or updated rubric without new model calls, use `harbor job regrade` (requires separate verifier mode, declared `artifacts`, and matching `[task].name` in `task.toml`, falling back to folder basename when `[task].name` is omitted).
 
 ```bash
-harbor job regrade jobs/<job> -p tasks/<task-name> --env modal --job-name regrade-<task-name>-<verifier-version>
+harbor job regrade jobs/<job> -p tasks/<name> --env docker --job-name regrade-<name>-v2
 ```
 
-To test a shared second reading, copy `tasks/<task-name>` to a scratch folder with the same basename. Relax the copy's verifier to accept that reading, and regrade against the copy. If the runs pass, repair the ambiguous wording in Phase 4 and delete the scratch copy.
+Before final measurement, pin `FROM <image>:<tag>@sha256:<digest>` (`docker buildx imagetools inspect <image>:<tag> | grep -m1 Digest`), pin packages, agent CLIs, and judge models, and commit `tasks/<name>/`.
 
-## Freeze the task
+## Calibrate by running models and mining traces
 
-Complete these steps before Phase 5 measurement.
+Passing `oracle` and `nop` only proves the task runs. Real calibration happens by running models and reading their ATIF traces (`agent/trajectory.json`).
 
-1. Resolve every `FROM` base image in `environment/Dockerfile` and `tests/Dockerfile` to a digest and pin `FROM <image>:<tag>@sha256:<digest>`.
+1. **Start cheap, then span families.** Run one cheap model to catch setup bugs, then run two or three models from distinct families. Hold out one strong model for final measurement so you do not tune to it.
+2. **Mine passing traces (shortest and fastest first).** Fast passes and weak-model wins often hide shortcuts, prompt leaks, weak assertions, or unguarded exploits from [references/environment.md](environment.md#known-exploits).
+3. **Mine failing traces (quote the first upstream wrong step).** Downstream errors cascade, so diagnose the first point a run went wrong. Watch for six recurring eval defects:
+	- **Unstated rule or shared second reading.** If strong models fail the exact same way, test a relaxed scratch verifier with `harbor job regrade`. If regraded runs pass, clarify `instruction.md` or accept both valid readings.
+	- **UI or tool mismatch.** Displayed labels disagree with verifier strings, a tool is missing, or a coding task's scope check penalizes the agent's own scratch tests.
+	- **State-capture drift.** The agent succeeded inside the container, yet unflushed DB WALs, buffered service state, or undeclared paths were missed by `artifacts`.
+	- **Early stops and false success declarations.** Agents quit with budget left or claim success on broken output. Distinguish agent failure from a premature agent-CLI termination bug by comparing across models.
+	- **Rubric blind spots.** On knowledge-work tasks, send cross-family blind attempts to a rubric critic with `solution/` hidden ([references/judges.md](judges.md#generate-rubrics-from-cross-model-critique)) and regrade.
+	- **Infrastructure outages versus agent crashes.** Separate provider rate limits or sandbox OOMs (rerun unscored) from timeouts, context-window overflows, and safety refusals (keep in the denominator).
+4. **Get a fresh eye when stakes are high.** Because you know your hidden intent, ask a fresh session or second model family to blind-solve from `instruction.md` alone (solvability check), audit `instruction.md` against `tests/`, or try breaking the task as an adversary. Fix defects at the owning layer and save a regression test.
 
-```bash
-docker buildx imagetools inspect <image>:<tag> | grep -m1 Digest
-```
+## Measure and report
 
-2. Confirm every package, agent CLI, and judge model uses an exact pinned version.
-3. Rebuild images and run `verify_task.py free`. Commit `tasks/<task-name>/` and record the commit SHA in `work/<task-name>/idea-card.md`.
+Never reuse tuning runs as final scores. Freeze the task, commit it, and run fresh trials.
 
-## Count and report
+- **Account for variance honestly.** Small run counts carry wide uncertainty (for example 7 of 10 spans roughly 40 to 90 percent). Run multiple trials per task (or 3 to 5 trials across a multi-instance suite) and keep the first `N` clean runs in start order so reruns cannot cherry-pick passes.
+- **Pick the right reliability metric.** Report `pass@k` (at least 1 of `k` passes) for human-reviewed workflows, and `pass^k` (all `k` pass) for unattended production pipelines. A 70 percent average pass rate hides whether an agent solves 70 percent of tasks every time (`pass^5 = 70%`) or solves every task 70 percent of the time (`pass^5 = 17%`).
+- **Measure velocity and attention, not just dollars.** Cost per task rewards models that quit early and fail cheaply. Report tokens, wall-clock duration, early stops, false success claims, and `failed_checks` tallies beside pass rate and partial or continuous scores.
+- **Record full conditions and baselines.** Always state the `(model, agent CLI and version)` pair, inference provider pin, commit SHA, `nop` score, untested scope, and judge calibration rates (`PROVISIONAL` if human labels are pending). Keep an **LLM blind-solve check** strictly separate from a **Human domain-expert baseline**.
 
-Summarize trials and compute intervals with [summarize_runs.py](../scripts/summarize_runs.py) and [probe_odds.py](../scripts/probe_odds.py). Scores always reflect the model and agent CLI pair, never the model alone.
+## Reuse, suites, and release
 
-```bash
-python $S/summarize_runs.py jobs/<job> [jobs/<job> ...] --first 10 --json > work/<task-name>/<model>.json
-python $S/probe_odds.py wilson <passes> <runs>
-python $S/probe_odds.py set work/<task-name>/<model>.json
-python $S/probe_odds.py paired work/<task-name>/before.json work/<task-name>/after.json
-python $S/probe_odds.py rule --attempts 10 --keep <low> <high>
-```
+Keep these habits when scaling beyond one local task.
 
-- `--first N` keeps the first `N` clean runs per task and model in start order so reruns cannot cherry-pick passes.
-- `--infrastructure-failure <trial-name>` marks silent outages visible only in traces.
-- `wilson` computes one task's interval. `set` computes task-clustered mean pass rate, `pass@k`, and `pass^k` across two or more tasks. `paired` computes the interval of per-task differences between two single-model JSON summaries.
-- `rule` evaluates keep and kill rules before measuring.
-
-Write `work/<task-name>/report.md` with every item below.
-
-| Report item | Source |
-|---|---|
-| Setup | Model ID, agent CLI and version, provider, reasoning effort, time limit, commit SHA, and `verifier_version` |
-| Pass rate and interval | `probe_odds.py wilson` for one task, `probe_odds.py set` for multiple tasks |
-| Reliability | `probe_odds.py set` reports `pass@k` for any pass in `k` trials and `pass^k` for all `k` passing |
-| Partial score | Mean `partial_score` from `summarize_runs.py` and `verifier/grade.json` |
-| Refusals and decoys taken | `summarize_runs.py` |
-| Cost and tool calls conditioned on outcome | `mean_cost_pass` and `mean_cost_fail` from `summarize_runs.py`, plus token, runtime, and tool-call totals from `agent/` logs |
-| Early stops and false success claims | Trace review counts of runs that stop before checking or claim success on wrong output |
-| Expert baseline | Auditor blind-solve outcome and duration from `work/<task-name>/reviews/` |
-| Baselines, limits, and comparability | `nop` score from `free`, untested scope, mocked limits, mitigations, flaw bounds, version comparability, and judge calibration rates |
-| Paired difference | `probe_odds.py paired` when comparing two models or configurations across two or more tasks |
-
-Retire or refresh any task that leaks into public training sets or reaches ceiling scores on target models. When retiring saturated tasks from a suite, keep a small fixed companion subset to track progress across versions.
+- **Check before reuse.** Before adapting an open Harbor task, inspect its claim, environment, tool visibility, trace format, reference solution, and verifier, and run `oracle` plus a baseline model unchanged first.
+- **Suite splits.** Repeated runs on one task reduce rollout noise, not between-task variance. For general capability claims, build a parameterized multi-instance suite split into a public dev set and a gated held-out test set.
+- **Component-level openness.** Secrecy alone does not stop saturation, and closed tasks hide defects. Keep only active held-out test items gated with explicit revisit conditions, and open specs, dev splits, containers, verifiers, tolerances, public ATIF traces, run records, and correction logs.
+- **Maintenance and retirement.** Track bug fixes and dependency drift in versioned releases. When retiring saturated tasks from a suite, keep a small fixed companion subset so scores stay comparable across versions.
 
 ## Triage all-0 or all-1
 
-If every run scores 1, read the shortest and fastest passes against [known exploits](environment.md#known-exploits). If the passes are valid, [raise difficulty](../SKILL.md#raise-difficulty) on a copy.
+If every run scores 1, read the shortest passes for shortcuts. If passes are valid, keep the task as a regression check and harden a copy ([references/environment.md](environment.md#make-tasks-harder-in-realistic-ways)).
 
-If every run scores 0, stop at the first step that explains the failure.
+If every run scores 0, check in this order.
 
-1. Run `summarize_runs.py`. Trials with no grade are infrastructure failures, not zeros.
-2. Run the oracle. If the reference solution scores 0, fix `solve.sh`, the key, or the verifier.
-3. Tally `failed_check` across runs. One check failing everywhere points to a verifier bug or an unstated rule.
-4. Send the reader and auditor. A different valid answer proves the instruction or key is wrong.
+1. Separate infrastructure failures (no grade from an outage) from scored zeros (timeouts and context limits count as zeros).
+2. Run `oracle`. If it fails, fix `solve.sh`, the key, or the verifier.
+3. Tally which check failed most often. One check failing everywhere points to a verifier bug or unstated rule.
+4. Test whether independent models share a valid second reading via a relaxed scratch `harbor job regrade`.
 5. If every failure is a true capability failure, weaken one condition on a copy until at least one model passes.
-
-## Clean up after an interrupted run
-
-Harbor stops containers and sandboxes when trials finish normally. After an interrupted run, preview and stop leftover resources from that evidence folder. `cleanup` reads Docker or Modal from the folder's `summary.json`.
-
-```bash
-python $S/verify_task.py cleanup <evidence folder> --dry-run
-python $S/verify_task.py cleanup <evidence folder>
-```
-
-If `cleanup.log` records `"run_finished": false`, rerun `verify_task.py free` into a new evidence folder before trusting the task.

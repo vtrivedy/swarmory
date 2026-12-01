@@ -58,33 +58,39 @@ Without Docker, Modal, or Harbor:
 
 ## Minimal Harbor Task Layout
 
+For task authoring principles, isolation defaults, and verifier patterns, see `eval-factory`.
+
 `tasks/my-task/task.toml`:
 
 ```toml
-version = "1.0"
+schema_version = "1.4"
+artifacts = ["/app/output"]
+
+[task]
+name = "team/my-task"
 
 [verifier]
+environment_mode = "separate"
 timeout_sec = 60.0
 
 [agent]
+user = "agent"
 timeout_sec = 180.0
 
 [environment]
+network_mode = "no-network"
 cpus = 1
 memory_mb = 1024
 ```
 
 `tasks/my-task/tests/test.sh`:
 
-```sh
-#!/bin/sh
-set -u
+```bash
+#!/bin/bash
+set -euo pipefail
 mkdir -p /logs/verifier
-if python3 -m pytest /tests/test_outputs.py -q; then
-  echo 1 > /logs/verifier/reward.txt
-else
-  echo 0 > /logs/verifier/reward.txt
-fi
+rm -f /logs/verifier/reward.json /logs/verifier/reward.txt /logs/verifier/grade.json
+python3 -I /tests/verifier.py /app/output /logs/verifier
 ```
 
-Harbor expects `instruction.md`, `environment/Dockerfile`, `solution/solve.sh` (used by `--agent oracle`), and `tests/test.sh` writing `1` (pass) or `0` (fail) to `/logs/verifier/reward.txt`.
+Harbor expects `instruction.md`, `environment/Dockerfile` (or `environment/docker-compose.yaml`), `solution/solve.sh` (used by `--agent oracle`), and `tests/test.sh` writing finite numeric rewards to `/logs/verifier/reward.json` (or `1` / `0` to `/logs/verifier/reward.txt`).
