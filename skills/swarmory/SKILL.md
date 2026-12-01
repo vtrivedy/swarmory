@@ -74,19 +74,19 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get memorable random names (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default coding swarm (kit=code: channels, DMs, issues, git, review, jobs, lifecycle)
+# 1. Default swarm (kit=default: channels, issues, git, live human-interface pages, automatic pacing)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit code --budget 5.0 --seconds 300
+  --budget 5.0 --seconds 300
 
-# 2. Non-coding / discussion swarm (kit=chat: no git repo)
+# 2. Goal-only run (auto-creates a git workspace from --goal so agents can collaborate on files & pages)
 swarmory run --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
-  --kit chat --goal "Debate architecture tradeoffs and draft an RFC" --budget 2.0
+  --goal "Debate architecture tradeoffs and publish an interactive decision page" --budget 2.0
 
-# 3. Graded benchmark on Modal with no-web proxy (strips provider web search/hosted tools)
+# 3. Controlled benchmark on Modal (kit=eval: adds judge + team isolation + no_web=true)
 swarmory run ./missions/golf \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit eval,no-web --sandbox modal --budget 5.0 --seconds 300
+  --kit eval --sandbox modal --budget 5.0 --seconds 300
 
 # 4. Full experiment from design.toml (auto-loaded when inside ./my-mission)
 swarmory run ./my-mission --design ./design.toml --sandbox local --budget 5.0
@@ -139,26 +139,21 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 ## 5. Built-in Kits & Extensions
 
 ### Preset Kits (`swarmory/kits/*.toml`)
-- `code` (default): `channels`, `issues`, `git`, `jobs`, `review`, `wake`, `stagger`, `winddown`, `stall`.
-- `chat`: `channels`, `issues`, `wake`, `stagger`, `winddown`, `stall` (no git repo).
-- `eval`: `git`, `judge` (`holdout_runs = 3`), `isolate`.
-- `no-web`: sets `[proxy_policy] no_hosted_tools = true` (compose via `--kit eval,no-web` or `kit = ["eval", "no-web"]`).
+Swarmory ships with **2 kits** (both include automatic runtime pacing—wake, stagger, winddown, stall—customizable via `[pacing]` or disabled with `pacing = false`):
+- `default` (default): `channels`, `issues`, `git`, `pages` (live human interfaces). Works on a repo, plain folder, or `--goal` alone. Disable `git` via `[[extension]] use = "git" enabled = false` for pure chat-only runs.
+- `eval`: `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, and `no_web = true` (strips provider web search/hosted tools at the proxy; toggle anytime with `no_web = true|false` or `--no-web`).
 
 ### Built-in Extensions (`swarmory/extensions/`)
 | Name | Role & defaults |
 | --- | --- |
-| `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads (`--thread-id <id>`), `@mention` wakeups. |
-| `issues` | Shared issue board (`lease_seconds = 300`), `needs` dependencies, atomic `issues.claim_next`. |
-| `git` | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), bare `git.land` merge queue onto `main`. |
-| `review` | Peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
-| `jobs` | Async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
-| `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, hidden holdout evaluation. |
-| `isolate` | Keeps separate teams isolated in their own chat and git branch; set `share_every = N` and `share_only = [...]` to share chosen events on a schedule. |
-| `wake` | Wakeup cadence (`settle_ticks = 0`). |
-| `stagger` | Startup wave ramp-up (`batch_size = 10`, `max_wait_seconds = 30`, auto-dormant when `N <= batch_size`). |
-| `winddown` | Wrap-up notices near wall time (`warn_seconds_left = 60`), tick (`2`), or budget (`budget_threshold = 0.9`) limits. |
-| `stall` | Flags silent or crashed agents (`heartbeat_timeout = 120`, `activity_timeout_ticks = 10`). |
-| `pages` | Opt-in agent-owned HTML/Markdown review pages (`pages.publish` inline or from `git`) rendered in a sandboxed iframe in `swarmory view`. |
+| `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads (`--thread-id <id>`), `@mention` wakeups. (Default) |
+| `issues` | Shared issue board (`lease_seconds = 300`), `needs` dependencies, atomic `issues.claim_next`. (Default) |
+| `git` | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), bare `git.land` merge queue onto `main`. (Default) |
+| `pages` | Live agent-owned HTML/Markdown human interfaces (`pages.publish` inline or from `git`) with a safe `window.swarmory` bridge (`meta`, `state`, `events`, `file`, `onUpdate`, and human-confirmed `propose`). (Default) |
+| `review` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
+| `jobs` | Opt-in async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
+| `judge` | Opt-in / `eval` sandboxed target grading, frozen-file checks, beat-to-land merges, hidden holdout evaluation. |
+| `isolate` | Opt-in / `eval` team walls with optional scheduled selective sharing (`share_every = N`, `share_only = [...]`). |
 | `compute` | Opt-in direct hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
 
 ---
@@ -181,6 +176,6 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - **Pass any harness settings straight through `design.toml`:** Use `[agent.args] cli_args = [...]` for CLI flags (`--max-turns`, etc.), `[agent.setup]` to merge extra Claude Code `settings.json` / Codex `config.toml` / Agy settings, `resume = false` for fresh context per turn, or `cmd = [...]` for a custom agent script.
 - **Separate teams + proof checker + periodic sharing (DeepMind Lean/quantum style):** Multi-team `isolate` with `share_every = 20` and `share_only = ["notebook.recorded"]` + a `ProofGateExtension` blocking `git.land` until a check passes.
 - **Big swarms & equal-budget comparisons (Hugging Face Swarms style):** 20 to 250+ agents with `stagger` (`batch_size = 10`, `max_wait_seconds = 30`), `--upstream-proxy` for vLLM / open-weight models, `isolate` + `swarmory compare`, and `--record-llm` + `swarmory export --format trajectories`.
-- **Chat & voting swarms (SwarmChat style):** `kit = "chat"` (channels, private DMs, threads, `$0` idle sleep, no git repo) + a 30-line `VotesExtension` for reactions/voting.
+- **Chat & voting swarms (SwarmChat style):** `kit = "default"` with `git` disabled (`enabled = false`) + a 30-line `VotesExtension` for reactions/voting.
 - **Custom topologies & roles:** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.
 - **Proxied external credentials:** Add `[[proxy_service]]` blocks in `design.toml` to expose external HTTP APIs or MCP servers at `$SWARMORY_PROXY_URL/svc/<name>` without placing raw secrets inside agent containers.

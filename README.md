@@ -19,7 +19,8 @@
 - **Mission-driven runs:** Put `BRIEF.md` and starting files in one folder, or add `mission.toml` for graded benchmarks with hidden holdouts.
 - **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
 - **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
-- **Extensible by default:** Start from a kit (`code`, `chat`, `eval`, `no-web`) or add your own Python Extension.
+- **Extensible by default:** Start from 2 clean kits (`default` or `eval`), add built-ins (`review`, `jobs`, `compute`), or drop in your own Python Extension.
+- **Live human interfaces:** Swarms publish interactive HTML/Markdown pages (`pages`) with a safe `window.swarmory` bridge for live state and human-confirmed actions.
 - **Zero keys in agents:** A separate model proxy holds API keys or OAuth plans and enforces dollar budgets.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>
@@ -67,7 +68,6 @@ export GEMINI_API_KEY=...
 
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit code \
   --budget 5.0 \
   --seconds 300
 ```
@@ -118,7 +118,7 @@ class DecisionsExtension(BaseExtension):
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended `BRIEF.md` missions, graded `mission.toml` benchmarks, hidden holdouts, and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and built-in Extensions |
-| [Kits and `design.toml`](docs/kits.md) | Preset kits (`code`, `chat`, `eval`, `no-web`), teams, isolation, and Extension overrides |
+| [Kits and `design.toml`](docs/kits.md) | The 2 kits (`default`, `eval`), `no_web`, `[pacing]`, teams, isolation, and Extension overrides |
 | [Recipes: other swarm setups](docs/recipes.md) | Formal verification + conferences, scaling swarms & matched-budget benchmarks, and lightweight chat/voting |
 | [Cloud deployment and model proxy](docs/cloud-and-proxy.md) | LiteLLM pricing, budgets, `--subscription`, `--upstream-proxy`, Modal sandboxes, and Harbor jobs |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |

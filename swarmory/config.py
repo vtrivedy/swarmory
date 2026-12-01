@@ -331,6 +331,39 @@ def load_mission(src: Path | dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+_PACING_SPECS: tuple[tuple[str, dict[str, Any], frozenset[str]], ...] = (
+    ("wake", {"settle_ticks": 0}, frozenset({"settle_ticks", "cooldown_ticks", "max_turns", "wake_channels"})),
+    ("stagger", {"batch_size": 10, "max_wait_seconds": 30}, frozenset({"batch_size", "max_wait_seconds"})),
+    ("winddown", {"warn_seconds_left": 60, "ticks_left": 2, "budget_threshold": 0.9}, frozenset({"warn_seconds_left", "ticks_left", "budget_threshold"})),
+    ("stall", {"heartbeat_timeout": 120, "activity_timeout_ticks": 10}, frozenset({"heartbeat_timeout", "activity_timeout_ticks"})),
+)
+_ALL_PACING_KEYS = frozenset().union(*(keys for _, _, keys in _PACING_SPECS))
+
+
+def _expand_pacing(raw_pacing: Any, *, enabled_by_kit: bool) -> list[dict[str, Any]]:
+    if raw_pacing is False:
+        return []
+    if raw_pacing is None:
+        if not enabled_by_kit:
+            return []
+        overrides: dict[str, Any] = {}
+    elif raw_pacing is True:
+        overrides = {}
+    elif isinstance(raw_pacing, dict):
+        _strict(raw_pacing, set(_ALL_PACING_KEYS), set(), "design.pacing")
+        overrides = raw_pacing
+    else:
+        raise ConfigError("design.pacing: expected bool or table")
+    out: list[dict[str, Any]] = []
+    for ext_name, defaults, keys in _PACING_SPECS:
+        cfg = {"use": ext_name, **defaults}
+        for k in keys:
+            if k in overrides:
+                cfg[k] = overrides[k]
+        out.append(cfg)
+    return out
+
+
 def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     exts = list(design.get("extension") or [])
     kits: list[str] = []
@@ -343,25 +376,28 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         else:
             raise ConfigError(f"design.kit: expected string or list of strings, got {raw_kit!r}")
     defaults: dict[str, Any] = {}
-    if not kits:
-        return exts, defaults
-    kdir = KITS_DIR if kits_dir is None else Path(kits_dir)
     expanded: list[dict[str, Any]] = []
-    for kname in kits:
-        if type(kname) is not str or not KIT_RE.match(kname):
-            raise ConfigError(f"design.kit: invalid kit name {kname!r}")
-        kfile = kdir / f"{kname}.toml"
-        if not kfile.is_file():
-            raise ConfigError(f"design.kit: unknown kit {kname!r}")
-        kdata = tomllib.loads(kfile.read_text())
-        _strict(kdata, {"extension", "proxy_policy", "limits", "isolate"}, {"extension"}, f"kit.{kname}")
-        expanded.extend(kdata["extension"])
-        for opt_k in ("proxy_policy", "limits", "isolate"):
-            if opt_k in kdata:
-                defaults[opt_k] = kdata[opt_k]
+    if kits:
+        kdir = KITS_DIR if kits_dir is None else Path(kits_dir)
+        for kname in kits:
+            if type(kname) is not str or not KIT_RE.match(kname):
+                raise ConfigError(f"design.kit: invalid kit name {kname!r}")
+            kfile = kdir / f"{kname}.toml"
+            if not kfile.is_file():
+                raise ConfigError(f"design.kit: unknown kit {kname!r}")
+            kdata = tomllib.loads(kfile.read_text())
+            _strict(kdata, {"extension", "proxy_policy", "limits", "isolate", "no_web", "pacing"}, {"extension"}, f"kit.{kname}")
+            expanded.extend(kdata["extension"])
+            for opt_k in ("proxy_policy", "limits", "isolate", "no_web", "pacing"):
+                if opt_k in kdata:
+                    defaults[opt_k] = kdata[opt_k]
+    raw_pacing = design.get("pacing", defaults.get("pacing"))
+    pacing_exts = _expand_pacing(raw_pacing, enabled_by_kit=bool(kits))
+    if not expanded and not pacing_exts:
+        return exts, defaults
     merged: list[dict[str, Any]] = []
     idx_by_use: dict[str, int] = {}
-    for ex in expanded + exts:
+    for ex in expanded + pacing_exts + exts:
         if isinstance(ex, dict) and isinstance(ex.get("use"), str):
             use = ex["use"]
             if use in idx_by_use:
@@ -458,12 +494,13 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
-        "proxy_policy", "proxy_service", "isolate", "record_deliveries", "rng_seed",
-        "sandbox", "midturn_inbox", "prices",
+        "proxy_policy", "proxy_service", "isolate", "no_web", "pacing",
+        "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
     }
     _strict(data, allowed, set(), "design")
-    if "midturn_inbox" in data and type(data["midturn_inbox"]) is not bool:
-        raise ConfigError("design.midturn_inbox: expected bool")
+    for bk in ("midturn_inbox", "no_web"):
+        if bk in data and type(data[bk]) is not bool:
+            raise ConfigError(f"design.{bk}: expected bool")
     if "prices" in data and not isinstance(data["prices"], dict):
         raise ConfigError("design.prices: expected table")
     sandbox = load_sandbox(data["sandbox"]) if "sandbox" in data else None
@@ -484,7 +521,12 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
             raise ConfigError(f"design.extension[{i}].use: invalid extension spec {use!r}")
     merged_limits = {**(kit_defaults.get("limits") or {}), **(data.get("limits") or {})}
     limits = load_limits(merged_limits)
+    eff_no_web = bool(data["no_web"]) if "no_web" in data else bool(kit_defaults.get("no_web", False))
     merged_policy = {**(kit_defaults.get("proxy_policy") or {}), **(data.get("proxy_policy") or {})}
+    if eff_no_web and "no_hosted_tools" not in (data.get("proxy_policy") or {}):
+        merged_policy["no_hosted_tools"] = True
+    elif data.get("no_web") is False and "no_hosted_tools" not in (data.get("proxy_policy") or {}):
+        merged_policy.pop("no_hosted_tools", None)
     proxy_policy = load_proxy_policy(merged_policy)
     proxy_services = load_proxy_services(data.get("proxy_service"))
     agents = expand_agents(data)
@@ -498,10 +540,11 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     if sandbox is not None:
         out["sandbox"] = sandbox
     out["isolate"] = bool(data.get("isolate", kit_defaults.get("isolate", False)))
+    out["no_web"] = bool(proxy_policy.get("no_hosted_tools", eff_no_web))
     return out
 
 
-def parse_agents_spec(agents: str, kit: str = "code", *, seed: int | None = None) -> dict[str, Any]:
+def parse_agents_spec(agents: str, kit: str = "default", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
     entries: list[tuple[str, str, int]] = []
     for raw in (x.strip() for x in agents.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
@@ -523,6 +566,9 @@ def parse_agents_spec(agents: str, kit: str = "code", *, seed: int | None = None
         for harness, model, count in entries
         for _ in range(count)
     ]
-    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["code"]
+    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["default"]
     kit_val: Any = kits[0] if len(kits) == 1 else kits
-    return {"tick": {"driver": "timer", "interval_seconds": 30}, "team": [{"name": "default", "branch": "main"}], "kit": kit_val, "agent": agent_list}
+    spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "team": [{"name": "default", "branch": "main"}], "kit": kit_val, "agent": agent_list}
+    if no_web is not None:
+        spec_out["no_web"] = bool(no_web)
+    return spec_out

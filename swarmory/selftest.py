@@ -15,7 +15,7 @@ from swarmory.server import create_app
 
 
 async def run_checks() -> dict[str, Any]:
-    """Verify chat (no git/mission), code (review.submit + git.land w/o judge), and eval (team isolation + external .py ext)."""
+    """Verify default kit (git.land + pages), no-git chat mode, and eval kit (team isolation + no_web + external ext)."""
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="swarmory-check-") as td:
         root = Path(td)
@@ -24,9 +24,10 @@ async def run_checks() -> dict[str, Any]:
             "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
-        # 1. Chat kit: NO store.git, NO mission.toml
+        # 1. Default kit with git disabled (chat-only mode: NO store.git, NO mission.toml)
         chat_design = load_design({
-            "kit": "chat",
+            "kit": "default",
+            "extension": [{"use": "git", "enabled": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
         }, kits_dir=KITS_DIR)
@@ -38,26 +39,29 @@ async def run_checks() -> dict[str, Any]:
             rt_chat.act("alice", json.dumps({"action": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
             rt_chat.act("alice", json.dumps({"action": "issues.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
             rt_chat.act("bob", json.dumps({"action": "issues.claim_next", "key": "i2", "body": {}}).encode())
+            rt_chat.act("alice", json.dumps({"action": "pages.publish", "key": "p1", "body": {"slug": "home", "title": "Home", "format": "markdown", "body": "# Hi", "pin": True}}).encode())
             assert rt_chat.exts.by_name["issues"].snapshot({}, rt_chat.view())["counts"]["claimed"] == 1
-            results.append({"name": "chat_no_git", "ok": True, "events": rt_chat.log.last_seq()})
+            assert rt_chat.exts.by_name["pages"].snapshot({}, rt_chat.view())["pinned"] == "home"
+            results.append({"name": "default_no_git_pages", "ok": True, "events": rt_chat.log.last_seq()})
         finally:
             rt_chat.close()
 
-        # 2. Code kit: review.submit + git.land advances main with NO judge
+        # 2. Default kit + opt-in review: review.submit + git.land advances main with NO judge
         seed_dir = root / "seed_repo"
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-        code_design = load_design({
-            "kit": "code",
+        default_design = load_design({
+            "kit": "default",
+            "extension": [{"use": "review", "require_review": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}],
         }, kits_dir=KITS_DIR)
         code_exts, code_hashes = load_extensions([
             ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git" else e)
-            for e in code_design["extension"]
+            for e in default_design["extension"]
         ])
         code_dir = root / "code_run"
-        rt_code = Runtime(code_dir, {**code_design, "run_id": "check-code", "config_hash": compute_config_hash(code_design, code_hashes)}, sec, extensions=code_exts)
+        rt_code = Runtime(code_dir, {**default_design, "run_id": "check-default", "config_hash": compute_config_hash(default_design, code_hashes)}, sec, extensions=code_exts)
         app_code = create_app(rt_code)
         try:
             async with app_code.router.lifespan_context(app_code):
@@ -86,11 +90,17 @@ async def run_checks() -> dict[str, Any]:
                 assert new_tip and new_tip != seed_tip
                 diff_txt = subprocess.run(["git", "--git-dir", str(code_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout
                 assert "VALUE = 2" in diff_txt
-                results.append({"name": "code_git_land_no_judge", "ok": True, "landed": new_tip[:8]})
+                results.append({"name": "default_git_land_review", "ok": True, "landed": new_tip[:8]})
         finally:
             rt_code.close()
 
-        # 3. Eval team isolation + external .py non-coding extension
+        # 3. Eval kit: no_web + team isolation + external .py extension
+        eval_cfg = load_design({
+            "kit": "eval",
+            "team": [{"name": "red"}, {"name": "blue"}],
+            "agent": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}],
+        }, kits_dir=KITS_DIR)
+        assert eval_cfg["no_web"] is True and eval_cfg["proxy_policy"].get("no_hosted_tools") is True
         ext_file = root / "s3_ext.py"
         ext_file.write_text(
             "from swarmory.core import BaseExtension, EmittedEvent\n"
@@ -122,7 +132,7 @@ async def run_checks() -> dict[str, Any]:
             rt_eval.act("b1", json.dumps({"action": "s3.submit", "key": "s2", "body": {"val": 0.3}}).encode())
             assert rt_eval.view(viewer_agent="r1").ext_state("s3") == [1.0]
             assert rt_eval.view(viewer_agent="b1").ext_state("s3") == [0.5]
-            results.append({"name": "eval_team_isolation_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})
+            results.append({"name": "eval_isolation_no_web_external_ext", "ok": True, "scores": {"red": 1.0, "blue": 0.5}})
         finally:
             rt_eval.close()
 

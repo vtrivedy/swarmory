@@ -271,7 +271,7 @@
     <ul id="ins-list">
       <li>Pure sync core: no <code>git</code>/<code>judge</code>/HTTP imports.</li>
       <li>1 Modal App with 2 disjoint ASGI functions: <code>proxy</code> (Volume-free, LLM keys only) and <code>server</code> (<code>max_containers=1</code>, zero LLM keys).</li>
-      <li><code>kits/chat.toml</code> runs git-free; <code>kits/code.toml</code> lands via bare <code>git.land</code> with no judge; <code>kits/eval.toml</code> enforces team isolation via <code>isolate</code>.</li>
+      <li><code>kits/default.toml</code> bundles channels, issues, git, and live human-interface pages (+ automatic pacing; disable <code>git</code> for git-free runs); <code>kits/eval.toml</code> adds <code>judge</code>, <code>isolate</code>, and <code>no_web = true</code>.</li>
     </ul>
   </aside>
 </div>
@@ -293,7 +293,7 @@ const INFO = {
     tags: [["flock cursor", "ok"], ["live traces", ""]],
     desc: "Drives each agent turn loop, heartbeats, conditional git setup, and line-aligned normalized trace streaming.",
     items: [
-      "Clones from static GET /seed.bundle ONLY when SWARMORY_HAS_GIT=1 (kits/chat.toml is 100% git-free).",
+      "Clones from static GET /seed.bundle ONLY when SWARMORY_HAS_GIT=1 (git can be disabled per design).",
       "Stamps meta.seen_cursor and meta.turn onto POST /act and POST /turn-end for delivery provenance.",
       "Flushes harness.parse() JSONL every ~2s to POST /traces/append; preserves sessions on transient 429/5xx."
     ]

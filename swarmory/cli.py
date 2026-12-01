@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_agent_token, resolve_op_target
-from swarmory.config import KITS_DIR, load_design, load_mission, parse_agents_spec
+from swarmory.config import KITS_DIR, load_design, load_mission, load_proxy_policy, parse_agents_spec
 from swarmory.core import Runtime
 from swarmory.reader import connect_sqlite_ro, effective_agent_state, fold_run_state
 from swarmory.registry import compute_config_hash, load_extensions
@@ -182,8 +182,11 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
                     args.design = str(cand_dir / "design.toml")
                     break
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
-    elif args.agents: design = load_design(parse_agents_spec(args.agents, kit=args.kit), kits_dir=KITS_DIR)
+    elif args.agents: design = load_design(parse_agents_spec(args.agents, kit=args.kit, no_web=(True if getattr(args, "no_web", False) else None)), kits_dir=KITS_DIR)
     else: raise SystemExit("error: specify --design <path> or --agents harness:model[=count]")
+    if getattr(args, "no_web", False) and not design.get("no_web"):
+        design["no_web"] = True
+        design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "no_hosted_tools": True})
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
@@ -565,7 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--mission", {"help": "Path to a mission directory or mission.toml"}),
         ("--design", {"help": "Path to a design.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "code", "help": "Kit preset(s) when using --agents, comma-separated (e.g. code, chat, eval,no-web; default: code)"}),
+        ("--kit", {"default": "default", "help": "Kit preset when using --agents: 'default' or 'eval' (default: default)"}),
+        ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped; omits clobbering design.toml)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
         ("--sandbox", {"choices": ("local", "modal"), "default": "local", "help": "Agent execution backend (default: local)"}),

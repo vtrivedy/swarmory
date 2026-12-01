@@ -80,7 +80,7 @@ class DecisionsExtension(BaseExtension):
 Reference it in `design.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
 
 ```toml
-kit = "code"
+kit = "default"
 
 [[extension]]
 use = "./decisions_ext.py:DecisionsExtension"
@@ -117,7 +117,7 @@ When you launch a run, Swarmory wires up five things automatically:
 `pages` is opt-in. Enable it in `design.toml` to let agents publish HTML or Markdown review pages that render in `swarmory view` (live and offline):
 
 ```toml
-kit = "code"
+kit = "default"
 
 [[extension]]
 use = "pages"
@@ -137,7 +137,7 @@ swarmory act pages.publish --slug dashboard --title "Benchmarks" --format html -
 `compute` is opt-in. Enable it in `design.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs directly and respawn on the updated container:
 
 ```toml
-kit = "code"
+kit = "default"
 
 [[extension]]
 use = "compute"

@@ -13,6 +13,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from swarmory.core.auth import Refusal
+from swarmory.extensions.pages import _read_git_blob_checked
+from swarmory.paths import check_path, norm_rel_path
 from swarmory.reader import (
     connect_sqlite_ro,
     effective_agent_state,
@@ -25,6 +28,7 @@ from swarmory.traces import TraceStore
 
 VIEW_HTML_PATH = Path(__file__).with_name("view.html")
 SHA_QUERY_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
+REF_QUERY_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}\Z")
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_PATCH_BYTES = 256 * 1024
 _TOPICS_SQL = "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic"
@@ -182,10 +186,12 @@ class ViewerState:
             "git_summary": f["git_summary"], "agents": agents_out, "sections": f["sections"],
         }
 
-    def meta(self) -> dict[str, Any]:
+    def meta(self, request: Request | None = None) -> dict[str, Any]:
         s = self.summary()
+        tok = _bearer(request) if request is not None else ""
+        can_steer = bool(self.runtime is not None and self.op_token and tok and hmac.compare_digest(tok, self.op_token))
         return {
-            "mode": s["mode"], "run_id": s["run_id"], "config_hash": s.get("config_hash", ""), "can_steer": False,
+            "mode": s["mode"], "run_id": s["run_id"], "config_hash": s.get("config_hash", ""), "can_steer": can_steer,
             "ended": s["ended"], "tick": s["tick"], "agents": len(s["agents"]),
             "teams": s.get("teams", ["default"]), "isolated": bool(s.get("isolated", False)),
             "has_git": bool(s.get("has_git", False)), "budget_usd": s.get("budget_usd"),
@@ -338,6 +344,31 @@ class ViewerState:
             "truncated": truncated,
         }
 
+    def read_file_blob(self, path: str, commit: str | None = None) -> tuple[dict[str, Any] | None, Refusal | None]:
+        try:
+            check_path(path)
+        except Refusal as ref:
+            return None, ref
+        rel = norm_rel_path(path)
+        if not rel:
+            return None, Refusal("bad_path", "file path required", 400)
+        store = self.run_dir / "store.git"
+        if not store.is_dir():
+            return None, Refusal("not_found", "no git store in this run", 404)
+        ref = (commit or "").strip()
+        if ref:
+            if not (SHA_QUERY_RE.match(ref) or (REF_QUERY_RE.match(ref) and ".." not in ref and not ref.startswith("-"))):
+                return None, Refusal("bad_schema", f"invalid commit or branch ref {ref!r}", 400)
+            if not SHA_QUERY_RE.match(ref) and not ref.startswith("refs/"):
+                ref = f"refs/heads/{ref}"
+        else:
+            tips = (self.summary().get("git_summary") or {}).get("tips") or {}
+            ref = tips.get("main") or next(iter(tips.values()), None) or "refs/heads/main"
+        text, err = _read_git_blob_checked(store, ref, rel, MAX_PATCH_BYTES)
+        if err is not None or text is None:
+            return None, err or Refusal("not_found", f"file {rel!r} not found", 404)
+        return {"path": rel, "commit": ref, "size": len(text), "content": text}, None
+
     def close(self) -> None:
         if self._owns_traces:
             self.traces.close()
@@ -369,6 +400,15 @@ def viewer_routes(state: ViewerState) -> list[Route]:
             return JSONResponse({"error": "not_found", "detail": f"unknown extension {name!r}"}, status_code=404)
         return JSONResponse(snap)
 
+    async def handle_file(request: Request) -> Response:
+        state.check_auth(request)
+        path = (request.query_params.get("path") or "").strip()
+        commit = (request.query_params.get("commit") or "").strip() or None
+        data, err = await asyncio.to_thread(state.read_file_blob, path, commit)
+        if err is not None or data is None:
+            return JSONResponse({"error": err.kind if err else "not_found", "detail": err.text if err else "not found"}, status_code=err.status if err else 404)
+        return JSONResponse(data)
+
     async def handle_write_forbidden(request: Request) -> Response:
         state.check_auth(request)
         return JSONResponse({"error": "read_only", "detail": "viewer API is read-only"}, status_code=403)
@@ -379,13 +419,14 @@ def viewer_routes(state: ViewerState) -> list[Route]:
 
     return [
         Route("/", handle_index, methods=["GET"]),
-        Route("/api/meta", _get(lambda _r: state.meta()), methods=["GET"]),
+        Route("/api/meta", _get(lambda r: state.meta(r)), methods=["GET"]),
         Route("/api/brief", _get(lambda _r: {"text": state.brief_text()}), methods=["GET"]),
         Route("/api/summary", _get(lambda _r: state.summary()), methods=["GET"]),
         Route("/api/status", _get(lambda _r: state.status_dict()), methods=["GET"]),
         Route("/api/events", _get(lambda r: state.events_page(after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "100")))))), methods=["GET"]),
         Route("/api/commits", _get(lambda r: state.commits(branch=r.query_params.get("branch") or None, limit=min(1000, max(1, int(r.query_params.get("limit", "500")))))), methods=["GET"]),
         Route("/api/commit", handle_commit, methods=["GET"]),
+        Route("/api/file", handle_file, methods=["GET"]),
         Route("/api/traces", _get(lambda r: state.traces.search(q=r.query_params.get("q") or None, agent=r.query_params.get("agent") or None, kind=r.query_params.get("kind") or None, after=max(0, int(r.query_params.get("after", "0"))), limit=min(500, max(1, int(r.query_params.get("limit", "50")))))), methods=["GET"]),
         Route("/api/agent/{agent}/trace", _get(lambda r: state.traces.agent_trace(r.path_params["agent"], after=max(0, int(r.query_params.get("after", "0"))), limit=min(2000, max(1, int(r.query_params.get("limit", "1000")))))), methods=["GET"]),
         Route("/api/state/overview", _get(_state_overview), methods=["GET"]),

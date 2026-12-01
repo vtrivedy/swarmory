@@ -319,7 +319,7 @@ async def test_generate_guide_extensions_proxy_services_and_http(tmp_path: Path)
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues], actions={**channels.actions, "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}, agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("git push", "refs/agents/", "## Review Pages", "## Hardware", "Team: `alpha`"))
+    assert all(x not in chat_guide for x in ("git push", "refs/agents/", "## Human Interface Pages", "## Hardware", "Team: `alpha`"))
     assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "--to <teammate>", "swarmory read issues", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
 
     multi = generate_guide(
@@ -328,7 +328,7 @@ async def test_generate_guide_extensions_proxy_services_and_http(tmp_path: Path)
         design={"proxy_service": [{"name": "exa", "agents": ["researcher-1"], "allow_methods": ["POST"], "allow_paths": ["/search"]}, {"name": "admin-only", "agents": ["grace"], "allow_methods": ["GET"], "allow_paths": ["/*"]}]},
     )
     assert "- Team: `alpha`" in multi and "other-team-agent" not in multi and "admin-only" not in multi
-    assert all(x in multi for x in ("refs/agents/researcher-1/head", "swarmory act git.land", "## Review Pages", "pages.publish", "swarmory read pages", "## Hardware", "compute.resize", "swarmory read compute", "## Proxied Services", "$SWARMORY_PROXY_URL/svc/exa"))
+    assert all(x in multi for x in ("refs/agents/researcher-1/head", "swarmory act git.land", "## Human Interface Pages", "pages.publish", "window.swarmory", "swarmory read pages", "## Hardware", "compute.resize", "swarmory read compute", "## Proxied Services", "$SWARMORY_PROXY_URL/svc/exa"))
 
     rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}], "proxy_service": [{"name": "exa", "agents": ["alice"], "allow_methods": ["POST"], "allow_paths": ["/search"]}]}, SECRETS, extensions=[channels, pages, compute])
     app = create_app(rt)
@@ -347,7 +347,7 @@ def test_agent_name_reservation_and_unique_generation():
     assert len(NAMES) >= 80 and len(set(NAMES)) == len(NAMES) and not (set(NAMES) & RESERVED_AGENT_NAMES) and all(AGENT_NAME_RE.match(n) for n in NAMES)
     big = pick_agent_names(len(NAMES) + 12, seed=42)
     assert len(big) == len(NAMES) + 12 and len(set(big)) == len(big) and all(n.endswith("-2") for n in big[len(NAMES):])
-    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit="chat", seed=7)["agent"]]
+    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit="default", seed=7)["agent"]]
     assert len(names) == 4 and len(set(names)) == 4 and all(n in NAMES for n in names)
     assert [a["name"] for a in expand_agents({"agent": [{"name": "lead", "harness": "claude-code"}, {"name": "coder", "count": 2}]})] == ["lead", "coder-1", "coder-2"]
     for bad in (*sorted(RESERVED_AGENT_NAMES), "ALL", "Channel", "Operator"):

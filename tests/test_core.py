@@ -236,18 +236,22 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
     assert load_object("./scorer.py:Scorer", base_dir=tmp_path)[1] == h1 and len(compute_config_hash({"agent": []}, {"s3": h1})) == 16
 
     kit_cfg = load_design({
-        "kit": "code",
+        "kit": "default",
+        "pacing": {"warn_seconds_left": 90},
         "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
         "extension": [{"use": "review", "require_review": True}, {"use": "stagger", "enabled": False}],
         "proxy_service": [{"name": "gh", "upstream": "https://api.github.com/", "secret_env": "GH_TOKEN", "allow_methods": ["GET"], "allow_paths": ["/repos/*"]}],
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses.count("review") == 1 and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
+    assert uses.count("review") == 1 and "pages" in uses and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
+    assert next(e for e in kit_cfg["extension"] if e["use"] == "winddown")["warn_seconds_left"] == 90
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
     assert kit_cfg["proxy_service"][0]["upstream"] == "https://api.github.com"
 
-    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="eval,no-web"))
-    assert no_web_cfg["proxy_policy"]["no_hosted_tools"] is True and no_web_cfg["proxy_policy"]["force_store_false"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
+    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="eval"))
+    assert no_web_cfg["no_web"] is True and no_web_cfg["proxy_policy"]["no_hosted_tools"] is True and no_web_cfg["proxy_policy"]["force_store_false"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
+    eval_web_ok = load_design({"kit": "eval", "no_web": False, "pacing": False, "agent": [{"name": "a1"}]})
+    assert eval_web_ok["no_web"] is False and "wake" not in [e["use"] for e in eval_web_ok["extension"]]
     names = [a["name"] for a in expand_agents({"agent": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
     assert names[0] == "ada" and len(set(names)) == 11 and all(n in NAMES for n in names[1:])
     assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
@@ -370,7 +374,7 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
             load_sandbox(bad)
 
     dt = tmp_path / "design.toml"
-    dt.write_text('kit = "chat"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
+    dt.write_text('kit = "default"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
     d = load_design(dt)
     assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}
     assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0

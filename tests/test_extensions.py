@@ -81,7 +81,7 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "chat", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "default", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
@@ -95,7 +95,7 @@ async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
                 assert (await client.post("/act", headers=bh, content=act_bytes("issues.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
                 assert (await client.get("/state/issues", headers=bh)).json()["counts"]["claimed"] == 1
                 sections = (await client.get("/state/overview", headers=ah)).json()["sections"]
-                assert {"channels", "issues"}.issubset(sections) and "git" not in sections and "judge" not in sections
+                assert {"channels", "issues", "pages"}.issubset(sections) and "git" not in sections and "judge" not in sections
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
@@ -170,7 +170,7 @@ def test_issues_concurrency_dag_and_leases(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
-    design = load_design({"kit": "code", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
+    design = load_design({"kit": "default", "extension": [{"use": "review", "require_review": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
     git_ext, review_ext = next(e for e in exts if e.name == "git"), next(e for e in exts if e.name == "review")
@@ -354,7 +354,7 @@ async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
     })
     design["seed_path"] = str(seed_dir)
     design["mission"] = {"frozen": ["frozen.txt"], "target": [{"id": "t1", "better": "higher", "metric": "fraction", "paths": ["sol.py"], "landing": "replace"}]}
-    exts = [ChannelsExtension(), IssuesExtension(), *load_extensions(design["extension"])[0]]
+    exts = load_extensions(design["extension"])[0]
     git_ext, judge_ext, iso_ext = (next(e for e in exts if e.name == n) for n in ("git", "judge", "isolate"))
     judge_ext.grader_fn = lambda _c, store, sha, _t, _sz, _s: {"ok": True, "score": float(int(run_git(store, "show", f"{sha}:sol.py").split("=")[1].strip()))}
     judge_ext.holdout_runs = 3
@@ -376,8 +376,9 @@ async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
             for ext in exts:
                 dumped = json.dumps(ext.snapshot({}, view_a))
                 assert "B secret" not in dumped and "B plan" not in dumped
-                with pytest.raises(PermissionError):
-                    ext.snapshot({"team": "team_b"}, view_a)
+                if getattr(ext, "team_scoped", False):
+                    with pytest.raises(PermissionError):
+                        ext.snapshot({"team": "team_b"}, view_a)
             with pytest.raises(PermissionError):
                 view_a.ext_state("judge", team="team_b")
 
@@ -401,7 +402,7 @@ async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
         assert holdout["team_a"]["scores"] == [42.0, 42.0, 42.0] and holdout["team_b"]["scores"] == [99.0, 99.0, 99.0]
         snap_before = {e.name: e.snapshot({}, rt.view()) for e in exts if e.name in ("channels", "issues")}
 
-    exts2 = [ChannelsExtension(), IssuesExtension(), *load_extensions(design["extension"])[0]]
+    exts2 = load_extensions(design["extension"])[0]
     iso2, judge2 = next(e for e in exts2 if e.name == "isolate"), next(e for e in exts2 if e.name == "judge")
     with open_rt(run_dir, design, exts2) as rt2:
         assert iso2.visible_count("team_a") == cur_a
@@ -567,9 +568,9 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
 
     m_dir = tmp_path / "mission_auto"
     m_dir.mkdir()
-    (m_dir / "design.toml").write_text('kit = "code"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
+    (m_dir / "design.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
     (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
-    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, agents=None, kit="code", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), keep_agent_docs=False)
+    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), keep_agent_docs=False, no_web=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:
         assert ns.design == str((m_dir / "design.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"

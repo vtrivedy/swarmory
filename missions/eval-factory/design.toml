@@ -1,4 +1,4 @@
-kit = "code"
+kit = "default"
 
 [sandbox]
 pip = ["harbor[modal]==0.27.0", "pytest"]
@@ -11,6 +11,15 @@ interval_seconds = 30
 [[team]]
 name = "default"
 branch = "main"
+
+[[extension]]
+use = "jobs"
+max_concurrent_swarm = 8
+max_concurrent_per_agent = 4
+
+[[extension]]
+use = "review"
+require_review = false
 
 [[agent]]
 harness = "claude-code"

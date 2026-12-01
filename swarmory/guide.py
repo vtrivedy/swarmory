@@ -319,9 +319,10 @@ def generate_guide(
 
     for verb, heading, bullets in (
         ("judge.submit", "## Judge Submission", ("- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",)),
-        ("pages.publish", "## Review Pages", (
-            '- Publish a review page: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
-            "- Use `--body` for short inline text or `--path` for a committed repository file pushed to your agent ref.",
+        ("pages.publish", "## Human Interface Pages", (
+            '- Publish or update a live page for the human operator: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
+            "- Keep a pinned `dashboard` page updated at key milestones (progress, charts, artifacts, open decisions) so the human does not have to dig through raw chat.",
+            "- HTML pages run inside a sandboxed viewer frame with a live `window.swarmory` bridge: `await swarmory.meta()`, `await swarmory.state('git'|'issues'|'jobs'|...)`, `await swarmory.events({kind, limit})`, `await swarmory.file('path/in/repo')`, `swarmory.onUpdate(fn)` (re-runs on live events & timeline scrubs), and `swarmory.propose({action:'steer', target:'all', message:'...', label:'...'})` (opens a human confirmation bar).",
         )),
         ("compute.resize", "## Hardware", (
             '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',

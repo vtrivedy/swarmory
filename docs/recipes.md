@@ -52,7 +52,7 @@ class ProofGateExtension(BaseExtension):
 
 ```toml
 # design.toml
-kit = "code"
+kit = "default"
 isolate = true
 
 [tick]
@@ -101,7 +101,7 @@ What you use:
 
 ```toml
 # design.toml
-kit = ["code", "eval", "no-web"]
+kit = "eval"
 isolate = true
 
 [[team]]
@@ -183,7 +183,11 @@ class VotesExtension(BaseExtension):
 
 ```toml
 # design.toml
-kit = "chat"
+kit = "default"
+
+[[extension]]
+use = "git"
+enabled = false
 
 [[extension]]
 use = "./votes_ext.py:VotesExtension"

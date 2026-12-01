@@ -1215,8 +1215,13 @@ button.drow:hover { background: var(--hover); }
 
     const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
     const showBoard = M.issues.size > 0 || (hasGit && M.sections && "issues" in M.sections);
+    const pagesSnap = M.sections && M.sections.pages;
+    const pageList = (pagesSnap && Array.isArray(pagesSnap._pages)) ? pagesSnap._pages : [];
+    const hasPages = Boolean(pagesSnap || M.extEvents.has("pages"));
+    const pagesBadge = pageList.length ? `${pagesSnap && pagesSnap.pinned ? "★ " : ""}${pageList.length}` : "";
     const navViews = [
       { type: "patterns", ic: "◈", lb: "Activity & Comms", cnt: M.totals.pub + M.totals.priv },
+      ...(hasPages ? [{ type: "ext", id: "pages", ic: "▤", lb: "Pages", cnt: pagesBadge }] : []),
       { type: "comms", ic: "⇄", lb: "All Communication", cnt: M.allMessages.length },
       ...(showBoard ? [{ type: "board", ic: "☰", lb: "Issues Board", cnt: M.issues.size }] : []),
       { type: "cost", ic: "$", lb: "Cost & Tokens", cnt: fmtUsd(M.totals.usd) },
@@ -1226,7 +1231,8 @@ button.drow:hover { background: var(--hover); }
 
     let html = `<div class="sec"><div class="sec-h">Overview</div>`;
     for (const v of navViews) {
-      html += `<button class="row view ${isSel(v.type) ? "sel" : ""}" data-nav="${v.type}"><span class="ic">${v.ic}</span><span class="lb">${v.lb}</span>${v.cnt !== "" ? `<span class="cnt">${esc(v.cnt)}</span>` : ""}</button>`;
+      const idAttr = v.id ? ` data-id="${esc(v.id)}"` : "";
+      html += `<button class="row view ${isSel(v.type, v.id) ? "sel" : ""}" data-nav="${v.type}"${idAttr}><span class="ic">${v.ic}</span><span class="lb">${v.lb}</span>${v.cnt !== "" ? `<span class="cnt">${esc(v.cnt)}</span>` : ""}</button>`;
     }
     html += `</div>`;
 
@@ -1276,8 +1282,8 @@ button.drow:hover { background: var(--hover); }
     }
     html += `</div>`;
 
-    // Custom / extra extensions (auto-discovered from summary.sections & event log)
-    const extList = [...M.extEvents.entries()].filter(([k]) => match(k)).sort((a, b) => a[0].localeCompare(b[0]));
+    // Custom / extra extensions (auto-discovered from summary.sections & event log; pages promoted to Overview)
+    const extList = [...M.extEvents.entries()].filter(([k]) => k !== "pages" && match(k)).sort((a, b) => a[0].localeCompare(b[0]));
     if (extList.length) {
       html += `<div class="sec"><div class="sec-h"><span>Extensions</span><span>${extList.length}</span></div>`;
       for (const [ename, evs] of extList) {
@@ -2160,23 +2166,157 @@ button.drow:hover { background: var(--hover); }
     };
   }
 
-  /* ---------- VIEW 10: Auto-Rendered Custom Extension Panel ---------- */
-  const PAGE_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:;">`;
+  /* ---------- VIEW 10: Auto-Rendered Custom Extension Panel & Dynamic Pages ---------- */
+  const PAGE_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;">`;
+  const PAGE_BRIDGE_SCRIPT = `<script>(function(){let s=0;const p=new Map(),u=new Set();window.addEventListener("message",function(e){const d=e.data;if(!d||typeof d!=="object")return;if(d.type==="swarmory:resp"&&p.has(d.id)){const h=p.get(d.id);p.delete(d.id);d.error?h.reject(new Error(d.error)):h.resolve(d.result);}else if(d.type==="swarmory:update"){u.forEach(function(fn){try{fn(d);}catch(_){}});}});function call(m,a){return new Promise(function(resolve,reject){const id=++s;p.set(id,{resolve,reject});window.parent.postMessage({type:"swarmory:req",id:id,method:m,params:a||{}},"*");});}window.swarmory={meta:function(){return call("meta");},state:function(ext){return call("state",{ext:ext});},events:function(opts){return call("events",opts||{});},file:function(path,commit){return call("file",{path:path,commit:commit||null});},propose:function(req){return call("propose",req||{});},onUpdate:function(fn){if(typeof fn==="function")u.add(fn);return function(){u.delete(fn);};}};})();<\/script>`;
+  const PAGE_INJECT = PAGE_CSP_META + PAGE_BRIDGE_SCRIPT;
+
+  let activePageFrameKey = null;
+  let activePageProposal = null;
 
   function wrapSafeHtml(rawHtml) {
     const src = String(rawHtml ?? "");
     const headMatch = src.match(/^\s*(?:<!doctype[^>]*>\s*)?(?:<html[^>]*>\s*)?<head[^>]*>/i);
     if (headMatch) {
       const idx = headMatch[0].length;
-      return src.slice(0, idx) + PAGE_CSP_META + src.slice(idx);
+      return src.slice(0, idx) + PAGE_INJECT + src.slice(idx);
     }
     const htmlMatch = src.match(/^\s*(?:<!doctype[^>]*>\s*)?<html[^>]*>/i);
     if (htmlMatch) {
       const idx = htmlMatch[0].length;
-      return src.slice(0, idx) + `<head>${PAGE_CSP_META}</head>` + src.slice(idx);
+      return src.slice(0, idx) + `<head>${PAGE_INJECT}</head>` + src.slice(idx);
     }
-    return `<!doctype html><html><head><meta charset="utf-8">${PAGE_CSP_META}</head><body>${src}</body></html>`;
+    return `<!doctype html><html><head><meta charset="utf-8">${PAGE_INJECT}</head><body>${src}</body></html>`;
   }
+
+  function renderProposalBar() {
+    const host = $("#pageProposalBar");
+    if (!host) return;
+    const prop = activePageProposal;
+    if (!prop) { host.innerHTML = ""; host.style.display = "none"; return; }
+    const canSteer = !!(S.meta && S.meta.can_steer && !S.meta.ended);
+    const kind = prop.action;
+    const title = prop.label || `Proposed operator action: ${kind}`;
+    const targetInfo = kind === "steer" ? `Target: ${prop.target || "all"}` : (kind === "budget" ? `Scope: ${prop.scope || "run"}` : "Ends the active run");
+    const editableText = kind === "steer" ? String(prop.message || "") : (kind === "stop" ? String(prop.reason || "operator") : JSON.stringify(prop.limits || {}));
+    host.style.display = "block";
+    host.innerHTML = `<div style="padding:12px 14px;border:1px solid var(--acc);border-radius:8px;background:var(--bg2);margin-bottom:12px;display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div><b>${esc(title)}</b> <span class="badge neu">${esc(kind)}</span> <span class="cap">${esc(targetInfo)}</span></div>
+        <button class="btn" id="propDismiss" style="padding:4px 10px">Dismiss</button>
+      </div>
+      ${kind === "budget"
+        ? `<pre style="margin:0;padding:8px;background:var(--code-bg);border:1px solid var(--line);border-radius:6px;font:12px/1.4 var(--mono)">${esc(editableText)}</pre>`
+        : `<textarea id="propText" rows="2" style="width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:13px/1.4 var(--sans)">${esc(editableText)}</textarea>`}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span class="cap" id="propHint">${canSteer ? "Review and confirm before sending to the live swarm." : "Read-only view (open live run with operator token to send actions)."}</span>
+        <button class="btn" id="propConfirm" ${canSteer ? "" : "disabled"} style="background:var(--acc);color:#fff;border-color:var(--acc);padding:6px 14px;opacity:${canSteer ? "1" : "0.5"}">Confirm &amp; Send</button>
+      </div>
+    </div>`;
+    $("#propDismiss").onclick = () => {
+      const p = activePageProposal; activePageProposal = null; renderProposalBar();
+      if (p && p.resolve) p.resolve({ ok: false, canceled: true });
+    };
+    $("#propConfirm").onclick = async () => {
+      const p = activePageProposal;
+      if (!p || !canSteer) return;
+      const txtEl = $("#propText");
+      const val = txtEl ? txtEl.value.trim() : "";
+      let payload;
+      if (p.action === "steer") {
+        if (!val) { $("#propHint").textContent = "Message cannot be empty."; return; }
+        payload = { action: "steer", text: val, key: "ui-" + Date.now() };
+        if (p.target && p.target !== "all") payload.to = String(p.target);
+      } else if (p.action === "stop") {
+        payload = { action: "stop", reason: val || "operator", key: "ui-" + Date.now() };
+      } else if (p.action === "budget") {
+        payload = { action: "budget", scope: String(p.scope || "run"), limits: p.limits || {}, key: "ui-" + Date.now() };
+      } else return;
+      $("#propConfirm").disabled = true;
+      $("#propHint").textContent = "Sending…";
+      try {
+        const res = await fetch("/op", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(S.token ? { Authorization: "Bearer " + S.token } : {}) },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.detail || body.error || `HTTP ${res.status}`);
+        activePageProposal = null; renderProposalBar();
+        if (p.resolve) p.resolve({ ok: true, seq: body.seq ?? null });
+        refresh(true);
+      } catch (err) {
+        $("#propConfirm").disabled = false;
+        $("#propHint").textContent = "Error: " + String(err.message || err);
+      }
+    };
+  }
+
+  window.addEventListener("message", async ev => {
+    const frame = $("#extPageFrame");
+    if (!frame || ev.source !== frame.contentWindow) return;
+    const d = ev.data;
+    if (!d || d.type !== "swarmory:req" || typeof d.id !== "number") return;
+    const reply = (result, error) => {
+      try { frame.contentWindow.postMessage({ type: "swarmory:resp", id: d.id, ...(error ? { error: String(error) } : { result }) }, "*"); } catch {}
+    };
+    const M = lastModel;
+    try {
+      const p = d.params || {};
+      if (d.method === "meta") {
+        const meta = S.meta || {};
+        reply({
+          run_id: meta.run_id || "", mode: meta.mode || "offline", tick: meta.tick || 0, ended: !!meta.ended,
+          can_steer: !!meta.can_steer, budget_usd: meta.budget_usd ?? null, teams: meta.teams || ["default"],
+          isolated: !!meta.isolated, has_git: !!meta.has_git, eff_t: M ? M.effT : 0, last_seq: S.lastSeq || 0,
+          spent: M ? { usd: M.totals.usd, tokens: M.totals.tokens } : { usd: 0, tokens: 0 },
+          agents: M ? [...M.agentsMap.values()].map(a => ({ name: a.name, team: a.team, model: a.model, harness: a.harness, state: a.state, turn: a.turn, usd: a.usd, tokens: a.tokens })) : [],
+        });
+      } else if (d.method === "state") {
+        const ext = String(p.ext || "").trim();
+        const raw = M && M.sections ? M.sections[ext] : null;
+        reply(ext === "pages" ? sanitizeSnapForJson(raw) : (raw ?? null));
+      } else if (d.method === "events") {
+        let list = M ? M.feedEvents : [];
+        if (p.kind) {
+          const k = String(p.kind);
+          list = list.filter(e => e.kind === k || (k.endsWith(".") && e.kind.startsWith(k)));
+        }
+        if (p.agent) list = list.filter(e => e.by === String(p.agent) || e.to === String(p.agent));
+        if (p.team) list = list.filter(e => e.team === String(p.team));
+        const lim = Math.min(500, Math.max(1, Number(p.limit || 100)));
+        reply(list.slice(-lim).map(e => ({ seq: e.seq, ts: e.ts, tick: e.tick, by: e.by, kind: e.kind, to: e.to, team: e.team, body: e.body })));
+      } else if (d.method === "file") {
+        const fp = String(p.path || "").trim();
+        if (!fp) { reply(null, "path required"); return; }
+        const qs = new URLSearchParams({ path: fp });
+        if (p.commit) qs.set("commit", String(p.commit));
+        reply(await api(`/api/file?${qs.toString()}`));
+      } else if (d.method === "propose") {
+        const action = String(p.action || "").trim();
+        if (!["steer", "stop", "budget"].includes(action)) {
+          reply(null, "unsupported proposal action (allowed: steer, stop, budget)");
+          return;
+        }
+        if (activePageProposal && activePageProposal.resolve) activePageProposal.resolve({ ok: false, canceled: true });
+        activePageProposal = {
+          action,
+          target: p.target ? String(p.target) : "all",
+          message: p.message != null ? String(p.message) : (p.text != null ? String(p.text) : ""),
+          reason: p.reason != null ? String(p.reason) : "",
+          scope: p.scope ? String(p.scope) : "run",
+          limits: p.limits && typeof p.limits === "object" ? p.limits : {},
+          label: p.label ? String(p.label) : "",
+          resolve: res => reply(res),
+        };
+        renderProposalBar();
+      } else {
+        reply(null, `unknown method: ${d.method}`);
+      }
+    } catch (err) {
+      reply(null, err.message || String(err));
+    }
+  });
 
   function sanitizeSnapForJson(snap) {
     if (!snap || typeof snap !== "object" || Array.isArray(snap)) return snap;
@@ -2196,12 +2336,16 @@ button.drow:hover { background: var(--hover); }
   function renderExtension(M, name) {
     const snap = (M.sections && M.sections[name]) || null;
     const evs = M.extEvents.get(name) || [];
-    $("#headMain").innerHTML = `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered extension panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
+    const isPages = name === "pages";
+    $("#headMain").innerHTML = isPages
+      ? `<h1>Pages</h1><span class="badge neu">Live human interfaces</span><span class="hsub">${evs.length} update${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`
+      : `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered extension panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
     $("#headRight").innerHTML = "";
 
     let richHtml = "";
     let pendingIframeHtml = null;
-    const iframeTag = `<iframe id="extPageFrame" sandbox="allow-scripts" referrerpolicy="no-referrer" style="width:100%;min-height:460px;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`;
+    let nextFrameKey = null;
+    const iframeSlot = `<div id="pageProposalBar" style="display:none"></div><div id="extPageFrameSlot"></div>`;
     if (snap && typeof snap === "object" && !Array.isArray(snap)) {
       if (Array.isArray(snap._pages) && snap._pages.length > 0) {
         const pages = snap._pages;
@@ -2220,8 +2364,9 @@ button.drow:hover { background: var(--hover); }
         ].filter(Boolean).join(" ");
         let bodyView = "";
         if (active.format === "html") {
-          bodyView = iframeTag;
+          bodyView = iframeSlot;
           pendingIframeHtml = String(active.content ?? "");
+          nextFrameKey = `${name}|${active.slug}|${active.version || 0}|${pendingIframeHtml.length}`;
         } else {
           bodyView = `<div class="tx">${fmtText(String(active.content ?? ""), M)}</div>`;
         }
@@ -2235,9 +2380,10 @@ button.drow:hover { background: var(--hover); }
         </section>`;
       } else if (typeof snap._html === "string") {
         pendingIframeHtml = snap._html;
+        nextFrameKey = `${name}|_html|${pendingIframeHtml.length}`;
         richHtml = `<section class="card">
           <div class="sh"><h2>${esc(name)}</h2><span class="badge neu">html</span></div>
-          ${iframeTag}
+          ${iframeSlot}
         </section>`;
       } else if (typeof snap._markdown === "string") {
         richHtml = `<section class="card">
@@ -2288,6 +2434,9 @@ button.drow:hover { background: var(--hover); }
       </div>`;
     }).join("");
 
+    const existingFrame = (pendingIframeHtml !== null && nextFrameKey && activePageFrameKey === nextFrameKey) ? $("#extPageFrame") : null;
+    if (existingFrame && existingFrame.parentNode) existingFrame.parentNode.removeChild(existingFrame);
+
     $("#pane").innerHTML = `<div class="page">
       ${richHtml}
       ${tilesHtml}
@@ -2311,8 +2460,26 @@ button.drow:hover { background: var(--hover); }
     </div>`;
 
     if (pendingIframeHtml !== null) {
-      const frame = $("#extPageFrame");
-      if (frame) frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
+      const slot = $("#extPageFrameSlot");
+      if (slot) {
+        if (existingFrame) {
+          slot.appendChild(existingFrame);
+          try { existingFrame.contentWindow.postMessage({ type: "swarmory:update", tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0, eff_t: M.effT }, "*"); } catch {}
+        } else {
+          const frame = document.createElement("iframe");
+          frame.id = "extPageFrame";
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.setAttribute("referrerpolicy", "no-referrer");
+          frame.style.cssText = "width:100%;min-height:520px;border:1px solid var(--line);border-radius:8px;background:#fff";
+          frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
+          slot.appendChild(frame);
+          activePageFrameKey = nextFrameKey;
+        }
+      }
+      renderProposalBar();
+    } else {
+      activePageFrameKey = null;
+      activePageProposal = null;
     }
   }
 

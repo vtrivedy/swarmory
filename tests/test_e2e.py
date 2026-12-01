@@ -75,7 +75,7 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     assert cli_main(["check", "--json"]) == 0
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
-    assert [c["name"] for c in res["checks"]] == ["chat_no_git", "code_git_land_no_judge", "eval_team_isolation_external_ext"]
+    assert [c["name"] for c in res["checks"]] == ["default_no_git_pages", "default_git_land_review", "eval_isolation_no_web_external_ext"]
     assert {"channels", "issues", "git", "jobs", "review", "stall", "wake", "stagger", "winddown", "judge", "isolate"} <= set(get_extensions_registry())
     assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
     assert {"local", "modal"} <= set(get_sandboxes_registry())
@@ -98,7 +98,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             await asyncio.sleep(0)
             return {"async": True, "item": params.get("item"), "agents": list(view.agents)}
 
-    design = load_design({"kit": "chat", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "default", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(AsyncSnapExt())
     with closing(Runtime(tmp_path / "run", {**design, "run_id": "agent-cli", "config_hash": compute_config_hash(design, hashes), "brief": "# Live Brief\nCheck."}, _secrets(), extensions=exts)) as rt:
@@ -168,7 +168,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
 
 @pytest.mark.asyncio
 async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
-    design = load_design({"kit": "chat", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "default", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(VotesExtension())
     run_dir = tmp_path / "run"
@@ -259,7 +259,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
     _git(target, "add", ".")
     _git(target, "commit", "-m", "seed")
 
-    design = load_design({"kit": "code", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "default", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     git_ext = next(e for e in exts if isinstance(e, GitExtension))
     git_ext.seed_path = seed
@@ -297,11 +297,17 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
             assert git_ext.branch_tip("main") == sha2
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-                hv = _hdr(rt.view_token)
+                hv, ho = _hdr(rt.view_token), _hdr(rt.op_token)
+                assert (await c.get("/api/meta", headers=hv)).json()["can_steer"] is False
+                assert (await c.get("/api/meta", headers=ho)).json()["can_steer"] is True
+                assert "window.swarmory" in (await c.get("/")).text
                 cjs = (await c.get("/api/commits", headers=hv)).json()
                 assert len(cjs["commits"]) == 2 and cjs["agent_heads"]["dev1"] == sha2
                 djs = (await c.get(f"/api/commit?sha={sha1[:8]}", headers=hv)).json()
                 assert djs["sha"] == sha1 and "+def mul" in djs["patch"]
+                fjs = (await c.get("/api/file?path=calc.py", headers=hv)).json()
+                assert fjs["path"] == "calc.py" and "def mul" in fjs["content"]
+                assert (await c.get("/api/file?path=../escape.py", headers=hv)).status_code == 400
 
     (run_a / "ext").mkdir()
     (run_a / "ext" / "custom.py").write_text("X = 1\n", encoding="utf-8")
@@ -340,11 +346,11 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
 
 def test_cli_config_budget_and_s10_seed_stripping(tmp_path: Path):
     design_file = tmp_path / "design.toml"
-    design_file.write_text('kit = "chat"\n[budget]\nusd = 12.5\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
+    design_file.write_text('kit = "default"\n[[extension]]\nuse = "git"\nenabled = false\n[budget]\nusd = 12.5\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
     p = build_parser()
     assert prepare_run_config(p.parse_args(["run", "--design", str(design_file), "--out", str(tmp_path / "r1")]))[0]["budget"]["usd"] == pytest.approx(12.5)
     assert "usd" not in (prepare_run_config(p.parse_args(["run", "--design", str(design_file), "--budget", "none", "--out", str(tmp_path / "r2")]))[0].get("budget") or {})
-    assert (prepare_run_config(p.parse_args(["run", "--agents", "mock:mock=1", "--kit", "chat", "--subscription", "--out", str(tmp_path / "r3")]))[0].get("budget") or {}).get("usd") is None
+    assert (prepare_run_config(p.parse_args(["run", "--agents", "mock:mock=1", "--kit", "default", "--no-web", "--subscription", "--out", str(tmp_path / "r3")]))[0].get("no_web")) is True
 
     mdir = tmp_path / "m1"
     (mdir / "seed").mkdir(parents=True)
@@ -368,7 +374,7 @@ def test_cli_config_budget_and_s10_seed_stripping(tmp_path: Path):
     os.symlink("app.py", seed / "ok_link.py")
 
     long_goal = "Implement feature " + ("x" * 350)
-    _, rdir, eff_seed, _, brief, staged = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "code", "--goal", long_goal, "--out", str(tmp_path / "r4")]))
+    _, rdir, eff_seed, _, brief, staged = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "default", "--goal", long_goal, "--out", str(tmp_path / "r4")]))
     try:
         assert brief == long_goal + "\n" and (rdir / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n" and (eff_seed / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n"
         assert (eff_seed / "app.py").is_file() and (eff_seed / "ok_link.py").is_symlink()
@@ -378,7 +384,7 @@ def test_cli_config_budget_and_s10_seed_stripping(tmp_path: Path):
         if staged:
             shutil.rmtree(staged, ignore_errors=True)
 
-    _, _, eff_keep, _, _, staged_keep = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "code", "--keep-agent-docs", "--out", str(tmp_path / "r5")]))
+    _, _, eff_keep, _, _, staged_keep = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "default", "--keep-agent-docs", "--out", str(tmp_path / "r5")]))
     try:
         assert all((eff_keep / f).is_file() for f in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"))
         assert not (eff_keep / ".env").exists() and not (eff_keep / "priv.key").exists() and not (eff_keep / "escape_link.txt").is_symlink()
@@ -389,7 +395,7 @@ def test_cli_config_budget_and_s10_seed_stripping(tmp_path: Path):
 
 def test_mcp_stdio_end_to_end(tmp_path: Path):
     runs_dir, run_dir = tmp_path / "runs", tmp_path / "runs" / "mcp-run"
-    design = load_design({"kit": "chat", "team": [{"name": "default"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "default", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     with closing(Runtime(run_dir, {**design, "run_id": "mcp-run", "config_hash": compute_config_hash(design, hashes), "brief": "Build MCP test"}, _secrets(), extensions=exts)) as rt:
         _act(rt, "alice", "channels.send", "m1", {"channel": "general", "text": "hello mcp"})

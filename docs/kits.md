@@ -4,21 +4,24 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so
 
 ## Built-in kits
 
+Swarmory ships with **2 opinionated kits** (both include automatic runtime pacing—wake, stagger, winddown, and stall recovery—customizable under `[pacing]` or disabled with `pacing = false`):
+
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |
-| `code` | Coding teams with shared git landing | `channels`, `issues`, `git`, `jobs`, `review`, `wake`, `stagger`, `winddown`, `stall` |
-| `chat` | Discussion or research teams with no git repo | `channels`, `issues`, `wake`, `stagger`, `winddown`, `stall` |
-| `eval` | Controlled benchmarks with hidden holdout | `git`, `judge` (`holdout_runs = 3`), `isolate` |
-| `no-web` | Benchmarks with provider-hosted tools stripped | Sets `proxy_policy` to `no_hosted_tools = true` |
+| `default` | General-purpose collaborative swarm (works on a repo, folder, or `--goal` alone) | `channels`, `issues`, `git`, `pages` (live human interfaces) |
+| `eval` | Controlled benchmarks & head-to-head team experiments | `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, `no_web = true` |
 
-Combine multiple kits on the CLI with commas (`--kit eval,no-web`) or in `design.toml` with `kit = ["eval", "no-web"]`.
+**Common tweaks (no extra kits needed):**
+- **Strip provider web search/hosted tools:** Set `no_web = true` in `design.toml` or pass `--no-web` on the CLI (already on by default in `eval`; override with `no_web = false` if needed).
+- **Chat-only without git:** Use `kit = "default"` and disable `git` (`[[extension]]` with `use = "git"` and `enabled = false`).
+- **Opt-in built-in Extensions:** Add `review` (PR approvals / `require_review = true`), `jobs` (server-side Harbor runs), or `compute` (dynamic Modal CPU/RAM/GPU resizing) via `[[extension]]`.
 
 ## Configuring runs with `design.toml`
 
 Use `--agents` for quick CLI runs. Use `--design design.toml` when you want multiple teams, custom Extension overrides, per-agent options, or reproducible experiments.
 
 ```toml
-kit = "code"
+kit = "default"
 isolate = true
 
 [tick]

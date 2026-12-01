@@ -7,7 +7,7 @@ Pass any mission folder directly to `swarmory run`:
 ```sh
 uv run swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit code \
+  --kit default \
   --budget 5.0 \
   --seconds 300
 ```
@@ -93,12 +93,12 @@ Swarmory ships with ready-to-run missions in `missions/`:
 | [`missions/golf`](../missions/golf) | Graded (`mission.toml`) | Code-golf optimization (`metric = "bytes"`, `better = "lower"`) with `replace` landing. |
 | [`missions/eval-factory`](../missions/eval-factory) | Open-ended (`BRIEF.md`) | Multi-agent evaluation engineering brief with skills and setup scripts. |
 
-Run a graded mission with `--kit eval` (add `,no-web` to strip provider-hosted tools):
+Run a graded mission with `--kit eval` (strips provider web search/hosted tools by default via `no_web = true`):
 
 ```sh
 uv run swarmory run ./missions/golf \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit eval,no-web \
+  --kit eval \
   --budget 5.0 \
   --seconds 300
 ```

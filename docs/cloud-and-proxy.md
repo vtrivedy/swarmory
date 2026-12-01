@@ -6,7 +6,7 @@ Swarmory separates the model proxy from the coordination server so agents never 
 
 Every agent CLI points its provider base URL at the Swarmory proxy and receives a revocable proxy token (`<agent>.<session>.<hmac>`) instead of a real API key.
 
-- **Zero default mutations:** Native Anthropic, OpenAI, and Gemini requests pass straight through unchanged unless a `proxy_policy` (such as the `no-web` kit) is configured.
+- **Zero default mutations:** Native Anthropic, OpenAI, and Gemini requests pass straight through unchanged unless a `proxy_policy` (or `no_web = true` / `--no-web` / `eval` kit) is configured.
 - **Cache-aware LiteLLM pricing:** The proxy extracts exact token counts (fresh input, cache read, 5-minute and 1-hour cache writes, output, reasoning, and long-context tiers) from JSON and SSE streams and prices them from LiteLLM's table (fetched asynchronously, cached 24 hours locally, with an offline fallback). Unknown models record `usd: null` and `unpriced: true` instead of guessing.
 - **Two-phase budget enforcement:** Before forwarding a call upstream, the proxy reserves a 300-second cost hold on the server across `run`, `team/<t>`, and `agent/<a>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` immediately. Waiting agents sleep cleanly and wake automatically if you raise the cap with `swarmory budget`.
 - **Subscriptions (`--subscription`):** Uses `CLAUDE_CODE_OAUTH_TOKEN` and local `~/.codex/auth.json` (or `CODEX_AUTH_JSON`) with single-flight token refresh for up to 10 agents. Note two subscription details:

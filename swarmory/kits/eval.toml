@@ -1,4 +1,13 @@
-# Controlled Benchmark Kit: git + judge + isolate (strict team isolation).
+# Eval Swarm Kit: channels + issues + git + judge + isolate (+ automatic runtime pacing, no_web = true).
+# For controlled benchmarks and head-to-head team comparisons.
+no_web = true
+
+[[extension]]
+use = "channels"
+
+[[extension]]
+use = "issues"
+lease_seconds = 300
 
 [[extension]]
 use = "git"

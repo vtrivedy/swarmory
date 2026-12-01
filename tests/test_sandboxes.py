@@ -218,7 +218,7 @@ async def test_modal_topology_disjoint_env_and_asgi_entrypoints(tmp_path: Path, 
 
     work_dir, backup_dir, run_id = tmp_path / "work", tmp_path / "vol", "modal-boot"
     (backup_dir / "runs" / run_id).mkdir(parents=True)
-    (backup_dir / "runs" / run_id / "design.toml").write_text('kit = "chat"\n[[agent]]\nname = "alice"\n', encoding="utf-8")
+    (backup_dir / "runs" / run_id / "design.toml").write_text('kit = "default"\n[[extension]]\nuse = "git"\nenabled = false\n[[agent]]\nname = "alice"\n', encoding="utf-8")
     for k, v in {"SWARMORY_RUN_ID": run_id, "SWARMORY_SERVER_URL": "http://127.0.0.1:8080", "SWARMORY_PROXY_AUTH": SECRETS["proxy"], "SWARMORY_SECRET": SECRETS["secret"], "SWARMORY_OP_TOKEN": SECRETS["op"], "SWARMORY_VIEW_TOKEN": SECRETS["view"], "SWARMORY_WORK_DIR": str(work_dir), "SWARMORY_BACKUP_DIR": str(backup_dir)}.items():
         monkeypatch.setenv(k, v)
 
