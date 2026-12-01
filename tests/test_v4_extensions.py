@@ -701,10 +701,11 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
             if self.path == "/jobs/submit":
                 state["counter"] += 1
                 hid = f"hj{state['counter']}"
-                is_held = (body.get("config", {}).get("agents") or [{}])[0].get("name") == "slow"
+                agent_name = (body.get("config", {}).get("agents") or [{}])[0].get("name")
+                is_held = agent_name == "slow"
                 state["jobs"][hid] = {"id": hid, "state": "running" if is_held else "finished", "config": body.get("config")}
-                rid = f"r{state['counter']}"
-                if state["counter"] == 1:
+                rid = f"r_{agent_name}_{state['counter']}"
+                if agent_name == "claude-code":
                     state["rollouts"][rid] = {
                         "id": rid, "job_id": hid, "name": "t1__a1", "state": "finished",
                         "rewards": {"reward": 0.0}, "error_type": "VerifierFail",
@@ -777,18 +778,21 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                 rt.act("b1", act_bytes("jobs.run", "k2", {"path": "t2", "agent": "oracle", "env": "modal"}))
                 await asyncio.wait_for(jobs_ext.drain(), timeout=5.0)
 
-                # Verify proxy injection on model job (hj1) and no proxy injection on oracle (hj2)
-                assert "ANTHROPIC_BASE_URL" in state["jobs"]["hj1"]["config"]["agents"][0]["env"]
-                assert "env" not in state["jobs"]["hj2"]["config"]["agents"][0]
-
-                # Verify rollout summary captured exception_message on errored rollout
+                # Verify proxy injection on model job and no proxy injection on oracle
                 v_a1, v_b1 = rt.view(viewer_seat="a1"), rt.view(viewer_seat="b1")
                 snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
+                snap_b = jobs_ext.snapshot({"job_id": "j1"}, v_b1)
+                hid_a, hid_b = snap_a["job"]["harbor_job_id"], snap_b["job"]["harbor_job_id"]
+                assert "ANTHROPIC_BASE_URL" in state["jobs"][hid_a]["config"]["agents"][0]["env"]
+                assert "env" not in state["jobs"][hid_b]["config"]["agents"][0]
+
+                # Verify rollout summary captured exception_message on errored rollout
                 assert snap_a["job"]["result"]["trials"][0]["error"] == "VerifierFail: detector D7 missed"
-                assert len(snap_a["rollouts"]) == 1 and snap_a["rollouts"][0]["id"] == "r1"
+                assert len(snap_a["rollouts"]) == 1
+                rid_a = snap_a["rollouts"][0]["id"]
 
                 # Inspect rollout detail + download scrubbed trajectory & tail of verifier log
-                rdet = jobs_ext.snapshot({"job_id": "j1", "rollout": "r1"}, v_a1)
+                rdet = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_a1)
                 assert "trajectory.json" in rdet["rollout"]["artifacts"]
                 traj = jobs_ext.snapshot({"job_id": "j1", "artifact": "trajectory.json"}, v_a1)
                 assert "<omitted base64: 1024 chars>" in traj["content"] and b64_img not in traj["content"]
@@ -800,7 +804,7 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_embargo(tmp_path
                 with pytest.raises(PermissionError):
                     jobs_ext.snapshot({"job_id": "j1", "group": "g1"}, v_b1)
                 with pytest.raises(Refusal):
-                    jobs_ext.snapshot({"job_id": "j1", "rollout": "r1"}, v_b1)
+                    jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_b1)
                 with pytest.raises(Refusal):
                     jobs_ext.snapshot({"job_id": "j1", "rollout": "../download?uri=file:///harbor/secret.txt"}, v_a1)
                 with pytest.raises(Refusal):
