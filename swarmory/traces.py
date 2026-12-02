@@ -26,7 +26,7 @@ def _validate_err_file(file: str | None) -> str | None:
 
 def _safe_fts_query(q: str) -> str:
     tokens = FTS_TOKEN_RE.findall(q or "")
-    return " ".join(f'"{t}"' for t in tokens[:16])
+    return " ".join(f'"{t}"*' for t in tokens[:16])
 
 
 def _extract_text(rec: dict[str, Any]) -> str:
@@ -173,15 +173,17 @@ class TraceStore:
         limit: int = 50,
     ) -> dict[str, Any]:
         lim = min(500, max(1, int(limit)))
-        where: list[str] = ["e.id > ?"]
-        params: list[Any] = [int(after)]
+        base_where: list[str] = ["e.id > ?"]
+        base_params: list[Any] = [int(after)]
         if agent:
-            where.append("e.agent = ?")
-            params.append(agent)
+            base_where.append("e.agent = ?")
+            base_params.append(agent)
         if kind:
-            where.append("e.kind = ?")
-            params.append(kind)
+            base_where.append("e.kind = ?")
+            base_params.append(kind)
         fts_q = _safe_fts_query(q or "")
+        where = list(base_where)
+        params = list(base_params)
         if fts_q:
             where.append("trace_fts MATCH ?")
             params.append(fts_q)
@@ -193,12 +195,21 @@ class TraceStore:
         with self._lock:
             conn = self._ensure_ro()
             if conn is None:
-                return {"items": [], "has_more": False, "agents": []}
+                return {"items": [], "has_more": False, "agents": [], "total": 0}
             try:
+                total = int(conn.execute("SELECT COUNT(*) FROM trace_entries").fetchone()[0])
                 rows = conn.execute(sql, params).fetchall()
+                if not rows and (q or "").strip():
+                    # Substring fallback when FTS5 token/prefix matching finds nothing (e.g. mid-word or symbol queries).
+                    sub_terms = [t.lower() for t in (q or "").strip().split() if t][:8]
+                    if sub_terms:
+                        sub_where = list(base_where) + ["INSTR(LOWER(e.text), ?) > 0" for _ in sub_terms]
+                        sub_params = list(base_params) + sub_terms + [lim + 1]
+                        sub_sql = f"SELECT e.id, e.agent, e.turn, e.ts, e.kind, e.text, e.raw_json FROM trace_entries e WHERE {' AND '.join(sub_where)} ORDER BY e.id DESC LIMIT ?"
+                        rows = conn.execute(sub_sql, sub_params).fetchall()
             except sqlite3.OperationalError:
-                return {"items": [], "has_more": False, "agents": self.list_agents()}
-        return {"items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "agents": self.list_agents()}
+                return {"items": [], "has_more": False, "agents": self.list_agents(), "total": 0}
+        return {"items": [self._row_to_item(r) for r in rows[:lim]], "has_more": len(rows) > lim, "agents": self.list_agents(), "total": total}
 
     def agent_trace(self, agent: str, *, after: int = 0, limit: int = 1000) -> dict[str, Any]:
         lim = min(2000, max(1, int(limit)))
