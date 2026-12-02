@@ -41,8 +41,9 @@ class WinddownExtension(BaseExtension):
     def _wrap_text(self, prefix: str, view: RunView) -> str:
         if view.has_ext("ui"):
             return (
-                f"{prefix} Wrap up your current work, record final verified facts (`ui.fact`), "
-                "and publish a concise `--status final` Review Interface (`ui.publish`) for the human."
+                f"{prefix} Wrap up your current work. Check `swarmory read ui`; "
+                "record any missing final verified facts (`ui.fact`) and publish a concise `--status final` "
+                "Review Interface (`ui.publish`) only if none exists yet or it is stale."
             )
         return f"{prefix} Wrap up your current work and share a concise final summary."
 

@@ -333,20 +333,20 @@ def generate_guide(
             "",
             "## Review Interface",
             "",
-            "The human inspects your work through a **Review Interface** instead of digging through raw chat or logs. Two habits keep it accurate and useful:",
+            "Write for a human opening this cold — they know the mission goal, not your chat, local files, or edit history. Ask before and after: *Who is this for? When will they see it? What context do they lack? Does it stand alone?*",
         ]
         if has_fact:
             lines.append(
-                '1. **Capture verified facts (`ui.fact`)**: Whenever you verify a metric, discover a finding or risk, reach a decision, or land an artifact, record it: '
-                '`swarmory act ui.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--detail "..."] [--source "results.json|commit:..."]`. '
-                "Anyone preparing the Review Interface reads these via `swarmory read ui` so nothing is guessed or lost in chat."
+                '1. **Key updates & facts (`ui.fact`) — 3–6 decision-grade notes**: '
+                '`swarmory act ui.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--detail "..."] [--source "..."]`. '
+                "Upsert the same `--id` as numbers evolve. Skip trivial baselines and internal wiring (`window.swarmory`, `results.json`); write plain English for a human scanning a timeline."
             )
         if has_pub:
             lines += [
-                '2. **Publish & evolve the Review Interface (`ui.publish`)**: Coordinate so one agent owns the pinned `review` interface (or distinct slugs when separate artifacts genuinely warrant them): '
-                '`swarmory act ui.publish --slug review --title "<Title>" --format html|markdown --status live|needs_review|decision|final --summary "<1-line changelog>" (--path <repo-file> | --body-file <local-file> | --body "...") [--pin]`.',
-                "- **Keep it tailored, simple, and to the point**: Lead with the headline result and adapt the layout to the task (interactive visual/playback for spatial or UI work, before/after comparison for benchmarks or refactors, side-by-side option cards for decisions, structured findings for research). Ground every number in `ui.fact` or landed files; avoid noisy dashboard walls.",
-                "- **Signal when human eyes are needed**: Use `--status live` for ambient progress updates (`v1`, `v2`, …), `--status needs_review` or `--status decision` when a milestone or choice needs the human, and `--status final` before wrap-up. Always include a short `--summary` so the human can step through how the artifact evolved.",
+                '2. **Review Interface (`ui.publish`) — one owner, current state**: '
+                '`swarmory act ui.publish --slug review --title "<Title>" --format html|markdown --status live|needs_review|decision|final --summary "<1-line takeaway>" (--path <repo-file> | --body-file <local-file> | --body "...") [--pin]` (commit & push first when using `--path`).',
+                "- Check `swarmory read ui` first; never republish unchanged content. Tailor the UI to the task (lead with the headline result, visual/concrete proof, and real tradeoffs — keep it scannable in 30 seconds).",
+                "- Present the **current state**, not your session history — cut internal plumbing, edit chatter, and `v2:` prefixes (versions auto-number). Use `--status needs_review` or `decision` only when human eyes are needed, and `--status final` once ready. Re-read as a first-time reader.",
                 "- HTML Review Interfaces run inside a sandboxed viewer iframe (inline CSS/JS only; no external network) with a live `window.swarmory` bridge returning these shapes:",
                 "  - `await swarmory.state('ui')` → `{facts: [{id, kind, label, value, detail, source, by, version}], interfaces: [...], attention_count}`",
                 "  - `await swarmory.state(ext)` → extension snapshot (`issues` → `{counts, issues}`, `git` → `{branch, tip, total_lands, total_pushes, agent_heads}`, `channels` → `{channels}`, `jobs` → `{jobs}`)",

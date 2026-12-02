@@ -174,22 +174,21 @@ body.has-subrail #subrail { display: flex; }
 .agent-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .achip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px 4px 5px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; font-weight: 550; }
 .achip:hover { border-color: var(--accent); color: var(--accent-ink); }
-.page-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
-.pcard { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); transition: border-color .12s, background .12s; }
-.pcard:hover { border-color: var(--accent); background: var(--raise); }
 .team-div { grid-column: 1 / -1; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--text-3); padding: 8px 0 2px; border-top: 1px solid var(--line-2); margin-top: 4px; }
 .team-div:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
-.review-banner { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 14px 18px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent-soft); }
-.review-banner.final { border-color: var(--done-line); background: var(--done-soft); }
-.review-banner.decision { border-color: var(--priv-line); background: var(--priv-soft); }
-.ver-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 12px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line-2); }
-.ver-pill { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--text-2); border: 1px solid transparent; font-variant-numeric: tabular-nums; }
-.ver-pill:hover { background: var(--hover); color: var(--text); }
-.ver-pill.on { background: var(--raise); color: var(--accent-ink); border-color: var(--accent); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
-.ver-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); }
-.facts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
-.fcard { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 11px 13px; display: flex; flex-direction: column; gap: 4px; }
-.fcard-v { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.3; overflow-wrap: anywhere; }
+.rev-strip { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 13px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--raise); }
+.rev-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.rev-lead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line-2); font-size: 13.5px; color: var(--text); }
+.seg button.ver-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.seg button.ver-pill.on { color: var(--accent-ink); }
+.kfeed { display: flex; flex-direction: column; }
+.krow { display: grid; grid-template-columns: 44px minmax(76px, auto) minmax(0, 1fr) auto; gap: 10px; align-items: baseline; width: 100%; padding: 7px 6px; border-bottom: 1px solid var(--line-2); border-radius: 6px; font-size: 13px; }
+.krow:last-child { border-bottom: 0; }
+button.krow:hover { background: var(--hover); }
+.krow time { font-size: 11.5px; color: var(--text-3); }
+.krow .ktxt { min-width: 0; overflow-wrap: anywhere; color: var(--ink-2); }
+.krow .ktxt b { color: var(--text); font-weight: 600; }
+.krow .kmeta { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); white-space: nowrap; }
 .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
 .tab-dot.final { background: var(--done); }
 .tab-dot.decision { background: var(--priv); }
@@ -1299,10 +1298,10 @@ button.drow:hover { background: var(--hover); }
   }
 
   function reviewStatusMeta(st) {
-    if (st === "final") return { cls: "ok", lb: "Final Review", dot: "final", attention: true };
-    if (st === "decision") return { cls: "priv", lb: "Decision Needed", dot: "decision", attention: true };
-    if (st === "needs_review") return { cls: "warn", lb: "Needs Review", dot: "", attention: true };
-    return { cls: "neu", lb: "Live", dot: "", attention: false };
+    if (st === "final") return { cls: "ok", lb: "Final Review", short: "final", dot: "final", attention: true };
+    if (st === "decision") return { cls: "priv", lb: "Decision Needed", short: "decision", dot: "decision", attention: true };
+    if (st === "needs_review") return { cls: "warn", lb: "Needs Review", short: "review", dot: "", attention: true };
+    return { cls: "neu", lb: "Live", short: "live", dot: "", attention: false };
   }
 
   function getUIItems(M) {
@@ -1459,7 +1458,7 @@ button.drow:hover { background: var(--hover); }
     $("#subrail").innerHTML = html || `<div class="none" style="padding:10px">No agents found</div>`;
   }
 
-  /* ---------- VIEW 0: Overview (Always lands here first — calm, one-glance summary) ---------- */
+  /* ---------- VIEW 0: Overview (Always lands here first — calm, one-glance summary + temporal Key Updates) ---------- */
   function renderOverview(M) {
     $("#headMain").innerHTML = `<h1>Overview</h1><span class="hsub">${S.teamFilter === "ALL" ? (M.teams.length > 1 ? `Comparing ${M.teams.length} teams across ${M.visibleAgents.length} agents` : `${M.visibleAgents.length} agents`) : `Filtered to team ${esc(S.teamFilter)}`}</span>`;
     $("#headRight").innerHTML = "";
@@ -1467,30 +1466,29 @@ button.drow:hover { background: var(--hover); }
     const closedIssues = [...M.issues.values()].filter(i => i.status === "closed").length;
     const openIssues = M.issues.size - closedIssues;
     const ui = getUIItems(M);
+    const multiTeamAll = M.teams.length > 1 && S.teamFilter === "ALL";
 
-    // Prominent attention banner whenever any Review Interface is flagged needs_review / decision / final
-    let attentionHtml = "";
-    if (ui.attention.length) {
-      const top = ui.attention[0];
+    // Single-team (or focused) Review strip — multi-team puts Open Review directly on each team card (zero duplicate CTAs!)
+    let singleReviewStrip = "";
+    if (!multiTeamAll && ui.ifaces.length) {
+      const top = ui.attention[0] || ui.ifaces[0];
       const sm = reviewStatusMeta(top.status);
-      const cls = top.status === "final" ? "final" : (top.status === "decision" ? "decision" : "");
-      attentionHtml = `<div class="review-banner ${cls}">
+      singleReviewStrip = `<div class="rev-strip">
         <div style="display:flex;flex-direction:column;gap:3px;min-width:0">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="badge ${sm.cls}">${esc(sm.lb)}</span>
-            ${top.team ? `<span class="badge neu">${esc(top.team)}</span>` : ""}
             <strong style="font-size:14.5px">${esc(top.title || top.slug)}</strong>
-            <span class="cap">v${esc(top.version || 1)} · by ${esc(top.by || "swarm")}</span>
+            <span class="cap tnum">v${esc(top.version || 1)} · ${esc(top.by || "swarm")}</span>
           </div>
           ${top.summary ? `<div class="cap" style="color:var(--ink-2)">${esc(top.summary)}</div>` : ""}
         </div>
-        <button class="hchip on" data-open-review="${esc(top.slug)}">Open Review Interface →</button>
+        <button class="hchip on" data-open-review="${esc(top.slug)}">Open Review →</button>
       </div>`;
     }
 
-    // Multi-team comparison cards when viewing All teams in a multi-team run
+    // Multi-team comparison cards (single authoritative Review entry point per team)
     let teamsHtml = "";
-    if (M.teams.length > 1 && S.teamFilter === "ALL") {
+    if (multiTeamAll) {
       const cards = M.teams.map(tm => {
         const tAgents = M.visibleAgents.map(n => M.agentsMap.get(n)).filter(a => a && a.team === tm);
         const tUsd = tAgents.reduce((s, a) => s + a.usd, 0);
@@ -1502,17 +1500,20 @@ button.drow:hover { background: var(--hover); }
         const tClosed = tIssues.filter(i => i.status === "closed").length;
         const models = [...new Set(tAgents.map(a => a.model || a.harness).filter(Boolean))].join(", ");
         const tIface = ui.ifaces.find(p => p.team === tm);
+        const tSm = tIface ? reviewStatusMeta(tIface.status) : null;
         return `<div class="tcard">
           <div class="sh">
             <div class="sh-l">
               <strong style="font-size:15px">${esc(tm)}</strong>
               ${models ? `<span class="badge neu">${esc(models)}</span>` : ""}
+              ${tSm ? `<span class="badge ${tSm.cls}">${esc(tSm.lb)}</span>` : ""}
             </div>
             <div style="display:flex;gap:6px">
               ${tIface ? `<button class="hchip on" data-open-review="${esc(tIface.slug)}">Open Review →</button>` : ""}
               <button class="hchip" data-team="${esc(tm)}">Focus</button>
             </div>
           </div>
+          ${tIface && tIface.summary ? `<div class="cap" style="color:var(--ink-2)">${esc(tIface.summary)}</div>` : ""}
           <div class="tcard-stats">
             <div class="tcard-stat"><div class="k">Spend</div><div class="v">${fmtUsd(tUsd)}</div></div>
             <div class="tcard-stat"><div class="k">Landed / Pushed</div><div class="v">${tLands}<span style="font-size:13px;color:var(--text-3)"> / ${tPushes}</span></div></div>
@@ -1525,32 +1526,56 @@ button.drow:hover { background: var(--hover); }
         </div>`;
       }).join("");
       teamsHtml = `<section>
-        <div class="sh"><h2>Teams (${M.teams.length})</h2><span class="cap">Click Focus to filter all tabs to one team, or click any agent to inspect its trace</span></div>
+        <div class="sh"><h2>Teams (${M.teams.length})</h2><span class="cap">Focus filters every tab to one team</span></div>
         <div class="team-grid">${cards}</div>
       </section>`;
     }
 
-    // Review Interfaces cards
-    let reviewCardsHtml = "";
-    if (ui.ifaces.length || ui.facts.length) {
-      reviewCardsHtml = `<section class="card">
+    // Chronological Key Updates timeline (time-travel synced ui.fact_recorded + ui.published)
+    const keyEvs = M.feedEvents.filter(ev => ev.kind === "ui.fact_recorded" || ev.kind === "ui.published");
+    let keyUpdatesHtml = "";
+    if (keyEvs.length) {
+      const totalByTeamSlug = new Map();
+      for (const ev of keyEvs) {
+        if (ev.kind !== "ui.published") continue;
+        const tk = `${ev.team || "default"}\0${(ev.body && ev.body.slug) || "review"}`;
+        totalByTeamSlug.set(tk, (totalByTeamSlug.get(tk) || 0) + 1);
+      }
+      const verByTeamSlug = new Map();
+      const rows = keyEvs.map(ev => {
+        const b = ev.body || {};
+        const tm = ev.team || "default";
+        const tmBadge = (multiTeamAll && tm !== "default") ? `<span class="badge neu">${esc(tm)}</span>` : "";
+        if (ev.kind === "ui.published") {
+          const rawSlug = b.slug || "review";
+          const tk = `${tm}\0${rawSlug}`;
+          const vNo = (verByTeamSlug.get(tk) || 0) + 1;
+          verByTeamSlug.set(tk, vNo);
+          const isLatest = vNo === totalByTeamSlug.get(tk);
+          const matchIf = ui.ifaces.find(p => (!p.team || p.team === tm) && (p.slug === rawSlug || p.slug === `${tm}/${rawSlug}`));
+          const slugKey = matchIf ? matchIf.slug : rawSlug;
+          const sm = reviewStatusMeta(b.status || "live");
+          const txt = b.summary ? `${esc(b.title || b.slug)} — ${esc(b.summary)}` : `Published ${esc(b.title || b.slug)}`;
+          return `<button class="krow" data-open-review="${esc(slugKey)}"${isLatest ? "" : ` data-open-review-ver="${vNo}"`}>
+            <time>${fmtRel(ev.ts)}</time>
+            <span><span class="badge ${sm.cls}">${esc(sm.short)}</span></span>
+            <span class="ktxt"><b>v${vNo}</b> ${txt}</span>
+            <span class="kmeta">${tmBadge}<span>${esc(b.by || ev.by)}</span></span>
+          </button>`;
+        }
+        return `<div class="krow">
+          <time>${fmtRel(ev.ts)}</time>
+          <span>${factKindBadge(b.kind)}</span>
+          <span class="ktxt"><b>${esc(b.label || b.id)}</b> — ${esc(b.value || "")}</span>
+          <span class="kmeta">${tmBadge}<span>${esc(b.by || ev.by)}</span></span>
+        </div>`;
+      }).join("");
+      keyUpdatesHtml = `<section class="card">
         <div class="sh">
-          <div class="sh-l"><h2>Review Interfaces (${ui.ifaces.length})</h2><span class="cap">${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"} captured by the swarm</span></div>
-          <button class="lk" data-nav="review">Open Review →</button>
+          <div class="sh-l"><h2>Key Updates (${keyEvs.length})</h2><span class="cap">Chronological findings, metrics, decisions &amp; review milestones</span></div>
+          ${ui.ifaces.length ? `<button class="lk" data-nav="review">Open Review →</button>` : ""}
         </div>
-        ${ui.ifaces.length ? `<div class="page-cards">
-          ${ui.ifaces.map(p => {
-            const sm = reviewStatusMeta(p.status);
-            return `<button class="pcard" data-open-review="${esc(p.slug)}">
-              <div class="sh" style="width:100%">
-                <strong style="font-size:14px">${esc(p.title || p.slug)}</strong>
-                <div style="display:flex;gap:5px;align-items:center">${p.team ? `<span class="badge pub">${esc(p.team)}</span>` : ""}<span class="badge ${sm.cls}">${esc(sm.lb)}</span></div>
-              </div>
-              ${p.summary ? `<div class="cap" style="line-height:1.4">${esc(p.summary)}</div>` : ""}
-              <div class="cap" style="margin-top:auto;padding-top:4px">v${esc(p.version || 1)} · by <b>${esc(p.by || "swarm")}</b> · <span class="lk">Inspect →</span></div>
-            </button>`;
-          }).join("")}
-        </div>` : `<div class="none">No Review Interface published yet — ${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"} available in the Review tab.</div>`}
+        <div class="kfeed">${rows}</div>
       </section>`;
     }
 
@@ -1582,7 +1607,7 @@ button.drow:hover { background: var(--hover); }
     }).join("") : `<div class="none">No messages yet.</div>`;
 
     // Single-team agent roster strip
-    const agentsStripHtml = (M.teams.length <= 1 || S.teamFilter !== "ALL") ? `
+    const agentsStripHtml = !multiTeamAll ? `
       <section class="card">
         <div class="sh"><h2>Agents (${M.visibleAgents.length})</h2><button class="lk" data-nav="agents">Inspect traces →</button></div>
         <div class="agent-chips">
@@ -1594,7 +1619,6 @@ button.drow:hover { background: var(--hover); }
       </section>` : "";
 
     $("#pane").innerHTML = `<div class="page">
-      ${attentionHtml}
       <div class="tiles">
         <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
         <div class="tile"><div class="k">Commits Landed</div><div class="v">${M.lands.length} <span style="font-size:15px;color:var(--text-3)">/ ${M.pushes.length} pushed</span></div><div class="s">${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"}</div></div>
@@ -1602,9 +1626,10 @@ button.drow:hover { background: var(--hover); }
         <div class="tile"><div class="k">Messages</div><div class="v">${M.totals.pub + M.totals.priv}</div><div class="s">${M.totals.pub} public · ${M.totals.priv} private DM</div></div>
       </div>
 
+      ${singleReviewStrip}
       ${teamsHtml}
       ${agentsStripHtml}
-      ${reviewCardsHtml}
+      ${keyUpdatesHtml}
 
       <div class="split">
         <section class="card g2">
@@ -2703,8 +2728,10 @@ button.drow:hover { background: var(--hover); }
     const ui = getUIItems(M);
     const snap = ui.snap;
     const evs = M.extEvents.get("ui") || [];
-    $("#headMain").innerHTML = `<h1>Review</h1><span class="hsub">Task-tailored Review Interfaces grounded in verified swarm facts</span>`;
-    $("#headRight").innerHTML = ui.facts.length ? `<span class="badge neu">${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"}</span>` : "";
+    // Hide generic subhead on Review — the single toolbar below owns the full width cleanly
+    $("#subhead").hidden = true;
+    $("#headMain").innerHTML = "";
+    $("#headRight").innerHTML = "";
 
     let richHeadHtml = "";
     let richHtml = "";
@@ -2731,42 +2758,45 @@ button.drow:hover { background: var(--hover); }
       const shownVer = (pinnedVerNo && vers.find(v => v.version === pinnedVerNo)) || latestVer;
       const isViewingHistorical = pinnedVerNo !== null && shownVer.version !== latestVer.version;
 
+      const showTeamTag = M.teams.length > 1 && S.teamFilter === "ALL";
       const switcher = ui.ifaces.map(p => {
         const on = p.slug === active.slug ? " on" : "";
-        const sm = reviewStatusMeta(p.status);
-        const lbl = p.team ? `${p.team}: ${p.title || p.slug}` : (p.title || p.slug);
-        const tag = sm.attention ? ` · ${sm.lb}` : "";
-        return `<button class="${on.trim()}" data-ext-page-ext="ui" data-ext-page-slug="${esc(p.slug)}">${esc(lbl + tag)}</button>`;
+        const lbl = (showTeamTag && p.team && p.team !== "default") ? `${p.team}: ${p.title || p.slug}` : (p.title || p.slug);
+        return `<button class="${on.trim()}" data-ext-page-ext="ui" data-ext-page-slug="${esc(p.slug)}">${esc(lbl)}</button>`;
       }).join("");
 
       const smShown = reviewStatusMeta(shownVer.status || active.status);
-      const metaBits = [
-        `<span class="badge ${smShown.cls}">${esc(smShown.lb)}</span>`,
-        shownVer.by ? `<span class="cap">by <b>${esc(shownVer.by)}</b></span>` : "",
-        shownVer.ts ? `<span class="cap tnum">${fmtRel(shownVer.ts)}</span>` : "",
-        active.slug ? `<code class="cap">${esc(active.slug)}</code>` : "",
-      ].filter(Boolean).join(" ");
-
-      const verBarHtml = vers.length > 1 ? `
-        <div class="ver-bar">
-          <span class="cap" style="font-weight:650;margin-right:4px">Evolution:</span>
+      const verPills = vers.length > 1 ? `
+        <div class="seg" aria-label="Version history">
           ${vers.map((v, idx) => {
             const isLatest = idx === vers.length - 1;
             const on = v.version === shownVer.version;
             const vsm = reviewStatusMeta(v.status);
             const dot = vsm.attention ? `<span class="tab-dot ${vsm.dot}"></span>` : "";
-            const lbl = isLatest ? `v${v.version} (Latest)` : `v${v.version}`;
-            return `<button class="ver-pill ${on ? "on" : ""}" data-review-slug="${esc(active.slug)}" data-review-ver="${isLatest ? "latest" : v.version}" title="${esc(v.summary || "")}">${dot}${esc(lbl)}</button>`;
+            return `<button class="ver-pill ${on ? "on" : ""}" data-review-slug="${esc(active.slug)}" data-review-ver="${isLatest ? "latest" : v.version}" title="${esc(v.summary || "")}">${dot}v${v.version}${isLatest ? " · Latest" : ""}</button>`;
           }).join("")}
         </div>` : "";
 
+      const metaRight = `v${esc(shownVer.version)}${shownVer.ts ? ` · ${fmtRel(shownVer.ts)}` : ""}${shownVer.by ? ` · ${esc(shownVer.by)}` : ""}`;
+      const leadHtml = (shownVer.summary || isViewingHistorical) ? `
+        <div class="rev-lead">
+          <span>${esc(shownVer.summary || `Viewing v${shownVer.version}`)}</span>
+          <span class="cap tnum" style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap">
+            <span>${metaRight}</span>
+            ${isViewingHistorical ? `<button class="lk" data-review-slug="${esc(active.slug)}" data-review-ver="latest">Latest →</button>` : ""}
+          </span>
+        </div>` : "";
+
       richHeadHtml = `
-        <div class="sh">
-          <div class="sh-l"><h2>${esc(active.title || active.slug)}</h2>${metaBits}</div>
-          ${ui.ifaces.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
+        <div class="rev-bar">
+          <div class="sh-l">
+            ${ui.ifaces.length > 1 ? `<div class="seg">${switcher}</div>` : `<strong style="font-size:16px">${esc(active.title || active.slug)}</strong>`}
+            <span class="badge ${smShown.cls}">${esc(smShown.lb)}</span>
+            ${showTeamTag && active.team && active.team !== "default" && ui.ifaces.length <= 1 ? `<span class="badge neu">${esc(active.team)}</span>` : ""}
+          </div>
+          ${verPills || `<span class="cap tnum">${metaRight}</span>`}
         </div>
-        ${verBarHtml}
-        ${shownVer.summary ? `<div class="ver-note"><span class="badge neu">v${esc(shownVer.version)}</span><span>${esc(shownVer.summary)}</span>${isViewingHistorical ? `<button class="lk" data-review-slug="${esc(active.slug)}" data-review-ver="latest">Jump to latest →</button>` : ""}</div>` : ""}`;
+        ${leadHtml}`;
 
       let bodyView = "";
       if ((shownVer.format || active.format) === "html") {
@@ -2776,58 +2806,54 @@ button.drow:hover { background: var(--hover); }
       } else {
         bodyView = `<div class="tx">${fmtText(String(shownVer.content ?? ""), M)}</div>`;
       }
-      richHtml = `<section class="card">
-        <div id="extRichHead" style="display:flex;flex-direction:column;gap:10px">${richHeadHtml}</div>
+      richHtml = `<section class="card" style="gap:12px">
+        <div id="extRichHead" style="display:flex;flex-direction:column;gap:8px">${richHeadHtml}</div>
         ${bodyView}
       </section>`;
     } else {
       richHtml = `<section class="card">
         <h2>No Review Interface Published Yet</h2>
-        <div class="cap">When the swarm calls <code>swarmory act ui.publish</code>, its interactive Review Interface will render here automatically.</div>
+        <div class="cap">When the swarm publishes a Review Interface, it will appear here automatically.</div>
       </section>`;
     }
 
-    // Grounded Facts captured by the swarm via ui.fact
+    // Compact chronological evidence list (tucked into collapsed audit footer when an interface exists; shown directly if none yet)
     const shownFacts = (activeTeam && S.teamFilter === "ALL")
       ? ui.facts.filter(f => !f.team || f.team === activeTeam)
       : ui.facts;
-    const factsSection = shownFacts.length ? `
-      <section class="card">
-        <div class="sh">
-          <div class="sh-l"><h2>Verified Facts (${shownFacts.length})</h2><span class="cap">Grounded metrics, findings, decisions &amp; risks captured via <code>ui.fact</code>${activeTeam && S.teamFilter === "ALL" ? ` for ${esc(activeTeam)}` : ""}</span></div>
-        </div>
-        <div class="facts-grid">
-          ${shownFacts.map(f => `
-            <div class="fcard">
-              <div class="sh">${factKindBadge(f.kind)}<span class="cap tnum">${esc(f.by || "")}${f.version > 1 ? ` · v${f.version}` : ""}</span></div>
-              <div class="cap" style="font-weight:650;color:var(--text-2)">${esc(f.label)}</div>
-              <div class="fcard-v">${esc(f.value)}</div>
-              ${f.detail ? `<div class="cap" style="line-height:1.4">${esc(f.detail)}</div>` : ""}
-              ${f.source ? `<div class="cap mono" style="font-size:11px;margin-top:auto;padding-top:3px">source: ${esc(f.source)}</div>` : ""}
-            </div>`).join("")}
-        </div>
-      </section>` : "";
+    const factRowsHtml = shownFacts.slice().sort((a, b) => (a.seq || 0) - (b.seq || 0)).map(f => `
+      <div class="krow">
+        <time>${f.ts ? fmtRel(f.ts) : "—"}</time>
+        <span>${factKindBadge(f.kind)}</span>
+        <span class="ktxt"><b>${esc(f.label)}</b> — ${esc(f.value)}${f.detail ? ` <span class="cap">(${esc(f.detail)})</span>` : ""}${f.source ? ` <span class="cap mono" style="font-size:11px">[${esc(f.source)}]</span>` : ""}</span>
+        <span class="kmeta">${esc(f.by || "")}</span>
+      </div>`).join("");
 
-    const evRows = evs.slice().reverse().slice(0, 100).map(ev => {
+    const evRows = evs.slice().reverse().slice(0, 80).map(ev => {
       const b = ev.body || {};
       const desc = ev.kind === "ui.fact_recorded"
-        ? `fact <b>${esc(b.label || b.id)}</b> = ${esc(b.value || "")}`
+        ? `<b>${esc(b.label || b.id)}</b> — ${esc(b.value || "")}`
         : ev.kind === "ui.published"
-          ? `published <b>${esc(b.slug || "")}</b> (${esc(b.status || "live")})${b.summary ? ` — ${esc(b.summary)}` : ""}`
-          : `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 200))}`;
-      return `<div class="drow" style="grid-template-columns:46px 130px minmax(0,1fr)">
+          ? `published <b>${esc(b.title || b.slug || "")}</b> (${esc(reviewStatusMeta(b.status || "live").lb)})${b.summary ? ` — ${esc(b.summary)}` : ""}`
+          : `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 180))}`;
+      return `<div class="krow" style="grid-template-columns:44px 110px minmax(0,1fr)">
         <time>${fmtRel(ev.ts)}</time>
-        <div style="display:flex;align-items:center;gap:6px;min-width:0">${av(ev.by, "s16", M.allAgentNames)}<button class="nm" style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis" data-open-agent="${esc(ev.by)}">${esc(ev.by)}</button></div>
-        <div class="tx" style="font-size:13px">${desc}</div>
+        <span class="kmeta">${av(ev.by, "s16", M.allAgentNames)}<button class="nm" style="font-size:12.5px" data-open-agent="${esc(ev.by)}">${esc(ev.by)}</button></span>
+        <span class="ktxt">${desc}</span>
       </div>`;
     }).join("");
 
+    const fallbackFacts = (!ui.ifaces.length && shownFacts.length)
+      ? `<section class="card"><h2>Captured Notes (${shownFacts.length})</h2><div class="kfeed">${factRowsHtml}</div></section>`
+      : "";
+
     const belowHtml = `
-      ${factsSection}
+      ${fallbackFacts}
       <details class="card">
-        <summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--text-2)">Review update log &amp; raw state (${evs.length} events)</summary>
+        <summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--text-2)">Supporting evidence &amp; history (${shownFacts.length} note${shownFacts.length === 1 ? "" : "s"} · ${evs.length} update${evs.length === 1 ? "" : "s"})</summary>
         <div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
-          <div>${evRows || `<div class="none">No review events yet.</div>`}</div>
+          ${shownFacts.length ? `<div><h2 style="margin-bottom:6px">Supporting Notes</h2><div class="kfeed">${factRowsHtml}</div></div>` : ""}
+          <div><h2 style="margin-bottom:6px">Update Log</h2><div class="kfeed">${evRows || `<div class="none">No updates yet.</div>`}</div></div>
           ${snap ? `<details><summary class="cap">Raw JSON (/api/state/ui)</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(sanitizeSnapForJson(snap), null, 2))}</pre></details>` : ""}
         </div>
       </details>`;
@@ -2849,7 +2875,7 @@ button.drow:hover { background: var(--hover); }
 
     $("#pane").innerHTML = `<div class="page">
       ${richHtml}
-      <div id="extPageBelow" style="display:flex;flex-direction:column;gap:20px">${belowHtml}</div>
+      <div id="extPageBelow" style="display:flex;flex-direction:column;gap:16px">${belowHtml}</div>
     </div>`;
 
     if (pendingIframeHtml !== null) {
@@ -2859,7 +2885,7 @@ button.drow:hover { background: var(--hover); }
         frame.id = "extPageFrame";
         frame.setAttribute("sandbox", "allow-scripts");
         frame.setAttribute("referrerpolicy", "no-referrer");
-        frame.style.cssText = "width:100%;min-height:620px;border:1px solid var(--line);border-radius:8px;background:#fff";
+        frame.style.cssText = "width:100%;min-height:640px;border:1px solid var(--line);border-radius:8px;background:#fff";
         frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
         slot.appendChild(frame);
         activePageFrameKey = nextFrameKey;
@@ -3020,6 +3046,7 @@ button.drow:hover { background: var(--hover); }
     renderTimeline(M);
 
     const rt = S.route.type;
+    $("#subhead").hidden = (rt === "review");
     if (rt === "overview") {
       renderOverview(M);
     } else if (rt === "review") {
@@ -3064,7 +3091,13 @@ button.drow:hover { background: var(--hover); }
     if (!btn) return;
     if (btn.dataset.team) { S.teamFilter = btn.dataset.team; renderAll({ resetScroll: true }); return; }
     if (btn.dataset.mtab) { S.metricsTab = btn.dataset.mtab; renderAll({ resetScroll: true }); return; }
-    if (btn.dataset.openReview) { S.extPageSlug.set("ui", btn.dataset.openReview); S.reviewVersion.delete(btn.dataset.openReview); go({ type: "review" }); return; }
+    if (btn.dataset.openReview) {
+      S.extPageSlug.set("ui", btn.dataset.openReview);
+      if (btn.dataset.openReviewVer) S.reviewVersion.set(btn.dataset.openReview, Number(btn.dataset.openReviewVer));
+      else S.reviewVersion.delete(btn.dataset.openReview);
+      go({ type: "review" });
+      return;
+    }
     if (btn.dataset.reviewSlug && btn.dataset.reviewVer) {
       if (btn.dataset.reviewVer === "latest") S.reviewVersion.delete(btn.dataset.reviewSlug);
       else S.reviewVersion.set(btn.dataset.reviewSlug, Number(btn.dataset.reviewVer));

@@ -473,15 +473,18 @@ def test_ui_facts_evolution_isolation_and_offline_viewer(tmp_path: Path):
 
         assert_refusal(rt, "a1", "ui.fact", "f-bad", {"id": "Bad ID", "kind": "metric", "label": "X", "value": "1"}, "bad_schema")
         rt.act("a1", act_bytes("ui.fact", "f1", {"id": "latency", "kind": "metric", "label": "P99", "value": "120ms", "source": "bench.json"}))
+        assert_refusal(rt, "a1", "ui.fact", "f1-dup", {"id": "latency", "kind": "metric", "label": "P99", "value": "120ms", "source": "bench.json"}, "no_change", status=409)
         rt.act("a1", act_bytes("ui.fact", "f2", {"id": "latency", "kind": "metric", "label": "P99", "value": "83ms", "source": "bench.json"}))
         rt.act("a1", act_bytes("ui.fact", "f3", {"id": "risk_oom", "kind": "risk", "label": "Memory", "value": "Peaks at 1.2GB"}))
         assert_refusal(rt, "a1", "ui.fact", "f4", {"id": "over", "kind": "finding", "label": "Extra", "value": "no"}, "too_many_facts", status=429)
         rt.act("b1", act_bytes("ui.fact", "fb1", {"id": "secret_b", "kind": "finding", "label": "B", "value": "team b only"}))
 
         rt.act("a1", act_bytes("ui.publish", "p1", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Initial notes", "body": "# v1"}))
+        assert_refusal(rt, "a1", "ui.publish", "p1-dup", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Same content", "body": "# v1"}, "no_change", status=409)
         rt.act("a1", act_bytes("ui.publish", "p2", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "needs_review", "summary": "Added benchmarks", "body": "# v2"}))
         push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML v1</h1>"}, author="a1"))
         rt.act("a1", act_bytes("ui.publish", "p3", {"slug": "review", "title": "Review", "format": "html", "status": "live", "summary": "v1 grid", "path": "reports/index.html", "pin": True}))
+        assert_refusal(rt, "a1", "ui.publish", "p3-dup", {"slug": "review", "title": "Review", "format": "html", "status": "live", "summary": "dup", "path": "reports/index.html", "pin": True}, "no_change", status=409)
         push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML v2</h1>"}, author="a1"))
         rt.act("a1", act_bytes("ui.publish", "p3b", {"slug": "review", "title": "Review", "format": "html", "status": "final", "summary": "Final sign-off", "path": "reports/index.html", "pin": True}))
 

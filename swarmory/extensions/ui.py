@@ -106,11 +106,21 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
 
     def validate(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind == "a.ui.fact":
-            fid = act.body["id"]
+            b = act.body
+            fid = b["id"]
             if not SLUG_RE.match(fid):
                 return Refusal("bad_schema", f"invalid fact id {fid!r}; use lowercase [a-z0-9][a-z0-9_-]*")
             st = self._team(act.team)
-            if fid not in st.facts and len(st.facts) >= self.max_facts:
+            if (prev := st.facts.get(fid)) is not None:
+                if (
+                    prev.get("kind") == b["kind"]
+                    and prev.get("label") == b["label"]
+                    and prev.get("value") == b["value"]
+                    and (prev.get("detail") or None) == (b.get("detail") or None)
+                    and (prev.get("source") or None) == (b.get("source") or None)
+                ):
+                    return Refusal("no_change", f"fact {fid!r} is unchanged from v{prev['version']}", 409)
+            elif len(st.facts) >= self.max_facts:
                 return Refusal("too_many_facts", f"team reached max facts ({self.max_facts})", 429)
             return None
 
@@ -125,6 +135,8 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
         st = self._team(act.team)
         if slug not in st.interfaces and len(st.interfaces) >= self.max_interfaces:
             return Refusal("too_many_interfaces", f"team reached max review interfaces ({self.max_interfaces})", 429)
+        new_content = str(body.get("body") or "")
+        store_path: Path | None = self._store_path
         if body.get("path"):
             if not view.has_ext("git"):
                 return Refusal("no_git", "path requires git extension")
@@ -135,12 +147,27 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             git_ext = view.ext("git")
             if getattr(git_ext, "_store_path", None) is None or not git_ext.store_path.is_dir():
                 return Refusal("no_git", "git store is not initialized")
+            store_path = git_ext.store_path
             sha, err = git_ext.resolve_agent_commit(act.by, body.get("commit"), team=act.team, fallback_to_branch=True)
             if sha is None:
                 return commit_error_refusal(err, body.get("commit"), act.by)
-            _, blob_err = _read_git_blob_checked(git_ext.store_path, sha, body["path"], self.max_bytes)
+            blob_txt, blob_err = _read_git_blob_checked(store_path, sha, body["path"], self.max_bytes)
             if blob_err is not None:
                 return blob_err
+            new_content = blob_txt or ""
+        if (prev := st.interfaces.get(slug)) is not None:
+            if store_path is None and view.has_ext("git"):
+                store_path = getattr(view.ext("git"), "_store_path", None)
+            new_status = body.get("status") or "live"
+            prev_content = read_interface_content(prev, store_path, self.max_bytes)
+            if (
+                prev_content == new_content
+                and prev.get("title") == body["title"]
+                and prev.get("format") == body["format"]
+                and (prev.get("status") or "live") == new_status
+                and (body.get("pin") is not True or st.pinned == slug)
+            ):
+                return Refusal("no_change", f"review interface {slug!r} is unchanged from v{prev['version']}", 409)
         return None
 
     def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
