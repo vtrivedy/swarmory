@@ -179,6 +179,20 @@ body.has-subrail #subrail { display: flex; }
 .pcard:hover { border-color: var(--accent); background: var(--raise); }
 .team-div { grid-column: 1 / -1; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--text-3); padding: 8px 0 2px; border-top: 1px solid var(--line-2); margin-top: 4px; }
 .team-div:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+.review-banner { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 14px 18px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent-soft); }
+.review-banner.final { border-color: var(--done-line); background: var(--done-soft); }
+.review-banner.decision { border-color: var(--priv-line); background: var(--priv-soft); }
+.ver-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 12px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line-2); }
+.ver-pill { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12px; font-weight: 600; color: var(--text-2); border: 1px solid transparent; font-variant-numeric: tabular-nums; }
+.ver-pill:hover { background: var(--hover); color: var(--text); }
+.ver-pill.on { background: var(--raise); color: var(--accent-ink); border-color: var(--accent); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+.ver-note { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); }
+.facts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.fcard { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 11px 13px; display: flex; flex-direction: column; gap: 4px; }
+.fcard-v { font-size: 15px; font-weight: 700; color: var(--text); line-height: 1.3; overflow-wrap: anywhere; }
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
+.tab-dot.final { background: var(--done); }
+.tab-dot.decision { background: var(--priv); }
 
 /* ---------- unified Cmd+K search modal ---------- */
 #searchScrim { position: fixed; inset: 0; background: rgba(15, 16, 20, .42); z-index: 35; display: none; place-items: start center; padding: min(10vh, 72px) 16px 24px; }
@@ -518,12 +532,12 @@ button.drow:hover { background: var(--hover); }
     commitCache: new Map(),
     traceCache: new Map(),
     extPageSlug: new Map(),
+    reviewVersion: new Map(), // slug -> pinned version number (null = latest)
     search: { open: false, q: "", scope: "all", agent: "", traceItems: [], traceTotal: null, traceLoading: false, timer: null, seq: 0 },
 
-    // UI selection (6 top-level tabs: overview | pages | messages | work | agents | metrics)
+    // UI selection (top-level tabs: overview | review | issues | code | messages | agents | metrics | ext)
     route: { type: "overview" },
-    msgTarget: { kind: "all", id: "" }, // all | channel | dm
-    workTab: "commits", // commits | issues | ext:<name>
+    msgTarget: { kind: "all", id: "", team: "" }, // all | channel | dm
     metricsTab: "cost", // cost | activity
     selectedAgent: "",
     teamFilter: "ALL",
@@ -959,7 +973,7 @@ button.drow:hover { background: var(--hover); }
         if (priv) {
           totalPriv++;
           const k = dmKey(ev.by, peer);
-          if (!dms.has(k)) dms.set(k, { key: k, a: [ev.by, peer].sort()[0], b: [ev.by, peer].sort()[1], messages: [] });
+          if (!dms.has(k)) dms.set(k, { key: k, team: evTeam || "default", a: [ev.by, peer].sort()[0], b: [ev.by, peer].sort()[1], messages: [] });
           const drec = dms.get(k);
           const prev = lastDmByPair.get(k);
           if (prev && prev.by !== ev.by) {
@@ -975,11 +989,12 @@ button.drow:hover { background: var(--hover); }
           if (!channels.has(cname)) channels.set(cname, { name: cname, about: "", messages: [], members: new Set(visibleAgents) });
           channels.get(cname).messages.push(msg);
           for (const m of mentions) bumpMatrix("public", ev.by, m);
+          const chKey = `${isolated ? (evTeam || "default") : ""}:${cname}`;
           if (mentions.length === 0) {
-            const prev = lastChannelSender.get(cname);
+            const prev = lastChannelSender.get(chKey);
             if (prev && prev.by !== ev.by && (ev.ts - prev.ts) <= 180) bumpMatrix("public", ev.by, prev.by);
           }
-          lastChannelSender.set(cname, { by: ev.by, ts: ev.ts });
+          lastChannelSender.set(chKey, { by: ev.by, ts: ev.ts });
         }
         if (tid) {
           if (!threads.has(tid)) threads.set(tid, { id: tid, channel: cname, messages: [] });
@@ -1101,7 +1116,8 @@ button.drow:hover { background: var(--hover); }
     const extEvents = new Map();
     const sections = (S.summary && S.summary.sections) || {};
     const hasRichSnap = s => !!(s && typeof s === "object" && (
-      (Array.isArray(s._pages) && s._pages.length > 0) ||
+      (Array.isArray(s._interfaces) && s._interfaces.length > 0) ||
+      (Array.isArray(s.facts) && s.facts.length > 0) ||
       typeof s._html === "string" ||
       typeof s._markdown === "string"
     ));
@@ -1154,27 +1170,22 @@ button.drow:hover { background: var(--hover); }
   function go(route) {
     const t = route.type;
     if (t === "comms") {
-      S.msgTarget = { kind: "all", id: "" };
+      S.msgTarget = { kind: "all", id: "", team: "" };
       S.route = { type: "messages" };
     } else if (t === "channel") {
-      S.msgTarget = { kind: "channel", id: route.id || "general" };
+      S.msgTarget = { kind: "channel", id: route.id || "general", team: route.team || "" };
       S.route = { type: "messages" };
     } else if (t === "dm") {
-      S.msgTarget = { kind: "dm", id: route.id || "" };
+      S.msgTarget = { kind: "dm", id: route.id || "", team: "" };
       S.route = { type: "messages" };
-    } else if (t === "commits") {
-      S.workTab = "commits";
-      S.route = { type: "work" };
-    } else if (t === "board") {
-      S.workTab = "issues";
-      S.route = { type: "work" };
+    } else if (t === "commits" || t === "code") {
+      S.route = { type: "code" };
+    } else if (t === "board" || t === "issues") {
+      S.route = { type: "issues" };
+    } else if (t === "review" || (t === "ext" && route.id === "ui")) {
+      S.route = { type: "review" };
     } else if (t === "ext") {
-      if (route.id === "pages") {
-        S.route = { type: "pages" };
-      } else {
-        S.workTab = "ext:" + (route.id || "");
-        S.route = { type: "work" };
-      }
+      S.route = { type: "ext", id: route.id || "" };
     } else if (t === "agent") {
       if (route.id) S.selectedAgent = route.id;
       S.route = { type: "agents" };
@@ -1282,9 +1293,26 @@ button.drow:hover { background: var(--hover); }
   }
 
   /* ---------- top bar & contextual subrail ---------- */
-  const PACING_EXTS = new Set(["pages", "stall", "winddown", "wake", "stagger", "isolate"]);
-  function getWorkExtensions(M) {
+  const PACING_EXTS = new Set(["ui", "stall", "winddown", "wake", "stagger", "isolate"]);
+  function getExtraExtensions(M) {
     return [...M.extEvents.entries()].filter(([k]) => !PACING_EXTS.has(k)).sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  function reviewStatusMeta(st) {
+    if (st === "final") return { cls: "ok", lb: "Final Review", dot: "final", attention: true };
+    if (st === "decision") return { cls: "priv", lb: "Decision Needed", dot: "decision", attention: true };
+    if (st === "needs_review") return { cls: "warn", lb: "Needs Review", dot: "", attention: true };
+    return { cls: "neu", lb: "Live", dot: "", attention: false };
+  }
+
+  function getUIItems(M) {
+    const snap = M.sections && M.sections.ui;
+    const rawIfaces = (snap && Array.isArray(snap._interfaces)) ? snap._interfaces : [];
+    const rawFacts = (snap && Array.isArray(snap.facts)) ? snap.facts : [];
+    const ifaces = S.teamFilter === "ALL" ? rawIfaces : rawIfaces.filter(p => !p.team || p.team === S.teamFilter);
+    const facts = S.teamFilter === "ALL" ? rawFacts : rawFacts.filter(f => !f.team || f.team === S.teamFilter);
+    const attention = ifaces.filter(p => reviewStatusMeta(p.status).attention);
+    return { snap, ifaces, facts, attention, hasUI: Boolean(snap || M.extEvents.has("ui")) };
   }
 
   function renderTopBar(M) {
@@ -1310,22 +1338,30 @@ button.drow:hover { background: var(--hover); }
       tp.innerHTML = "";
     }
 
-    const pagesSnap = M.sections && M.sections.pages;
-    const pageList = (pagesSnap && Array.isArray(pagesSnap._pages)) ? pagesSnap._pages : [];
-    const hasPages = Boolean(pagesSnap || M.extEvents.has("pages"));
-    const pagesBadge = pageList.length ? `${pagesSnap && pagesSnap.pinned ? "★ " : ""}${pageList.length}` : "";
-    const workCount = M.lands.length + M.issues.size;
+    const ui = getUIItems(M);
+    const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
+    const topAtt = ui.attention[0];
+    const reviewCnt = topAtt ? reviewStatusMeta(topAtt.status).lb : (ui.ifaces.length ? String(ui.ifaces.length) : (ui.facts.length ? `${ui.facts.length} facts` : ""));
+    const reviewDot = topAtt ? `<span class="tab-dot ${reviewStatusMeta(topAtt.status).dot}"></span>` : "";
+    const extraExts = getExtraExtensions(M);
+
     const tabs = [
       { type: "overview", lb: "Overview", cnt: "" },
-      ...(hasPages ? [{ type: "pages", lb: "Pages", cnt: pagesBadge }] : []),
-      { type: "messages", lb: "Messages", cnt: M.allMessages.length },
-      { type: "work", lb: "Work", cnt: workCount || "" },
+      ...(ui.hasUI ? [{ type: "review", lb: "Review", cnt: reviewCnt, dot: reviewDot }] : []),
+      { type: "issues", lb: "Issues", cnt: M.issues.size || "" },
+      ...(hasGit ? [{ type: "code", lb: "Code", cnt: M.lands.length || "" }] : []),
+      { type: "messages", lb: "Messages", cnt: M.allMessages.length || "" },
       { type: "agents", lb: "Agents", cnt: M.visibleAgents.length },
       { type: "metrics", lb: "Metrics", cnt: fmtUsd(M.totals.usd) },
+      ...extraExts.map(([ename, evs]) => ({
+        type: "ext", id: ename, lb: ename === "review" ? "Peer Review" : (ename[0].toUpperCase() + ename.slice(1)), cnt: evs.length || "",
+      })),
     ];
-    $("#tabs").innerHTML = tabs.map(t =>
-      `<button class="tab-btn ${S.route.type === t.type ? "on" : ""}" data-nav="${t.type}">${esc(t.lb)}${t.cnt !== "" ? `<span class="tab-cnt">${esc(t.cnt)}</span>` : ""}</button>`
-    ).join("");
+    $("#tabs").innerHTML = tabs.map(t => {
+      const active = S.route.type === t.type && (t.id === undefined || S.route.id === t.id);
+      const idAttr = t.id ? ` data-id="${esc(t.id)}"` : "";
+      return `<button class="tab-btn ${active ? "on" : ""}" data-nav="${t.type}"${idAttr}>${t.dot || ""}${esc(t.lb)}${t.cnt !== "" ? `<span class="tab-cnt">${esc(t.cnt)}</span>` : ""}</button>`;
+    }).join("");
   }
 
   function renderSubrail(M) {
@@ -1344,27 +1380,51 @@ button.drow:hover { background: var(--hover); }
       let html = `<div class="sec">
         <button class="row ${isAll ? "sel" : ""}" data-nav="comms"><span class="ic">⇄</span><span class="lb">All Messages</span><span class="cnt">${M.allMessages.length}</span></button>
       </div>`;
-      html += `<div class="sec"><div class="sec-h"><span>Channels</span><span>${chList.length}</span></div>`;
-      if (!chList.length) html += `<div class="none">No channels yet</div>`;
-      for (const c of chList) {
-        const sel = S.msgTarget.kind === "channel" && S.msgTarget.id === c.name;
-        html += `<button class="row ${sel ? "sel" : ""}" data-nav="channel" data-id="${esc(c.name)}"><span class="ic">#</span><span class="lb">${esc(c.name)}</span><span class="cnt">${c.messages.length}</span></button>`;
-      }
-      html += `</div>`;
-      html += `<div class="sec"><div class="sec-h"><span>Private DMs 🔒</span><span>${dmList.length}</span></div>`;
-      if (!dmList.length) {
-        html += `<div class="none">No private DMs yet</div>`;
-      } else {
-        for (const d of dmList.slice(0, 30)) {
-          const sel = S.msgTarget.kind === "dm" && S.msgTarget.id === d.key;
-          html += `<button class="row ${sel ? "sel" : ""}" data-nav="dm" data-id="${esc(d.key)}">
-            <span class="pairs">${av(d.a, "s16", M.allAgentNames)}${av(d.b, "s16", M.allAgentNames)}</span>
-            <span class="lb">${esc(d.a)} ↔ ${esc(d.b)}</span>
-            <span class="cnt">${d.messages.length}</span>
-          </button>`;
+
+      // When teams are isolated and viewing All teams, separate each team's private channels & DMs cleanly!
+      if (M.isolated && M.teams.length > 1 && S.teamFilter === "ALL") {
+        for (const tm of M.teams) {
+          const teamChs = chList.map(c => ({ name: c.name, count: c.messages.filter(m => m.team === tm).length }))
+            .filter(c => c.count > 0 || c.name === "general");
+          const teamDms = dmList.filter(d => d.team === tm);
+          html += `<div class="sec"><div class="sec-h"><span>${esc(tm)} 🔒</span><span>isolated</span></div>`;
+          for (const c of teamChs) {
+            const sel = S.msgTarget.kind === "channel" && S.msgTarget.id === c.name && S.msgTarget.team === tm;
+            html += `<button class="row ${sel ? "sel" : ""}" data-nav="channel" data-id="${esc(c.name)}" data-cteam="${esc(tm)}"><span class="ic">#</span><span class="lb">${esc(c.name)}</span><span class="cnt">${c.count}</span></button>`;
+          }
+          for (const d of teamDms.slice(0, 20)) {
+            const sel = S.msgTarget.kind === "dm" && S.msgTarget.id === d.key;
+            html += `<button class="row ${sel ? "sel" : ""}" data-nav="dm" data-id="${esc(d.key)}">
+              <span class="pairs">${av(d.a, "s16", M.allAgentNames)}${av(d.b, "s16", M.allAgentNames)}</span>
+              <span class="lb">${esc(d.a)} ↔ ${esc(d.b)}</span>
+              <span class="cnt">${d.messages.length}</span>
+            </button>`;
+          }
+          html += `</div>`;
         }
+      } else {
+        html += `<div class="sec"><div class="sec-h"><span>Channels</span><span>${chList.length}</span></div>`;
+        if (!chList.length) html += `<div class="none">No channels yet</div>`;
+        for (const c of chList) {
+          const sel = S.msgTarget.kind === "channel" && S.msgTarget.id === c.name;
+          html += `<button class="row ${sel ? "sel" : ""}" data-nav="channel" data-id="${esc(c.name)}"><span class="ic">#</span><span class="lb">${esc(c.name)}</span><span class="cnt">${c.messages.length}</span></button>`;
+        }
+        html += `</div>`;
+        html += `<div class="sec"><div class="sec-h"><span>Private DMs 🔒</span><span>${dmList.length}</span></div>`;
+        if (!dmList.length) {
+          html += `<div class="none">No private DMs yet</div>`;
+        } else {
+          for (const d of dmList.slice(0, 30)) {
+            const sel = S.msgTarget.kind === "dm" && S.msgTarget.id === d.key;
+            html += `<button class="row ${sel ? "sel" : ""}" data-nav="dm" data-id="${esc(d.key)}">
+              <span class="pairs">${av(d.a, "s16", M.allAgentNames)}${av(d.b, "s16", M.allAgentNames)}</span>
+              <span class="lb">${esc(d.a)} ↔ ${esc(d.b)}</span>
+              <span class="cnt">${d.messages.length}</span>
+            </button>`;
+          }
+        }
+        html += `</div>`;
       }
-      html += `</div>`;
       $("#subrail").innerHTML = html;
       return;
     }
@@ -1406,9 +1466,27 @@ button.drow:hover { background: var(--hover); }
 
     const closedIssues = [...M.issues.values()].filter(i => i.status === "closed").length;
     const openIssues = M.issues.size - closedIssues;
-    const pagesSnap = M.sections && M.sections.pages;
-    const allPages = (pagesSnap && Array.isArray(pagesSnap._pages)) ? pagesSnap._pages : [];
-    const visPages = S.teamFilter === "ALL" ? allPages : allPages.filter(p => !p.team || p.team === S.teamFilter);
+    const ui = getUIItems(M);
+
+    // Prominent attention banner whenever any Review Interface is flagged needs_review / decision / final
+    let attentionHtml = "";
+    if (ui.attention.length) {
+      const top = ui.attention[0];
+      const sm = reviewStatusMeta(top.status);
+      const cls = top.status === "final" ? "final" : (top.status === "decision" ? "decision" : "");
+      attentionHtml = `<div class="review-banner ${cls}">
+        <div style="display:flex;flex-direction:column;gap:3px;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="badge ${sm.cls}">${esc(sm.lb)}</span>
+            ${top.team ? `<span class="badge neu">${esc(top.team)}</span>` : ""}
+            <strong style="font-size:14.5px">${esc(top.title || top.slug)}</strong>
+            <span class="cap">v${esc(top.version || 1)} · by ${esc(top.by || "swarm")}</span>
+          </div>
+          ${top.summary ? `<div class="cap" style="color:var(--ink-2)">${esc(top.summary)}</div>` : ""}
+        </div>
+        <button class="hchip on" data-open-review="${esc(top.slug)}">Open Review Interface →</button>
+      </div>`;
+    }
 
     // Multi-team comparison cards when viewing All teams in a multi-team run
     let teamsHtml = "";
@@ -1423,7 +1501,7 @@ button.drow:hover { background: var(--hover); }
         const tIssues = [...M.issues.values()].filter(i => i.team === tm);
         const tClosed = tIssues.filter(i => i.status === "closed").length;
         const models = [...new Set(tAgents.map(a => a.model || a.harness).filter(Boolean))].join(", ");
-        const tPage = allPages.find(p => p.team === tm);
+        const tIface = ui.ifaces.find(p => p.team === tm);
         return `<div class="tcard">
           <div class="sh">
             <div class="sh-l">
@@ -1431,7 +1509,7 @@ button.drow:hover { background: var(--hover); }
               ${models ? `<span class="badge neu">${esc(models)}</span>` : ""}
             </div>
             <div style="display:flex;gap:6px">
-              ${tPage ? `<button class="hchip on" data-open-page="${esc(tPage.slug)}">Open Page →</button>` : ""}
+              ${tIface ? `<button class="hchip on" data-open-review="${esc(tIface.slug)}">Open Review →</button>` : ""}
               <button class="hchip" data-team="${esc(tm)}">Focus</button>
             </div>
           </div>
@@ -1452,25 +1530,27 @@ button.drow:hover { background: var(--hover); }
       </section>`;
     }
 
-    // Published Pages cards (quick jump to full interactive dashboards)
-    let pagesHtml = "";
-    if (visPages.length) {
-      pagesHtml = `<section class="card">
+    // Review Interfaces cards
+    let reviewCardsHtml = "";
+    if (ui.ifaces.length || ui.facts.length) {
+      reviewCardsHtml = `<section class="card">
         <div class="sh">
-          <div class="sh-l"><h2>Published Pages (${visPages.length})</h2><span class="cap">Interactive dashboards built by the swarm</span></div>
-          <button class="lk" data-nav="pages">Open Pages →</button>
+          <div class="sh-l"><h2>Review Interfaces (${ui.ifaces.length})</h2><span class="cap">${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"} captured by the swarm</span></div>
+          <button class="lk" data-nav="review">Open Review →</button>
         </div>
-        <div class="page-cards">
-          ${visPages.map(p => `
-            <button class="pcard" data-open-page="${esc(p.slug)}">
+        ${ui.ifaces.length ? `<div class="page-cards">
+          ${ui.ifaces.map(p => {
+            const sm = reviewStatusMeta(p.status);
+            return `<button class="pcard" data-open-review="${esc(p.slug)}">
               <div class="sh" style="width:100%">
                 <strong style="font-size:14px">${esc(p.title || p.slug)}</strong>
-                ${p.team ? `<span class="badge pub">${esc(p.team)}</span>` : `<span class="badge neu">v${esc(p.version || 1)}</span>`}
+                <div style="display:flex;gap:5px;align-items:center">${p.team ? `<span class="badge pub">${esc(p.team)}</span>` : ""}<span class="badge ${sm.cls}">${esc(sm.lb)}</span></div>
               </div>
               ${p.summary ? `<div class="cap" style="line-height:1.4">${esc(p.summary)}</div>` : ""}
-              <div class="cap" style="margin-top:auto;padding-top:4px">v${esc(p.version || 1)} · by <b>${esc(p.by || "swarm")}</b> · <span class="lk">View live →</span></div>
-            </button>`).join("")}
-        </div>
+              <div class="cap" style="margin-top:auto;padding-top:4px">v${esc(p.version || 1)} · by <b>${esc(p.by || "swarm")}</b> · <span class="lk">Inspect →</span></div>
+            </button>`;
+          }).join("")}
+        </div>` : `<div class="none">No Review Interface published yet — ${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"} available in the Review tab.</div>`}
       </section>`;
     }
 
@@ -1489,8 +1569,8 @@ button.drow:hover { background: var(--hover); }
     // Latest Messages
     const recentMsgs = M.allMessages.slice(-6).reverse();
     const msgsHtml = recentMsgs.length ? recentMsgs.map(m => {
-      const targetAttr = m.isPrivate ? `data-nav="dm" data-id="${esc(dmKey(m.by, m.peer))}"` : `data-nav="channel" data-id="${esc(m.channel)}"`;
-      const tag = m.isPrivate ? `<span class="badge priv">🔒 ${esc(m.by)} ↔ ${esc(m.peer)}</span>` : `<span class="badge pub">#${esc(m.channel)}</span>`;
+      const targetAttr = m.isPrivate ? `data-nav="dm" data-id="${esc(dmKey(m.by, m.peer))}"` : `data-nav="channel" data-id="${esc(m.channel)}"${M.isolated ? ` data-cteam="${esc(m.team)}"` : ""}`;
+      const tag = m.isPrivate ? `<span class="badge priv">🔒 ${esc(m.by)} ↔ ${esc(m.peer)}</span>` : `<span class="badge pub">#${esc(m.channel)}${M.isolated && M.teams.length > 1 && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</span>`;
       const snippet = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 140);
       return `<button class="qcard" style="max-width:none;align-items:flex-start" ${targetAttr}>
         ${av(m.by, "s26", M.allAgentNames)}
@@ -1501,7 +1581,7 @@ button.drow:hover { background: var(--hover); }
       </button>`;
     }).join("") : `<div class="none">No messages yet.</div>`;
 
-    // Single-team agent roster strip (when only 1 team or filtered to 1 team)
+    // Single-team agent roster strip
     const agentsStripHtml = (M.teams.length <= 1 || S.teamFilter !== "ALL") ? `
       <section class="card">
         <div class="sh"><h2>Agents (${M.visibleAgents.length})</h2><button class="lk" data-nav="agents">Inspect traces →</button></div>
@@ -1514,6 +1594,7 @@ button.drow:hover { background: var(--hover); }
       </section>` : "";
 
     $("#pane").innerHTML = `<div class="page">
+      ${attentionHtml}
       <div class="tiles">
         <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
         <div class="tile"><div class="k">Commits Landed</div><div class="v">${M.lands.length} <span style="font-size:15px;color:var(--text-3)">/ ${M.pushes.length} pushed</span></div><div class="s">${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"}</div></div>
@@ -1523,11 +1604,11 @@ button.drow:hover { background: var(--hover); }
 
       ${teamsHtml}
       ${agentsStripHtml}
-      ${pagesHtml}
+      ${reviewCardsHtml}
 
       <div class="split">
         <section class="card g2">
-          <div class="sh"><h2>Recent Landed Commits</h2><button class="lk" data-nav="commits">All work →</button></div>
+          <div class="sh"><h2>Recent Landed Commits</h2><button class="lk" data-nav="code">All code →</button></div>
           <div style="display:flex;flex-direction:column;gap:6px">${commitsHtml}</div>
         </section>
         <section class="card g2">
@@ -1546,7 +1627,7 @@ button.drow:hover { background: var(--hover); }
       ? `<span class="badge warn">📢 Operator${m.peer ? ` → ${esc(m.peer)}` : ""}</span>`
       : m.isPrivate
         ? `<span class="badge priv">🔒 Private · ${esc(m.by)} ↔ ${esc(m.peer)}</span>`
-        : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}">🌐 #${esc(m.channel)}</button>`;
+        : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}"${M.isolated ? ` data-cteam="${esc(m.team)}"` : ""}>🌐 #${esc(m.channel)}${M.isolated && M.teams.length > 1 && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</button>`;
     const reach = m.isOperator
       ? `<span class="pill reach">Operator steer${m.peer ? ` to ${esc(m.peer)}` : " (broadcast)"}</span>`
       : m.isPrivate
@@ -1574,19 +1655,6 @@ button.drow:hover { background: var(--hover); }
       <button class="${S.metricsTab === "cost" ? "on" : ""}" data-mtab="cost">Cost &amp; Tokens</button>
       <button class="${S.metricsTab === "activity" ? "on" : ""}" data-mtab="activity">Activity &amp; Comms</button>
     </div>`;
-  }
-
-  function workSubTabsHtml(M) {
-    const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
-    const exts = getWorkExtensions(M);
-    const pills = [];
-    if (hasGit) pills.push(`<button class="${S.workTab === "commits" ? "on" : ""}" data-wtab="commits">Commits (${M.lands.length})</button>`);
-    pills.push(`<button class="${S.workTab === "issues" ? "on" : ""}" data-wtab="issues">Issues (${M.issues.size})</button>`);
-    for (const [ename, evs] of exts) {
-      const capName = ename ? ename[0].toUpperCase() + ename.slice(1) : ename;
-      pills.push(`<button class="${S.workTab === "ext:" + ename ? "on" : ""}" data-wtab="ext:${esc(ename)}">${esc(capName)} (${evs.length})</button>`);
-    }
-    return `<div class="seg">${pills.join("")}</div>`;
   }
 
   /* ---------- VIEW 1: Metrics → Activity & Comms (team-grouped heatmap + per-team comm matrix) ---------- */
@@ -1796,15 +1864,20 @@ button.drow:hover { background: var(--hover); }
   }
 
   /* ---------- VIEW 3: Single Channel ---------- */
-  function renderChannel(M, cname) {
+  function renderChannel(M, cname, cteam = "") {
     const ch = M.channels.get(cname) || { name: cname, about: "", messages: [] };
-    $("#headMain").innerHTML = `<h1>#${esc(ch.name)}</h1><span class="badge pub">🌐 Public Channel</span><span class="hsub">${esc(ch.about || "")}</span>`;
-    $("#headRight").innerHTML = `<span>${ch.messages.length} message${ch.messages.length === 1 ? "" : "s"}</span>`;
-    if (!ch.messages.length) {
-      $("#pane").innerHTML = `<div class="ghost">No messages in #${esc(ch.name)} at ${fmtRel(M.effT)}.</div>`;
+    const scopedTeam = (M.isolated && cteam) ? cteam : (S.teamFilter !== "ALL" ? S.teamFilter : "");
+    const msgs = scopedTeam ? ch.messages.filter(m => m.team === scopedTeam) : ch.messages;
+    $("#headMain").innerHTML = `<h1>#${esc(ch.name)}</h1>${scopedTeam && M.isolated ? `<span class="badge priv">🔒 ${esc(scopedTeam)} only</span>` : `<span class="badge pub">🌐 Public Channel</span>`}<span class="hsub">${esc(ch.about || "")}</span>`;
+    $("#headRight").innerHTML = `<span>${msgs.length} message${msgs.length === 1 ? "" : "s"}</span>`;
+    if (!msgs.length) {
+      $("#pane").innerHTML = `<div class="ghost">No messages in #${esc(ch.name)}${scopedTeam ? ` (${esc(scopedTeam)})` : ""} at ${fmtRel(M.effT)}.</div>`;
       return;
     }
-    $("#pane").innerHTML = `<div class="msgs">${ch.messages.map(m => renderMessageHtml(m, M)).join("")}</div>`;
+    const banner = scopedTeam && M.isolated
+      ? `<div class="intro">🔒 Isolated channel — visible only to agents on team <b>${esc(scopedTeam)}</b>.</div>`
+      : "";
+    $("#pane").innerHTML = `${banner}<div class="msgs">${msgs.map(m => renderMessageHtml(m, M)).join("")}</div>`;
   }
 
   /* ---------- VIEW 4: Private DM Thread ---------- */
@@ -2095,8 +2168,8 @@ button.drow:hover { background: var(--hover); }
       else if (iss.assignee) doing.push(iss);
       else ready.push(iss);
     }
-    $("#headMain").innerHTML = `<h1>Work · Issues</h1><span class="hsub">${all.length} issues · ${doing.length} claimed · ${ready.length} ready · ${closed.length} closed</span>`;
-    $("#headRight").innerHTML = workSubTabsHtml(M);
+    $("#headMain").innerHTML = `<h1>Issues</h1><span class="hsub">${all.length} issues · ${doing.length} claimed · ${ready.length} ready · ${closed.length} closed</span>`;
+    $("#headRight").innerHTML = "";
 
     const multiTeamAll = M.teams.length > 1 && S.teamFilter === "ALL";
     const renderSection = (label, list, color) => {
@@ -2249,8 +2322,8 @@ button.drow:hover { background: var(--hover); }
     const commits = (cd.commits || []).filter(c => tf === "ALL" || activeAgents.has(c.author) || (c.branches || [c.branch]).includes(tf));
     const branches = Object.entries(cd.branches || {}).filter(([b]) => tf === "ALL" || b === tf);
     const agentHeads = Object.entries(cd.agent_heads || {}).filter(([agent]) => tf === "ALL" || activeAgents.has(agent));
-    $("#headMain").innerHTML = `<h1>Work · Commits</h1><span class="hsub">${commits.length} landed commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} pushes · ${M.conflicts.length} conflicts</span>`;
-    $("#headRight").innerHTML = `${branches.map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("")}${workSubTabsHtml(M)}`;
+    $("#headMain").innerHTML = `<h1>Code</h1><span class="hsub">${commits.length} landed commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} pushes · ${M.conflicts.length} conflicts</span>`;
+    $("#headRight").innerHTML = branches.map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("");
 
     const commitRows = commits.map(c => `
       <button class="qcard done" style="max-width:none" data-open-commit="${esc(c.sha)}">
@@ -2360,7 +2433,7 @@ button.drow:hover { background: var(--hover); }
     if (sc === "all" || sc === "messages") {
       const matched = M.allMessages.filter(m => (!ag || m.by === ag || m.peer === ag) && (matchText(m.text) || matchText(m.by) || matchText(m.channel)));
       for (const m of matched.slice(-20).reverse()) {
-        const navAttr = m.isPrivate ? `data-search-nav="dm" data-search-id="${esc(dmKey(m.by, m.peer))}"` : `data-search-nav="channel" data-search-id="${esc(m.channel)}"`;
+        const navAttr = m.isPrivate ? `data-search-nav="dm" data-search-id="${esc(dmKey(m.by, m.peer))}"` : `data-search-nav="channel" data-search-id="${esc(m.channel)}"${M.isolated ? ` data-search-team="${esc(m.team)}"` : ""}`;
         items.push(`<button class="sm-row" ${navAttr}>
           <span class="badge ${m.isPrivate ? "priv" : "pub"}">${m.isPrivate ? "DM" : "#" + esc(m.channel).slice(0, 8)}</span>
           <div style="min-width:0">
@@ -2553,7 +2626,7 @@ button.drow:hover { background: var(--hover); }
       } else if (d.method === "state") {
         const ext = String(p.ext || "").trim();
         const raw = M && M.sections ? M.sections[ext] : null;
-        reply(ext === "pages" ? sanitizeSnapForJson(raw) : (raw ?? null));
+        reply(ext === "ui" ? sanitizeSnapForJson(raw) : (raw ?? null));
       } else if (d.method === "commits") {
         const lim = Math.min(200, Math.max(1, Number(p.limit || 50)));
         const qs = new URLSearchParams({ limit: String(lim) });
@@ -2610,8 +2683,10 @@ button.drow:hover { background: var(--hover); }
     for (const [k, v] of Object.entries(snap)) {
       if (k === "_html" || k === "_markdown") {
         out[k] = typeof v === "string" ? `[rendered above: ${v.length} chars]` : v;
-      } else if (k === "_pages") {
-        out[k] = Array.isArray(v) ? `[${v.length} page(s) rendered above]` : v;
+      } else if (k === "_interfaces") {
+        out[k] = Array.isArray(v) ? `[${v.length} review interface(s) rendered above]` : v;
+      } else if (k === "teams" && v && typeof v === "object") {
+        out[k] = Object.fromEntries(Object.entries(v).map(([tk, tv]) => [tk, sanitizeSnapForJson(tv)]));
       } else {
         out[k] = v;
       }
@@ -2619,69 +2694,197 @@ button.drow:hover { background: var(--hover); }
     return out;
   }
 
-  function renderExtension(M, name) {
-    const snap = (M.sections && M.sections[name]) || null;
-    const evs = M.extEvents.get(name) || [];
-    const isPages = name === "pages";
-    $("#headMain").innerHTML = isPages
-      ? `<h1>Pages</h1><span class="hsub">Live interactive dashboards published by the swarm</span>`
-      : `<h1>Work · ${esc(name)}</h1><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
-    $("#headRight").innerHTML = isPages ? "" : workSubTabsHtml(M);
+  function factKindBadge(kind) {
+    const map = { metric: "ok", finding: "pub", decision: "priv", risk: "bad", artifact: "neu" };
+    return `<span class="badge ${map[kind] || "neu"}">${esc(kind || "fact")}</span>`;
+  }
+
+  function renderReview(M) {
+    const ui = getUIItems(M);
+    const snap = ui.snap;
+    const evs = M.extEvents.get("ui") || [];
+    $("#headMain").innerHTML = `<h1>Review</h1><span class="hsub">Task-tailored Review Interfaces grounded in verified swarm facts</span>`;
+    $("#headRight").innerHTML = ui.facts.length ? `<span class="badge neu">${ui.facts.length} verified fact${ui.facts.length === 1 ? "" : "s"}</span>` : "";
 
     let richHeadHtml = "";
     let richHtml = "";
     let pendingIframeHtml = null;
     let nextFrameKey = null;
+    let activeTeam = null;
     const iframeSlot = `<div id="pageProposalBar" style="display:none"></div><div id="extPageFrameSlot"></div>`;
+
+    if (ui.ifaces.length > 0) {
+      const wanted = S.extPageSlug.get("ui") || (snap && snap.pinned) || ui.ifaces[0].slug;
+      const active = ui.ifaces.find(p => p && p.slug === wanted) || ui.ifaces[0];
+      if (!S.extPageSlug.has("ui") && active && active.slug) S.extPageSlug.set("ui", active.slug);
+      activeTeam = active.team || null;
+
+      // Filter versions by timeline playhead (effT) so bottom timeline scrubber also replays versions
+      const allVers = (Array.isArray(active.versions) && active.versions.length) ? active.versions : [{
+        version: active.version || 1, seq: active.seq, ts: active.ts, by: active.by,
+        status: active.status || "live", summary: active.summary, format: active.format, content: active.content,
+      }];
+      const visVers = allVers.filter(v => !v.ts || v.ts <= M.effT + 1);
+      const vers = visVers.length ? visVers : [allVers[0]];
+      const pinnedVerNo = S.reviewVersion.get(active.slug) || null;
+      const latestVer = vers[vers.length - 1];
+      const shownVer = (pinnedVerNo && vers.find(v => v.version === pinnedVerNo)) || latestVer;
+      const isViewingHistorical = pinnedVerNo !== null && shownVer.version !== latestVer.version;
+
+      const switcher = ui.ifaces.map(p => {
+        const on = p.slug === active.slug ? " on" : "";
+        const sm = reviewStatusMeta(p.status);
+        const lbl = p.team ? `${p.team}: ${p.title || p.slug}` : (p.title || p.slug);
+        const tag = sm.attention ? ` · ${sm.lb}` : "";
+        return `<button class="${on.trim()}" data-ext-page-ext="ui" data-ext-page-slug="${esc(p.slug)}">${esc(lbl + tag)}</button>`;
+      }).join("");
+
+      const smShown = reviewStatusMeta(shownVer.status || active.status);
+      const metaBits = [
+        `<span class="badge ${smShown.cls}">${esc(smShown.lb)}</span>`,
+        shownVer.by ? `<span class="cap">by <b>${esc(shownVer.by)}</b></span>` : "",
+        shownVer.ts ? `<span class="cap tnum">${fmtRel(shownVer.ts)}</span>` : "",
+        active.slug ? `<code class="cap">${esc(active.slug)}</code>` : "",
+      ].filter(Boolean).join(" ");
+
+      const verBarHtml = vers.length > 1 ? `
+        <div class="ver-bar">
+          <span class="cap" style="font-weight:650;margin-right:4px">Evolution:</span>
+          ${vers.map((v, idx) => {
+            const isLatest = idx === vers.length - 1;
+            const on = v.version === shownVer.version;
+            const vsm = reviewStatusMeta(v.status);
+            const dot = vsm.attention ? `<span class="tab-dot ${vsm.dot}"></span>` : "";
+            const lbl = isLatest ? `v${v.version} (Latest)` : `v${v.version}`;
+            return `<button class="ver-pill ${on ? "on" : ""}" data-review-slug="${esc(active.slug)}" data-review-ver="${isLatest ? "latest" : v.version}" title="${esc(v.summary || "")}">${dot}${esc(lbl)}</button>`;
+          }).join("")}
+        </div>` : "";
+
+      richHeadHtml = `
+        <div class="sh">
+          <div class="sh-l"><h2>${esc(active.title || active.slug)}</h2>${metaBits}</div>
+          ${ui.ifaces.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
+        </div>
+        ${verBarHtml}
+        ${shownVer.summary ? `<div class="ver-note"><span class="badge neu">v${esc(shownVer.version)}</span><span>${esc(shownVer.summary)}</span>${isViewingHistorical ? `<button class="lk" data-review-slug="${esc(active.slug)}" data-review-ver="latest">Jump to latest →</button>` : ""}</div>` : ""}`;
+
+      let bodyView = "";
+      if ((shownVer.format || active.format) === "html") {
+        bodyView = iframeSlot;
+        pendingIframeHtml = String(shownVer.content ?? "");
+        nextFrameKey = `ui|${active.slug}|v${shownVer.version}|${pendingIframeHtml.length}`;
+      } else {
+        bodyView = `<div class="tx">${fmtText(String(shownVer.content ?? ""), M)}</div>`;
+      }
+      richHtml = `<section class="card">
+        <div id="extRichHead" style="display:flex;flex-direction:column;gap:10px">${richHeadHtml}</div>
+        ${bodyView}
+      </section>`;
+    } else {
+      richHtml = `<section class="card">
+        <h2>No Review Interface Published Yet</h2>
+        <div class="cap">When the swarm calls <code>swarmory act ui.publish</code>, its interactive Review Interface will render here automatically.</div>
+      </section>`;
+    }
+
+    // Grounded Facts captured by the swarm via ui.fact
+    const shownFacts = (activeTeam && S.teamFilter === "ALL")
+      ? ui.facts.filter(f => !f.team || f.team === activeTeam)
+      : ui.facts;
+    const factsSection = shownFacts.length ? `
+      <section class="card">
+        <div class="sh">
+          <div class="sh-l"><h2>Verified Facts (${shownFacts.length})</h2><span class="cap">Grounded metrics, findings, decisions &amp; risks captured via <code>ui.fact</code>${activeTeam && S.teamFilter === "ALL" ? ` for ${esc(activeTeam)}` : ""}</span></div>
+        </div>
+        <div class="facts-grid">
+          ${shownFacts.map(f => `
+            <div class="fcard">
+              <div class="sh">${factKindBadge(f.kind)}<span class="cap tnum">${esc(f.by || "")}${f.version > 1 ? ` · v${f.version}` : ""}</span></div>
+              <div class="cap" style="font-weight:650;color:var(--text-2)">${esc(f.label)}</div>
+              <div class="fcard-v">${esc(f.value)}</div>
+              ${f.detail ? `<div class="cap" style="line-height:1.4">${esc(f.detail)}</div>` : ""}
+              ${f.source ? `<div class="cap mono" style="font-size:11px;margin-top:auto;padding-top:3px">source: ${esc(f.source)}</div>` : ""}
+            </div>`).join("")}
+        </div>
+      </section>` : "";
+
+    const evRows = evs.slice().reverse().slice(0, 100).map(ev => {
+      const b = ev.body || {};
+      const desc = ev.kind === "ui.fact_recorded"
+        ? `fact <b>${esc(b.label || b.id)}</b> = ${esc(b.value || "")}`
+        : ev.kind === "ui.published"
+          ? `published <b>${esc(b.slug || "")}</b> (${esc(b.status || "live")})${b.summary ? ` — ${esc(b.summary)}` : ""}`
+          : `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 200))}`;
+      return `<div class="drow" style="grid-template-columns:46px 130px minmax(0,1fr)">
+        <time>${fmtRel(ev.ts)}</time>
+        <div style="display:flex;align-items:center;gap:6px;min-width:0">${av(ev.by, "s16", M.allAgentNames)}<button class="nm" style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis" data-open-agent="${esc(ev.by)}">${esc(ev.by)}</button></div>
+        <div class="tx" style="font-size:13px">${desc}</div>
+      </div>`;
+    }).join("");
+
+    const belowHtml = `
+      ${factsSection}
+      <details class="card">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--text-2)">Review update log &amp; raw state (${evs.length} events)</summary>
+        <div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">
+          <div>${evRows || `<div class="none">No review events yet.</div>`}</div>
+          ${snap ? `<details><summary class="cap">Raw JSON (/api/state/ui)</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(sanitizeSnapForJson(snap), null, 2))}</pre></details>` : ""}
+        </div>
+      </details>`;
+
+    const existingFrame = (pendingIframeHtml !== null && nextFrameKey && activePageFrameKey === nextFrameKey) ? $("#extPageFrame") : null;
+    const belowEl = $("#extPageBelow");
+    if (existingFrame && belowEl) {
+      const headEl = $("#extRichHead");
+      if (headEl && richHeadHtml) headEl.innerHTML = richHeadHtml;
+      belowEl.innerHTML = belowHtml;
+      const sig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
+      if (sig !== activePageUpdateSig) {
+        activePageUpdateSig = sig;
+        try { existingFrame.contentWindow.postMessage({ type: "swarmory:update", tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0, eff_t: M.effT }, "*"); } catch {}
+      }
+      renderProposalBar();
+      return;
+    }
+
+    $("#pane").innerHTML = `<div class="page">
+      ${richHtml}
+      <div id="extPageBelow" style="display:flex;flex-direction:column;gap:20px">${belowHtml}</div>
+    </div>`;
+
+    if (pendingIframeHtml !== null) {
+      const slot = $("#extPageFrameSlot");
+      if (slot) {
+        const frame = document.createElement("iframe");
+        frame.id = "extPageFrame";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.style.cssText = "width:100%;min-height:620px;border:1px solid var(--line);border-radius:8px;background:#fff";
+        frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
+        slot.appendChild(frame);
+        activePageFrameKey = nextFrameKey;
+        activePageUpdateSig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
+      }
+      renderProposalBar();
+    } else {
+      activePageFrameKey = null;
+      activePageUpdateSig = null;
+      activePageProposal = null;
+    }
+  }
+
+  function renderExtension(M, name) {
+    if (name === "ui") { renderReview(M); return; }
+    const snap = (M.sections && M.sections[name]) || null;
+    const evs = M.extEvents.get(name) || [];
+    const titleLbl = name === "review" ? "Peer Review" : (name ? name[0].toUpperCase() + name.slice(1) : name);
+    $("#headMain").innerHTML = `<h1>${esc(titleLbl)}</h1><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
+    $("#headRight").innerHTML = "";
+
+    let richHtml = "";
     if (snap && typeof snap === "object" && !Array.isArray(snap)) {
-      if (Array.isArray(snap._pages) && snap._pages.length > 0) {
-        const filteredPages = S.teamFilter === "ALL" ? snap._pages : snap._pages.filter(p => !p.team || p.team === S.teamFilter);
-        const pages = filteredPages.length ? filteredPages : snap._pages;
-        const wanted = S.extPageSlug.get(name) || snap.pinned || pages[0].slug;
-        const active = pages.find(p => p && p.slug === wanted) || pages[0];
-        if (!S.extPageSlug.has(name) && active && active.slug) S.extPageSlug.set(name, active.slug);
-        const switcher = pages.map(p => {
-          const on = p.slug === active.slug ? " on" : "";
-          const pinMark = snap.pinned && p.slug === snap.pinned ? " ★" : "";
-          const lbl = p.team ? `${p.team}: ${p.title || p.slug}` : (p.title || p.slug);
-          return `<button class="${on.trim()}" data-ext-page-ext="${esc(name)}" data-ext-page-slug="${esc(p.slug)}">${esc(lbl)}${pinMark}</button>`;
-        }).join("");
-        const metaBits = [
-          active.format ? `<span class="badge neu">${esc(active.format)}</span>` : "",
-          active.version ? `<span class="cap">v${esc(active.version)}</span>` : "",
-          active.by ? `<span class="cap">by <b>${esc(active.by)}</b></span>` : "",
-          active.slug ? `<code class="cap">${esc(active.slug)}</code>` : "",
-        ].filter(Boolean).join(" ");
-        richHeadHtml = `<div class="sh">
-            <div class="sh-l"><h2>${esc(active.title || active.slug || name)}</h2>${metaBits}</div>
-            ${pages.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
-          </div>
-          ${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}`;
-        let bodyView = "";
-        if (active.format === "html") {
-          bodyView = iframeSlot;
-          pendingIframeHtml = String(active.content ?? "");
-          nextFrameKey = `${name}|${active.slug}|${active.version || 0}|${pendingIframeHtml.length}`;
-        } else {
-          bodyView = `<div class="tx">${fmtText(String(active.content ?? ""), M)}</div>`;
-        }
-        richHtml = `<section class="card">
-          <div id="extRichHead">${richHeadHtml}</div>
-          ${bodyView}
-        </section>`;
-      } else if (typeof snap._html === "string") {
-        pendingIframeHtml = snap._html;
-        nextFrameKey = `${name}|_html|${pendingIframeHtml.length}`;
-        richHeadHtml = `<div class="sh"><h2>${esc(name)}</h2><span class="badge neu">html</span></div>`;
-        richHtml = `<section class="card">
-          <div id="extRichHead">${richHeadHtml}</div>
-          ${iframeSlot}
-        </section>`;
-      } else if (typeof snap._markdown === "string") {
-        richHtml = `<section class="card">
-          <div class="sh"><h2>${esc(name)}</h2><span class="badge neu">markdown</span></div>
-          <div class="tx">${fmtText(snap._markdown, M)}</div>
-        </section>`;
+      if (typeof snap._markdown === "string") {
+        richHtml = `<section class="card"><div class="sh"><h2>${esc(titleLbl)}</h2><span class="badge neu">markdown</span></div><div class="tx">${fmtText(snap._markdown, M)}</div></section>`;
       }
     }
 
@@ -2706,7 +2909,7 @@ button.drow:hover { background: var(--hover); }
     const agentBars = [...byAgent.entries()].sort((a, b) => b[1] - a[1]);
     const maxA = Math.max(1, ...agentBars.map(x => x[1]));
 
-    const adjScalars = scalars.map(([k, v]) => (S.teamFilter !== "ALL" && k === "count" && !Array.isArray(snap && snap._pages) ? [k, evs.length] : [k, v]));
+    const adjScalars = scalars.map(([k, v]) => (S.teamFilter !== "ALL" && k === "count" ? [k, evs.length] : [k, v]));
     const tilesHtml = adjScalars.length ? `<div class="tiles">${adjScalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
     const tablesHtml = tables.map(([k, arr]) => {
       const cols = [...new Set(arr.slice(0, 20).flatMap(o => Object.keys(o)))].slice(0, 8);
@@ -2726,7 +2929,11 @@ button.drow:hover { background: var(--hover); }
       </div>`;
     }).join("");
 
-    const detailsInner = `
+    activePageFrameKey = null;
+    activePageUpdateSig = null;
+    activePageProposal = null;
+    $("#pane").innerHTML = `<div class="page">
+      ${richHtml}
       ${tilesHtml}
       ${tablesHtml}
       <div class="split">
@@ -2744,51 +2951,8 @@ button.drow:hover { background: var(--hover); }
           </section>
           ${snap ? `<section class="card"><h2>Extension State</h2><details><summary class="cap">Raw JSON (/api/state/${esc(name)})</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(sanitizeSnapForJson(snap), null, 2))}</pre></details></section>` : ""}
         </div>
-      </div>`;
-    const belowHtml = (isPages && richHtml)
-      ? `<details class="card"><summary style="cursor:pointer;font-weight:600;font-size:13px;color:var(--text-2)">Page update history &amp; raw state (${evs.length} updates)</summary><div style="display:flex;flex-direction:column;gap:16px;margin-top:12px">${detailsInner}</div></details>`
-      : detailsInner;
-
-    const existingFrame = (pendingIframeHtml !== null && nextFrameKey && activePageFrameKey === nextFrameKey) ? $("#extPageFrame") : null;
-    const belowEl = $("#extPageBelow");
-    if (existingFrame && belowEl) {
-      // Update surrounding metadata in place — NEVER detach or move the live iframe (re-parenting reloads srcdoc!)
-      const headEl = $("#extRichHead");
-      if (headEl && richHeadHtml) headEl.innerHTML = richHeadHtml;
-      belowEl.innerHTML = belowHtml;
-      const sig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
-      if (sig !== activePageUpdateSig) {
-        activePageUpdateSig = sig;
-        try { existingFrame.contentWindow.postMessage({ type: "swarmory:update", tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0, eff_t: M.effT }, "*"); } catch {}
-      }
-      renderProposalBar();
-      return;
-    }
-
-    $("#pane").innerHTML = `<div class="page">
-      ${richHtml}
-      <div id="extPageBelow">${belowHtml}</div>
+      </div>
     </div>`;
-
-    if (pendingIframeHtml !== null) {
-      const slot = $("#extPageFrameSlot");
-      if (slot) {
-        const frame = document.createElement("iframe");
-        frame.id = "extPageFrame";
-        frame.setAttribute("sandbox", "allow-scripts");
-        frame.setAttribute("referrerpolicy", "no-referrer");
-        frame.style.cssText = "width:100%;min-height:620px;border:1px solid var(--line);border-radius:8px;background:#fff";
-        frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
-        slot.appendChild(frame);
-        activePageFrameKey = nextFrameKey;
-        activePageUpdateSig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
-      }
-      renderProposalBar();
-    } else {
-      activePageFrameKey = null;
-      activePageUpdateSig = null;
-      activePageProposal = null;
-    }
   }
 
   /* ---------- Time-travel playhead bar ---------- */
@@ -2858,19 +3022,16 @@ button.drow:hover { background: var(--hover); }
     const rt = S.route.type;
     if (rt === "overview") {
       renderOverview(M);
-    } else if (rt === "pages") {
-      renderExtension(M, "pages");
+    } else if (rt === "review") {
+      renderReview(M);
+    } else if (rt === "issues") {
+      renderBoard(M);
+    } else if (rt === "code") {
+      renderCommits(M);
     } else if (rt === "messages") {
-      if (S.msgTarget.kind === "channel" && M.channels.has(S.msgTarget.id)) renderChannel(M, S.msgTarget.id);
+      if (S.msgTarget.kind === "channel" && M.channels.has(S.msgTarget.id)) renderChannel(M, S.msgTarget.id, S.msgTarget.team || "");
       else if (S.msgTarget.kind === "dm" && M.dms.has(S.msgTarget.id)) renderDm(M, S.msgTarget.id);
-      else { S.msgTarget = { kind: "all", id: "" }; renderComms(M); }
-    } else if (rt === "work") {
-      const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
-      if (S.workTab === "commits" && !hasGit) S.workTab = "issues";
-      if (S.workTab === "commits") renderCommits(M);
-      else if (S.workTab === "issues") renderBoard(M);
-      else if (S.workTab.startsWith("ext:")) renderExtension(M, S.workTab.slice(4));
-      else renderCommits(M);
+      else { S.msgTarget = { kind: "all", id: "", team: "" }; renderComms(M); }
     } else if (rt === "agents") {
       const target = M.visibleAgents.includes(S.selectedAgent) ? S.selectedAgent : (M.visibleAgents[0] || "");
       S.selectedAgent = target;
@@ -2883,6 +3044,8 @@ button.drow:hover { background: var(--hover); }
     } else if (rt === "metrics") {
       if (S.metricsTab === "activity") renderPatterns(M);
       else renderCost(M);
+    } else if (rt === "ext" && S.route.id) {
+      renderExtension(M, S.route.id);
     } else {
       renderOverview(M);
     }
@@ -2900,15 +3063,20 @@ button.drow:hover { background: var(--hover); }
     const btn = e.target.closest("button, tr[data-agent]");
     if (!btn) return;
     if (btn.dataset.team) { S.teamFilter = btn.dataset.team; renderAll({ resetScroll: true }); return; }
-    if (btn.dataset.wtab) { S.workTab = btn.dataset.wtab; renderAll({ resetScroll: true }); return; }
     if (btn.dataset.mtab) { S.metricsTab = btn.dataset.mtab; renderAll({ resetScroll: true }); return; }
-    if (btn.dataset.openPage) { S.extPageSlug.set("pages", btn.dataset.openPage); go({ type: "pages" }); return; }
+    if (btn.dataset.openReview) { S.extPageSlug.set("ui", btn.dataset.openReview); S.reviewVersion.delete(btn.dataset.openReview); go({ type: "review" }); return; }
+    if (btn.dataset.reviewSlug && btn.dataset.reviewVer) {
+      if (btn.dataset.reviewVer === "latest") S.reviewVersion.delete(btn.dataset.reviewSlug);
+      else S.reviewVersion.set(btn.dataset.reviewSlug, Number(btn.dataset.reviewVer));
+      renderAll();
+      return;
+    }
     if (btn.dataset.sscope) { S.search.scope = btn.dataset.sscope; renderSearchModal(); return; }
-    if (btn.dataset.searchNav) { closeSearchModal(); go({ type: btn.dataset.searchNav, id: btn.dataset.searchId }); return; }
+    if (btn.dataset.searchNav) { closeSearchModal(); go({ type: btn.dataset.searchNav, id: btn.dataset.searchId, team: btn.dataset.searchTeam || "" }); return; }
     if (btn.dataset.searchIssue && lastModel) { closeSearchModal(); openIssueDrawer(btn.dataset.searchIssue, lastModel); return; }
     if (btn.dataset.searchCommit) { closeSearchModal(); openCommitDrawer(btn.dataset.searchCommit); return; }
     if (btn.dataset.searchTrace) { closeSearchModal(); S.agentTab = "trace"; go({ type: "agent", id: btn.dataset.searchTrace }); return; }
-    if (btn.dataset.nav) { go({ type: btn.dataset.nav, id: btn.dataset.id }); return; }
+    if (btn.dataset.nav) { go({ type: btn.dataset.nav, id: btn.dataset.id, team: btn.dataset.cteam || "" }); return; }
     if (btn.dataset.openAgent) { go({ type: "agent", id: btn.dataset.openAgent }); return; }
     if (btn.dataset.agent) { go({ type: "agent", id: btn.dataset.agent }); return; }
     if (btn.dataset.openCommit) { openCommitDrawer(btn.dataset.openCommit); return; }

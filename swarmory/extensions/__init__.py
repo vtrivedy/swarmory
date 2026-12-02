@@ -8,7 +8,7 @@ from .isolate import IsolateExtension
 from .issues import IssuesExtension
 from .jobs import JobsExtension
 from .judge import JudgeExtension
-from .pages import PagesExtension
+from .ui import UIExtension
 from .review import ReviewExtension
 from .stagger import StaggerExtension
 from .stall import StallExtension
@@ -36,7 +36,7 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "winddown": WinddownExtension,
     "judge": JudgeExtension,
     "isolate": IsolateExtension,
-    "pages": PagesExtension,
+    "ui": UIExtension,
     "compute": ComputeExtension,
 }
 
@@ -50,7 +50,7 @@ __all__ = [
     "IssuesExtension",
     "GitExtension",
     "JobsExtension",
-    "PagesExtension",
+    "UIExtension",
     "ReviewExtension",
     "StallExtension",
     "WakeExtension",

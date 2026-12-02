@@ -8,7 +8,7 @@ from swarmory.extensions.view import agents_in_team, scope_team
 
 _QUIET_KINDS = frozenset({
     "git.push", "a.git.land", "a.judge.submit", "a.jobs.run", "a.jobs.cancel", "jobs.started",
-    "a.pages.publish", "pages.published",
+    "a.ui.fact", "ui.fact_recorded", "a.ui.publish", "ui.published",
     "a.issues.claim", "a.issues.claim_next", "a.issues.close", "a.issues.release", "a.issues.reopen",
 })
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)

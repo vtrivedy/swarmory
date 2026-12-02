@@ -243,7 +243,7 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
         "proxy_service": [{"name": "gh", "upstream": "https://api.github.com/", "secret_env": "GH_TOKEN", "allow_methods": ["GET"], "allow_paths": ["/repos/*"]}],
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses.count("review") == 1 and "pages" in uses and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
+    assert uses.count("review") == 1 and "ui" in uses and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
     assert next(e for e in kit_cfg["extension"] if e["use"] == "winddown")["warn_seconds_left"] == 90
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
     assert kit_cfg["proxy_service"][0]["upstream"] == "https://api.github.com"

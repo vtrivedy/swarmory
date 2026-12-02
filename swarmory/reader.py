@@ -128,28 +128,29 @@ class _OfflineRunView:
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
-    """Single offline replay pass producing agents, spend, git_summary, channels, issues, pages, and scores."""
+    """Single offline replay pass producing agents, spend, git_summary, channels, issues, ui, and scores."""
     from swarmory.extensions.channels import ChannelsExtension
     from swarmory.extensions.issues import IssuesExtension
-    from swarmory.extensions.pages import PagesExtension
+    from swarmory.extensions.ui import UIExtension
 
     run = Path(run_dir).resolve()
     cfg = load_run_config(run)
     events, last_seq = iter_sqlite_events(run)
     ext_cfgs = {e["use"]: e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
-    ch_cfg, iss_cfg, pages_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("pages", {})
+    ch_cfg, iss_cfg, ui_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("ui", {})
     channels_ext = ChannelsExtension(
         history_limit=int(ch_cfg.get("history_limit", 50)),
         general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
     )
     issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
     store_dir = run / "store.git"
-    pages_ext = PagesExtension(
-        max_pages=int(pages_cfg.get("max_pages", 32)),
-        max_page_bytes=int(pages_cfg.get("max_page_bytes", 262144)),
+    ui_ext = UIExtension(
+        max_interfaces=int(ui_cfg.get("max_interfaces", 32)),
+        max_facts=int(ui_cfg.get("max_facts", 128)),
+        max_bytes=int(ui_cfg.get("max_bytes", 262144)),
         store_path=store_dir if store_dir.is_dir() else None,
     )
-    fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "pages": pages_ext}
+    fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "ui": ui_ext}
     agents: dict[str, dict[str, Any]] = {}
     teams: set[str] = {t["name"] for t in (cfg.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
     heartbeats: dict[str, float] = {}
@@ -160,7 +161,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
     target_better = {t["id"]: t.get("better") for t in ((cfg.get("mission") or {}).get("target") or ()) if isinstance(t, dict) and t.get("id")}
     ext_activity: dict[str, dict[str, Any]] = {}
-    _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "pages", "git"})
+    _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "ui", "git"})
 
     def _add_agent(a: dict[str, Any], ts: float) -> None:
         tm = a.get("team", "default")
@@ -270,9 +271,9 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         "git": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
         **ext_activity,
     }
-    pages_snap = pages_ext.snapshot({}, view)
-    if pages_snap.get("count", 0) > 0:
-        sections["pages"] = pages_snap
+    ui_snap = ui_ext.snapshot({}, view)
+    if ui_snap.get("count", 0) > 0 or ui_snap.get("facts_count", 0) > 0:
+        sections["ui"] = ui_snap
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),

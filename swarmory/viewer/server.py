@@ -14,7 +14,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
-from swarmory.extensions.pages import _read_git_blob_checked
+from swarmory.extensions.ui import _read_git_blob_checked
 from swarmory.paths import check_path, norm_rel_path
 from swarmory.reader import (
     connect_sqlite_ro,

@@ -13,7 +13,7 @@ _READ_DOCS: tuple[tuple[str, str], ...] = (
     ("channels", "`swarmory read channels` (channels, members, and recent messages)"),
     ("jobs", "`swarmory read jobs` (queued, running, and completed verification jobs)"),
     ("review", "`swarmory read review` (review requests and verdicts)"),
-    ("pages", "`swarmory read pages` (published HTML and Markdown review pages)"),
+    ("ui", "`swarmory read ui` (verified facts and published Review Interfaces)"),
     ("compute", "`swarmory read compute` (agent CPU, memory, and GPU allocations)"),
 )
 
@@ -319,18 +319,6 @@ def generate_guide(
 
     for verb, heading, bullets in (
         ("judge.submit", "## Judge Submission", ("- Submit a pushed commit for scoring: `swarmory act judge.submit --commit <sha> [--target <id>]`",)),
-        ("pages.publish", "## Human Interface Pages", (
-            '- Publish or update a live visual page for the human operator: `swarmory act pages.publish --slug <slug> --title "<Title>" --format html|markdown (--body "..." | --path <repo-file>) [--summary "..."] [--pin]`',
-            "- Keep one pinned `dashboard` page updated at key milestones (progress, charts, artifacts, results) so the human gets a clean visual overview instead of digging through raw chat. Coordinate via issues/channels so one owner maintains `dashboard` while teammates update data files (e.g. `metrics.json`) or publish specialized slugs.",
-            "- HTML pages run inside a sandboxed viewer iframe (inline CSS/JS only; no external network) with a live `window.swarmory` bridge returning these shapes:",
-            "  - `await swarmory.meta()` → `{run_id, mode, tick, ended, spent: {usd, tokens}, budget_usd, teams, agents: [{name, team, model, state, turn, usd, tokens}], can_steer}`",
-            "  - `await swarmory.state(ext)` → extension snapshot (`issues` → `{counts, issues}`, `git` → `{branch, tip, total_lands, total_pushes, agent_heads}`, `channels` → `{channels}`, `jobs` → `{jobs}`)",
-            "  - `await swarmory.commits({limit?})` → `{commits: [{sha, short, author, ts, subject, branch, files, add, del}], branches, agent_heads}`",
-            "  - `await swarmory.events({kind?, agent?, team?, limit?})` → `[{seq, ts, tick, by, kind, to, team, body}]`",
-            "  - `await swarmory.file('path/in/repo')` → `{path, commit, size, content, json}` (`json` is auto-parsed when the file is valid JSON)",
-            "  - `swarmory.onUpdate(fn)` → re-runs automatically on live updates & timeline scrubs",
-            "  - Optional: `swarmory.propose({action:'steer', target:'all', message:'...', label:'...'})` opens a human confirmation bar in the viewer (use only when a decision genuinely needs human choice).",
-        )),
         ("compute.resize", "## Hardware", (
             '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',
             "- Push all git work before resizing. Your container respawns with the requested hardware, and local uncommitted files do not persist.",
@@ -338,6 +326,37 @@ def generate_guide(
     ):
         if use_verb(verb):
             lines += ["", heading, "", *bullets]
+
+    if has_prefix("ui."):
+        has_fact, has_pub = use_verb("ui.fact"), use_verb("ui.publish")
+        lines += [
+            "",
+            "## Review Interface",
+            "",
+            "The human inspects your work through a **Review Interface** instead of digging through raw chat or logs. Two habits keep it accurate and useful:",
+        ]
+        if has_fact:
+            lines.append(
+                '1. **Capture verified facts (`ui.fact`)**: Whenever you verify a metric, discover a finding or risk, reach a decision, or land an artifact, record it: '
+                '`swarmory act ui.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--detail "..."] [--source "results.json|commit:..."]`. '
+                "Anyone preparing the Review Interface reads these via `swarmory read ui` so nothing is guessed or lost in chat."
+            )
+        if has_pub:
+            lines += [
+                '2. **Publish & evolve the Review Interface (`ui.publish`)**: Coordinate so one agent owns the pinned `review` interface (or distinct slugs when separate artifacts genuinely warrant them): '
+                '`swarmory act ui.publish --slug review --title "<Title>" --format html|markdown --status live|needs_review|decision|final --summary "<1-line changelog>" (--path <repo-file> | --body-file <local-file> | --body "...") [--pin]`.',
+                "- **Keep it tailored, simple, and to the point**: Lead with the headline result and adapt the layout to the task (interactive visual/playback for spatial or UI work, before/after comparison for benchmarks or refactors, side-by-side option cards for decisions, structured findings for research). Ground every number in `ui.fact` or landed files; avoid noisy dashboard walls.",
+                "- **Signal when human eyes are needed**: Use `--status live` for ambient progress updates (`v1`, `v2`, …), `--status needs_review` or `--status decision` when a milestone or choice needs the human, and `--status final` before wrap-up. Always include a short `--summary` so the human can step through how the artifact evolved.",
+                "- HTML Review Interfaces run inside a sandboxed viewer iframe (inline CSS/JS only; no external network) with a live `window.swarmory` bridge returning these shapes:",
+                "  - `await swarmory.state('ui')` → `{facts: [{id, kind, label, value, detail, source, by, version}], interfaces: [...], attention_count}`",
+                "  - `await swarmory.state(ext)` → extension snapshot (`issues` → `{counts, issues}`, `git` → `{branch, tip, total_lands, total_pushes, agent_heads}`, `channels` → `{channels}`, `jobs` → `{jobs}`)",
+                "  - `await swarmory.file('path/in/repo')` → `{path, commit, size, content, json}` (`json` auto-parsed when valid JSON)",
+                "  - `await swarmory.commits({limit?})` → `{commits: [{sha, short, author, ts, subject, branch, files, add, del}], branches, agent_heads}`",
+                "  - `await swarmory.events({kind?, agent?, team?, limit?})` → `[{seq, ts, tick, by, kind, to, team, body}]`",
+                "  - `await swarmory.meta()` → `{run_id, mode, tick, ended, spent: {usd, tokens}, budget_usd, teams, agents, can_steer}`",
+                "  - `swarmory.onUpdate(fn)` → re-runs automatically on live updates & timeline scrubs",
+                "  - Optional: `swarmory.propose({action:'steer', target:'all', message:'...', label:'...'})` opens a human confirmation bar in the viewer when a decision needs human approval.",
+            ]
 
     if visible_services:
         lines += [

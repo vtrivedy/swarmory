@@ -29,9 +29,10 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "jobs.run": {"path": ("str", 256), "harbor_agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
     "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "note": ("opt", ("str", 1024))},
-    "pages.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "body": ("opt", ("str", 4096)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "summary": ("opt", ("str", 300)), "pin": ("opt", ("bool",))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
     "review.submit": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
+    "ui.fact": {"id": ("str", 64), "kind": ("enum", ("metric", "finding", "decision", "risk", "artifact")), "label": ("str", 120), "value": ("str", 400), "detail": ("opt", ("str", 2000)), "source": ("opt", ("str", 256))},
+    "ui.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "status": ("opt", ("enum", ("live", "needs_review", "decision", "final"))), "summary": ("opt", ("str", 300)), "body": ("opt", ("str", 16384)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "pin": ("opt", ("bool",))},
 }
 
 _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
@@ -499,7 +500,12 @@ def _parse_act_body(action: str, raw_json: str | None, raw_body: str | None, ext
 
 
 def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
-    body = _parse_act_body(args.action, getattr(args, "json_payload", None), args.body, extra)
+    raw_body = args.body
+    if getattr(args, "body_file", None):
+        if raw_body is not None:
+            raise SystemExit("error: pass either --body or --body-file, not both")
+        raw_body = Path(args.body_file).read_text(encoding="utf-8")
+    body = _parse_act_body(args.action, getattr(args, "json_payload", None), raw_body, extra)
     try: print(json.dumps(AgentClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.reply_to)))
     except Refused as exc:
         print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr)
@@ -678,7 +684,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--reply-to", {"type": int, "dest": "reply_to", "help": "Optional referenced event sequence number"}),
         ("--key", {"help": "Optional idempotency key"}),
         ("--json", {"dest": "json_payload", "help": "Optional raw JSON object payload (merged with extra --field flags)"}),
-        ("--body", {"help": "Action body text field (e.g. for issues.open, pages.publish)"}),
+        ("--body", {"help": "Action body text field (e.g. for issues.open, ui.publish)"}),
+        ("--body-file", {"dest": "body_file", "help": "Read action body text from a local UTF-8 file (e.g. for ui.publish without git)"}),
     ):
         pa.add_argument(f, **kw)
     pa.set_defaults(fn=_cmd_act, accept_extra=True)

@@ -75,7 +75,7 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     assert cli_main(["check", "--json"]) == 0
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
-    assert [c["name"] for c in res["checks"]] == ["default_no_git_pages", "default_git_land_review", "eval_isolation_no_web_external_ext"]
+    assert [c["name"] for c in res["checks"]] == ["default_no_git_ui", "default_git_land_review", "eval_isolation_no_web_external_ext"]
     assert {"channels", "issues", "git", "jobs", "review", "stall", "wake", "stagger", "winddown", "judge", "isolate"} <= set(get_extensions_registry())
     assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
     assert {"local", "modal"} <= set(get_sandboxes_registry())

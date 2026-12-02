@@ -1,4 +1,4 @@
-# Default Swarm Kit: channels + issues + git + pages (+ automatic runtime pacing).
+# Default Swarm Kit: channels + issues + git + ui (Review Interfaces) (+ automatic runtime pacing).
 # Works on an existing repo, a plain folder, or an empty workspace from --goal.
 
 [[extension]]
@@ -13,4 +13,4 @@ use = "git"
 default_branch = "main"
 
 [[extension]]
-use = "pages"
+use = "ui"

@@ -20,7 +20,7 @@
 - **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
 - **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
 - **Extensible by default:** Start from 2 clean kits (`default` or `eval`), add built-ins (`review`, `jobs`, `compute`), or drop in your own Python Extension.
-- **Live human interfaces:** Swarms publish interactive HTML/Markdown pages (`pages`) with a safe `window.swarmory` bridge for live state and human-confirmed actions.
+- **Review Interfaces:** Swarms capture grounded facts (`ui.fact`) and publish versioned, task-tailored HTML/Markdown Review Interfaces (`ui.publish`) with a safe `window.swarmory` bridge for live state, evolution history, and human-confirmed actions.
 - **Zero keys in agents:** A separate model proxy holds API keys or OAuth plans and enforces dollar budgets.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>

@@ -315,29 +315,29 @@ def test_s2_skills_linking_discovery_and_overview_formatting(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_generate_guide_extensions_proxy_services_and_http(tmp_path: Path):
-    channels, issues, git_ext, pages, compute = (BUILTIN_EXTENSIONS[k]() for k in ("channels", "issues", "git", "pages", "compute"))
+    channels, issues, git_ext, ui_ext, compute = (BUILTIN_EXTENSIONS[k]() for k in ("channels", "issues", "git", "ui", "compute"))
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues], actions={**channels.actions, "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}, agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("git push", "refs/agents/", "## Human Interface Pages", "## Hardware", "Team: `alpha`"))
+    assert all(x not in chat_guide for x in ("git push", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`"))
     assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "--to <teammate>", "swarmory read issues", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
 
     multi = generate_guide(
-        agent, extensions=[channels, git_ext, pages, compute],
+        agent, extensions=[channels, git_ext, ui_ext, compute],
         agents=[agent, {"name": "grace", "team": "alpha"}, {"name": "other-team-agent", "team": "beta"}],
         design={"proxy_service": [{"name": "exa", "agents": ["researcher-1"], "allow_methods": ["POST"], "allow_paths": ["/search"]}, {"name": "admin-only", "agents": ["grace"], "allow_methods": ["GET"], "allow_paths": ["/*"]}]},
     )
     assert "- Team: `alpha`" in multi and "other-team-agent" not in multi and "admin-only" not in multi
-    assert all(x in multi for x in ("refs/agents/researcher-1/head", "swarmory act git.land", "## Human Interface Pages", "pages.publish", "window.swarmory", "swarmory read pages", "## Hardware", "compute.resize", "swarmory read compute", "## Proxied Services", "$SWARMORY_PROXY_URL/svc/exa"))
+    assert all(x in multi for x in ("refs/agents/researcher-1/head", "swarmory act git.land", "## Review Interface", "ui.fact", "ui.publish", "window.swarmory", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute", "## Proxied Services", "$SWARMORY_PROXY_URL/svc/exa"))
 
-    rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}], "proxy_service": [{"name": "exa", "agents": ["alice"], "allow_methods": ["POST"], "allow_paths": ["/search"]}]}, SECRETS, extensions=[channels, pages, compute])
+    rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}], "proxy_service": [{"name": "exa", "agents": ["alice"], "allow_methods": ["POST"], "allow_paths": ["/search"]}]}, SECRETS, extensions=[channels, ui_ext, compute])
     app = create_app(rt)
     try:
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 ga = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('alice')}"})).text
                 gb = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('bob')}"})).text
-                assert "$SWARMORY_PROXY_URL/svc/exa" in ga and "pages.publish" in ga and "compute.resize" in ga
+                assert "$SWARMORY_PROXY_URL/svc/exa" in ga and "ui.publish" in ga and "ui.fact" in ga and "compute.resize" in ga
                 assert "exa" not in gb and "git push" not in gb
     finally:
         rt.close()

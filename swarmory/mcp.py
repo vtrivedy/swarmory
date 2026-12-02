@@ -40,7 +40,7 @@ def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
 
 
 TOOLS: list[dict[str, Any]] = [
-    {"name": "swarmory_check", "description": "Run zero-spend offline smoke checks across default kit (git.land + pages), no-git chat mode, and eval kit (team isolation + no_web + external extension).", "inputSchema": _schema({})},
+    {"name": "swarmory_check", "description": "Run zero-spend offline smoke checks across default kit (git.land + ui), no-git chat mode, and eval kit (team isolation + no_web + external extension).", "inputSchema": _schema({})},
     {
         "name": "swarmory_run",
         "description": "Launch a local or Modal Swarmory run asynchronously and return run_id, run_dir, pid, and log_path.",
@@ -48,7 +48,7 @@ TOOLS: list[dict[str, Any]] = [
             "path": {"type": "string", "description": "Optional seed repository or mission folder path."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "design": {"type": "string", "description": "Optional path to design.toml (alternative to agents/kit)."},
-            "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+pages) or 'eval' (+judge+isolate+no_web)."},
+            "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+ui) or 'eval' (+judge+isolate+no_web)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to BRIEF.md."},
             "mission": {"type": "string", "description": "Optional path to mission directory (mission.toml)."},

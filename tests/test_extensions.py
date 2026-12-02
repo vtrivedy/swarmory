@@ -11,7 +11,7 @@ from swarmory.config import load_design
 from swarmory.core import Act, Refusal, Runtime
 from swarmory.extensions import (
     ChannelsExtension, ComputeExtension, GitExtension, IsolateExtension,
-    IssuesExtension, JobsExtension, PagesExtension,
+    IssuesExtension, JobsExtension, UIExtension,
     StaggerExtension, StallExtension, WakeExtension, WinddownExtension,
 )
 from swarmory.extensions.git import build_tree, commit_tree, ls_tree_entries, run_git
@@ -95,7 +95,7 @@ async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
                 assert (await client.post("/act", headers=bh, content=act_bytes("issues.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
                 assert (await client.get("/state/issues", headers=bh)).json()["counts"]["claimed"] == 1
                 sections = (await client.get("/state/overview", headers=ah)).json()["sections"]
-                assert {"channels", "issues", "pages"}.issubset(sections) and "git" not in sections and "judge" not in sections
+                assert {"channels", "issues", "ui"}.issubset(sections) and "git" not in sections and "judge" not in sections
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
@@ -453,14 +453,14 @@ def test_stagger_stall_winddown_and_wake(tmp_path: Path):
         assert all("push and submit" not in e.body["text"].lower() for e in wind) and any(e.kind == "stall.notice" for e in evs)
 
 
-def test_pages_inline_git_isolation_and_offline_viewer(tmp_path: Path):
-    assert {e.name for e in load_extensions([{"use": "pages"}, {"use": "compute"}])[0]} == {"pages", "compute"}
+def test_ui_facts_evolution_isolation_and_offline_viewer(tmp_path: Path):
+    assert {e.name for e in load_extensions([{"use": "ui"}, {"use": "compute"}])[0]} == {"ui", "compute"}
 
-    seed_dir = make_seed(tmp_path, {"reports/index.html": "<h1>Git</h1>\n", "reports/big.html": "x" * 600})
-    git_ext, pages_ext = GitExtension(seed_path=seed_dir), PagesExtension(max_pages=2, max_page_bytes=200)
-    run_dir = tmp_path / "pages-run"
+    seed_dir = make_seed(tmp_path, {"reports/index.html": "<h1>Git v1</h1>\n", "reports/big.html": "x" * 600})
+    git_ext, ui_ext = GitExtension(seed_path=seed_dir), UIExtension(max_interfaces=2, max_facts=2, max_bytes=200)
+    run_dir = tmp_path / "ui-run"
     cfg = {"isolate": True, "seed_path": str(seed_dir), "teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "agents": [{"name": "a1", "team": "ta"}, {"name": "b1", "team": "tb"}]}
-    with open_rt(run_dir, cfg, [IsolateExtension(), git_ext, pages_ext]) as rt:
+    with open_rt(run_dir, cfg, [IsolateExtension(), git_ext, ui_ext]) as rt:
         git_ext.init_store(run_dir, seed_path=seed_dir, teams=cfg["teams"], isolated=True)
         for key, body, kind in (
             ("p-none", {"slug": "s1", "title": "T", "format": "markdown"}, "bad_schema"),
@@ -469,25 +469,40 @@ def test_pages_inline_git_isolation_and_offline_viewer(tmp_path: Path):
             ("p-miss", {"slug": "bad", "title": "Bad", "format": "html", "path": "reports/missing.html"}, "not_found"),
             ("p-big", {"slug": "bad", "title": "Bad", "format": "html", "path": "reports/big.html"}, "too_large"),
         ):
-            assert_refusal(rt, "a1", "pages.publish", key, body, kind)
+            assert_refusal(rt, "a1", "ui.publish", key, body, kind)
 
-        rt.act("a1", act_bytes("pages.publish", "p1", {"slug": "notes", "title": "v1", "format": "markdown", "body": "# v1"}))
-        rt.act("a1", act_bytes("pages.publish", "p2", {"slug": "notes", "title": "v2", "format": "markdown", "body": "# v2"}))
-        push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML</h1>"}, author="a1"))
+        assert_refusal(rt, "a1", "ui.fact", "f-bad", {"id": "Bad ID", "kind": "metric", "label": "X", "value": "1"}, "bad_schema")
+        rt.act("a1", act_bytes("ui.fact", "f1", {"id": "latency", "kind": "metric", "label": "P99", "value": "120ms", "source": "bench.json"}))
+        rt.act("a1", act_bytes("ui.fact", "f2", {"id": "latency", "kind": "metric", "label": "P99", "value": "83ms", "source": "bench.json"}))
+        rt.act("a1", act_bytes("ui.fact", "f3", {"id": "risk_oom", "kind": "risk", "label": "Memory", "value": "Peaks at 1.2GB"}))
+        assert_refusal(rt, "a1", "ui.fact", "f4", {"id": "over", "kind": "finding", "label": "Extra", "value": "no"}, "too_many_facts", status=429)
+        rt.act("b1", act_bytes("ui.fact", "fb1", {"id": "secret_b", "kind": "finding", "label": "B", "value": "team b only"}))
 
-        rt.act("b1", act_bytes("pages.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "team b only"}))
-        rt.act("a1", act_bytes("pages.publish", "p3", {"slug": "dash", "title": "Dash", "format": "html", "path": "reports/index.html", "pin": True}))
-        assert_refusal(rt, "a1", "pages.publish", "p4", {"slug": "extra", "title": "Extra", "format": "markdown", "body": "over"}, "too_many_pages", status=429)
+        rt.act("a1", act_bytes("ui.publish", "p1", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Initial notes", "body": "# v1"}))
+        rt.act("a1", act_bytes("ui.publish", "p2", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "needs_review", "summary": "Added benchmarks", "body": "# v2"}))
+        push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML v1</h1>"}, author="a1"))
+        rt.act("a1", act_bytes("ui.publish", "p3", {"slug": "review", "title": "Review", "format": "html", "status": "live", "summary": "v1 grid", "path": "reports/index.html", "pin": True}))
+        push_commit(rt, git_ext, "a1", make_commit(git_ext.store_path, git_ext.branch_tip("ta"), {"reports/index.html": b"<h1>Pushed HTML v2</h1>"}, author="a1"))
+        rt.act("a1", act_bytes("ui.publish", "p3b", {"slug": "review", "title": "Review", "format": "html", "status": "final", "summary": "Final sign-off", "path": "reports/index.html", "pin": True}))
 
-        snap_a = pages_ext.snapshot({}, rt.view(viewer_agent="a1"))
-        assert snap_a["pinned"] == "dash" and snap_a["_html"] == "<h1>Pushed HTML</h1>"
-        assert next(p for p in snap_a["_pages"] if p["slug"] == "notes")["version"] == 2 and "team b only" not in json.dumps(snap_a)
+        rt.act("b1", act_bytes("ui.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "team b only"}))
+        assert_refusal(rt, "a1", "ui.publish", "p4", {"slug": "extra", "title": "Extra", "format": "markdown", "body": "over"}, "too_many_interfaces", status=429)
+
+        snap_a = ui_ext.snapshot({}, rt.view(viewer_agent="a1"))
+        assert snap_a["pinned"] == "review" and snap_a["attention_count"] == 2 and snap_a["facts_count"] == 2
+        lat = next(f for f in snap_a["facts"] if f["id"] == "latency")
+        assert lat["value"] == "83ms" and lat["version"] == 2
+        rev_a = next(p for p in snap_a["_interfaces"] if p["slug"] == "review")
+        assert rev_a["status"] == "final" and rev_a["content"] == "<h1>Pushed HTML v2</h1>"
+        assert [v["content"] for v in rev_a["versions"]] == ["<h1>Pushed HTML v1</h1>", "<h1>Pushed HTML v2</h1>"]
+        assert "team b only" not in json.dumps(snap_a)
         with pytest.raises(PermissionError):
-            pages_ext.snapshot({"team": "tb"}, rt.view(viewer_agent="a1"))
+            ui_ext.snapshot({"team": "tb"}, rt.view(viewer_agent="a1"))
 
-    folded = fold_run_state(run_dir)["sections"]["pages"]
-    viewer_pages = ViewerState(run_dir=run_dir).summary(force=True)["sections"]["pages"]
-    assert len(folded["_pages"]) == 3 and viewer_pages["_html"] == "<h1>Pushed HTML</h1>" and len(viewer_pages["_pages"]) == 3
+    folded = fold_run_state(run_dir)["sections"]["ui"]
+    viewer_ui = ViewerState(run_dir=run_dir).summary(force=True)["sections"]["ui"]
+    assert len(folded["_interfaces"]) == 3 and folded["facts_count"] == 3 and viewer_ui["attention_count"] == 2
+    assert any(p["slug"] == "ta/review" and len(p["versions"]) == 2 for p in viewer_ui["_interfaces"])
 
 
 @pytest.mark.parametrize(("cfg_kw", "body", "expected_kind", "expected_status"), [
@@ -617,8 +632,11 @@ def test_cli_act_body_plain_text_and_json_payload():
     assert parse_cli(["issues.open", "--title", "JSON literal", "--body", '{"not_envelope": true}']) == {
         "title": "JSON literal", "body": '{"not_envelope": true}',
     }
-    assert parse_cli(["pages.publish", "--slug", "rep", "--title", "Rep", "--format", "markdown", "--body", "- bullet\n- item 2"]) == {
-        "slug": "rep", "title": "Rep", "format": "markdown", "body": "- bullet\n- item 2",
+    assert parse_cli(["ui.publish", "--slug", "rep", "--title", "Rep", "--format", "markdown", "--status", "final", "--body", "- bullet\n- item 2"]) == {
+        "slug": "rep", "title": "Rep", "format": "markdown", "status": "final", "body": "- bullet\n- item 2",
+    }
+    assert parse_cli(["ui.fact", "--id", "acc", "--kind", "metric", "--label", "Accuracy", "--value", "98%"]) == {
+        "id": "acc", "kind": "metric", "label": "Accuracy", "value": "98%",
     }
     assert parse_cli(["issues.open", "--json", '{"title": "From JSON", "body": "details"}']) == {
         "title": "From JSON", "body": "details",
@@ -641,7 +659,7 @@ def test_cli_act_body_plain_text_and_json_payload():
 
 def test_trace_audit_regressions(tmp_path: Path):
     """Regressions from 5-agent Modal run:
-    - pages.publish / pages.published must not wake the author or peers (with/without Wake & Isolate)
+    - ui.fact / ui.publish must not wake the author or peers (with/without Wake & Isolate)
     - Modal AGENT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
     """
     from swarmory.sandboxes.modal import AGENT_WORKDIR
@@ -649,10 +667,10 @@ def test_trace_audit_regressions(tmp_path: Path):
     assert not AGENT_WORKDIR.startswith("/tmp")
 
     for label, exts in (
-        ("pages-only", [PagesExtension()]),
-        ("pages+wake", [PagesExtension(), WakeExtension()]),
-        ("pages+isolate", [PagesExtension(), IsolateExtension()]),
-        ("isolate+pages", [IsolateExtension(), PagesExtension()]),
+        ("ui-only", [UIExtension()]),
+        ("ui+wake", [UIExtension(), WakeExtension()]),
+        ("ui+isolate", [UIExtension(), IsolateExtension()]),
+        ("isolate+ui", [IsolateExtension(), UIExtension()]),
     ):
         woken: list[tuple[set[str], set[str]]] = []
         cfg = {
@@ -667,14 +685,17 @@ def test_trace_audit_regressions(tmp_path: Path):
         rt = Runtime(tmp_path / label, cfg, SECRETS, extensions=exts, on_commit=lambda _evs, wt, wa: woken.append((set(wt), set(wa))))
         try:
             woken.clear()
-            rt.act("dee", act_bytes("pages.publish", "p1", {"slug": "dash", "title": "Dash", "format": "markdown", "body": "# Hi"}))
+            rt.act("dee", act_bytes("ui.fact", "f1", {"id": "m1", "kind": "metric", "label": "Score", "value": "42"}))
+            rt.act("dee", act_bytes("ui.publish", "p1", {"slug": "review", "title": "Review", "format": "markdown", "body": "# Hi"}))
             assert all(not wt and not wa for wt, wa in woken), f"{label} unexpectedly woke: {woken}"
             assert rt.deliver("dee", after=0, wake_only=True)["wake"] is False
             assert rt.deliver("eli", after=0, wake_only=True)["wake"] is False
-            pages_ext = next(e for e in exts if isinstance(e, PagesExtension))
-            assert pages_ext.snapshot({}, rt.view(viewer_agent="eli"))["pages"][0]["slug"] == "dash"
+            ui_ext = next(e for e in exts if isinstance(e, UIExtension))
+            snap_eli = ui_ext.snapshot({}, rt.view(viewer_agent="eli"))
+            assert snap_eli["interfaces"][0]["slug"] == "review" and snap_eli["facts"][0]["id"] == "m1"
             if "isolate" in label:
-                assert pages_ext.snapshot({}, rt.view(viewer_agent="bob"))["pages"] == []
+                snap_bob = ui_ext.snapshot({}, rt.view(viewer_agent="bob"))
+                assert snap_bob["interfaces"] == [] and snap_bob["facts"] == []
         finally:
             rt.close()
 

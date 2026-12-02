@@ -38,6 +38,14 @@ class WinddownExtension(BaseExtension):
             ]
         return [EmittedEvent(kind="winddown.notice", key=f"winddown:{reason}", to="all", team=None, body=body)]
 
+    def _wrap_text(self, prefix: str, view: RunView) -> str:
+        if view.has_ext("ui"):
+            return (
+                f"{prefix} Wrap up your current work, record final verified facts (`ui.fact`), "
+                "and publish a concise `--status final` Review Interface (`ui.publish`) for the human."
+            )
+        return f"{prefix} Wrap up your current work and share a concise final summary."
+
     def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind not in ("sys.tick", "sys.turn.end") and not ev.kind.startswith("a."):
             return []
@@ -57,10 +65,7 @@ class WinddownExtension(BaseExtension):
                     out.extend(self._fanout(view, "wall", {
                         "reason": "wall",
                         "seconds_remaining": round(rem, 1),
-                        "text": (
-                            f"Approaching time limit ({rem:.0f}s remaining). "
-                            "Wrap up your current work and share a concise final summary."
-                        ),
+                        "text": self._wrap_text(f"Approaching time limit ({rem:.0f}s remaining).", view),
                     }))
 
         # 2. Tick limit remaining check
@@ -72,10 +77,7 @@ class WinddownExtension(BaseExtension):
                     out.extend(self._fanout(view, "ticks", {
                         "reason": "ticks",
                         "ticks_remaining": rem_ticks,
-                        "text": (
-                            f"Approaching step limit ({rem_ticks} tick(s) remaining). "
-                            "Wrap up your current work and share a concise final summary."
-                        ),
+                        "text": self._wrap_text(f"Approaching step limit ({rem_ticks} tick(s) remaining).", view),
                     }))
 
         # 3. USD budget threshold check
@@ -91,10 +93,7 @@ class WinddownExtension(BaseExtension):
                     out.extend(self._fanout(view, "budget", {
                         "reason": "budget",
                         "spent_fraction": round(spent_frac, 4),
-                        "text": (
-                            f"Run budget is {spent_frac:.0%} spent. "
-                            "Wrap up your current work and share a concise final summary."
-                        ),
+                        "text": self._wrap_text(f"Run budget is {spent_frac:.0%} spent.", view),
                     }))
 
         return out

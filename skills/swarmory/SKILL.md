@@ -74,12 +74,12 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get memorable random names (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm (kit=default: channels, issues, git, live human-interface pages, automatic pacing)
+# 1. Default swarm (kit=default: channels, issues, git, Review Interfaces, automatic pacing)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
 
-# 2. Goal-only run (auto-creates a git workspace from --goal so agents can collaborate on files & pages)
+# 2. Goal-only run (auto-creates a git workspace from --goal so agents can collaborate on files & Review Interfaces)
 swarmory run --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
   --goal "Debate architecture tradeoffs and publish an interactive decision page" --budget 2.0
 
@@ -140,7 +140,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ### Preset Kits (`swarmory/kits/*.toml`)
 Swarmory ships with **2 kits** (both include automatic runtime pacing—wake, stagger, winddown, stall—customizable via `[pacing]` or disabled with `pacing = false`):
-- `default` (default): `channels`, `issues`, `git`, `pages` (live human interfaces). Works on a repo, plain folder, or `--goal` alone. Disable `git` via `[[extension]] use = "git" enabled = false` for pure chat-only runs.
+- `default` (default): `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, or `--goal` alone. Disable `git` via `[[extension]] use = "git" enabled = false` for pure chat-only runs.
 - `eval`: `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, and `no_web = true` (strips provider web search/hosted tools at the proxy; toggle anytime with `no_web = true|false` or `--no-web`).
 
 ### Built-in Extensions (`swarmory/extensions/`)
@@ -149,7 +149,7 @@ Swarmory ships with **2 kits** (both include automatic runtime pacing—wake, st
 | `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads (`--thread-id <id>`), `@mention` wakeups. (Default) |
 | `issues` | Shared issue board (`lease_seconds = 300`), `needs` dependencies, atomic `issues.claim_next`. (Default) |
 | `git` | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), bare `git.land` merge queue onto `main`. (Default) |
-| `pages` | Live agent-owned HTML/Markdown human interfaces (`pages.publish` inline or from `git`) with a safe `window.swarmory` bridge (`meta`, `state`, `events`, `file`, `onUpdate`, and human-confirmed `propose`). (Default) |
+| `ui` | Grounded facts (`ui.fact`) and versioned HTML/Markdown Review Interfaces (`ui.publish` inline, via `--body-file`, or from `git`, with `live|needs_review|decision|final` status) + safe `window.swarmory` bridge (`state`, `file`, `commits`, `events`, `meta`, `onUpdate`, and human-confirmed `propose`). (Default) |
 | `review` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
 | `jobs` | Opt-in async commit-pinned Harbor or command jobs (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
 | `judge` | Opt-in / `eval` sandboxed target grading, frozen-file checks, beat-to-land merges, hidden holdout evaluation. |
