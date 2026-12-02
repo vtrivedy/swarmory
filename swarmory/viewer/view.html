@@ -2172,6 +2172,7 @@ button.drow:hover { background: var(--hover); }
   const PAGE_INJECT = PAGE_CSP_META + PAGE_BRIDGE_SCRIPT;
 
   let activePageFrameKey = null;
+  let activePageUpdateSig = null;
   let activePageProposal = null;
 
   function wrapSafeHtml(rawHtml) {
@@ -2350,6 +2351,7 @@ button.drow:hover { background: var(--hover); }
       : `<h1>Extension: ${esc(name)}</h1><span class="badge neu">Auto-rendered extension panel</span><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
     $("#headRight").innerHTML = "";
 
+    let richHeadHtml = "";
     let richHtml = "";
     let pendingIframeHtml = null;
     let nextFrameKey = null;
@@ -2359,10 +2361,12 @@ button.drow:hover { background: var(--hover); }
         const pages = snap._pages;
         const wanted = S.extPageSlug.get(name) || snap.pinned || pages[0].slug;
         const active = pages.find(p => p && p.slug === wanted) || pages[0];
+        if (!S.extPageSlug.has(name) && active && active.slug) S.extPageSlug.set(name, active.slug);
         const switcher = pages.map(p => {
           const on = p.slug === active.slug ? " on" : "";
           const pinMark = snap.pinned && p.slug === snap.pinned ? " ★" : "";
-          return `<button class="${on.trim()}" data-ext-page-ext="${esc(name)}" data-ext-page-slug="${esc(p.slug)}">${esc(p.title || p.slug)}${pinMark}</button>`;
+          const lbl = p.team ? `${p.team}: ${p.title || p.slug}` : (p.title || p.slug);
+          return `<button class="${on.trim()}" data-ext-page-ext="${esc(name)}" data-ext-page-slug="${esc(p.slug)}">${esc(lbl)}${pinMark}</button>`;
         }).join("");
         const metaBits = [
           active.format ? `<span class="badge neu">${esc(active.format)}</span>` : "",
@@ -2370,6 +2374,11 @@ button.drow:hover { background: var(--hover); }
           active.by ? `<span class="cap">by <b>${esc(active.by)}</b></span>` : "",
           active.slug ? `<code class="cap">${esc(active.slug)}</code>` : "",
         ].filter(Boolean).join(" ");
+        richHeadHtml = `<div class="sh">
+            <div class="sh-l"><h2>${esc(active.title || active.slug || name)}</h2>${metaBits}</div>
+            ${pages.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
+          </div>
+          ${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}`;
         let bodyView = "";
         if (active.format === "html") {
           bodyView = iframeSlot;
@@ -2379,18 +2388,15 @@ button.drow:hover { background: var(--hover); }
           bodyView = `<div class="tx">${fmtText(String(active.content ?? ""), M)}</div>`;
         }
         richHtml = `<section class="card">
-          <div class="sh">
-            <div class="sh-l"><h2>${esc(active.title || active.slug || name)}</h2>${metaBits}</div>
-            ${pages.length > 1 ? `<div class="seg">${switcher}</div>` : ""}
-          </div>
-          ${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}
+          <div id="extRichHead">${richHeadHtml}</div>
           ${bodyView}
         </section>`;
       } else if (typeof snap._html === "string") {
         pendingIframeHtml = snap._html;
         nextFrameKey = `${name}|_html|${pendingIframeHtml.length}`;
+        richHeadHtml = `<div class="sh"><h2>${esc(name)}</h2><span class="badge neu">html</span></div>`;
         richHtml = `<section class="card">
-          <div class="sh"><h2>${esc(name)}</h2><span class="badge neu">html</span></div>
+          <div id="extRichHead">${richHeadHtml}</div>
           ${iframeSlot}
         </section>`;
       } else if (typeof snap._markdown === "string") {
@@ -2442,11 +2448,7 @@ button.drow:hover { background: var(--hover); }
       </div>`;
     }).join("");
 
-    const existingFrame = (pendingIframeHtml !== null && nextFrameKey && activePageFrameKey === nextFrameKey) ? $("#extPageFrame") : null;
-    if (existingFrame && existingFrame.parentNode) existingFrame.parentNode.removeChild(existingFrame);
-
-    $("#pane").innerHTML = `<div class="page">
-      ${richHtml}
+    const belowHtml = `
       ${tilesHtml}
       ${tablesHtml}
       <div class="split">
@@ -2464,29 +2466,46 @@ button.drow:hover { background: var(--hover); }
           </section>
           ${snap ? `<section class="card"><h2>Extension State</h2><details open><summary class="cap">Raw JSON (/api/state/${esc(name)})</summary><pre style="margin:8px 0 0;padding:10px;background:var(--code-bg);border:1px solid var(--line);border-radius:8px;font:12px/1.45 var(--mono);overflow:auto;max-height:320px">${esc(JSON.stringify(sanitizeSnapForJson(snap), null, 2))}</pre></details></section>` : ""}
         </div>
-      </div>
+      </div>`;
+
+    const existingFrame = (pendingIframeHtml !== null && nextFrameKey && activePageFrameKey === nextFrameKey) ? $("#extPageFrame") : null;
+    const belowEl = $("#extPageBelow");
+    if (existingFrame && belowEl) {
+      // Update surrounding metadata in place — NEVER detach or move the live iframe (re-parenting reloads srcdoc!)
+      const headEl = $("#extRichHead");
+      if (headEl && richHeadHtml) headEl.innerHTML = richHeadHtml;
+      belowEl.innerHTML = belowHtml;
+      const sig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
+      if (sig !== activePageUpdateSig) {
+        activePageUpdateSig = sig;
+        try { existingFrame.contentWindow.postMessage({ type: "swarmory:update", tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0, eff_t: M.effT }, "*"); } catch {}
+      }
+      renderProposalBar();
+      return;
+    }
+
+    $("#pane").innerHTML = `<div class="page">
+      ${richHtml}
+      <div id="extPageBelow">${belowHtml}</div>
     </div>`;
 
     if (pendingIframeHtml !== null) {
       const slot = $("#extPageFrameSlot");
       if (slot) {
-        if (existingFrame) {
-          slot.appendChild(existingFrame);
-          try { existingFrame.contentWindow.postMessage({ type: "swarmory:update", tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0, eff_t: M.effT }, "*"); } catch {}
-        } else {
-          const frame = document.createElement("iframe");
-          frame.id = "extPageFrame";
-          frame.setAttribute("sandbox", "allow-scripts");
-          frame.setAttribute("referrerpolicy", "no-referrer");
-          frame.style.cssText = "width:100%;min-height:520px;border:1px solid var(--line);border-radius:8px;background:#fff";
-          frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
-          slot.appendChild(frame);
-          activePageFrameKey = nextFrameKey;
-        }
+        const frame = document.createElement("iframe");
+        frame.id = "extPageFrame";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.style.cssText = "width:100%;min-height:560px;border:1px solid var(--line);border-radius:8px;background:#fff";
+        frame.srcdoc = wrapSafeHtml(pendingIframeHtml);
+        slot.appendChild(frame);
+        activePageFrameKey = nextFrameKey;
+        activePageUpdateSig = `${(S.meta && S.meta.tick) || 0}|${S.lastSeq || 0}|${Math.round(M.effT || 0)}|${S.teamFilter}`;
       }
       renderProposalBar();
     } else {
       activePageFrameKey = null;
+      activePageUpdateSig = null;
       activePageProposal = null;
     }
   }
