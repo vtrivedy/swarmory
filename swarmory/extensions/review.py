@@ -40,7 +40,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
     def commit_author(self, commit: str, team: str | None) -> str | None:
         return self._team(team).commit_authors.get(commit)
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "git.push":
             sha, agent = body.get("sha"), body.get("agent") or ev.by
@@ -67,7 +67,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
                 requesters.add(ev.by)
                 approvers.discard(ev.by)
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         kind, st = act.kind, self._team(act.team)
         if kind in ("a.review.ask", "a.review.submit"):
             commit = act.body["commit"]
@@ -98,7 +98,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
                 return Refusal("review_required", f"commit {commit[:12]} needs {self.min_approvals} peer approval(s) before landing (has {len(peer_approvers)})", 403)
         return None
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:

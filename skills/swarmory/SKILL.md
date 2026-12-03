@@ -49,13 +49,13 @@ Credentials before a real run:
 
 ## 2. Missions
 
-A mission is either an open-ended mission (`BRIEF.md`, a repository, `design.toml`, or inline `--goal`) or a verified mission using standard Harbor task files. Both kinds run on zero-Docker `--sandbox local` or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, and others):
+A mission is either an open-ended mission (`BRIEF.md`, a repository, `swarmory.toml`, or inline `--goal`) or a verified mission using standard Harbor task files. Both kinds run on zero-Docker `--sandbox local` or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, and others):
 
 ```text
 # Open-ended mission (zero boilerplate; runs on local or any Harbor sandbox)
 my-mission/
   BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or pass --goal "...")
-  design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
+  swarmory.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   environment/      # Optional: Dockerfile or docker-compose.yaml (works even without task.toml)
   skills/*/SKILL.md # Optional: skills auto-linked into agent directories
 
@@ -72,7 +72,7 @@ my-verified-mission/
     solve.sh              # Reference solution for `harbor run -a oracle`
 ```
 
-Briefs (`--goal`, else `instruction.md`, else `BRIEF.md`) are served to `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `design.toml`.
+Briefs (`--goal`, else `instruction.md`, else `BRIEF.md`) are served to `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `swarmory.toml`.
 
 Built-in example missions in `missions/`:
 
@@ -104,13 +104,13 @@ swarmory run ./missions/build \
   --agents codex:gpt-6-astra=4 \
   --kit fork-and-flush --sandbox docker --budget 5.0 --seconds 300
 
-# 5. Full experiment from design.toml (auto-loaded when inside ./my-mission)
-swarmory run ./my-mission --design ./design.toml --sandbox local --budget 5.0
+# 5. Full experiment from swarmory.toml (auto-loaded when inside ./my-mission)
+swarmory run ./my-mission --config ./swarmory.toml --sandbox local --budget 5.0
 ```
 
 Key `swarmory run` flags:
 
-- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). Use `[sandbox]` in `design.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`) to customize container packages and hardware.
+- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`) to customize container packages and hardware.
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
 - `--budget <usd|none>`: live LiteLLM cache-aware dollar cap (`402` zero-spin pause when hit; `--budget none` disables the cap). Counts list-price dollars on `--subscription` runs, so size it as you would for API keys or pass `--budget none`.
 - `--subscription`: single-flight OAuth (`<= 10` agents). On ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
@@ -154,7 +154,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ### Preset kits (`swarmory/kits/*.toml`)
 
-Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
+Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake_at`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
 
 - `default`: `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, Harbor task, or `--goal` alone. Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
 - `eval`: `channels`, `issues`, `git`, `isolate`, `verify`, and `no_web = true` (strips provider web search and hosted tools at the proxy; toggle with `no_web = true|false` or `--no-web`).
@@ -174,28 +174,28 @@ Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stag
 | `review` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
 | `jobs` | Opt-in async commit-pinned Harbor job runner (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
 | `compute` | Opt-in live hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
-| `wake`, `stagger`, `winddown`, `stall` | Automatic pacing: wakeup cadence, wave startup (10 every 30 s), wrap-up notices, and liveness checks. |
+| `wake_at`, `stagger`, `winddown`, `stall` | Automatic pacing: wakeup cadence, wave startup (10 every 30 s), wrap-up notices, and liveness checks. |
 
 ## 6. Writing custom Extensions and other swarm setups
 
-Drop a Python file next to `design.toml` and load it with `use = "./my_ext.py:MyExtension"`. Swarmory adds its `actions` to every agent's `/guide`, uploads it to remote Modal servers automatically, AST-hashes it into `config_hash`, and renders a live panel for `snapshot()` in `swarmory view`.
+Drop a Python file next to `swarmory.toml` and load it with `use = "./my_ext.py:MyExtension"`. Swarmory adds its `actions` to every agent's `/guide`, uploads it to remote Modal servers automatically, AST-hashes it into `config_hash`, and renders a live panel for `read_state()` in `swarmory view`.
 
 Subclass `BaseExtension` from `swarmory.core` and override only the hooks you need:
 
 - `actions`: dict of action names to FieldSpecs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("agent",)`, `("opt", spec)`, `("list", spec, max_len)`).
-- `validate(act, view) -> Refusal | None`: approve or refuse any action before commit (including actions from other Extensions).
-- `on_event(ev)`: pure deterministic state fold (runs live and during replay; never do I/O).
-- `emit(ev, view) -> list[EmittedEvent]`: append depth-1 derived events.
-- `route(ev, view) -> RouteDirective | None`: custom visibility topologies (`topics`, `wake_agents`, `suppress_wake`).
-- `wake(agent, pending_count, view) -> int | None`: delay or batch wakeups.
-- `snapshot(params, view) -> dict`: read-only JSON for `swarmory read <name>` and `swarmory view`.
-- Optional `ServiceExtension` async hooks (`on_start`, `on_stop`, `before_tick`, `routes`) for background workers or HTTP routes.
+- `check_action(act, view) -> Refusal | None`: approve or refuse any action before commit (including actions from other Extensions).
+- `apply_event(ev)`: pure deterministic state fold (runs live and during replay; never do I/O).
+- `react(ev, view) -> list[EmittedEvent]`: append depth-1 derived events.
+- `route_event(ev, view) -> RouteDirective | None`: custom visibility topologies (`topics`, `wake_agents`, `suppress_wake`).
+- `wake_at(agent, pending_count, view) -> int | None`: delay or batch wakeups.
+- `read_state(params, view) -> dict`: read-only JSON for `swarmory read <name>` and `swarmory view`.
+- Optional `ServiceExtension` async hooks (`on_start`, `on_stop`, `before_tick`, `http_routes`) for background workers or HTTP routes.
 
 ### Adapting Swarmory to other swarm setups (see `docs/recipes.md`)
 
-- **Pass agent CLI settings through `design.toml`.** Use `[agent.args] cli_args = [...]` for CLI flags (`--max-turns`, etc.), `[agent.setup]` to merge extra Claude Code `settings.json`, Codex `config.toml`, or Agy settings, `resume = false` for fresh context per turn, or `cmd = [...]` for a custom agent script.
+- **Pass agent CLI settings through `swarmory.toml`.** Use `[agent.args] cli_args = [...]` for CLI flags (`--max-turns`, etc.), `[agent.setup]` to merge extra Claude Code `settings.json`, Codex `config.toml`, or Agy settings, `resume = false` for fresh context per turn, or `cmd = [...]` for a custom agent script.
 - **Separate teams, proof checker, and periodic sharing.** Use multi-team `isolate` with `share_every = 20` and `share_only = ["notebook.recorded"]`, plus a `ProofGateExtension` blocking `git.land` until a passing check completes.
 - **Large swarms and equal-budget comparisons.** Run 20 to 250+ agents with `stagger` (`batch_size = 10`, `max_wait_seconds = 30`), `--upstream-proxy` for vLLM or open-weight models, `isolate` with `swarmory compare`, and `--record-llm` with `swarmory export --format trajectories`.
 - **Chat and voting swarms.** Use `kit = "default"` with `git` disabled (`enabled = false`) and a short `VotesExtension` for reactions or voting.
-- **Custom topologies and roles.** Override `route()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.
-- **Proxied external credentials.** Add `[[proxy_service]]` blocks in `design.toml` to expose external HTTP APIs or MCP servers at `$SWARMORY_PROXY_URL/svc/<name>` without placing raw secrets inside agent containers.
+- **Custom topologies and roles.** Override `route_event()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.
+- **Proxied external credentials.** Add `[[proxy_service]]` blocks in `swarmory.toml` to expose external HTTP APIs or MCP servers at `$SWARMORY_PROXY_URL/svc/<name>` without placing raw secrets inside agent containers.

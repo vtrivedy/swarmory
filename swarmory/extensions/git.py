@@ -602,7 +602,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
 
         return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "git.push":
             agent, sha = body.get("agent") or ev.by, body.get("sha")
@@ -629,7 +629,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             if not (self._land_queue is not None and schedule_on_loop(self._loop, self._land_queue.put_nowait, ev)):
                 self._pending_lands.append(ev)
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.git.land":
             return None
         raw_commit, branch = act.body.get("commit"), act.body.get("branch")
@@ -700,7 +700,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         dq.append(now)
         return True
 
-    def routes(self, rt: Any) -> list[Route]:
+    def http_routes(self, rt: Any) -> list[Route]:
         sync_rt = unwrap_runtime(rt)
 
         def _auth_git_agent(request: Request) -> dict[str, Any]:
@@ -872,7 +872,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             if push_out_path:
                 Path(push_out_path).unlink(missing_ok=True)
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:

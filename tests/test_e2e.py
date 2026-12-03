@@ -55,18 +55,18 @@ class VotesExtension(BaseExtension):
         self.tallies: dict[str, int] = {}
         self.ballots: list[dict[str, str]] = []
 
-    def on_event(self, ev) -> None:
+    def apply_event(self, ev) -> None:
         if ev.kind == "a.votes.cast":
             ch = ev.body["choice"]
             self.tallies[ch] = self.tallies.get(ch, 0) + 1
             self.ballots.append({"agent": ev.by, "choice": ch})
 
-    def emit(self, ev, view) -> list[EmittedEvent]:
+    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.votes.cast":
             return [EmittedEvent(kind="votes.tallied", key=f"tally:{ev.seq}", body={"tallies": dict(self.tallies)})]
         return []
 
-    def snapshot(self, params, view) -> dict:
+    def read_state(self, params, view) -> dict:
         lead = max(self.tallies, key=self.tallies.get) if self.tallies else ""
         return {"total_votes": len(self.ballots), "leading": lead, "ballots": list(self.ballots)}
 
@@ -103,7 +103,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
     class AsyncSnapExt(BaseExtension):
         name = "async_ext"
 
-        async def async_snapshot(self, params, view) -> dict:
+        async def async_read_state(self, params, view) -> dict:
             await asyncio.sleep(0)
             return {"async": True, "item": params.get("item"), "agents": list(view.agents)}
 
@@ -354,11 +354,11 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
 
 
 def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
-    design_file = tmp_path / "design.toml"
+    design_file = tmp_path / "swarmory.toml"
     design_file.write_text('kit = "default"\n[[extension]]\nuse = "git"\nenabled = false\n[budget]\nusd = 12.5\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
     p = build_parser()
-    assert prepare_run_config(p.parse_args(["run", "--design", str(design_file), "--out", str(tmp_path / "r1")]))[0]["budget"]["usd"] == pytest.approx(12.5)
-    assert "usd" not in (prepare_run_config(p.parse_args(["run", "--design", str(design_file), "--budget", "none", "--out", str(tmp_path / "r2")]))[0].get("budget") or {})
+    assert prepare_run_config(p.parse_args(["run", "--config", str(design_file), "--out", str(tmp_path / "r1")]))[0]["budget"]["usd"] == pytest.approx(12.5)
+    assert "usd" not in (prepare_run_config(p.parse_args(["run", "--config", str(design_file), "--budget", "none", "--out", str(tmp_path / "r2")]))[0].get("budget") or {})
     assert (prepare_run_config(p.parse_args(["run", "--agents", "mock:mock=1", "--kit", "default", "--no-web", "--subscription", "--out", str(tmp_path / "r3")]))[0].get("no_web")) is True
 
     # --sandbox accepts Harbor backend names plus optional --server-url and --proxy-url
@@ -396,7 +396,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     no_verify_design = tmp_path / "no_verify.toml"
     no_verify_design.write_text('kit = "default"\n[[extension]]\nuse = "verify"\nenabled = false\n[[agent]]\nname = "ada"\nharness = "mock"\n', encoding="utf-8")
     cfg_nv, _, _, _, _, staged_nv = prepare_run_config(
-        p.parse_args(["run", str(tdir), "--design", str(no_verify_design), "--out", str(tmp_path / "rnv")])
+        p.parse_args(["run", str(tdir), "--config", str(no_verify_design), "--out", str(tmp_path / "rnv")])
     )
     try:
         assert "verify" in (cfg_nv.get("disabled_extensions") or ())

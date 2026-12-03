@@ -24,7 +24,7 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "swarmory", "version": "0.5.0"}
 
 _RUN_VALUE_FLAGS = (
-    ("design", "--design"),
+    ("config", "--config"),
     ("agents", "--agents"),
     ("kit", "--kit"),
     ("goal", "--goal"),
@@ -48,7 +48,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": _schema({
             "path": {"type": "string", "description": "Optional seed repository, BRIEF.md folder, or Harbor task directory."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
-            "design": {"type": "string", "description": "Optional path to design.toml (alternative to agents/kit)."},
+            "config": {"type": "string", "description": "Optional path to swarmory.toml (alternative to agents/kit)."},
             "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+ui), 'eval' (+isolate+verify+no_web), or 'fork-and-flush' (isolated branches + scheduled workspace fork and context flush)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to BRIEF.md."},
@@ -172,8 +172,8 @@ class SwarmoryMCPServer:
         raise KeyError(f"unknown tool: {name!r}")
 
     def _run(self, a: dict[str, Any]) -> dict[str, Any]:
-        if not a.get("agents") and not a.get("design"):
-            raise ValueError("specify either 'agents' or 'design'")
+        if not a.get("agents") and not a.get("config"):
+            raise ValueError("specify either 'agents' or 'config'")
         self._reap_finished()
         out_dir = Path(a.get("out") or "./runs").expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)

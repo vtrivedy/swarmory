@@ -41,8 +41,8 @@ async def run_checks() -> dict[str, Any]:
             rt_chat.act("bob", json.dumps({"action": "issues.claim_next", "key": "i2", "body": {}}).encode())
             rt_chat.act("alice", json.dumps({"action": "ui.fact", "key": "f1", "body": {"id": "scope", "kind": "finding", "label": "Outline", "value": "3 sections"}}).encode())
             rt_chat.act("alice", json.dumps({"action": "ui.publish", "key": "p1", "body": {"slug": "review", "title": "Review", "format": "markdown", "status": "final", "summary": "Initial outline ready", "body": "# Hi", "pin": True}}).encode())
-            assert rt_chat.exts.by_name["issues"].snapshot({}, rt_chat.view())["counts"]["claimed"] == 1
-            ui_snap = rt_chat.exts.by_name["ui"].snapshot({}, rt_chat.view())
+            assert rt_chat.exts.by_name["issues"].read_state({}, rt_chat.view())["counts"]["claimed"] == 1
+            ui_snap = rt_chat.exts.by_name["ui"].read_state({}, rt_chat.view())
             assert ui_snap["pinned"] == "review" and ui_snap["attention_count"] == 1 and ui_snap["facts_count"] == 1
             results.append({"name": "default_no_git_ui", "ok": True, "events": rt_chat.log.last_seq()})
         finally:
@@ -113,9 +113,9 @@ async def run_checks() -> dict[str, Any]:
             "    actions = {'s3.submit': {'val': ('float', 0.0, 1.0)}}\n"
             "    def __init__(self, target=0.5):\n"
             "        self.target, self.by_team = float(target), {}\n"
-            "    def on_event(self, ev):\n"
+            "    def apply_event(self, ev):\n"
             "        if ev.kind == 's3.score': self.by_team.setdefault(ev.team or 'default', []).append(ev.body['score'])\n"
-            "    def emit(self, ev, view):\n"
+            "    def react(self, ev, view):\n"
             "        if ev.kind == 'a.s3.submit':\n"
             "            return [EmittedEvent(kind='s3.score', body={'agent': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, team=ev.team)]\n"
             "        return []\n",

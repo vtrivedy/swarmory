@@ -24,7 +24,7 @@ class WinddownExtension(BaseExtension):
         self.budget_threshold = float(budget_threshold)
         self._emitted: set[str] = set()
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind == "winddown.notice":
             reason = ev.body.get("reason")
             if reason:
@@ -47,7 +47,7 @@ class WinddownExtension(BaseExtension):
             )
         return f"{prefix} Wrap up your current work and share a concise final summary."
 
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind not in ("sys.tick", "sys.turn.end") and not ev.kind.startswith("a."):
             return []
 
@@ -99,7 +99,7 @@ class WinddownExtension(BaseExtension):
 
         return out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         return {
             "emitted_reasons": sorted(self._emitted),
             "warn_seconds_left": self.warn_seconds_left,

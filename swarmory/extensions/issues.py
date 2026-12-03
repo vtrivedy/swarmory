@@ -167,7 +167,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                     if new_until > (iss["lease_until"] or 0.0):
                         st._push_lease(iid, iss, new_until)
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, now = ev.kind, ev.ts
         if kind == "sys.tick":
             return
@@ -255,7 +255,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 st.unmet_count[child] = st.unmet_count.get(child, 0) + 1
                 st.ready_set.discard(child)
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         kind = act.kind
         if not kind.startswith("a.issues."):
             return None
@@ -292,7 +292,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             return Refusal("bad_state", f"issue {iid} is not closed", 409)
         return None
 
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         out: list[EmittedEvent] = []
         if ev.kind == "a.issues.claim_next":
             st = self._team(ev.team)
@@ -320,7 +320,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 _append_expired(team_key, expired)
         return out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:

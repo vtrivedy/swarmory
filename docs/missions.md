@@ -14,13 +14,13 @@ uv run swarmory run ./my-mission \
 
 ## Open-ended missions
 
-For coding, research, or repository work, an open-ended mission is any folder or repository with an optional `BRIEF.md` and `design.toml`. You can also skip the folder and pass `--goal "..."` on the command line.
+For coding, research, or repository work, an open-ended mission is any folder or repository with an optional `BRIEF.md` and `swarmory.toml`. You can also skip the folder and pass `--goal "..."` on the command line.
 
 ```text
 my-mission/
   BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or --goal)
-  design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
-  decisions_ext.py  # Optional: local Python Extension referenced by design.toml
+  swarmory.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
+  decisions_ext.py  # Optional: local Python Extension referenced by swarmory.toml
   environment/      # Optional: Dockerfile or docker-compose.yaml for Harbor container sandboxes
   src/              # Starting code, docs, tests, or data
 ```
@@ -30,7 +30,7 @@ When you launch a mission, Swarmory uses one progressive loader across open-ende
 1. **Brief.** Resolves `--goal`, else `instruction.md` (with canary lines stripped), else `BRIEF.md`. The server serves it via `GET /brief.md` into `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copies a generated `BRIEF.md` into `store.git`.
 2. **Environment.** Recognizes `environment/Dockerfile` or `environment/docker-compose.yaml` in any mission folder, even without `task.toml`, so open-ended missions can define a standard Harbor container environment directly.
 3. **Seed files.** Seeds `store.git` from `environment/workspace/` if present, else bootstraps the container working directory when `environment/Dockerfile` or `docker_image` exists, else snapshots the folder itself (stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks; keeping `tests/` in regular repos while excluding `environment/`, `tests/`, `solution/`, `steps/`, `task.toml`, and `instruction.md` when `task.toml` is present).
-4. **Config and verification.** Loads `design.toml` automatically when present (or use `--design <file>`). Open-ended missions do not auto-enable `verify` and run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
+4. **Config and verification.** Loads `swarmory.toml` automatically when present (or use `--config <file>`). Open-ended missions do not auto-enable `verify` and run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
 
 ## Verified missions (Harbor task format)
 
@@ -49,7 +49,7 @@ my-verified-mission/
     solve.sh              # Reference oracle solution for `harbor run -a oracle`
 ```
 
-When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`), Swarmory auto-enables the `verify` Extension (ordered before `fork_flush` so trunk promotion finishes before final grading) unless you disable it in `design.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`), and reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
+When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`), Swarmory auto-enables the `verify` Extension (ordered before `fork_flush` so trunk promotion finishes before final grading) unless you disable it in `swarmory.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`), and reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
 
 ### Private benchmark mode (`live_feedback = false`)
 
@@ -59,7 +59,7 @@ When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbo
 
 ### Iterative optimization mode (`live_feedback = true`)
 
-For optimization missions where agents need numeric scores to iterate, set `live_feedback = true` in `[metadata.swarmory]` inside `task.toml` (or on the `verify` Extension block in `design.toml`):
+For optimization missions where agents need numeric scores to iterate, set `live_feedback = true` in `[metadata.swarmory]` inside `task.toml` (or on the `verify` Extension block in `swarmory.toml`):
 
 ```toml
 [task]
@@ -82,7 +82,7 @@ When `live_feedback = true`:
 
 ### Verifier backend (`verifier_env`)
 
-When you run a verified mission with `--sandbox local`, `verify` defaults `verifier_env` to `"docker"` because Harbor `test.sh` writes to `/logs/verifier/`. When you run with any Harbor sandbox (`docker`, `modal`, `daytona`, `e2b`, or another backend), `verifier_env` defaults to that same backend. You can override `verifier_env` on the `verify` Extension in `design.toml`.
+When you run a verified mission with `--sandbox local`, `verify` defaults `verifier_env` to `"docker"` because Harbor `test.sh` writes to `/logs/verifier/`. When you run with any Harbor sandbox (`docker`, `modal`, `daytona`, `e2b`, or another backend), `verifier_env` defaults to that same backend. You can override `verifier_env` on the `verify` Extension in `swarmory.toml`.
 
 For lightweight local checks on an open-ended mission without a Harbor task, configure `verify_cmd = ["pytest", "-q"]` on the `verify` Extension instead.
 

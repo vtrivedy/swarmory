@@ -137,7 +137,7 @@ class ViewerState:
     def _build_live_summary(self) -> dict[str, Any]:
         rt = self.runtime
         st, view, now_wall = rt.status(), rt.view(), time.time()
-        sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "snapshot", None)) and (snap := fn({}, view))}
+        sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
         agents_out = []
         for name, info in sorted(rt.agents.items()):
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
@@ -208,7 +208,7 @@ class ViewerState:
     def state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
             ext = self.runtime.exts.by_name.get(name)
-            return None if ext is None else (ext.snapshot(params, self.runtime.view()) if hasattr(ext, "snapshot") else {})
+            return None if ext is None else (ext.read_state(params, self.runtime.view()) if hasattr(ext, "read_state") else {})
         return self.summary()["sections"].get(name)
 
     async def async_state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
@@ -217,9 +217,9 @@ class ViewerState:
             if ext is None:
                 return None
             view = self.runtime.view()
-            if fn := getattr(ext, "async_snapshot", None):
+            if fn := getattr(ext, "async_read_state", None):
                 return await fn(params, view)
-            return await asyncio.to_thread(ext.snapshot, params, view) if hasattr(ext, "snapshot") else {}
+            return await asyncio.to_thread(ext.read_state, params, view) if hasattr(ext, "read_state") else {}
         return (await asyncio.to_thread(self.summary))["sections"].get(name)
 
     def _topics_for_range(self, min_seq: int, max_seq: int) -> dict[int, list[str]]:

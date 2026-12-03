@@ -53,11 +53,11 @@ class StaggerExtension(BaseExtension):
         self._released_waves[team] = open_waves
         return open_waves
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind in ("a.issues.open", "issues.unblocked") and ev.team is not None:
             self._released_waves[ev.team] = max(self._released_waves.get(ev.team, 1), 2)
 
-    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None:
+    def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None:
         team = view.team(agent)
         agents = self._ordered_agents(agents_in_team(view, team))
         if len(agents) <= self.batch_size or agent not in agents:
@@ -75,7 +75,7 @@ class StaggerExtension(BaseExtension):
             "agents_in_team": len(agents), "waves_released": 1 if dormant else self._waves_open(team, len(agents), view),
         }
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = snapshot_teams(view, params.get("team"))
         if target_team is not None:
             return self._snapshot_team(target_team, view)

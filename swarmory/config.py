@@ -430,7 +430,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
-    data = tomllib.loads((src / "design.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    data = tomllib.loads((src / "swarmory.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
         "proxy_policy", "proxy_service", "isolate", "no_web", "pacing",

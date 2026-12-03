@@ -111,8 +111,8 @@ def server_asgi_app() -> Any:
     for cand_dir in (work_run, backup_run):
         if (cand_dir / "config.json").is_file():
             config, base_dir = {**json.loads((cand_dir / "config.json").read_text(encoding="utf-8")), "run_id": run_id}, cand_dir; break
-        if (cand_dir / "design.toml").is_file():
-            config, base_dir = {**load_design(cand_dir / "design.toml", kits_dir=kits_dir), "run_id": run_id}, cand_dir; break
+        if (cand_dir / "swarmory.toml").is_file():
+            config, base_dir = {**load_design(cand_dir / "swarmory.toml", kits_dir=kits_dir), "run_id": run_id}, cand_dir; break
 
     if (backup_run / "seed").is_dir(): config["seed_path"] = str(backup_run / "seed")
     if (backup_run / "task").is_dir():

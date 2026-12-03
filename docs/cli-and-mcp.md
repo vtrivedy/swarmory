@@ -6,7 +6,7 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 
 | Command | Usage | What it does |
 | --- | --- | --- |
-| `run` | `swarmory run [path] --agents <spec> [--kit <kit>] [--no-web] [--goal <text-or-file>] [--design <file>] [--budget <usd\|none>] [--seconds <n>] [--sandbox <backend>] [--server-url <url>] [--proxy-url <url>] [--subscription] [--upstream-proxy <url>] [--record-llm] [--strip-agent-docs] [--out <dir>]` | Launches a swarm run on a repository, folder, Harbor task, or inline `--goal` using `local` or any of the 38 Harbor sandbox backends, and exports results to `<out>/<run-id>/`. |
+| `run` | `swarmory run [path] --agents <spec> [--kit <kit>] [--no-web] [--goal <text-or-file>] [--config <file>] [--budget <usd\|none>] [--seconds <n>] [--sandbox <backend>] [--server-url <url>] [--proxy-url <url>] [--subscription] [--upstream-proxy <url>] [--record-llm] [--strip-agent-docs] [--out <dir>]` | Launches a swarm run on a repository, folder, Harbor task, or inline `--goal` using `local` or any of the 38 Harbor sandbox backends, and exports results to `<out>/<run-id>/`. |
 | `status` | `swarmory status <run-dir> [--json]` | Prints run status, spend, `verify.score` results, landed commits, conflicts, and per-agent state. |
 | `view` | `swarmory view <run-dir> [--host 127.0.0.1] [--port 8787] [--token <tok>] [--ui <html-file>]` | Starts the read-only web viewer (works live or offline). Pass `--ui` to serve a custom HTML viewer. |
 | `steer` | `swarmory steer --run <dir> [--to <agent-or-team>] "<message>"` | Sends a live instruction to the whole swarm, a team, or one agent. |

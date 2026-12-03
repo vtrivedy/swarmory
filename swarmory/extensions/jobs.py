@@ -529,7 +529,7 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             return raw_commit, None
         return ge.resolve_agent_commit(agent, raw_commit, team=team, fallback_to_branch=True)
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.jobs.run":
             st.counter += 1
@@ -563,7 +563,7 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
                 job["harbor_job_id"] = job["result"]["harbor_job_id"]
             self._adjust_active(st, job["by"], bool(job.get("is_model_job")), -1)
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.jobs."):
             return None
         st, body = self._team(act.team), act.body
@@ -979,10 +979,10 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             "size": len(text), "offset": start, "truncated": truncated, "content": chunk,
         }
 
-    async def async_snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    async def async_read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         if str(params.get("job_id") or "").strip():
-            return await asyncio.to_thread(self.snapshot, params, view)
-        return self.snapshot(params, view)
+            return await asyncio.to_thread(self.read_state, params, view)
+        return self.read_state(params, view)
 
     def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
         st = self._team(team)
@@ -993,7 +993,7 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             "max_model_jobs": self.max_model_jobs, "jobs": items,
         }
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         found_team, job = self._resolve_snapshot_job(params, target_team, teams)
         if job is not None and found_team is not None:

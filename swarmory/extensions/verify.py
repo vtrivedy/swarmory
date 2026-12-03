@@ -265,7 +265,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             self._emit_event(body, team=att["team"], on_seq=att["seq"], key=f"#verify:{att['team']}:{att['seq']}")
         return True
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.verify.submit":
             commit = body.get("commit")
@@ -292,7 +292,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                 if prev is None or prev.get("score") is None or (sc is not None and beats(float(sc), float(prev["score"]), self.better, 0.0)):
                     st.best[br] = {"attempt": aid, "tip": body.get("tip") or body.get("commit"), "score": sc, "rewards": dict(body.get("rewards") or {}), "by": body.get("by"), "tick": ev.tick}
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.verify.submit":
             return None
         if not self.live_feedback:
@@ -303,7 +303,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                 return commit_error_refusal(err, act.body.get("commit"), act.by)
         return None
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind == "verify.score" and (not self.live_feedback or ev.body.get("private")):
             return RouteDirective(topics=(), wake_topics=(), suppress_wake=True)
         return None
@@ -394,7 +394,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                 private=(not self.live_feedback), final=True, key=f"#verify:final:{tm}:{br}:{cand_sha[:12]}",
             )
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         if not self.live_feedback and view.viewer_agent is not None:
             return {"mode": "private"}
         target_team, teams = self._snapshot_teams(params, view)

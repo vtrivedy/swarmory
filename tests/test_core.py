@@ -44,22 +44,22 @@ class PingExt(BaseExtension):
         self.emit_chain, self.by_team = emit_chain, defaultdict(list)
     def state_for(self, team: str | None):
         return list(self.by_team.get(team or "default", ()))
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind == "a.ping.say":
             self.by_team[ev.team or "default"].append({"seq": ev.seq, "by": ev.by, "text": ev.body["text"]})
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind != "a.ping.say":
             return None
         if ev.body.get("quiet"):
             return RouteDirective(topics=(f"team:{ev.team or 'default'}",), wake_topics=(), wake_agents=(), suppress_wake=True)
         return RouteDirective(wake_agents=(ev.body["wake_only"],)) if ev.body.get("wake_only") else None
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind == "a.ping.say" and ev.body.get("urgent"):
             return [EmittedEvent(kind="ping.alert", body={"from": ev.by, "text": ev.body["text"]}, team=ev.team)]
         if self.emit_chain and ev.kind == "ping.alert":
             return [EmittedEvent(kind="ping.alert2", body={"nested": True}, team=ev.team)]
         return []
-    def snapshot(self, params: dict, view: RunView) -> dict:
+    def read_state(self, params: dict, view: RunView) -> dict:
         items = self.state_for(view.viewer_team) if view.viewer_team is not None else [x for v in self.by_team.values() for x in v]
         return {"count": len(items), "items": items[-5:] if params.get("compact") else items}
 
@@ -76,7 +76,7 @@ class ServiceTestExt(BaseExtension):
             raise RuntimeError("boom on stop")
     def before_tick(self, rt) -> bool:
         return self.allow_tick
-    def routes(self, rt) -> list[Route]:
+    def http_routes(self, rt) -> list[Route]:
         async def _ping(request):
             return JSONResponse({"svc": "ok", "agent": rt.auth_agent(request)["name"]})
         return [Route("/svc/ping", _ping, methods=["GET"])]
@@ -224,8 +224,8 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
         "from swarmory.core import BaseExtension, EmittedEvent\nclass Scorer(BaseExtension):\n"
         "    name, actions = 's3', {'s3.answer': {'val': ('float', 0.0, 1.0)}}\n"
         "    def __init__(self, target=0.75): self.target, self.scores = float(target), {}\n"
-        "    def on_event(self, ev):\n        if ev.kind == 's3.score': self.scores[ev.body['agent']] = ev.body['score']\n"
-        "    def emit(self, ev, view):\n        return [EmittedEvent(kind='s3.score', body={'agent': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, team=ev.team)] if ev.kind == 'a.s3.answer' else []\n",
+        "    def apply_event(self, ev):\n        if ev.kind == 's3.score': self.scores[ev.body['agent']] = ev.body['score']\n"
+        "    def react(self, ev, view):\n        return [EmittedEvent(kind='s3.score', body={'agent': ev.by, 'score': round(1.0 - abs(ev.body['val'] - self.target), 4)}, team=ev.team)] if ev.kind == 'a.s3.answer' else []\n",
         encoding="utf-8",
     )
     inst, h1 = load_extension({"use": "./scorer.py:Scorer", "target": 0.8}, base_dir=tmp_path)
@@ -373,7 +373,7 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
         with pytest.raises(ConfigError):
             load_sandbox(bad)
 
-    dt = tmp_path / "design.toml"
+    dt = tmp_path / "swarmory.toml"
     dt.write_text('kit = "default"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
     d = load_design(dt)
     assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}

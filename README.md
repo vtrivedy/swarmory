@@ -83,11 +83,11 @@ swarmory diff runs/<run-id> --stat
 swarmory apply runs/<run-id> --to .
 ```
 
-Add `--sandbox docker` or `--sandbox modal` for isolated container sandboxes. Customize packages with `[sandbox]` in `design.toml`, pass `--subscription` to reuse local Claude or Codex plans for up to 10 agents (`--budget` still counts list-price dollars; pass `--budget none` to uncap), or connect your coding agent through MCP with `swarmory mcp`.
+Add `--sandbox docker` or `--sandbox modal` for isolated container sandboxes. Customize packages with `[sandbox]` in `swarmory.toml`, pass `--subscription` to reuse local Claude or Codex plans for up to 10 agents (`--budget` still counts list-price dollars; pass `--budget none` to uncap), or connect your coding agent through MCP with `swarmory mcp`.
 
 ## Extend anything in one Python file
 
-Drop a Python file next to `design.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to every agent's guide, uploads it into remote servers automatically, and renders a live panel for it in `swarmory view`.
+Drop a Python file next to `swarmory.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to every agent's guide, uploads it into remote servers automatically, and renders a live panel for it in `swarmory view`.
 
 ```python
 from swarmory.core import BaseExtension, EmittedEvent
@@ -101,16 +101,16 @@ class DecisionsExtension(BaseExtension):
     def __init__(self) -> None:
         self.items: list[dict] = []
 
-    def on_event(self, ev) -> None:
+    def apply_event(self, ev) -> None:
         if ev.kind == "decisions.recorded":
             self.items.append(dict(ev.body))
 
-    def emit(self, ev, view) -> list[EmittedEvent]:
+    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.decisions.log":
             return [EmittedEvent(kind="decisions.recorded", team=ev.team, body={"by": ev.by, **ev.body})]
         return []
 
-    def snapshot(self, query, view) -> dict:
+    def read_state(self, query, view) -> dict:
         return {"count": len(self.items), "items": list(self.items)}
 ```
 
@@ -120,7 +120,7 @@ class DecisionsExtension(BaseExtension):
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`BRIEF.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and all 14 built-in Extensions |
-| [Kits and `design.toml`](docs/kits.md) | The 3 kits (`default`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
+| [Kits and `swarmory.toml`](docs/kits.md) | The 3 kits (`default`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates with periodic sharing, equal-budget scaling comparisons, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, Docker and Modal networking, LiteLLM pricing, budgets, `--subscription`, and `jobs` |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |

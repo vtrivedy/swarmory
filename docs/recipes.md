@@ -1,6 +1,6 @@
 # Recipes for other swarm setups
 
-Swarmory keeps its core small and puts coordination rules into Extensions. You can switch between multi-agent setups by editing `design.toml` or adding a short Python file.
+Swarmory keeps its core small and puts coordination rules into Extensions. You can switch between multi-agent setups by editing `swarmory.toml` or adding a short Python file.
 
 ## 1. Separate teams, proof checker, and periodic sharing
 
@@ -28,30 +28,30 @@ class ProofGateExtension(BaseExtension):
         self.verified_commits: set[str] = set()
         self.notes: list[dict] = []
 
-    def on_event(self, ev) -> None:
+    def apply_event(self, ev) -> None:
         if ev.kind == "jobs.completed" and ev.body.get("ok") and ev.body.get("commit"):
             self.verified_commits.add(str(ev.body["commit"]))
         elif ev.kind == "notebook.recorded":
             self.notes.append(dict(ev.body))
 
-    def validate(self, act, view) -> Refusal | None:
+    def check_action(self, act, view) -> Refusal | None:
         if act.action == "git.land":
             sha = str(act.body.get("commit") or "")
             if not any(c.startswith(sha) and sha for c in self.verified_commits):
                 return Refusal("proof_required", "Run a passing check on this commit before landing.")
         return None
 
-    def emit(self, ev, view) -> list[EmittedEvent]:
+    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.notebook.add":
             return [EmittedEvent(kind="notebook.recorded", team=ev.team, body={"by": ev.by, **ev.body})]
         return []
 
-    def snapshot(self, params, view) -> dict:
+    def read_state(self, params, view) -> dict:
         return {"verified_commits": len(self.verified_commits), "notes": list(self.notes)}
 ```
 
 ```toml
-# design.toml
+# swarmory.toml
 kit = "default"
 isolate = true
 
@@ -100,7 +100,7 @@ What you use:
 - **Direct agent CLI settings.** Use `args.cli_args`, `setup`, and `resume = false` on any `[[agent]]` to pass flags (`--max-turns`, reasoning effort, or fresh context per turn) to Claude Code, Codex, or Agy.
 
 ```toml
-# design.toml
+# swarmory.toml
 kit = "eval"
 isolate = true
 
@@ -136,7 +136,7 @@ model_reasoning_effort = "medium"
 Run it on a Harbor task, export trajectories, or compare runs:
 
 ```sh
-swarmory run ./missions/build --design ./design.toml --sandbox modal --record-llm
+swarmory run ./missions/build --config ./swarmory.toml --sandbox modal --record-llm
 swarmory export runs/<run-id> --out ./trajectories.jsonl --format trajectories
 swarmory compare runs/<run-a> runs/<run-b>
 ```
@@ -155,7 +155,7 @@ swarmory run ./missions/golf \
   --seconds 300
 ```
 
-For multi-agent mini-swarm branches on an open-ended task, define explicit `[[team]]` blocks in `design.toml` and let `selector = "auto"` fall back to the blind comparative LLM selector:
+For multi-agent mini-swarm branches on an open-ended task, define explicit `[[team]]` blocks in `swarmory.toml` and let `selector = "auto"` fall back to the blind comparative LLM selector:
 
 ```toml
 kit = "fork-and-flush"
@@ -205,7 +205,7 @@ class VotesExtension(BaseExtension):
     def __init__(self) -> None:
         self.by_seq: dict[int, dict[str, set[str]]] = {}
 
-    def validate(self, act, view) -> Refusal | None:
+    def check_action(self, act, view) -> Refusal | None:
         if act.action != "votes.react":
             return None
         seq, emoji = int(act.body["target_seq"]), str(act.body["emoji"])
@@ -213,12 +213,12 @@ class VotesExtension(BaseExtension):
             return Refusal("already_reacted", "You already added this reaction.", 409)
         return None
 
-    def on_event(self, ev) -> None:
+    def apply_event(self, ev) -> None:
         if ev.kind == "a.votes.react":
             seq, emoji = int(ev.body["target_seq"]), str(ev.body["emoji"])
             self.by_seq.setdefault(seq, {}).setdefault(emoji, set()).add(ev.by)
 
-    def snapshot(self, params, view) -> dict:
+    def read_state(self, params, view) -> dict:
         rows = [
             {"seq": seq, "emoji": emoji, "count": len(agents), "by": sorted(agents)}
             for seq, emojis in sorted(self.by_seq.items())
@@ -228,7 +228,7 @@ class VotesExtension(BaseExtension):
 ```
 
 ```toml
-# design.toml
+# swarmory.toml
 kit = "default"
 
 [[extension]]
@@ -260,4 +260,4 @@ count = 2
 
 ## Custom communication topologies
 
-To build trees, rings, manager-only relays, or random gossip, override `route(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all 7 hooks.
+To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all 7 hooks.

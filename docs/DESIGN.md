@@ -6,7 +6,7 @@ This document specifies the implemented Swarmory architecture (`swarmory`, packa
 
 1. **One uniform path for 2 to 250+ agents.** Swarmory uses no dual-mode credit leases, no group-commit writer threads, and no split Modal apps.
 2. **Pure synchronous core with an async Starlette shell.** `swarmory/core/` imports zero `git`, `harbor`, `verify`, `starlette`, `uvicorn`, `httpx`, `launcher`, or `pricing` modules, keeping replay deterministic and eliminating async race conditions. `swarmory/server.py` serves hundreds of concurrent `/deliver` long-polls through an `asyncio.Event` hub without spawning a thread per client.
-3. **Two extension protocols and external file loading.** Coordination, git hosting, Harbor verification, Review Interfaces, Fork-and-Flush, and isolation live outside core behind `Extension` and optional `ServiceExtension`, with AST-hashed external `./my_ext.py:Ext` loading resolved relative to `design.toml`.
+3. **Two extension protocols and external file loading.** Coordination, git hosting, Harbor verification, Review Interfaces, Fork-and-Flush, and isolation live outside core behind `Extension` and optional `ServiceExtension`, with AST-hashed external `./my_ext.py:Ext` loading resolved relative to `swarmory.toml`.
 4. **Harbor execution and verification with zero-Docker local fallback.** `HarborSandbox` wraps Harbor's `EnvironmentFactory` across all 38 registered backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others) while `LocalSandbox` runs OS subprocesses with zero Docker calls. `swarmory/verifier.py` runs deterministic delta-synced verification through `harbor.verifier.Verifier` (plus `verify_cmd` for non-Harbor commands).
 5. **Minimal-mutation pass-through LLM proxy.** There are zero field whitelists and zero default tool stripping. Declarative `proxy_policy` mutates requests only when configured. Single-source async LiteLLM pricing tracks `unpriced` calls explicitly without fabricating dollars.
 6. **Strict secret and team isolation.** Agent containers hold zero LLM keys and zero cloud secrets. On Modal, `proxy` (Volume-free, LLM and `proxy_service` keys only) and `server` (`max_containers=1`, Volume-backed, zero LLM keys) run in separate ASGI functions. Seed staging strips `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks, and `isolate` enforces structural per-team separation.
@@ -31,18 +31,18 @@ class Extension(Protocol):
     actions: dict[str, dict[str, FieldSpec]]
     team_scoped: bool           # Internal fold partitioned by ev.team (team isolation)
 
-    def on_event(self, ev: Event) -> None: ...
-    def validate(self, act: Act, view: RunView) -> Refusal | None: ...
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None: ...
-    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None: ...
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]: ...
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]: ...
+    def apply_event(self, ev: Event) -> None: ...
+    def check_action(self, act: Act, view: RunView) -> Refusal | None: ...
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None: ...
+    def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None: ...
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]: ...
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]: ...
 
 class ServiceExtension(Protocol):
     async def on_start(self, rt: ServerRuntime) -> None: ...
     async def on_stop(self, rt: ServerRuntime, reason: str) -> None: ...
     def before_tick(self, rt: Runtime) -> bool: ...
-    def routes(self, rt: ServerRuntime) -> list[Route]: ...
+    def http_routes(self, rt: ServerRuntime) -> list[Route]: ...
 ```
 
 ### Delivery checkpoints and team isolation
@@ -52,19 +52,19 @@ class ServiceExtension(Protocol):
 
 ## 3. Built-in extensions (`swarmory/extensions/`)
 
-All 14 built-in Extensions maintain incremental state in `on_event()` with zero full-log rescans:
+All 14 built-in Extensions maintain incremental state in `apply_event()` with zero full-log rescans:
 
 - **`channels.py`** (`team_scoped=True`): channels, `thread_id`, `@mentions`, non-waking `#general` (`suppress_wake=True` unless `@mention` or `@all`), `woke_count`, and bounded late-join history.
 - **`issues.py`** (`team_scoped=True`): `open`, `claim`, `claim_next`, `release`, `comment`, `close`, and `reopen`; `needs` DAG and tags; 300 s min-heap leases with branch-pruned DFS expiry and deterministic replay-consistent renewal on logged agent activity.
 - **`git.py`** (`ServiceExtension`): shared bare `store.git`, static `GET /seed.bundle`, `gc.auto=0`, `gc.pruneExpire=never`, `receive.unpackLimit=1`, `pack.threads=1`, `asyncio.Semaphore(16)` on `git http-backend`, 1 mutable ref per agent (`refs/agents/<agent>/head`), immutable `git.push` records, pre-receive path/mode/collision guards via `swarmory/paths.py`, bare `git merge-tree --write-tree` and atomic `update-ref` `git.land` (plus optional off-lock `verify_cmd`), mounting `/git/*` and `/seed.bundle`.
 - **`ui.py`** (`team_scoped=True`): grounded swarm facts (`ui.fact`) and versioned HTML or Markdown Review Interfaces (`ui.publish` inline, via `--body-file`, or from git) rendered safely in `swarmory view` with a read-only `window.swarmory` bridge and human-confirmed actions.
-- **`verify.py`** (`ServiceExtension`, `needs=("git",)`): deterministic Harbor task verification via `swarmory/verifier.py` (or `verify_cmd`). Ordered before `fork_flush` so `fork_flush.on_stop` promotes the winning branch before `verify.on_stop` drains `git` and grades only the promoted trunk (reusing cached commit scores). Default `live_feedback=False` exposes zero agent actions, routes `verify.score` with `RouteDirective(topics=(), suppress_wake=True)`, redacts agent `snapshot()` to `{"mode": "private"}`, and grades each team's landed tip (or latest pushed commit fallback) in `on_stop()`. `live_feedback=True` exposes `verify.submit`, checks optional `frozen` paths, advances the branch on beat (`better="higher"|"lower"`, `min_improvement`), and emits numeric-only `verify.score`.
+- **`verify.py`** (`ServiceExtension`, `needs=("git",)`): deterministic Harbor task verification via `swarmory/verifier.py` (or `verify_cmd`). Ordered before `fork_flush` so `fork_flush.on_stop` promotes the winning branch before `verify.on_stop` drains `git` and grades only the promoted trunk (reusing cached commit scores). Default `live_feedback=False` exposes zero agent actions, routes `verify.score` with `RouteDirective(topics=(), suppress_wake=True)`, redacts agent `read_state()` to `{"mode": "private"}`, and grades each team's landed tip (or latest pushed commit fallback) in `on_stop()`. `live_feedback=True` exposes `verify.submit`, checks optional `frozen` paths, advances the branch on beat (`better="higher"|"lower"`, `min_improvement`), and emits numeric-only `verify.score`.
 - **`fork_flush.py`** (`ServiceExtension`, `needs=("git",)`): scheduled Fork-and-Flush (`arXiv:2610.07447v1`) across solo branches (`b1..bK`) or explicit `[[team]]` mini-swarms, progressing on `usd`, `tokens`, or wall-clock `seconds`. Supports `selector="auto"|"verify"|"llm"`, monotonic trunk promotion, branch parking, and `op.restart(reset_to, fresh_session)`.
 - **`isolate.py`**: cross-team routing wall (`share_every`, `always_shared`, `isolate.share`), contiguous per-team `team_seq` cursors, and isolated `views/<team>.git`.
-- **`review.py`** (`team_scoped=True`): peer commit and branch reviews (`review.ask`, `review.submit`) gating `a.git.land` via `validate()` when `require_review=True` (blocks self-review and `request_changes`).
+- **`review.py`** (`team_scoped=True`): peer commit and branch reviews (`review.ask`, `review.submit`) gating `a.git.land` via `check_action()` when `require_review=True` (blocks self-review and `request_changes`).
 - **`jobs.py`** (`ServiceExtension`): async commit-pinned Harbor job execution (`harbor_agent`, `max_concurrent_per_agent`, `max_concurrent_swarm`, `max_model_jobs`) resolving the active venv `harbor` binary first, with replay non-re-execution.
 - **`compute.py`**: opt-in live hardware resizes (`compute.resize`, `max_resizes_per_agent`) within configured `cpu`, `memory`, and `gpu` ceilings.
-- **`stall.py`**, **`wake.py`**, **`stagger.py`**, and **`winddown.py`**: liveness tracking (`stalled_agents`, `agent_idle_seconds`), targeted wakeups (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`), wave ramp-up, and wall-clock or budget wrap-up notices (`warn_seconds_left`, `budget_threshold`).
+- **`stall.py`**, **`wake_at.py`**, **`stagger.py`**, and **`winddown.py`**: liveness tracking (`stalled_agents`, `agent_idle_seconds`), targeted wakeups (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`), wave ramp-up, and wall-clock or budget wrap-up notices (`warn_seconds_left`, `budget_threshold`).
 
 ## 4. Async server, traces, and read-only web viewer
 

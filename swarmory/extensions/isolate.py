@@ -15,6 +15,7 @@ class IsolateExtension(BaseExtension):
     name = "isolate"
     needs: tuple[str, ...] = ()
     team_scoped = False
+    enables_isolation = True
 
     def __init__(
         self,
@@ -47,7 +48,7 @@ class IsolateExtension(BaseExtension):
     def visible_count(self, team: str) -> int:
         return self._team_seq_by_team.get(team, 0)
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind == "sys.boot":
             self._known_teams.update(ev.body.get("teams") or ())
             return
@@ -95,18 +96,27 @@ class IsolateExtension(BaseExtension):
                     ),
                 )
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         # Block any cross-team addressing under isolation (view.agents is strictly scoped to viewer_team)
         to = act.to
         if to is not None and to not in ("all", act.team) and to not in view.agents:
             return Refusal("cross_team_blocked", "cross-team addressing is blocked under team isolation", 403)
         return None
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
-        if ev.team is None or ev.kind in self.always_shared:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind in self.always_shared:
             return None
         if ev.kind == "verify.score" and (ev.body.get("private") or ((vext := view.ext("verify")) is not None and not getattr(vext, "live_feedback", False))):
             return None
+        if ev.team is None:
+            if ev.to is not None and ev.to in view.agents:
+                topic = f"agent:{ev.to}"
+                return RouteDirective(topics=(topic,), topic_seqs={topic: self.team_seq_for(ev.seq, view.team(ev.to))})
+            if ev.to is not None and ev.to in view.teams:
+                topic = f"team:{ev.to}"
+                return RouteDirective(topics=(topic,), topic_seqs={topic: self.team_seq_for(ev.seq, ev.to)})
+            topics = tuple(f"team:{t}" for t in sorted(view.teams))
+            return RouteDirective(topics=topics, topic_seqs={f"team:{t}": self.team_seq_for(ev.seq, t) for t in sorted(view.teams)})
 
         team = ev.team
         tseq = self._seq_to_team_seq.get(ev.seq)
@@ -122,7 +132,7 @@ class IsolateExtension(BaseExtension):
             topics = (f"team:{team}",)
         return RouteDirective(topics=topics, team_seq=tseq)
 
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if self.share_every <= 0 or ev.kind != "sys.tick":
             return []
         out: list[EmittedEvent] = []
@@ -142,7 +152,7 @@ class IsolateExtension(BaseExtension):
             )
         return out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team = scope_team(view, params.get("team"))
         if target_team is not None:
             return {

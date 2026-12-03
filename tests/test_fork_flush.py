@@ -176,7 +176,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         clock_state["prog"] = 0.20
         assert await ff.step_once() == "selected"
         win0 = git_ext.branch_tip("main")
-        snap_op = ff.snapshot({}, rt.view())
+        snap_op = ff.read_state({}, rt.view())
         assert snap_op["leader"] == "b2" and snap_op["best_score"] == 0.80 and snap_op["selector"] == "verify"
         assert win0 == git_ext.branch_tip("b2")
 
@@ -187,8 +187,8 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         assert d_b2["status"] == "ok"
         assert not any(e["kind"] == "fork_flush.selected" for e in d_b2["events"])
         assert "HIDDEN_VERIFIER_LOG" not in str(d_b2)
-        assert ff.snapshot({}, rt.view(viewer_agent="a2"))["branch"] == "b2"
-        assert "parked_teams" not in ff.snapshot({}, rt.view(viewer_agent="a2"))
+        assert ff.read_state({}, rt.view(viewer_agent="a2"))["branch"] == "b2"
+        assert "parked_teams" not in ff.read_state({}, rt.view(viewer_agent="a2"))
 
         # Parked teams do not trigger stall.notice
         rt.step_tick()
@@ -224,7 +224,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         clock_state["prog"] = 0.60
         assert await ff.step_once() == "selected"
         assert git_ext.branch_tip("main") == trunk_sha
-        assert ff.snapshot({}, rt.view())["best_score"] == 0.88
+        assert ff.read_state({}, rt.view())["best_score"] == 0.88
 
         # Offline fold reconstructs fork_flush state and promoted trunk tip in git_summary
         (tmp_path / "run" / "config.json").write_text('{"extension":[{"use":"verify","live_feedback":true},{"use":"fork_flush"}]}', encoding="utf-8")
@@ -293,8 +293,8 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
         assert await ff.step_once() == "selected"
         assert {c1, c2}.issubset(set(graded_commits))
         assert git_ext.branch_tip("main") == c2
-        assert ff.snapshot({}, rt.view())["leader"] == "b2"
-        assert ff.snapshot({}, rt.view())["best_score"] == 1.0
+        assert ff.read_state({}, rt.view())["leader"] == "b2"
+        assert ff.read_state({}, rt.view())["best_score"] == 1.0
 
         # Private verify.score must have zero event_topics rows and redacted agent snapshot
         score_seqs = [e.seq for e in rt.log.iter_events() if e.kind == "verify.score"]
@@ -304,7 +304,7 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
             score_seqs,
         ).fetchone()[0]
         assert topic_rows == 0
-        assert verify_ext.snapshot({}, rt.view(viewer_agent="a2")) == {"mode": "private"}
+        assert verify_ext.read_state({}, rt.view(viewer_agent="a2")) == {"mode": "private"}
         d_a2 = rt.deliver("a2", after=0, limit=100)
         assert not any(e["kind"] == "verify.score" for e in d_a2["events"])
         assert "PRIVATE_VERIFIER_TRACE" not in str(d_a2)
@@ -398,7 +398,7 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         assert "Optimize solve()" in brief and "O(n)" in rubric
         assert {e["label"] for e in labeled} == {"A", "B", "C"}
         assert any("10x faster" in "\n".join(e["facts"]) for e in labeled)
-        snap = ff.snapshot({}, rt.view())
+        snap = ff.read_state({}, rt.view())
         assert snap["leader"] == "t2" and git_ext.branch_tip("main") == c2 and set(snap["parked_teams"]) == {"t1", "t3"}
 
         # Trigger fork-only (flush=False): rescues late non-leader commit before forking

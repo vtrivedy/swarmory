@@ -39,7 +39,7 @@ class StallExtension(BaseExtension):
         self._notified_team_ts: dict[str, float] = {}
         self._notified_agent_hb: dict[str, float] = {}
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind = ev.kind
         if kind == "sys.heartbeat":
             agent = ev.body.get("agent") or ev.by
@@ -55,7 +55,7 @@ class StallExtension(BaseExtension):
             self._last_progress_tick[team] = ev.tick
             self._last_progress_ts[team] = ev.ts
 
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind != "sys.tick":
             return []
 
@@ -145,7 +145,7 @@ class StallExtension(BaseExtension):
                     )
         return out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team = scope_team(view, params.get("team"))
         agents = agents_in_team(view, target_team)
         stalled_agents: list[str] = []

@@ -1,16 +1,40 @@
 """Local SQLite WAL event log with topic cursor index, atomic backup, and JSONL export/import."""
-from dataclasses import dataclass, field
-import contextlib, fcntl, hashlib, json, os, sqlite3, threading, time
-from pathlib import Path
-from typing import Any
+from __future__ import annotations
 
-class AlreadyLocked(Exception): pass
-class KeyMismatch(Exception): pass
+import contextlib
+from dataclasses import dataclass, field
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any, Iterator
+
+
+class AlreadyLocked(Exception):
+    """Raised when another Runtime instance already holds the run folder lock."""
+
+
+class KeyMismatch(Exception):
+    """Raised when an idempotency key is reused with a different payload."""
+
+
 _COLS = "seq,ts,tick,by,kind,key,on_seq,to_agent,team,body_json,meta_json"
-payload_hash = lambda to, on, body: hashlib.sha256(json.dumps({"to": to, "on": on, "body": body}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def payload_hash(to: str | None, on: int | None, body: dict[str, Any]) -> str:
+    """Stable SHA-256 hash of an event's idempotency-checked payload."""
+    encoded = json.dumps({"to": to, "on": on, "body": body}, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
 
 @dataclass(frozen=True, slots=True)
 class Event:
+    """One immutable record in the append-only run log."""
+
     seq: int
     ts: float
     tick: int
@@ -22,101 +46,264 @@ class Event:
     team: str | None
     body: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
-    def to_dict(self, *, include_meta: bool = True) -> dict[str, Any]:
-        d = {"seq": self.seq, "ts": self.ts, "tick": self.tick, "by": self.by, "kind": self.kind, "key": self.key, "on": self.on, "to": self.to, "team": self.team, "body": self.body}
-        return {**d, "meta": self.meta} if (include_meta and self.meta) else d
 
-_row = lambda r: Event(*r[:9], json.loads(r[9]), json.loads(r[10]))
+    def to_dict(self, *, include_meta: bool = True) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "seq": self.seq,
+            "ts": self.ts,
+            "tick": self.tick,
+            "by": self.by,
+            "kind": self.kind,
+            "key": self.key,
+            "on": self.on,
+            "to": self.to,
+            "team": self.team,
+            "body": self.body,
+        }
+        if include_meta and self.meta:
+            out["meta"] = self.meta
+        return out
+
+
+def _row_to_event(row: tuple[Any, ...]) -> Event:
+    return Event(*row[:9], json.loads(row[9]), json.loads(row[10]))
+
 
 class EventLog:
+    """Append-only SQLite WAL event store with an indexed topic-delivery table."""
+
     def __init__(self, path: Path, lock_path: Path | None = None):
-        self.path, self.lock, self._closed = Path(path), threading.RLock(), False
+        self.path = Path(path)
+        self.lock = threading.RLock()
+        self._closed = False
+
         lp = Path(lock_path) if lock_path else self.path.parent / "server.lock"
         lp.parent.mkdir(parents=True, exist_ok=True)
         self._lock_file = lp.open("a+")
-        try: fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self._lock_file.close()
             raise AlreadyLocked(f"another runtime owns {self.path.parent}") from None
+
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        for p in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"): self.conn.execute(f"PRAGMA {p}")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, ts REAL NOT NULL, tick INTEGER NOT NULL, by TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, on_seq INTEGER, to_agent TEXT, team TEXT, body_json TEXT NOT NULL, meta_json TEXT NOT NULL, payload_hash TEXT NOT NULL, UNIQUE(by, kind, key))")
-        self.conn.execute("CREATE TABLE IF NOT EXISTS event_topics (topic TEXT NOT NULL, team_seq INTEGER NOT NULL, event_seq INTEGER NOT NULL, PRIMARY KEY(topic, team_seq, event_seq)) WITHOUT ROWID")
+        for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "temp_store=MEMORY"):
+            self.conn.execute(f"PRAGMA {pragma}")
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY,
+                ts REAL NOT NULL,
+                tick INTEGER NOT NULL,
+                by TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                on_seq INTEGER,
+                to_agent TEXT,
+                team TEXT,
+                body_json TEXT NOT NULL,
+                meta_json TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                UNIQUE(by, kind, key)
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_topics (
+                topic TEXT NOT NULL,
+                team_seq INTEGER NOT NULL,
+                event_seq INTEGER NOT NULL,
+                PRIMARY KEY(topic, team_seq, event_seq)
+            ) WITHOUT ROWID
+            """
+        )
         self.conn.commit()
-        self._last_seq, self._batch_depth = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]), 0
+        self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+        self._batch_depth = 0
+
     @contextlib.contextmanager
-    def batch(self):
+    def batch(self) -> Iterator[None]:
+        """Group multiple appends and topic writes into a single SQLite transaction."""
         with self.lock:
-            outer, prev_seq = self._batch_depth == 0, self._last_seq
+            is_outer = self._batch_depth == 0
+            prev_seq = self._last_seq
             self._batch_depth += 1
             try:
-                if outer:
-                    with self.conn: yield
-                else: yield
-            except BaseException:
-                if outer: self._last_seq = prev_seq
-                raise
-            finally: self._batch_depth -= 1
-    def last_seq(self) -> int: return self._last_seq
-    def has_topics(self) -> bool:
-        with self.lock: return self.conn.execute("SELECT 1 FROM event_topics LIMIT 1").fetchone() is not None
-    def get(self, seq: int) -> Event | None:
-        with self.lock: return _row(r) if (r := self.conn.execute(f"SELECT {_COLS} FROM events WHERE seq=?", (seq,)).fetchone()) else None
-    def find_key(self, by: str, kind: str, key: str) -> tuple[Event, str] | None:
-        with self.lock: return (_row(r[:11]), r[11]) if (r := self.conn.execute(f"SELECT {_COLS},payload_hash FROM events WHERE by=? AND kind=? AND key=?", (by, kind, key)).fetchone()) else None
-    def append(self, by: str, kind: str, body: dict[str, Any], *, key: str | None = None, tick: int = 0, on: int | None = None,
-               to: str | None = None, team: str | None = None, meta: dict[str, Any] | None = None, ts: float | None = None) -> tuple[Event, bool]:
-        with self.lock:
-            if self._closed: raise RuntimeError("event log is closed")
-            cbody, cmeta = dict(body), (dict(meta) if meta else {})
-            h, k = payload_hash(to, on, cbody), (f"#auto:{self._last_seq + 1}" if key is None else str(key))
-            if ex := self.find_key(by, kind, k):
-                if ex[1] != h: raise KeyMismatch(f"key mismatch: ({by}, {kind}, {k})")
-                return ex[0], False
-            seq, now = self._last_seq + 1, (round(time.time(), 6) if ts is None else float(ts))
-            row = (seq, now, int(tick), by, kind, k, on, to, team, json.dumps(cbody, sort_keys=True, separators=(",", ":")), json.dumps(cmeta, sort_keys=True, separators=(",", ":")), h)
-            if self._batch_depth: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
-            else:
-                with self.conn: self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
-            self._last_seq = seq
-            return Event(seq, now, int(tick), by, kind, k, on, to, team, cbody, cmeta), True
-    def add_topics(self, rows: list[tuple[str, int, int]]) -> None:
-        if rows:
-            with self.lock:
-                if self._batch_depth: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,team_seq,event_seq) VALUES (?,?,?)", rows)
+                if is_outer:
+                    with self.conn:
+                        yield
                 else:
-                    with self.conn: self.conn.executemany("INSERT OR IGNORE INTO event_topics(topic,team_seq,event_seq) VALUES (?,?,?)", rows)
+                    yield
+            except BaseException:
+                if is_outer:
+                    self._last_seq = prev_seq
+                raise
+            finally:
+                self._batch_depth -= 1
+
+    def last_seq(self) -> int:
+        return self._last_seq
+
+    def has_topics(self) -> bool:
+        with self.lock:
+            return self.conn.execute("SELECT 1 FROM event_topics LIMIT 1").fetchone() is not None
+
+    def get(self, seq: int) -> Event | None:
+        with self.lock:
+            row = self.conn.execute(f"SELECT {_COLS} FROM events WHERE seq=?", (seq,)).fetchone()
+            return _row_to_event(row) if row else None
+
+    def find_key(self, by: str, kind: str, key: str) -> tuple[Event, str] | None:
+        with self.lock:
+            row = self.conn.execute(
+                f"SELECT {_COLS}, payload_hash FROM events WHERE by=? AND kind=? AND key=?",
+                (by, kind, key),
+            ).fetchone()
+            return (_row_to_event(row[:11]), row[11]) if row else None
+
+    def append(
+        self,
+        by: str,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        key: str | None = None,
+        tick: int = 0,
+        on: int | None = None,
+        to: str | None = None,
+        team: str | None = None,
+        meta: dict[str, Any] | None = None,
+        ts: float | None = None,
+    ) -> tuple[Event, bool]:
+        """Append an event idempotently. Returns `(event, inserted)`."""
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("event log is closed")
+            clean_body = dict(body)
+            clean_meta = dict(meta) if meta else {}
+            digest = payload_hash(to, on, clean_body)
+            event_key = f"#auto:{self._last_seq + 1}" if key is None else str(key)
+
+            existing = self.find_key(by, kind, event_key)
+            if existing is not None:
+                if existing[1] != digest:
+                    raise KeyMismatch(f"key mismatch: ({by}, {kind}, {event_key})")
+                return existing[0], False
+
+            seq = self._last_seq + 1
+            now = round(time.time(), 6) if ts is None else float(ts)
+            row = (
+                seq,
+                now,
+                int(tick),
+                by,
+                kind,
+                event_key,
+                on,
+                to,
+                team,
+                json.dumps(clean_body, sort_keys=True, separators=(",", ":")),
+                json.dumps(clean_meta, sort_keys=True, separators=(",", ":")),
+                digest,
+            )
+            if self._batch_depth:
+                self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            else:
+                with self.conn:
+                    self.conn.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            self._last_seq = seq
+            return Event(seq, now, int(tick), by, kind, event_key, on, to, team, clean_body, clean_meta), True
+
+    def add_topics(self, rows: list[tuple[str, int, int]]) -> None:
+        """Index `(topic, team_seq, event_seq)` rows for cursor-based delivery."""
+        if not rows:
+            return
+        with self.lock:
+            sql = "INSERT OR IGNORE INTO event_topics(topic, team_seq, event_seq) VALUES (?,?,?)"
+            if self._batch_depth:
+                self.conn.executemany(sql, rows)
+            else:
+                with self.conn:
+                    self.conn.executemany(sql, rows)
+
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
-        if not topics or limit <= 0: return [], after, False
-        ecols = ",".join("e." + c for c in _COLS.split(","))
-        sql = f"SELECT MIN(t.team_seq) AS tseq, {ecols} FROM event_topics t JOIN events e ON e.seq=t.event_seq WHERE t.topic IN ({','.join('?' for _ in topics)}) AND t.team_seq>? GROUP BY e.seq ORDER BY tseq ASC, e.seq ASC LIMIT ?"
-        with self.lock: rows = self.conn.execute(sql, (*topics, int(after), int(limit) + 1)).fetchall()
+        """Return `(events, next_cursor, has_more)` across the given topics strictly after `after`."""
+        if not topics or limit <= 0:
+            return [], after, False
+        ecols = ",".join(f"e.{col}" for col in _COLS.split(","))
+        placeholders = ",".join("?" for _ in topics)
+        sql = (
+            f"SELECT MIN(t.team_seq) AS tseq, {ecols} "
+            f"FROM event_topics t JOIN events e ON e.seq = t.event_seq "
+            f"WHERE t.topic IN ({placeholders}) AND t.team_seq > ? "
+            f"GROUP BY e.seq ORDER BY tseq ASC, e.seq ASC LIMIT ?"
+        )
+        with self.lock:
+            rows = self.conn.execute(sql, (*topics, int(after), int(limit) + 1)).fetchall()
         page = rows[:limit]
-        return [_row(r[1:]) for r in page], (max(after, int(page[-1][0])) if page else after), len(rows) > limit
+        next_cursor = max(after, int(page[-1][0])) if page else after
+        return [_row_to_event(r[1:]) for r in page], next_cursor, len(rows) > limit
+
     def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
-        sql = f"SELECT {_COLS} FROM events WHERE seq>? ORDER BY seq ASC" + ("" if limit is None else " LIMIT ?")
-        with self.lock: return [_row(r) for r in self.conn.execute(sql, (int(after),) if limit is None else (int(after), int(limit))).fetchall()]
+        sql = f"SELECT {_COLS} FROM events WHERE seq > ? ORDER BY seq ASC"
+        params: tuple[int, ...] = (int(after),)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (int(after), int(limit))
+        with self.lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [_row_to_event(r) for r in rows]
+
     def backup_to(self, dest_path: Path) -> Path:
         dest = Path(dest_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".tmp")
         dst = sqlite3.connect(str(tmp))
         try:
-            with self.lock: self.conn.backup(dst)
-        finally: dst.close()
+            with self.lock:
+                self.conn.backup(dst)
+        finally:
+            dst.close()
         os.replace(tmp, dest)
         return dest
+
     def export_jsonl(self, dest_path: Path) -> int:
-        dest, evs = Path(dest_path), self.iter_events()
+        dest = Path(dest_path)
+        events = self.iter_events()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text("".join(json.dumps(ev.to_dict(include_meta=True), sort_keys=True, separators=(",", ":")) + "\n" for ev in evs), encoding="utf-8")
-        return len(evs)
+        lines = [json.dumps(ev.to_dict(include_meta=True), sort_keys=True, separators=(",", ":")) + "\n" for ev in events]
+        dest.write_text("".join(lines), encoding="utf-8")
+        return len(events)
+
     def import_jsonl(self, src_path: Path) -> int:
-        return sum(int(self.append(d["by"], d["kind"], d["body"], key=d["key"], tick=d["tick"], on=d.get("on"), to=d.get("to"), team=d.get("team"), meta=d.get("meta"), ts=d.get("ts"))[1])
-                   for line in Path(src_path).read_text(encoding="utf-8").splitlines() if (raw := line.strip()) and (d := json.loads(raw)))
+        inserted = 0
+        for line in Path(src_path).read_text(encoding="utf-8").splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            d = json.loads(raw)
+            _, ok = self.append(
+                d["by"],
+                d["kind"],
+                d["body"],
+                key=d["key"],
+                tick=d["tick"],
+                on=d.get("on"),
+                to=d.get("to"),
+                team=d.get("team"),
+                meta=d.get("meta"),
+                ts=d.get("ts"),
+            )
+            if ok:
+                inserted += 1
+        return inserted
+
     def close(self) -> None:
         with self.lock:
-            if self._closed: return
+            if self._closed:
+                return
             self._closed = True
             self.conn.close()
             fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)

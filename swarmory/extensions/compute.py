@@ -83,7 +83,7 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
     def resources_for(self, agent: str) -> dict[str, Any]:
         return dict(self._agent_resources.get(agent) or {})
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.compute.resize":
             return None
         req = {k: act.body[k] for k in ("cpu", "memory", "gpu") if act.body.get(k) is not None}
@@ -127,7 +127,7 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
         except Exception:
             logger.exception("compute resize restart failed for agent %r (seq=%s)", agent, seq)
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind != "a.compute.resize":
             return
         req = {k: ev.body[k] for k in ("cpu", "memory", "gpu") if ev.body.get(k) is not None}
@@ -189,7 +189,7 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
             agents_out[agent] = entry
         return agents_out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         ceilings: dict[str, Any] = {

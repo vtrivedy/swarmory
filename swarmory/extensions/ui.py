@@ -104,7 +104,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             },
         }
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind == "a.ui.fact":
             b = act.body
             fid = b["id"]
@@ -170,7 +170,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
                 return Refusal("no_change", f"review interface {slug!r} is unchanged from v{prev['version']}", 409)
         return None
 
-    def emit(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind == "a.ui.fact":
             b = ev.body
             return [
@@ -213,12 +213,12 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             )
         ]
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind in ("a.ui.fact", "ui.fact_recorded", "a.ui.publish", "ui.published"):
             return RouteDirective(wake_topics=(), suppress_wake=True)
         return None
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind == "ui.fact_recorded" and (fid := ev.body.get("id")):
             b, st = ev.body, self._team(ev.team)
             prev = st.facts.get(fid)
@@ -311,7 +311,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
         out["_interfaces"] = full_ifaces
         return out
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         store_path = self._store_path
         if store_path is None and view.has_ext("git"):
             store_path = getattr(view.ext("git"), "_store_path", None)

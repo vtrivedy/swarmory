@@ -179,7 +179,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
         if (run / sub).is_dir():
             shutil.copytree(run / sub, out / sub, dirs_exist_ok=True)
             copied.append(sub)
-    for fn in ("config.json", "design.toml", "BRIEF.md"):
+    for fn in ("config.json", "swarmory.toml", "BRIEF.md"):
         if (run / fn).is_file():
             shutil.copy2(run / fn, out / fn)
             copied.append(fn)
@@ -191,14 +191,14 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     from swarmory.config import KITS_DIR, load_design, load_proxy_policy, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
-    if not args.design and not args.agents and (raw_dir := getattr(args, "path", None)):
+    if not args.config and not args.agents and (raw_dir := getattr(args, "path", None)):
         cand = Path(raw_dir).resolve()
         cand_dir = cand if cand.is_dir() else cand.parent
-        if (cand_dir / "design.toml").is_file():
-            args.design = str(cand_dir / "design.toml")
-    if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
+        if (cand_dir / "swarmory.toml").is_file():
+            args.config = str(cand_dir / "swarmory.toml")
+    if args.config: design = load_design(Path(args.config), kits_dir=KITS_DIR)
     elif args.agents: design = load_design(parse_agents_spec(args.agents, kit=args.kit, no_web=(True if getattr(args, "no_web", False) else None)), kits_dir=KITS_DIR)
-    else: raise SystemExit("error: specify --design <path> or --agents harness:model[=count]")
+    else: raise SystemExit("error: specify --config <path> or --agents harness:model[=count]")
     if getattr(args, "no_web", False) and not design.get("no_web"):
         design["no_web"] = True
         design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "no_hosted_tools": True})
@@ -231,7 +231,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
             host_ws = pp / "environment" / "workspace"
             if host_ws.is_dir():
                 seed_src = host_ws
-            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"BRIEF.md", "design.toml", ".DS_Store"}) for c in pp.iterdir())):
+            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"BRIEF.md", "swarmory.toml", ".DS_Store"}) for c in pp.iterdir())):
                 seed_src = pp
             else:
                 seed_src = None
@@ -326,7 +326,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             if boot.get("bundle_path"): cfg["seed_bundle_path"] = str(boot["bundle_path"])
             elif boot.get("seed_path"): seed_path = Path(boot["seed_path"])
 
-        ext_base = Path(args.design).resolve().parent if args.design else None
+        ext_base = Path(args.config).resolve().parent if args.config else None
         exts, hashes = load_extensions(
             [({**e, "seed_path": str(seed_path)} if e.get("use") == "git" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
             base_dir=ext_base,
@@ -618,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("path", nargs="?", help="Optional project folder, BRIEF.md folder, or Harbor task directory")
     for f, kw in (
         ("--goal", {"help": "Inline mission goal text or path to a BRIEF.md file"}),
-        ("--design", {"help": "Path to a design.toml file"}),
+        ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "default", "help": "Kit preset when using --agents: 'default', 'eval', or 'fork-and-flush'"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),

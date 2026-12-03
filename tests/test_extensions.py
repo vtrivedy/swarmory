@@ -111,15 +111,15 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
         for i in range(8):
             rt.act("alice", act_bytes("channels.send", f"eng-{i}", {"channel": "eng", "text": f"msg {i}"}))
         rt.act("carol", act_bytes("channels.join", "j1", {"channel": "eng"}))
-        snap = ch_ext.snapshot({"channel": "eng"}, rt.view(viewer_agent="carol"))
+        snap = ch_ext.read_state({"channel": "eng"}, rt.view(viewer_agent="carol"))
         assert snap["found"] is True and snap["total_messages"] == 8 and [m["text"] for m in snap["messages"]] == [f"msg {i}" for i in range(3, 8)]
 
         e_dm = rt.act("alice", act_bytes("channels.send", "dm-1", {"text": "secret dm", "thread_id": "dm-th"}, to="bob"))
         assert rt.woke_count(e_dm.seq) == 1
         assert any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("bob", after=0, limit=100)["events"])
         assert not any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("carol", after=0, limit=100)["events"])
-        assert ch_ext.snapshot({"thread_id": "dm-th"}, rt.view(viewer_agent="carol"))["found"] is False
-        assert "secret dm" not in json.dumps(ch_ext.snapshot({}, rt.view(viewer_agent="carol")))
+        assert ch_ext.read_state({"thread_id": "dm-th"}, rt.view(viewer_agent="carol"))["found"] is False
+        assert "secret dm" not in json.dumps(ch_ext.read_state({}, rt.view(viewer_agent="carol")))
 
 
 def test_issues_concurrency_dag_and_leases(tmp_path: Path):
@@ -163,7 +163,7 @@ def test_issues_concurrency_dag_and_leases(tmp_path: Path):
 
         rt.act("worker-2", act_bytes("issues.claim", "c-i9-w2", {"id": "i9"}))
         rt.op({"action": "remove", "key": "rm-w2", "agent": "worker-2"})
-        iss9 = next(i for i in issues_ext.snapshot({}, rt.view())["issues"] if i["id"] == "i9")
+        iss9 = next(i for i in issues_ext.read_state({}, rt.view())["issues"] if i["id"] == "i9")
         assert iss9["assignee"] is None and iss9["ready"] is True
 
 
@@ -341,7 +341,7 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
             await asyncio.sleep(0.15)
             rt_c.act("alice", act_bytes("jobs.cancel", "can", {"job_id": "j1"}))
             await asyncio.wait_for(jobs_c.drain(), timeout=3.0)
-            assert (time.monotonic() - t0) < 3.0 and jobs_c.snapshot({}, rt_c.view())["jobs"][0]["status"] == "canceled"
+            assert (time.monotonic() - t0) < 3.0 and jobs_c.read_state({}, rt_c.view())["jobs"][0]["status"] == "canceled"
 
 
 @pytest.mark.asyncio
@@ -387,8 +387,8 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
 
             # Mid-run private verify_commit_now must redact agent snapshot and omit event_topics rows
             await verify_ext.verify_commit_now(sha_b, team="team_b", branch="team_b", by="verify", private=True, key="mid-b")
-            assert verify_ext.snapshot({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
-            assert verify_ext.snapshot({}, rt.view(viewer_agent="b1")) == {"mode": "private"}
+            assert verify_ext.read_state({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
+            assert verify_ext.read_state({}, rt.view(viewer_agent="b1")) == {"mode": "private"}
             assert not any(e["kind"] == "verify.score" for e in rt.deliver("b1", after=0, limit=100)["events"])
 
         # After lifespan exit, on_stop graded both team_a (landed tip) and team_b (pushed fallback)
@@ -407,16 +407,16 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
         assert topic_count == 0
 
         # Operator snapshot sees scores; agent snapshot remains redacted
-        op_snap = verify_ext.snapshot({}, rt.view())
+        op_snap = verify_ext.read_state({}, rt.view())
         assert op_snap["mode"] == "private" and op_snap["teams"]["team_a"]["best"]["team_a"]["score"] == 1.0
-        assert verify_ext.snapshot({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
+        assert verify_ext.read_state({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
 
     # Replay restores operator view while preserving agent redaction
     exts2 = load_extensions(design["extension"])[0]
     v2 = next(e for e in exts2 if e.name == "verify")
     with open_rt(run_dir, design, exts2) as rt2:
-        assert v2.snapshot({}, rt2.view(viewer_agent="a1")) == {"mode": "private"}
-        assert v2.snapshot({}, rt2.view())["teams"]["team_a"]["best"]["team_a"]["score"] == 1.0
+        assert v2.read_state({}, rt2.view(viewer_agent="a1")) == {"mode": "private"}
+        assert v2.read_state({}, rt2.view())["teams"]["team_a"]["best"]["team_a"]["score"] == 1.0
 
 
 @pytest.mark.asyncio
@@ -460,15 +460,15 @@ async def test_eval_kit_verify_live_feedback_frozen_better_isolate_and_replay(tm
             rt.act("b1", act_bytes("channels.send", "cb1", {"channel": "general", "text": "B secret"}))
 
             assert assert_refusal(rt, "a1", "channels.send", "x1", {"text": "leak"}, to="b1").kind == assert_refusal(rt, "a1", "channels.send", "x2", {"text": "leak"}, to="no_such_agent").kind
-            assert iso_ext.validate(Act("a1", "channels.send", "a.channels.send", "k", "b1", None, "team_a", {"text": "x"}), rt.view(viewer_agent="a1")).kind == "cross_team_blocked"
+            assert iso_ext.check_action(Act("a1", "channels.send", "a.channels.send", "k", "b1", None, "team_a", {"text": "x"}), rt.view(viewer_agent="a1")).kind == "cross_team_blocked"
 
             view_a = rt.view(viewer_agent="a1")
             for ext in exts:
-                dumped = json.dumps(ext.snapshot({}, view_a))
+                dumped = json.dumps(ext.read_state({}, view_a))
                 assert "B secret" not in dumped and "B plan" not in dumped
                 if getattr(ext, "team_scoped", False):
                     with pytest.raises(PermissionError):
-                        ext.snapshot({"team": "team_b"}, view_a)
+                        ext.read_state({"team": "team_b"}, view_a)
             with pytest.raises(PermissionError):
                 view_a.ext_state("verify", team="team_b")
 
@@ -510,20 +510,20 @@ async def test_eval_kit_verify_live_feedback_frozen_better_isolate_and_replay(tm
             rt.act("a1", act_bytes("verify.submit", "sa-better", {"commit": sha_better}))
             await verify_ext.drain()
             assert verify_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_better
-            assert verify_ext.snapshot({}, view_a)["best"]["team_a"]["score"] == 8.0
+            assert verify_ext.read_state({}, view_a)["best"]["team_a"]["score"] == 8.0
             assert all("SECRET_GOLF_STDOUT" not in json.dumps(e.body) for e in rt.log.iter_events() if e.kind == "verify.score")
 
         cur_a = rt.deliver("a1", after=0)["cursor"]
-        snap_before = {e.name: e.snapshot({}, rt.view()) for e in exts if e.name in ("channels", "issues")}
+        snap_before = {e.name: e.read_state({}, rt.view()) for e in exts if e.name in ("channels", "issues")}
 
     exts2 = load_extensions(design["extension"])[0]
     iso2, verify2 = next(e for e in exts2 if e.name == "isolate"), next(e for e in exts2 if e.name == "verify")
     with open_rt(run_dir, design, exts2) as rt2:
         assert iso2.visible_count("team_a") == cur_a
-        assert next(e for e in exts2 if e.name == "channels").snapshot({}, rt2.view()) == snap_before["channels"]
-        assert next(e for e in exts2 if e.name == "issues").snapshot({}, rt2.view()) == snap_before["issues"]
-        assert verify2.snapshot({}, rt2.view(viewer_agent="a1"))["best"]["team_a"]["score"] == 8.0
-        assert verify2.snapshot({}, rt2.view(viewer_agent="b1"))["best"]["team_b"]["score"] == 7.0
+        assert next(e for e in exts2 if e.name == "channels").read_state({}, rt2.view()) == snap_before["channels"]
+        assert next(e for e in exts2 if e.name == "issues").read_state({}, rt2.view()) == snap_before["issues"]
+        assert verify2.read_state({}, rt2.view(viewer_agent="a1"))["best"]["team_a"]["score"] == 8.0
+        assert verify2.read_state({}, rt2.view(viewer_agent="b1"))["best"]["team_b"]["score"] == 7.0
         rt2.act("a1", act_bytes("channels.send", "ca2", {"text": "after replay"}))
         assert any(e["body"].get("text") == "after replay" for e in rt2.deliver("a1", after=cur_a)["events"])
 
@@ -543,14 +543,14 @@ def test_isolate_share_every_and_share_only(tmp_path: Path):
 def test_stagger_stall_winddown_and_wake(tmp_path: Path):
     stag_s = StaggerExtension(batch_size=4)
     with open_rt(tmp_path / "small", base_cfg(["a1", "a2"]), [stag_s]) as rt_s:
-        assert stag_s.snapshot({}, rt_s.view())["dormant"] is True and stag_s.wake("a2", 1, rt_s.view(viewer_agent="a2")) == 0
+        assert stag_s.read_state({}, rt_s.view())["dormant"] is True and stag_s.wake_at("a2", 1, rt_s.view(viewer_agent="a2")) == 0
 
     stag = StaggerExtension(batch_size=2, max_wait_seconds=60.0, max_wait_ticks=10)
     exts = [IssuesExtension(), stag, StallExtension(activity_timeout_ticks=3, heartbeat_timeout=30.0), WinddownExtension(warn_seconds_left=30.0, ticks_left=2, budget_threshold=0.9), WakeExtension(max_turns=5)]
     with open_rt(tmp_path / "policy", base_cfg(["a0", "a1", "a2", "a3"], seconds=20.0, budget={"usd": 10.0, "ticks": 5}), exts) as rt:
-        assert stag.wake("a0", 1, rt.view(viewer_agent="a0")) == 0 and stag.wake("a2", 1, rt.view(viewer_agent="a2")) == 1
+        assert stag.wake_at("a0", 1, rt.view(viewer_agent="a0")) == 0 and stag.wake_at("a2", 1, rt.view(viewer_agent="a2")) == 1
         rt.act("a0", act_bytes("issues.open", "o1", {"title": "Work"}))
-        assert stag.wake("a2", 1, rt.view(viewer_agent="a2")) == 0
+        assert stag.wake_at("a2", 1, rt.view(viewer_agent="a2")) == 0
 
         assert rt.woke_count(rt.act("a1", act_bytes("issues.claim", "c1", {"id": "i1"})).seq) == 0
         e_cmt = rt.act("a1", act_bytes("issues.comment", "cm1", {"id": "i1", "text": "ping"}))
@@ -605,7 +605,7 @@ def test_ui_facts_evolution_isolation_and_offline_viewer(tmp_path: Path):
         rt.act("b1", act_bytes("ui.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "team b only"}))
         assert_refusal(rt, "a1", "ui.publish", "p4", {"slug": "extra", "title": "Extra", "format": "markdown", "body": "over"}, "too_many_interfaces", status=429)
 
-        snap_a = ui_ext.snapshot({}, rt.view(viewer_agent="a1"))
+        snap_a = ui_ext.read_state({}, rt.view(viewer_agent="a1"))
         assert snap_a["pinned"] == "review" and snap_a["attention_count"] == 2 and snap_a["facts_count"] == 2
         lat = next(f for f in snap_a["facts"] if f["id"] == "latency")
         assert lat["value"] == "83ms" and lat["version"] == 2
@@ -614,7 +614,7 @@ def test_ui_facts_evolution_isolation_and_offline_viewer(tmp_path: Path):
         assert [v["content"] for v in rev_a["versions"]] == ["<h1>Pushed HTML v1</h1>", "<h1>Pushed HTML v2</h1>"]
         assert "team b only" not in json.dumps(snap_a)
         with pytest.raises(PermissionError):
-            ui_ext.snapshot({"team": "tb"}, rt.view(viewer_agent="a1"))
+            ui_ext.read_state({"team": "tb"}, rt.view(viewer_agent="a1"))
 
     folded = fold_run_state(run_dir)["sections"]["ui"]
     viewer_ui = ViewerState(run_dir=run_dir).summary(force=True)["sections"]["ui"]
@@ -649,10 +649,10 @@ async def test_compute_passthrough_gpu_clear_isolate_and_replay(tmp_path: Path):
 
             rt1.act("b1", act_bytes("compute.resize", "rb1", {"cpu": 4.0, "gpu": "A10G"}))
             await asyncio.sleep(0.05)
-            snap_a = comp1.snapshot({}, rt1.view(viewer_agent="a1"))
+            snap_a = comp1.read_state({}, rt1.view(viewer_agent="a1"))
             assert snap_a["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384} and snap_a["agents"]["a1"]["resizes"] == 2 and "b1" not in snap_a["agents"]
             with pytest.raises(PermissionError):
-                comp1.snapshot({"team": "tb"}, rt1.view(viewer_agent="a1"))
+                comp1.read_state({"team": "tb"}, rt1.view(viewer_agent="a1"))
             assert ops_live.count("op.restart") == 3
 
     ops_replay: list[str] = []
@@ -662,12 +662,12 @@ async def test_compute_passthrough_gpu_clear_isolate_and_replay(tmp_path: Path):
         async with app2.router.lifespan_context(app2):
             await asyncio.sleep(0.05)
             assert ops_replay == []
-            assert comp2.snapshot({}, rt2.view(viewer_agent="a1"))["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
-            assert comp2.snapshot({}, rt2.view(viewer_agent="b1"))["agents"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
+            assert comp2.read_state({}, rt2.view(viewer_agent="a1"))["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
+            assert comp2.read_state({}, rt2.view(viewer_agent="b1"))["agents"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
 
 
 def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
-    """Regressions from live Modal eval-factory smoke run: auto-discover design.toml, hold_ttl=300, Harbor JobConfig proxy injection, live.json fallback, and issue ID hints."""
+    """Regressions from live Modal eval-factory smoke run: auto-discover swarmory.toml, hold_ttl=300, Harbor JobConfig proxy injection, live.json fallback, and issue ID hints."""
     import argparse, io, shutil
     from swarmory.cli import prepare_run_config
     from swarmory.config import Limits
@@ -695,17 +695,17 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     )
     assert loop_err and "loopback" in loop_err
 
-    ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "design.toml")
+    ef = load_design(Path(__file__).resolve().parents[1] / "missions" / "eval-factory" / "swarmory.toml")
     assert len(ef["agents"]) == 3 and "pytest" in (ef.get("sandbox", {}).get("pip") or ())
 
     m_dir = tmp_path / "mission_auto"
     m_dir.mkdir()
-    (m_dir / "design.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
+    (m_dir / "swarmory.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
     (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
-    ns = argparse.Namespace(path=str(m_dir), design=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
+    ns = argparse.Namespace(path=str(m_dir), config=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:
-        assert ns.design == str((m_dir / "design.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"
+        assert ns.config == str((m_dir / "swarmory.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"
     finally:
         if staged and staged.exists():
             shutil.rmtree(staged, ignore_errors=True)
@@ -808,10 +808,10 @@ def test_trace_audit_regressions(tmp_path: Path):
             assert rt.deliver("dee", after=0, wake_only=True)["wake"] is False
             assert rt.deliver("eli", after=0, wake_only=True)["wake"] is False
             ui_ext = next(e for e in exts if isinstance(e, UIExtension))
-            snap_eli = ui_ext.snapshot({}, rt.view(viewer_agent="eli"))
+            snap_eli = ui_ext.read_state({}, rt.view(viewer_agent="eli"))
             assert snap_eli["interfaces"][0]["slug"] == "review" and snap_eli["facts"][0]["id"] == "m1"
             if "isolate" in label:
-                snap_bob = ui_ext.snapshot({}, rt.view(viewer_agent="bob"))
+                snap_bob = ui_ext.read_state({}, rt.view(viewer_agent="bob"))
                 assert snap_bob["interfaces"] == [] and snap_bob["facts"] == []
         finally:
             rt.close()
@@ -935,8 +935,8 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_isolate(tmp_path
 
                 # Verify proxy injection on model job and no proxy injection on oracle
                 v_a1, v_b1 = rt.view(viewer_agent="a1"), rt.view(viewer_agent="b1")
-                snap_a = jobs_ext.snapshot({"job_id": "j1"}, v_a1)
-                snap_b = jobs_ext.snapshot({"job_id": "j1"}, v_b1)
+                snap_a = jobs_ext.read_state({"job_id": "j1"}, v_a1)
+                snap_b = jobs_ext.read_state({"job_id": "j1"}, v_b1)
                 hid_a, hid_b = snap_a["job"]["harbor_job_id"], snap_b["job"]["harbor_job_id"]
                 assert "ANTHROPIC_BASE_URL" in state["jobs"][hid_a]["config"]["agents"][0]["env"]
                 assert "env" not in state["jobs"][hid_b]["config"]["agents"][0]
@@ -947,24 +947,24 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_isolate(tmp_path
                 rid_a = next(r["id"] for r in snap_a["rollouts"] if r["name"] == "t1__a1")
 
                 # Inspect rollout detail + download scrubbed trajectory & tail of verifier log
-                rdet = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_a1)
+                rdet = jobs_ext.read_state({"job_id": "j1", "rollout": rid_a}, v_a1)
                 assert "trajectory.json" in rdet["rollout"]["artifacts"]
-                traj = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "artifact": "trajectory.json"}, v_a1)
+                traj = jobs_ext.read_state({"job_id": "j1", "rollout": rid_a, "artifact": "trajectory.json"}, v_a1)
                 assert "<omitted base64: 1024 chars>" in traj["content"] and b64_img not in traj["content"]
                 assert secret_tok not in traj["content"] and "sk-ant-1234567890abcdef1234" not in traj["content"]
-                vtail = jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "artifact": "verifier.txt", "tail": "25"}, v_a1)
+                vtail = jobs_ext.read_state({"job_id": "j1", "rollout": rid_a, "artifact": "verifier.txt", "tail": "25"}, v_a1)
                 assert vtail["content"].endswith("FINAL_ERROR: detector D7\n") and vtail["truncated"] is True
 
                 # Security & team isolation: cross-team read, foreign rollout ID, traversal rollout ID, and unlisted URI all blocked
                 with pytest.raises(PermissionError):
-                    jobs_ext.snapshot({"job_id": "j1", "team": "t1"}, v_b1)
+                    jobs_ext.read_state({"job_id": "j1", "team": "t1"}, v_b1)
                 with pytest.raises(Refusal):
-                    jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a}, v_b1)
+                    jobs_ext.read_state({"job_id": "j1", "rollout": rid_a}, v_b1)
                 with pytest.raises(Refusal):
-                    jobs_ext.snapshot({"job_id": "j1", "rollout": "../download?uri=file:///harbor/secret.txt"}, v_a1)
+                    jobs_ext.read_state({"job_id": "j1", "rollout": "../download?uri=file:///harbor/secret.txt"}, v_a1)
                 with pytest.raises(Refusal):
-                    jobs_ext.snapshot({"job_id": "j1", "rollout": rid_a, "uri": "file:///harbor/secret.txt"}, v_a1)
-                b_art = jobs_ext.snapshot({"job_id": "j1", "artifact": "verifier.txt"}, v_b1)
+                    jobs_ext.read_state({"job_id": "j1", "rollout": rid_a, "uri": "file:///harbor/secret.txt"}, v_a1)
+                b_art = jobs_ext.read_state({"job_id": "j1", "artifact": "verifier.txt"}, v_b1)
                 assert b_art["team"] == "t2" and "team2 diagnostic only" in b_art["content"]
 
                 # allow_cmd=False refuses check.sh even when task.toml is present and harbor_agent/config omitted
@@ -1029,7 +1029,7 @@ def test_review_global_exclusion_and_git_verify_sandbox_forwarding(tmp_path: Pat
         assert rt_mt.teams == {"alpha", "beta"} and "default" not in rt_mt.teams
         assert next(e for e in rt_mt.log.iter_events() if e.kind == "sys.boot").body["teams"] == ["alpha", "beta"]
         rev_mt._team(None)
-        snap = rev_mt.snapshot({}, rt_mt.view())
+        snap = rev_mt.read_state({}, rt_mt.view())
         assert "_global" not in snap["teams"] and {"alpha", "beta"} <= set(snap["teams"])
 
     seen_calls: list[tuple[str, dict[str, Any]]] = []

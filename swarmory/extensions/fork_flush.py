@@ -778,7 +778,7 @@ class ForkFlushExtension(BaseExtension):
         if self._wake_ev is not None:
             self._wake_ev.set()
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         kind, b = ev.kind, ev.body
         if kind == "sys.boot":
             self._team_agents.clear()
@@ -853,7 +853,7 @@ class ForkFlushExtension(BaseExtension):
         if kind in ("budget.charge", "sys.tick", "verify.score", "git.push", "git.landed") and self._loop is not None:
             schedule_on_loop(self._loop, self._poke_monitor)
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind in ("fork_flush.round", "fork_flush.trunk") and ev.team:
             return RouteDirective(topics=(f"team:{ev.team}",), wake_topics=(f"team:{ev.team}",))
         if ev.kind in ("fork_flush.selected", "fork_flush.promoted"):
@@ -861,7 +861,7 @@ class ForkFlushExtension(BaseExtension):
             return RouteDirective(topics=(), wake_topics=(), suppress_wake=True)
         return None
 
-    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None:
+    def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None:
         if view.team(agent) in self._parked_teams:
             return None
         return view.tick
@@ -913,7 +913,7 @@ class ForkFlushExtension(BaseExtension):
         self._loop = None
         self._server_rt = None
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         rt = getattr(view, "_rt", None) or self._sync_rt
         if rt is not None:
             _, axis, clock = self._clock(rt)

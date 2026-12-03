@@ -194,7 +194,7 @@ class ServerRuntime:
 
 
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
-    sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "snapshot", None)) and (snap := fn({"compact": True}, view))}
+    sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view))}
     return {"tick": view.tick, "last_seq": view.last_seq, "ended": rt.ended, "agents": list(view.agents), "teams": list(view.teams), "sections": sections}
 
 
@@ -288,9 +288,9 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         if (ext := runtime.exts.by_name.get(name := req.path_params["ext"])) is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
         view = runtime.view(viewer_agent=ai["name"] if ai else None)
-        if fn := getattr(ext, "async_snapshot", None):
+        if fn := getattr(ext, "async_read_state", None):
             return JSONResponse(await fn(dict(req.query_params), view))
-        return JSONResponse(ext.snapshot(dict(req.query_params), view) if hasattr(ext, "snapshot") else {})
+        return JSONResponse(ext.read_state(dict(req.query_params), view) if hasattr(ext, "read_state") else {})
 
     async def handle_guide(req: Request) -> Response:
         from swarmory.guide import generate_guide
@@ -360,7 +360,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         Route("/internal/pause", _proxy_call(runtime.internal_pause), methods=["POST"]),
     ]
     for ext in runtime.exts.list:
-        if fn := getattr(ext, "routes", None):
+        if fn := getattr(ext, "http_routes", None):
             routes.extend(fn(srt) or ())
 
     app = Starlette(

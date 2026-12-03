@@ -35,7 +35,7 @@ class WakeExtension(BaseExtension):
         self._last_turn_tick: dict[str, int] = {}
         self._last_event_tick_by_team: dict[str, int] = {}
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if ev.kind == "sys.turn.end":
             if agent := (ev.body.get("agent") or ev.by):
                 self._last_turn_tick[agent] = ev.tick
@@ -44,7 +44,7 @@ class WakeExtension(BaseExtension):
         if ev.team is not None and not ev.kind.startswith("sys."):
             self._last_event_tick_by_team[ev.team] = ev.tick
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         kind, team = ev.kind, ev.team
         if kind in _QUIET_KINDS:
             return _SILENT
@@ -85,7 +85,7 @@ class WakeExtension(BaseExtension):
                     return RouteDirective(wake_topics=(), wake_agents=targets, suppress_wake=False)
         return None
 
-    def wake(self, agent: str, pending_count: int, view: RunView) -> int | None:
+    def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None:
         if self.max_turns and view.turn(agent) >= self.max_turns:
             return None
         base = view.tick
@@ -95,7 +95,7 @@ class WakeExtension(BaseExtension):
             base = max(base, self._last_event_tick_by_team.get(view.team(agent), view.tick) + self.settle_ticks)
         return base
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         return {
             "team": scope_team(view, params.get("team")),
             "settle_ticks": self.settle_ticks,

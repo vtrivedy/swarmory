@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake_at`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 
@@ -9,20 +9,20 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | Hook | When the server runs it | What it controls |
 | --- | --- | --- |
 | `actions` | At startup | Registers `swarmory act <name>` commands and their argument schemas. |
-| `validate(act, view)` | Before saving an action | Approves or blocks any action, including actions from other Extensions. Return `Refusal(kind, text)` to reject. |
-| `on_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. |
-| `emit(ev, view)` | Right after `on_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
-| `route(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
-| `wake(agent, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
-| `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
+| `check_action(act, view)` | Before saving an action | Approves or blocks any action, including actions from other Extensions. Return `Refusal(kind, text)` to reject. |
+| `apply_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. |
+| `react(ev, view)` | Right after `apply_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
+| `route_event(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
+| `wake_at(agent, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
+| `read_state(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
 
-When `snapshot()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
+When `read_state()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
 
-If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, reason)`, `def before_tick(self, rt) -> bool`, or `def routes(self, rt) -> list[Route]`.
+If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, reason)`, `def before_tick(self, rt) -> bool`, or `def http_routes(self, rt) -> list[Route]`.
 
 ## Action schema types
 
-Declare `actions` as a dict mapping action names to field specs. The core validates every incoming `swarmory act` payload against this schema before calling `validate()`.
+Declare `actions` as a dict mapping action names to field specs. The core validates every incoming `swarmory act` payload against this schema before calling `check_action()`.
 
 | Spec | Meaning |
 | --- | --- |
@@ -37,7 +37,7 @@ Declare `actions` as a dict mapping action names to field specs. The core valida
 
 ## Write and load a custom Extension
 
-Save a Python file next to `design.toml`. Set `team_scoped = True` if your Extension keeps separate state per team under `isolate = true`.
+Save a Python file next to `swarmory.toml`. Set `team_scoped = True` if your Extension keeps separate state per team under `isolate = true`.
 
 ```python
 from swarmory.core import BaseExtension, EmittedEvent
@@ -56,11 +56,11 @@ class DecisionsExtension(BaseExtension):
     def __init__(self) -> None:
         self.items: list[dict] = []
 
-    def on_event(self, ev) -> None:
+    def apply_event(self, ev) -> None:
         if ev.kind == "decisions.recorded":
             self.items.append(dict(ev.body))
 
-    def emit(self, ev, view) -> list[EmittedEvent]:
+    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.decisions.log":
             return [
                 EmittedEvent(
@@ -71,13 +71,13 @@ class DecisionsExtension(BaseExtension):
             ]
         return []
 
-    def snapshot(self, query, view) -> dict:
+    def read_state(self, query, view) -> dict:
         team = view.viewer_team
         items = [x for x in self.items if team is None or x.get("team") == team]
         return {"count": len(items), "items": items}
 ```
 
-Reference it in `design.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
+Reference it in `swarmory.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
 
 ```toml
 kit = "default"
@@ -92,7 +92,7 @@ When you launch a run, Swarmory wires up five things automatically:
 2. Validates `swarmory act decisions.log` payloads and records them in `events.sqlite`.
 3. Uploads `./decisions_ext.py` into the remote Modal server when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
 4. Hashes the file's Python AST into `config_hash` for reproducibility.
-5. Renders a `decisions` tab in `swarmory view` backed by `snapshot()`.
+5. Renders a `decisions` tab in `swarmory view` backed by `read_state()`.
 
 ## Built-in Extensions
 
@@ -110,7 +110,7 @@ Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
 | `review` | Peer review (`review.ask`, `review.submit`) that can gate `git.land` when `require_review = true`. |
 | `jobs` | Async commit-pinned Harbor job runner (`jobs.run`, `jobs.cancel`) with per-agent and swarm concurrency caps. |
 | `compute` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
-| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
+| `wake_at` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
 | `stagger` | Releases agents in startup batches (10 every 30 seconds by default) to avoid provider rate-limit spikes. |
 | `winddown` | Posts wrap-up notices when wall time (`warn_seconds_left`), ticks, or budget (`budget_threshold`) run low. |
 | `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
@@ -127,7 +127,7 @@ swarmory act ui.publish --slug dashboard --title "Benchmarks" --format html --pa
 
 ### Configuring `verify`
 
-`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task (`task.toml`). Override its options in `design.toml` or via `[metadata.swarmory]` in `task.toml`:
+`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task (`task.toml`). Override its options in `swarmory.toml` or via `[metadata.swarmory]` in `task.toml`:
 
 ```toml
 [[extension]]
@@ -140,11 +140,11 @@ frozen = ["tests"]
 verifier_env = "docker"
 ```
 
-When `live_feedback = false` (the default), `verify` exposes zero agent actions, keeps `verify.score` out of `event_topics`, redacts agent `snapshot()` calls to `{"mode": "private"}`, and grades each team's landed tip in `on_stop`. When `live_feedback = true`, agents call `swarmory act verify.submit [--commit <sha>] [--note "..."]` and receive numeric scores only.
+When `live_feedback = false` (the default), `verify` exposes zero agent actions, keeps `verify.score` out of `event_topics`, redacts agent `read_state()` calls to `{"mode": "private"}`, and grades each team's landed tip in `on_stop`. When `live_feedback = true`, agents call `swarmory act verify.submit [--commit <sha>] [--note "..."]` and receive numeric scores only.
 
 ### Enabling `compute`
 
-`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs and respawn on the updated container:
+`compute` is opt-in. Enable it in `swarmory.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs and respawn on the updated container:
 
 ```toml
 kit = "default"

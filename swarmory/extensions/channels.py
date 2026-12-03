@@ -87,7 +87,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
             return False
         return agent not in rec.left if channel == "general" else agent in rec.members
 
-    def on_event(self, ev: Event) -> None:
+    def apply_event(self, ev: Event) -> None:
         if not ev.kind.startswith("a.channels."):
             return
         team = ev.team or "default"
@@ -120,7 +120,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
                     tr.messages.append(msg)
                     tr.count += 1
 
-    def validate(self, act: Act, view: RunView) -> Refusal | None:
+    def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.channels."):
             return None
         team = act.team or "default"
@@ -148,7 +148,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
             return Refusal("not_found", f"unknown channel #{body['channel']}", 404)
         return None
 
-    def route(self, ev: Event, view: RunView) -> RouteDirective | None:
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind != "a.channels.send":
             return None
         team = ev.team or "default"
@@ -179,7 +179,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
             rec.messages[-1]["woke_count"] = len(wake_agents)
         return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
-    def snapshot(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
+    def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         limit = min(self.history_limit, max(1, int(params.get("limit") or (10 if compact else self.history_limit))))

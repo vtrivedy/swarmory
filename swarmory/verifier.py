@@ -1,4 +1,9 @@
-"""Deterministic commit verification backed by Harbor Verifier and delta workspace sync."""
+"""Thin bridge from Swarmory git commits to Harbor's `Verifier` (`harbor.verifier.Verifier`).
+
+Harbor's `Verifier` grades a live single-agent container in place. Because a Swarmory swarm has many
+agents pushing commits to `store.git`, `verify_commit()` starts a fresh no-network Harbor container,
+syncs the candidate commit's diff onto its workdir, and delegates grading to `Verifier.verify()`.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -275,8 +280,6 @@ async def verify_commit(
     if not skip_tests_upload and task.paths.discovered_test_path is None and step_name is None:
         return VerifyResult(ok=False, reward=None, rewards={}, error="task has no tests/test.sh", seconds=round(time.monotonic() - started, 3))
     workdir = env_cfg.workdir
-    if env_cfg.docker_image and env_cfg.workdir is None:
-        env_cfg = env_cfg.model_copy(update={"workdir": None})
 
     tmp_root = Path(tempfile.mkdtemp(prefix="sw-verify-"))
     eff_timeout = float(timeout if timeout is not None else (task.config.verifier.timeout_sec or 600.0))

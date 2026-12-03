@@ -79,7 +79,7 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
     for sub in ("task", "design"):
         if (src / sub).is_dir():
             shutil.copytree(src / sub, dest / sub, ignore=shutil.ignore_patterns("__pycache__"))
-    for fname in ("config.json", "design.toml", "BRIEF.md", "seed.bundle"):
+    for fname in ("config.json", "swarmory.toml", "BRIEF.md", "seed.bundle"):
         if (src / fname).is_file():
             shutil.copy2(src / fname, dest / fname)
 

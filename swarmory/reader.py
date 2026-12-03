@@ -112,7 +112,7 @@ def read_event_topics(run_dir: Path) -> dict[int, list[tuple[str, int]]]:
 
 
 class _OfflineRunView:
-    """Minimal read-only RunView adapter for offline extension `.snapshot()` calls."""
+    """Minimal read-only RunView adapter for offline extension `.read_state()` calls."""
 
     viewer_agent: str | None = None
     viewer_team: str | None = None
@@ -263,7 +263,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 del rec["recent"][:-50]
         last_ts = ev.ts
         for ext in fold_exts.values():
-            ext.on_event(ev)
+            ext.apply_event(ev)
 
     view = _OfflineRunView(
         agents,
@@ -274,16 +274,16 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         exts=fold_exts,
     )
     sections: dict[str, Any] = {
-        "channels": channels_ext.snapshot({}, view),
-        "issues": issues_ext.snapshot({}, view),
+        "channels": channels_ext.read_state({}, view),
+        "issues": issues_ext.read_state({}, view),
         "git": {"tips": tips, "total_lands": lands, "total_pushes": pushes, "conflicts": conflicts},
         **ext_activity,
     }
-    ui_snap = ui_ext.snapshot({}, view)
+    ui_snap = ui_ext.read_state({}, view)
     if ui_snap.get("count", 0) > 0 or ui_snap.get("facts_count", 0) > 0:
         sections["ui"] = ui_snap
     if ff_ext is not None:
-        sections["fork_flush"] = ff_ext.snapshot({}, view)
+        sections["fork_flush"] = ff_ext.read_state({}, view)
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),

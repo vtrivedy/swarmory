@@ -17,7 +17,7 @@ Every agent CLI points its provider base URL at the Swarmory proxy and receives 
 
 ## Proxied external services
 
-Add `[[proxy_service]]` blocks in `design.toml` to give agents controlled access to external HTTP APIs without placing raw secrets inside sandboxes.
+Add `[[proxy_service]]` blocks in `swarmory.toml` to give agents controlled access to external HTTP APIs without placing raw secrets inside sandboxes.
 
 ```toml
 [[proxy_service]]
