@@ -215,7 +215,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     run_dir.mkdir(parents=True, exist_ok=True)
 
     mission_dir = task_dir = seed_src = None
-    has_task_toml = False
+    skip_top: frozenset[str] = frozenset()
     sw_meta: dict[str, Any] = {}
     if raw_p := getattr(args, "path", None):
         pp = Path(raw_p).resolve()
@@ -227,8 +227,14 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
                 task_dir = pp
             if has_task_toml:
                 sw_meta = read_swarmory_metadata(pp)
+            skip_top = _HARBOR_TOP_SKIP if has_task_toml else (frozenset({"environment", "instruction.md"}) if has_env else frozenset())
             host_ws = pp / "environment" / "workspace"
-            seed_src = host_ws if host_ws.is_dir() else (None if has_env else pp)
+            if host_ws.is_dir():
+                seed_src = host_ws
+            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"BRIEF.md", "design.toml", ".DS_Store"}) for c in pp.iterdir())):
+                seed_src = pp
+            else:
+                seed_src = None
 
     brief_text: str | None = None
     if args.goal:
@@ -248,8 +254,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     staged_seed, eff_seed = None, seed_src
     if any(e.get("use") == "git" for e in design.get("extension") or ()) and seed_src is not None and seed_src.is_dir():
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
-        skip_top = _HARBOR_TOP_SKIP if (seed_src == mission_dir and has_task_toml) else frozenset()
-        _copy_seed_tree(seed_src, staged_seed, strip_agent_docs=bool(getattr(args, "strip_agent_docs", False)), skip_top=skip_top)
+        _copy_seed_tree(seed_src, staged_seed, strip_agent_docs=bool(getattr(args, "strip_agent_docs", False)), skip_top=(skip_top if seed_src == mission_dir else frozenset()))
         eff_seed = staged_seed
 
     cli_seconds = getattr(args, "seconds", None)
@@ -314,7 +319,8 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         if use_modal_cloud and importlib.util.find_spec("modal") is None:
             raise SystemExit("error: Modal sandbox requires the modal extra. Install with:\n  uv sync --extra modal")
 
-        if task_dir is not None and seed_path is None and not use_modal_cloud and any(e.get("use") == "git" for e in cfg.get("extension") or ()):
+        from swarmory.verifier import is_harbor_task
+        if task_dir is not None and seed_path is None and not use_modal_cloud and (args.sandbox != "local" or is_harbor_task(task_dir)) and any(e.get("use") == "git" for e in cfg.get("extension") or ()):
             boot_dir = run_dir / ".seed-boot"
             boot = await bootstrap_task_seed(task_dir, boot_dir, sandbox_kind=args.sandbox)
             if boot.get("bundle_path"): cfg["seed_bundle_path"] = str(boot["bundle_path"])
