@@ -87,6 +87,7 @@ class RunView:
     team = lambda self, agent: self._chk(agent)["team"]
     agent_info = lambda self, agent: dict(self._chk(agent))
     agent_state = lambda self, agent: self._rt.agent_states.get(self._chk(agent)["name"], "waiting")
+    is_parked = lambda self, agent: self._rt.exts.wake(self._chk(agent)["name"], 1, self) is None
     last_heartbeat = lambda self, agent: self._rt.heartbeats.get(self._chk(agent)["name"])
     turn = lambda self, agent: self._rt.turns.get(self._chk(agent)["name"], 0)
     ext = lambda self, name: self._rt.exts.by_name.get(name)

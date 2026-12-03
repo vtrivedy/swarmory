@@ -139,9 +139,10 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 ## 5. Built-in Kits & Extensions
 
 ### Preset Kits (`swarmory/kits/*.toml`)
-Swarmory ships with **2 kits** (both include automatic runtime pacing—wake, stagger, winddown, stall—customizable via `[pacing]` or disabled with `pacing = false`):
+Swarmory ships with **3 kits** (all include automatic runtime pacing—wake, stagger, winddown, stall—customizable via `[pacing]` or disabled with `pacing = false`):
 - `default` (default): `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, or `--goal` alone. Disable `git` via `[[extension]] use = "git" enabled = false` for pure chat-only runs.
 - `eval`: `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, and `no_web = true` (strips provider web search/hosted tools at the proxy; toggle anytime with `no_web = true|false` or `--no-web`).
+- `fork-and-flush`: `channels`, `issues`, `git`, `ui`, `isolate`, and `fork_flush` (`arXiv:2610.07447v1`). Auto-assigns isolated solo branches `b1..bK` when run with `--agents ...=K`, or runs multi-agent mini-swarm branches with explicit `[[team]]` blocks; auto-selects `judge` on graded missions or blind comparative `llm` on open-ended goals.
 
 ### Built-in Extensions (`swarmory/extensions/`)
 | Name | Role & defaults |
@@ -155,6 +156,7 @@ Swarmory ships with **2 kits** (both include automatic runtime pacing—wake, st
 | `judge` | Opt-in / `eval` sandboxed target grading, frozen-file checks, beat-to-land merges, hidden holdout evaluation. |
 | `isolate` | Opt-in / `eval` team walls with optional scheduled selective sharing (`share_every = N`, `share_only = [...]`). |
 | `compute` | Opt-in direct hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
+| `fork_flush` | Opt-in / `fork-and-flush` scheduled parallel fan-out + monotonic trunk promotion + workspace fork & context flush (`triggers`, `branch_frac`, `fork`, `flush`, `selector = "auto"\|"judge"\|"llm"`, `judge_model`, `rubric`). |
 
 ---
 

@@ -1,0 +1,25 @@
+# Fork-and-Flush Kit (arXiv:2610.07447v1): isolated branches + scheduled fork-and-flush + git + channels + issues + ui.
+# Solo branches auto-assign with `--agents harness:model=K --kit fork-and-flush`,
+# or define explicit `[[team]]` blocks in design.toml for multi-agent mini-swarm branches.
+isolate = true
+
+[[extension]]
+use = "channels"
+
+[[extension]]
+use = "issues"
+lease_seconds = 300
+
+[[extension]]
+use = "git"
+default_branch = "main"
+
+[[extension]]
+use = "ui"
+
+[[extension]]
+use = "isolate"
+share_every = 0
+
+[[extension]]
+use = "fork_flush"

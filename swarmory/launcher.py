@@ -484,6 +484,10 @@ class AsyncLauncher:
 
     async def check_liveness(self, now: float | None = None) -> dict[str, Any]:
         """Reconcile sandbox exits, live op.add/op.restart session bumps, and heartbeat staleness."""
+        async with self._op_lock:
+            return await self._check_liveness_locked(now)
+
+    async def _check_liveness_locked(self, now: float | None = None) -> dict[str, Any]:
         cur = time.time() if now is None else float(now)
         live_ids = {item["id"] for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent"})}
         restarted: list[str] = []

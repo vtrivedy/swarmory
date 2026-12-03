@@ -256,7 +256,7 @@ class AgentWorker:
     def set_aside(self, reason: str) -> str:
         with contextlib.suppress(OSError):
             if self.conversations and self.conversations.exists():
-                self.conversations.rename(self.dir / f"{self.conversations.name}.old-{int(time.time())}")
+                self.conversations.rename(self.dir / f"{self.conversations.name}.old-{time.time_ns()}")
             self.resumable.unlink(missing_ok=True)
         hint = " Check `git status` and `git log` for your clone state." if self.has_git else ""
         return f"Starting a fresh conversation ({reason}).{hint}"
@@ -384,8 +384,12 @@ class AgentWorker:
             self._git("config", "--local", "--add", "remote.origin.fetch", agent_refspec)
         self._configure_git_credentials()
         if self.reset_to:
+            for p in ("rebase-merge", "rebase-apply"):
+                shutil.rmtree(self.work / ".git" / p, ignore_errors=True)
+            (self.work / ".git" / "MERGE_HEAD").unlink(missing_ok=True)
+            branch = self.env.get("SWARMORY_BRANCH") or "main"
             self._git("fetch", "-q", "origin")
-            self._git("checkout", "-f", self.reset_to)
+            self._git("checkout", "-f", "-B", branch, self.reset_to)
             self._git("clean", "-fd")
 
         self._fetch_brief_md()
@@ -613,8 +617,21 @@ class AgentWorker:
                             continue
 
                     stagger_wait = False
-                    evs = res.get("events") or []
+                    evs = list(res.get("events") or [])
                     if not self.started():
+                        if self.fresh_on_start:
+                            # Drain any remaining backlog pages (e.g. fresh Modal container with cursor=0) before slicing at latest fork_flush.round
+                            more = bool(res.get("has_more"))
+                            while more:
+                                nxt = self._call_server(self.client.deliver, wait=0.0)
+                                if nxt.get("status") != "ok":
+                                    break
+                                evs.extend(nxt.get("events") or [])
+                                more = bool(nxt.get("has_more"))
+                            round_seqs = [int(e.get("seq") or 0) for e in evs if e.get("kind") == "fork_flush.round"]
+                            if round_seqs:
+                                cut_seq = max(round_seqs)
+                                evs = [e for e in evs if int(e.get("seq") or 0) >= cut_seq]
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)
                     elif resumed_from_budget:
                         ev_text = format_events(deferred_events + evs)

@@ -248,6 +248,12 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     if brief_text is not None: cfg["brief"] = brief_text
     if mission_data is not None and mission_dir is not None:
         cfg["mission"], cfg["mission_dir"] = mission_data, str(mission_dir)
+        # Auto-enable judge BEFORE fork_flush for graded missions unless judge is already configured.
+        exts_list = list(cfg.get("extension") or ())
+        ff_idx = next((i for i, e in enumerate(exts_list) if e.get("use") == "fork_flush"), None)
+        if ff_idx is not None and not any(e.get("use") == "judge" for e in exts_list):
+            exts_list.insert(ff_idx, {"use": "judge", "holdout_runs": 3})
+            cfg["extension"] = exts_list
     return cfg, run_dir, eff_seed, mission_dir, brief_text, staged_seed
 
 
@@ -319,8 +325,12 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
                 (run_dir / "live.json").unlink(missing_ok=True)
             except OSError:
                 pass
-            px_srv.should_exit = srv.should_exit = True
-            await asyncio.gather(px_task, srv_task, return_exceptions=True)
+            # Run extension on_stop hooks while both server and proxy are still serving HTTP
+            await server_app.state.server_runtime.stop_extensions("shutdown")
+            srv.should_exit = True
+            await asyncio.gather(srv_task, return_exceptions=True)
+            px_srv.should_exit = True
+            await asyncio.gather(px_task, return_exceptions=True)
             await proxy.aclose()
             rt.close()
     finally:

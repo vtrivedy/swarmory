@@ -4,12 +4,13 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so
 
 ## Built-in kits
 
-Swarmory ships with **2 opinionated kits** (both include automatic runtime pacing—wake, stagger, winddown, and stall recovery—customizable under `[pacing]` or disabled with `pacing = false`):
+Swarmory ships with **3 opinionated kits** (all include automatic runtime pacing—wake, stagger, winddown, and stall recovery—customizable under `[pacing]` or disabled with `pacing = false`):
 
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |
-| `default` | General-purpose collaborative swarm (works on a repo, folder, or `--goal` alone) | `channels`, `issues`, `git`, `pages` (live human interfaces) |
+| `default` | General-purpose collaborative swarm (works on a repo, folder, or `--goal` alone) | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
 | `eval` | Controlled benchmarks & head-to-head team experiments | `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, `no_web = true` |
+| `fork-and-flush` | Parallel idea-basin exploration with scheduled workspace fork + context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` (auto-assigns solo branches `b1..bK`, or uses explicit `[[team]]` mini-swarms; auto-enables `judge` on graded missions) |
 
 **Common tweaks (no extra kits needed):**
 - **Strip provider web search/hosted tools:** Set `no_web = true` in `design.toml` or pass `--no-web` on the CLI (already on by default in `eval`; override with `no_web = false` if needed).

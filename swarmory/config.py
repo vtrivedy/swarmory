@@ -530,10 +530,20 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     proxy_policy = load_proxy_policy(merged_policy)
     proxy_services = load_proxy_services(data.get("proxy_service"))
     agents = expand_agents(data)
+    teams_out = list(data.get("team") or [{"name": "default", "branch": "main"}])
+    # Auto-assign solo branch teams (b1..bK) when fork_flush is enabled with >1 agents and no explicit [[team]] blocks.
+    has_fork_flush = any(isinstance(e, dict) and e.get("use") == "fork_flush" for e in exts)
+    if has_fork_flush and not data.get("team") and len(agents) > 1 and all(a.get("team") == "default" for a in agents):
+        teams_out = []
+        for idx, ag in enumerate(agents, 1):
+            bname = f"b{idx}"
+            ag["team"] = bname
+            ag["branch"] = bname
+            teams_out.append({"name": bname, "branch": bname})
     out = dict(data)
     out["extension"] = exts
     out["agents"] = agents
-    out["teams"] = list(data.get("team") or [{"name": "default", "branch": "main"}])
+    out["teams"] = teams_out
     out["limits"] = limits.to_dict()
     out["proxy_policy"] = proxy_policy
     out["proxy_service"] = proxy_services
@@ -568,7 +578,7 @@ def parse_agents_spec(agents: str, kit: str = "default", *, seed: int | None = N
     ]
     kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["default"]
     kit_val: Any = kits[0] if len(kits) == 1 else kits
-    spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "team": [{"name": "default", "branch": "main"}], "kit": kit_val, "agent": agent_list}
+    spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "kit": kit_val, "agent": agent_list}
     if no_web is not None:
         spec_out["no_web"] = bool(no_web)
     return spec_out

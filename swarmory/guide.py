@@ -15,6 +15,7 @@ _READ_DOCS: tuple[tuple[str, str], ...] = (
     ("review", "`swarmory read review` (review requests and verdicts)"),
     ("ui", "`swarmory read ui` (verified facts and published Review Interfaces)"),
     ("compute", "`swarmory read compute` (agent CPU, memory, and GPU allocations)"),
+    ("fork_flush", "`swarmory read fork_flush` (current fork-and-flush round, phase, and incumbent)"),
 )
 
 
@@ -326,6 +327,15 @@ def generate_guide(
     ):
         if use_verb(verb):
             lines += ["", heading, "", *bullets]
+
+    if "fork_flush" in ext_names:
+        lines += [
+            "",
+            "## Fork-and-Flush Exploration",
+            "",
+            f"- You are working on an isolated exploration branch (`{branch}`). Always commit, `git push origin HEAD:refs/agents/{name}/head`, and land (`swarmory act git.land`) your improvements — unpushed local files are lost on fork resets.",
+            "- At scheduled checkpoints, the best workspace across branches is promoted to `main` and all branches fork from it with a fresh conversation. The incumbent is protected on `main`, so prioritize bold, genuinely distinct approaches rather than tiny tweaks.",
+        ]
 
     if has_prefix("ui."):
         has_fact, has_pub = use_verb("ui.fact"), use_verb("ui.publish")

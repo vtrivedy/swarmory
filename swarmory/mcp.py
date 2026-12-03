@@ -48,7 +48,7 @@ TOOLS: list[dict[str, Any]] = [
             "path": {"type": "string", "description": "Optional seed repository or mission folder path."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "design": {"type": "string", "description": "Optional path to design.toml (alternative to agents/kit)."},
-            "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+ui) or 'eval' (+judge+isolate+no_web)."},
+            "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+ui), 'eval' (+judge+isolate+no_web), or 'fork-and-flush' (isolated branches + scheduled workspace fork & context flush)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to BRIEF.md."},
             "mission": {"type": "string", "description": "Optional path to mission directory (mission.toml)."},

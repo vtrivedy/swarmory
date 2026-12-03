@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .channels import ChannelsExtension
 from .compute import ComputeExtension
+from .fork_flush import ForkFlushExtension
 from .git import GitExtension
 from .isolate import IsolateExtension
 from .issues import IssuesExtension
@@ -38,6 +39,7 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "isolate": IsolateExtension,
     "ui": UIExtension,
     "compute": ComputeExtension,
+    "fork_flush": ForkFlushExtension,
 }
 
 EXTENSIONS = BUILTIN_EXTENSIONS
@@ -47,6 +49,7 @@ __all__ = [
     "EXTENSIONS",
     "ChannelsExtension",
     "ComputeExtension",
+    "ForkFlushExtension",
     "IssuesExtension",
     "GitExtension",
     "JobsExtension",

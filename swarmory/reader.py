@@ -130,6 +130,7 @@ class _OfflineRunView:
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
     """Single offline replay pass producing agents, spend, git_summary, channels, issues, ui, and scores."""
     from swarmory.extensions.channels import ChannelsExtension
+    from swarmory.extensions.fork_flush import ForkFlushExtension
     from swarmory.extensions.issues import IssuesExtension
     from swarmory.extensions.ui import UIExtension
 
@@ -137,7 +138,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     cfg = load_run_config(run)
     events, last_seq = iter_sqlite_events(run)
     ext_cfgs = {e["use"]: e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
-    ch_cfg, iss_cfg, ui_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("ui", {})
+    ch_cfg, iss_cfg, ui_cfg, ff_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("ui", {}), ext_cfgs.get("fork_flush")
     channels_ext = ChannelsExtension(
         history_limit=int(ch_cfg.get("history_limit", 50)),
         general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
@@ -151,6 +152,11 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         store_path=store_dir if store_dir.is_dir() else None,
     )
     fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "ui": ui_ext}
+    ff_ext: ForkFlushExtension | None = None
+    if ff_cfg is not None:
+        ff_kw = {k: v for k, v in ff_cfg.items() if k in ("triggers", "branch_frac", "fanout_frac", "fork", "flush", "selector", "judge_model", "rubric", "trunk")}
+        ff_ext = ForkFlushExtension(**ff_kw)
+        fold_exts["fork_flush"] = ff_ext
     agents: dict[str, dict[str, Any]] = {}
     teams: set[str] = {t["name"] for t in (cfg.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
     heartbeats: dict[str, float] = {}
@@ -221,6 +227,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         elif kind == "git.landed":
             lands += 1
             if b.get("branch") and b.get("tip"): tips[b["branch"]] = b["tip"]
+        elif kind == "fork_flush.promoted":
+            if b.get("trunk") and b.get("sha"): tips[b["trunk"]] = b["sha"]
         elif kind == "git.conflict": conflicts += 1
         elif kind == "a.channels.send":
             messages += 1
@@ -274,6 +282,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     ui_snap = ui_ext.snapshot({}, view)
     if ui_snap.get("count", 0) > 0 or ui_snap.get("facts_count", 0) > 0:
         sections["ui"] = ui_snap
+    if ff_ext is not None:
+        sections["fork_flush"] = ff_ext.snapshot({}, view)
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),

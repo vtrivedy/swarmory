@@ -517,6 +517,24 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             self.sync_team_view(team)
         return new_sha
 
+    def set_branch_tip(self, branch: str, new_sha: str, *, team: str | None = None, reset_agent_heads: bool = False) -> str:
+        """Force-point `refs/heads/<branch>` (and optionally team agent heads) to `new_sha` under lock and sync view."""
+        if not SHA_RE.match(new_sha) or self._rev_parse(new_sha) is None:
+            raise ValueError(f"unknown commit {new_sha!r}")
+        with self._branch_locks[branch]:
+            run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha)
+            if team and reset_agent_heads:
+                st = self._team(team)
+                for ag in list(st.latest_agent_head):
+                    run_git(self.store_path, "update-ref", f"refs/agents/{ag}/head", new_sha)
+                    st.latest_agent_head[ag] = new_sha
+                    st.pushed_by_agent[ag].add(new_sha)
+        if team:
+            self._team(team).branch_tips[branch] = new_sha
+        if self._isolated and team:
+            self.sync_team_view(team)
+        return new_sha
+
     def record_push(self, rt: Any, agent: str, sha: str, ref: str, nbytes: int = 0) -> Event:
         team = rt.agents.get(agent, {}).get("team", "default")
         return rt.append("git", "git.push", {"agent": agent, "sha": sha, "ref": ref, "bytes": int(nbytes)}, key=f"#push:{agent}:{sha}", team=team)

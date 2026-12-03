@@ -1531,8 +1531,8 @@ button.drow:hover { background: var(--hover); }
       </section>`;
     }
 
-    // Chronological Key Updates timeline (time-travel synced ui.fact_recorded + ui.published)
-    const keyEvs = M.feedEvents.filter(ev => ev.kind === "ui.fact_recorded" || ev.kind === "ui.published");
+    // Chronological Key Updates timeline (time-travel synced ui.fact_recorded + ui.published + fork_flush milestones)
+    const keyEvs = M.feedEvents.filter(ev => ev.kind === "ui.fact_recorded" || ev.kind === "ui.published" || ev.kind === "fork_flush.selected" || ev.kind === "fork_flush.promoted");
     let keyUpdatesHtml = "";
     if (keyEvs.length) {
       const totalByTeamSlug = new Map();
@@ -1546,6 +1546,28 @@ button.drow:hover { background: var(--hover); }
         const b = ev.body || {};
         const tm = ev.team || "default";
         const tmBadge = (multiTeamAll && tm !== "default") ? `<span class="badge neu">${esc(tm)}</span>` : "";
+        if (ev.kind === "fork_flush.selected") {
+          const sha = b.sha ? String(b.sha).slice(0, 8) : "";
+          const sc = b.score != null ? ` · score ${b.score}` : "";
+          const rat = b.rationale ? ` — ${esc(b.rationale)}` : "";
+          const tag = b.incumbent_protected ? `<span class="badge warn">kept</span>` : `<span class="badge ok">fork r${esc(b.round ?? 0)}</span>`;
+          return `<div class="krow">
+            <time>${fmtRel(ev.ts)}</time>
+            <span>${tag}</span>
+            <span class="ktxt"><b>Winner: ${esc(b.winner || "—")}</b>${sha ? ` (${esc(sha)})` : ""}${esc(sc)}${rat}</span>
+            <span class="kmeta"><span class="badge neu">${esc(b.selector || "auto")}</span><span>${esc(b.axis || "")}</span></span>
+          </div>`;
+        }
+        if (ev.kind === "fork_flush.promoted") {
+          const sha = b.sha ? String(b.sha).slice(0, 8) : "";
+          const sc = b.score != null ? ` · score ${b.score}` : "";
+          return `<button class="krow" data-open-commit="${esc(b.sha || "")}">
+            <time>${fmtRel(ev.ts)}</time>
+            <span><span class="badge ok">trunk</span></span>
+            <span class="ktxt"><b>Promoted ${esc(b.branch || "—")} → ${esc(b.trunk || "main")}</b> (${esc(sha)})${esc(sc)}</span>
+            <span class="kmeta"><span>${esc(b.reason || "")}</span></span>
+          </button>`;
+        }
         if (ev.kind === "ui.published") {
           const rawSlug = b.slug || "review";
           const tk = `${tm}\0${rawSlug}`;

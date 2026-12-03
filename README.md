@@ -19,7 +19,7 @@
 - **Mission-driven runs:** Put `BRIEF.md` and starting files in one folder, or add `mission.toml` for graded benchmarks with hidden holdouts.
 - **Any mix of agents:** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents locally or on Modal.
 - **One replayable log:** Every message, git push, score, and charge lands in SQLite to replay, fork, or compare.
-- **Extensible by default:** Start from 2 clean kits (`default` or `eval`), add built-ins (`review`, `jobs`, `compute`), or drop in your own Python Extension.
+- **Extensible by default:** Start from 3 clean kits (`default`, `eval`, or `fork-and-flush`), add built-ins (`review`, `jobs`, `compute`), or drop in your own Python Extension.
 - **Review Interfaces:** Swarms capture grounded facts (`ui.fact`) and publish versioned, task-tailored HTML/Markdown Review Interfaces (`ui.publish`) with a safe `window.swarmory` bridge for live state, evolution history, and human-confirmed actions.
 - **Zero keys in agents:** A separate model proxy holds API keys or OAuth plans and enforces dollar budgets.
 
@@ -118,7 +118,7 @@ class DecisionsExtension(BaseExtension):
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended `BRIEF.md` missions, graded `mission.toml` benchmarks, hidden holdouts, and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and built-in Extensions |
-| [Kits and `design.toml`](docs/kits.md) | The 2 kits (`default`, `eval`), `no_web`, `[pacing]`, teams, isolation, and Extension overrides |
+| [Kits and `design.toml`](docs/kits.md) | The 3 kits (`default`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, teams, isolation, and Extension overrides |
 | [Recipes: other swarm setups](docs/recipes.md) | Formal verification + conferences, scaling swarms & matched-budget benchmarks, and lightweight chat/voting |
 | [Cloud deployment and model proxy](docs/cloud-and-proxy.md) | LiteLLM pricing, budgets, `--subscription`, `--upstream-proxy`, Modal sandboxes, and Harbor jobs |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |

@@ -65,6 +65,11 @@ class StallExtension(BaseExtension):
         # 1. Team-level progress liveness (commits, lands, issue closes, messages, scores)
         for team in teams:
             team_target = None if team == "_global" else team
+            team_agents = agents_in_team(view, team_target)
+            if team_agents and all(view.is_parked(a) for a in team_agents):
+                self._last_progress_tick[team] = ev.tick
+                self._last_progress_ts[team] = ev.ts
+                continue
             last_tick = self._last_progress_tick.get(team, 0)
             last_ts = self._last_progress_ts.get(team, view.started_at)
 
