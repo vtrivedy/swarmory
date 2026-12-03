@@ -152,6 +152,7 @@ def build_container_agent_spec(
         "cmd": list(agent.get("cmd") or ("python3", "-m", "swarmory.worker")),
         "env": container_env,
         "net": allowlist_hosts(server_url, proxy_url),
+        "no_web": bool(cfg.get("no_web", False)),
         "tags": {"run": run_id, "role": "agent", "agent": agent["name"], "team": agent.get("team", "default"), "gen": str(gen)},
         "timeout": max(60, int(max(0.0, deadline - time.time())) + 300),
     }
@@ -553,6 +554,9 @@ class AsyncLauncher:
 
         if ids:
             await asyncio.gather(*(_stop(sid) for sid in ids))
+        if callable(getattr(self.sandbox, "close", None)):
+            with contextlib.suppress(Exception):
+                self.sandbox.close()
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
