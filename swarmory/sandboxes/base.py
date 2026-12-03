@@ -1,8 +1,9 @@
-"""Sandbox execution protocol and fail-closed network/environment guards."""
+"""Sandbox execution protocol and fail-closed network and environment checks."""
 from __future__ import annotations
 
 from collections.abc import Iterable
 import math
+from pathlib import Path
 import re
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -88,7 +89,7 @@ def _parse_range_or_scalar(val: Any, parse_one: Callable[[Any], Any], label: str
 
 
 def parse_resources(raw: Any) -> dict[str, Any]:
-    """Validate direct hardware resource specs (`cpu`, `memory`, `gpu`) at system boundaries."""
+    """Validate hardware resource specs (cpu, memory, gpu) at system boundaries."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -129,7 +130,7 @@ def check_agent_env(env: dict[str, str], *, extra_forbidden: Iterable[str] = ())
 
 
 def filter_sandbox_env(raw_env: Any, *, extra_forbidden: Iterable[str] = ()) -> dict[str, str]:
-    """Validate `[sandbox].env` against agent secret guards and strip reserved runtime env vars."""
+    """Validate [sandbox].env against agent secret checks and strip reserved runtime env vars."""
     if not isinstance(raw_env, dict) or not raw_env:
         return {}
     env = {str(k): str(v) for k, v in raw_env.items()}
@@ -142,7 +143,7 @@ def filter_sandbox_env(raw_env: Any, *, extra_forbidden: Iterable[str] = ()) -> 
 
 @runtime_checkable
 class Sandbox(Protocol):
-    """Unified async sandbox protocol implemented by LocalSandbox and ModalSandbox."""
+    """Unified async sandbox protocol implemented by LocalSandbox and HarborSandbox."""
 
     kind: str
 
@@ -150,12 +151,14 @@ class Sandbox(Protocol):
 
     async def stop(self, sandbox_id: str) -> None: ...
 
-    async def run_candidate(
-        self,
-        spec: dict[str, Any],
-        io_handler: Callable[[Any, Any], Any],
-        timeout: float,
-        max_bytes: int = 65536,
-    ) -> tuple[int | None, Any]: ...
+    def poll_exit(self, sandbox_id: str) -> int | None: ...
 
     async def list_live(self, tags: dict[str, str] | None = None) -> list[dict[str, Any]]: ...
+
+    async def run_cmd(
+        self,
+        cwd: Path,
+        cmd: list[str],
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+    ) -> tuple[int | None, str]: ...
