@@ -109,7 +109,7 @@ memory = 4096
 PYTHONUNBUFFERED = "1"
 ```
 
-- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one content-addressed overlay Dockerfile per run configuration, and applies `cpu`, `memory`, and `gpu` as defaults that `[agent.resources]` or `compute.resize` can override per agent.
+- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one content-addressed overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`), and merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides.
 - On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal `server` image so `jobs` and custom Extensions use your benchmark's exact dependencies.
 - On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.

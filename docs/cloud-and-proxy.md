@@ -51,7 +51,7 @@ Inside each container, `worker.py` initializes git in place in `SWARMORY_WORKDIR
 
 ### Local Docker and Podman networking
 
-When running `--sandbox docker` or `--sandbox podman`, Swarmory rewrites loopback `SWARMORY_SERVER_URL`, `SWARMORY_PROXY_URL`, and `SWARMORY_GUIDE` to `host.docker.internal:<port>` inside agent containers while the host proxy keeps talking to the server over `127.0.0.1`. On Linux, Swarmory binds local server and proxy sockets to `0.0.0.0` and attaches an `extra_hosts: ["host.docker.internal:host-gateway"]` compose overlay so containers reach the host while outbound internet traffic stays blocked by Harbor's egress allowlist.
+When running `--sandbox docker` or `--sandbox podman`, Swarmory rewrites loopback `SWARMORY_SERVER_URL`, `SWARMORY_PROXY_URL`, and `SWARMORY_GUIDE` to `host.docker.internal:<port>` inside agent containers while the host proxy keeps talking to the server over `127.0.0.1`. On Linux, Swarmory binds local server and proxy sockets to `0.0.0.0` and attaches an `extra_hosts: ["host.docker.internal:host-gateway"]` compose overlay so containers reach the host while outbound internet traffic stays blocked by Harbor's egress allowlist. When `no_web = true`, `NetworkPolicy(ALLOWLIST)` is fail-closed; when `no_web = false` and a backend lacks `network_allowlist` support, Swarmory falls back to `NetworkMode.PUBLIC` with a warning.
 
 ### Cloud backends (`--sandbox modal` and `--server-url` / `--proxy-url`)
 

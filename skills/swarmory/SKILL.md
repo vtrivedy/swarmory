@@ -54,8 +54,9 @@ A mission is either an open-ended mission (`BRIEF.md`, a repository, `design.tom
 ```text
 # Open-ended mission (zero boilerplate; runs on local or any Harbor sandbox)
 my-mission/
-  BRIEF.md          # Goal, constraints, and team rules (or pass --goal "...")
+  BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or pass --goal "...")
   design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
+  environment/      # Optional: Dockerfile or docker-compose.yaml (works even without task.toml)
   skills/*/SKILL.md # Optional: skills auto-linked into agent directories
 
 # Verified mission (standard Harbor task; natively verifiable by Harbor and auto-enables verify)
@@ -70,6 +71,8 @@ my-verified-mission/
   solution/
     solve.sh              # Reference solution for `harbor run -a oracle`
 ```
+
+Briefs (`--goal`, else `instruction.md`, else `BRIEF.md`) are served to `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `design.toml`.
 
 Built-in example missions in `missions/`:
 

@@ -18,18 +18,19 @@ For coding, research, or repository work, an open-ended mission is any folder or
 
 ```text
 my-mission/
-  BRIEF.md          # Goal, constraints, and team rules
+  BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or --goal)
   design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   decisions_ext.py  # Optional: local Python Extension referenced by design.toml
+  environment/      # Optional: Dockerfile or docker-compose.yaml for Harbor container sandboxes
   src/              # Starting code, docs, tests, or data
 ```
 
-When you launch an open-ended mission:
+When you launch a mission, Swarmory uses one progressive loader across open-ended and verified missions:
 
-1. Swarmory snapshots the folder into bare `store.git`, stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks.
-2. Each agent clones that snapshot into its own working directory and receives `BRIEF.md` at `$SWARMORY_DIR/BRIEF.md` outside the git working tree.
-3. If the folder contains `design.toml`, `swarmory run ./my-mission` loads it automatically. Pass `--design <file>` to use a different config file.
-4. Open-ended missions do not auto-enable `verify`. They run with zero Docker calls on `--sandbox local`, or inside isolated containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
+1. **Brief.** Resolves `--goal`, else `instruction.md` (with canary lines stripped), else `BRIEF.md`. The server serves it via `GET /brief.md` into `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copies a generated `BRIEF.md` into `store.git`.
+2. **Environment.** Recognizes `environment/Dockerfile` or `environment/docker-compose.yaml` in any mission folder, even without `task.toml`, so open-ended missions can define a standard Harbor container environment directly.
+3. **Seed files.** Seeds `store.git` from `environment/workspace/` if present, else bootstraps the container working directory when `environment/Dockerfile` or `docker_image` exists, else snapshots the folder itself (stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks; keeping `tests/` in regular repos while excluding `environment/`, `tests/`, `solution/`, `steps/`, `task.toml`, and `instruction.md` when `task.toml` is present).
+4. **Config and verification.** Loads `design.toml` automatically when present (or use `--design <file>`). Open-ended missions do not auto-enable `verify` and run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
 
 ## Verified missions (Harbor task format)
 
@@ -48,12 +49,7 @@ my-verified-mission/
     solve.sh              # Reference oracle solution for `harbor run -a oracle`
 ```
 
-When `swarmory run <path>` detects `task.toml`, Swarmory does four things automatically:
-
-1. Reads `instruction.md` with canary lines stripped as the brief when `--goal` is unset.
-2. Seeds `store.git` directly from `environment/workspace/` on the host when `--sandbox local` is used, or extracts the container working directory from `environment/Dockerfile` or `docker_image` once before starting agents.
-3. Auto-enables the `verify` Extension unless you disable it in `design.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`).
-4. Reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
+When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`), Swarmory auto-enables the `verify` Extension (ordered before `fork_flush` so trunk promotion finishes before final grading) unless you disable it in `design.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`), and reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
 
 ### Private benchmark mode (`live_feedback = false`)
 
