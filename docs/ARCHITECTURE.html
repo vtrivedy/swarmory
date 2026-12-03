@@ -3,56 +3,96 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Swarmory — Architecture</title>
 <style>
   :root {
-    --bg: #0b0e14; --panel: #131823; --card: #192030; --line: #283247;
-    --fg: #e8edf5; --muted: #8b98b0; --blue: #60a5fa; --green: #34d399;
-    --purple: #a78bfa; --rose: #fb7185; --cyan: #22d3ee;
+    --bg: #F5F0E6; --bg-2: #EDE6D8; --card: #FBF8F2;
+    --ink: #17140F; --ink-2: #5C554A; --ink-3: #8E8577; --line: #DDD4C3;
+    --blue: #0033CC; --blue-soft: rgba(0, 51, 204, 0.07); --blue-bd: rgba(0, 51, 204, 0.34);
+    --orange: #FF7900; --orange-soft: rgba(255, 121, 0, 0.08); --orange-bd: rgba(255, 121, 0, 0.42);
+    --green: #2E8B57; --green-soft: rgba(46, 139, 87, 0.09); --green-bd: rgba(46, 139, 87, 0.36);
+    --edge: #9A9080; --code-bg: #EDE6D8; --code-ink: #0033CC;
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0F0E0C; --bg-2: #171512; --card: #1C1915;
+    --ink: #F3EEE4; --ink-2: #B3AA9B; --ink-3: #7D7568; --line: #2E2A24;
+    --blue: #6E95FF; --blue-soft: rgba(110, 149, 255, 0.10); --blue-bd: rgba(110, 149, 255, 0.42);
+    --orange: #FF8A1F; --orange-soft: rgba(255, 138, 31, 0.11); --orange-bd: rgba(255, 138, 31, 0.46);
+    --green: #5BC48A; --green-soft: rgba(91, 196, 138, 0.11); --green-bd: rgba(91, 196, 138, 0.42);
+    --edge: #6E665A; --code-bg: #13110E; --code-ink: #8FB2FF;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0F0E0C; --bg-2: #171512; --card: #1C1915;
+      --ink: #F3EEE4; --ink-2: #B3AA9B; --ink-3: #7D7568; --line: #2E2A24;
+      --blue: #6E95FF; --blue-soft: rgba(110, 149, 255, 0.10); --blue-bd: rgba(110, 149, 255, 0.42);
+      --orange: #FF8A1F; --orange-soft: rgba(255, 138, 31, 0.11); --orange-bd: rgba(255, 138, 31, 0.46);
+      --green: #5BC48A; --green-soft: rgba(91, 196, 138, 0.11); --green-bd: rgba(91, 196, 138, 0.42);
+      --edge: #6E665A; --code-bg: #13110E; --code-ink: #8FB2FF;
+      color-scheme: dark;
+    }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 13px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
-  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
-  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.01em; }
-  .badge { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--cyan); }
-  .flows { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
-  .flow-btn { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; transition: 0.15s; }
-  .flow-btn:hover { border-color: var(--blue); }
-  .flow-btn.active { background: #1e2d4d; border-color: var(--blue); color: #bfdbfe; }
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 350px; min-height: calc(100vh - 58px); }
+  body { margin: 0; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 13px 20px; background: var(--card); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--orange); display: inline-block; }
+  .badge { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--blue-bd); background: var(--blue-soft); color: var(--blue); }
+  .flows { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
+  .flow-btn { background: var(--bg); color: var(--ink-2); border: 1px solid var(--line); border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 500; cursor: pointer; transition: 0.15s; }
+  .flow-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .flow-btn.active { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+  .theme-btn { background: var(--bg-2); color: var(--ink-2); border: 1px solid var(--line); border-radius: 7px; padding: 5px 9px; font-size: 12px; cursor: pointer; margin-left: 4px; }
+  .theme-btn:hover { border-color: var(--ink); color: var(--ink); }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 350px; min-height: calc(100vh - 56px); }
   @media (max-width: 1040px) { .layout { grid-template-columns: 1fr; } }
   .canvas-wrap { padding: 24px 20px; overflow: auto; display: flex; align-items: flex-start; justify-content: center; }
   svg { width: 100%; max-width: 1020px; height: auto; display: block; }
-  .zone { fill: rgba(25, 32, 48, 0.48); stroke: var(--line); stroke-width: 1.4; rx: 12; }
-  .zone-title { font: 600 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+
+  .zone { fill: var(--bg-2); stroke: var(--line); stroke-width: 1.4; rx: 12; }
+  .zone.server { fill: var(--blue-soft); stroke: var(--blue-bd); }
+  .zone.proxy { fill: var(--orange-soft); stroke: var(--orange-bd); }
+  .zone-title { font: 600 10.5px ui-monospace, Menlo, monospace; fill: var(--ink-3); text-transform: uppercase; letter-spacing: 0.06em; }
+  .zone-title.blue { fill: var(--blue); }
+  .zone-title.orange { fill: var(--orange); }
+
   .node { cursor: pointer; transition: opacity 0.2s; }
-  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; rx: 8; transition: stroke 0.15s, stroke-width 0.15s; }
+  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.4; rx: 8; transition: stroke 0.15s, stroke-width 0.15s; }
+  .node rect.blue-stroke { stroke: var(--blue-bd); }
+  .node rect.orange-stroke { stroke: var(--orange-bd); }
+  .node rect.green-stroke { stroke: var(--green-bd); }
   .node:hover rect, .node.selected rect { stroke: var(--blue); stroke-width: 2.2; }
-  .node text.title { font: 600 12.5px ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
-  .node text.sub { font: 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); }
-  .edge { fill: none; stroke: #465470; stroke-width: 1.6; marker-end: url(#arrow); transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+  .node text.title { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: var(--ink); }
+  .node text.sub { font: 10.5px ui-monospace, Menlo, monospace; fill: var(--ink-2); }
+
+  .edge { fill: none; stroke: var(--edge); stroke-width: 1.5; marker-end: url(#arrow); transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
   .edge.dashed { stroke-dasharray: 5 4; }
-  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); transition: opacity 0.2s, fill 0.2s; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
-  .dimmed { opacity: 0.16; }
-  .edge.hl { stroke: var(--cyan); stroke-width: 2.4; opacity: 1; marker-end: url(#arrow-hl); }
-  .edge-label.hl { fill: #cffafe; opacity: 1; font-weight: 600; }
-  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 20px; overflow-y: auto; }
-  aside h2 { margin: 0 0 8px; font-size: 15px; color: var(--fg); }
+  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--ink-2); transition: opacity 0.2s, fill 0.2s; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
+  .dimmed { opacity: 0.18; }
+  .edge.hl { stroke: var(--blue); stroke-width: 2.4; opacity: 1; marker-end: url(#arrow-hl); }
+  .edge-label.hl { fill: var(--blue); opacity: 1; font-weight: 600; }
+
+  aside { background: var(--card); border-left: 1px solid var(--line); padding: 20px; overflow-y: auto; }
+  aside h2 { margin: 0 0 8px; font-size: 15px; color: var(--ink); }
   .meta-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-  .tag { font: 11px ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--muted); }
-  .tag.sec { color: var(--rose); border-color: #5b2333; }
-  .tag.ok { color: var(--green); border-color: #1c5442; }
-  .tag.ext { color: var(--purple); border-color: #3f2f6b; }
-  aside p { color: #c7d1e0; margin: 0 0 12px; }
-  aside h3 { font: 600 11px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 6px; }
-  aside ul { margin: 0; padding-left: 18px; color: #c7d1e0; }
+  .tag { font: 11px ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 5px; background: var(--bg-2); border: 1px solid var(--line); color: var(--ink-2); }
+  .tag.sec { color: var(--orange); background: var(--orange-soft); border-color: var(--orange-bd); }
+  .tag.ok { color: var(--green); background: var(--green-soft); border-color: var(--green-bd); }
+  .tag.ext { color: var(--blue); background: var(--blue-soft); border-color: var(--blue-bd); }
+  aside p { color: var(--ink-2); margin: 0 0 12px; }
+  aside h3 { font: 600 10.5px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); margin: 16px 0 6px; }
+  aside ul { margin: 0; padding-left: 18px; color: var(--ink-2); }
   aside li { margin-bottom: 6px; }
-  code { font: 11.5px ui-monospace, Menlo, monospace; background: #0e131d; padding: 1px 5px; border-radius: 4px; color: #93c5fd; }
+  code { font: 11.5px ui-monospace, Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; color: var(--code-ink); }
 </style>
 </head>
 <body>
 <header>
-  <h1>Swarmory Architecture</h1>
+  <h1><span class="brand-dot"></span>Swarmory Architecture</h1>
   <span class="badge">SQLite event log core</span>
   <span class="badge">Harbor sandboxes &amp; verifier</span>
   <div class="flows">
@@ -61,6 +101,7 @@
     <button class="flow-btn" data-flow="llm">LLM Proxy</button>
     <button class="flow-btn" data-flow="verify">Harbor Verify</button>
     <button class="flow-btn" data-flow="ff">Fork-and-Flush</button>
+    <button class="theme-btn" id="themeBtn" title="Toggle light / dark theme">Dark</button>
   </div>
 </header>
 
@@ -69,22 +110,22 @@
     <svg viewBox="0 0 980 580" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#465470"/>
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--edge)"/>
         </marker>
         <marker id="arrow-hl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee"/>
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--blue)"/>
         </marker>
       </defs>
 
-      <!-- ZONES (Clean 2x3 grid, generous gutters, zero overlapping text) -->
+      <!-- ZONES -->
       <rect class="zone" x="20" y="20" width="182" height="260"/>
       <text class="zone-title" x="34" y="42">Inputs &amp; Human</text>
 
-      <rect class="zone" x="262" y="20" width="406" height="260" style="stroke:#34d399;fill:rgba(16,45,38,0.22);"/>
-      <text class="zone-title" x="276" y="42" style="fill:#6ee7b7;">Swarmory Server (1 Process · 0 LLM Keys)</text>
+      <rect class="zone server" x="262" y="20" width="406" height="260"/>
+      <text class="zone-title blue" x="276" y="42">Swarmory Server (1 Process · 0 LLM Keys)</text>
 
-      <rect class="zone" x="742" y="20" width="218" height="260" style="stroke:#fb7185;fill:rgba(50,20,32,0.26);"/>
-      <text class="zone-title" x="756" y="42" style="fill:#fda4af;">Model Proxy (Keys Only)</text>
+      <rect class="zone proxy" x="742" y="20" width="218" height="260"/>
+      <text class="zone-title orange" x="756" y="42">Model Proxy (Keys Only)</text>
 
       <rect class="zone" x="20" y="348" width="648" height="212"/>
       <text class="zone-title" x="34" y="370">Isolated Execution &amp; Grading (0 Keys)</text>
@@ -92,36 +133,28 @@
       <rect class="zone" x="742" y="348" width="218" height="212"/>
       <text class="zone-title" x="756" y="370">Persistent Storage</text>
 
-      <!-- ORTHOGONAL EDGES (strictly in open gutters, zero overlapping text) -->
-      <!-- You -> Core -->
+      <!-- ORTHOGONAL EDGES -->
       <path class="edge" data-flows="board,verify,ff" d="M 188 102 L 274 102"/>
       <text class="edge-label" data-flows="board,verify,ff" x="232" y="93" text-anchor="middle">run / op</text>
 
-      <!-- Core -> Extensions -->
       <path class="edge" data-flows="board,verify,ff" d="M 465 146 L 465 172"/>
       <text class="edge-label" data-flows="board,verify,ff" x="475" y="163">6+4 hooks</text>
 
-      <!-- Proxy -> Core (holds & charges) -->
       <path class="edge dashed" data-flows="llm,ff" d="M 756 102 L 656 102"/>
       <text class="edge-label" data-flows="llm,ff" x="705" y="93" text-anchor="middle">hold/charge</text>
 
-      <!-- Proxy -> Providers -->
       <path class="edge" data-flows="llm,ff" d="M 851 146 L 851 182"/>
       <text class="edge-label" data-flows="llm,ff" x="861" y="168">raw SSE</text>
 
-      <!-- Agents -> Server (vertical in open gutter, right of zone title) -->
       <path class="edge" data-flows="board,verify,ff" d="M 316 386 L 316 264"/>
       <text class="edge-label" data-flows="board,verify,ff" x="306" y="310" text-anchor="end">act · deliver · git</text>
 
-      <!-- Extensions -> Verifier -->
       <path class="edge" data-flows="verify,ff" d="M 540 264 L 540 386"/>
       <text class="edge-label" data-flows="verify,ff" x="530" y="310" text-anchor="end">verify_commit()</text>
 
-      <!-- Agents -> Proxy (clean gutter highway y=324, right gutter x=716) -->
       <path class="edge" data-flows="llm,ff" d="M 374 386 L 374 326 L 716 326 L 716 128 L 754 128"/>
       <text class="edge-label" data-flows="llm,ff" x="618" y="318" text-anchor="middle">LLM &amp; /svc calls</text>
 
-      <!-- Server -> Storage -->
       <path class="edge dashed" data-flows="board,verify,ff" d="M 654 222 L 696 222 L 696 456 L 754 456"/>
       <text class="edge-label" data-flows="board,verify,ff" x="696" y="400" text-anchor="middle">backup</text>
 
@@ -143,7 +176,7 @@
       </g>
 
       <g class="node" data-id="core" data-flows="board,llm,verify,ff">
-        <rect x="276" y="60" width="378" height="86" style="stroke:#60a5fa;"/>
+        <rect class="blue-stroke" x="276" y="60" width="378" height="86"/>
         <text class="title" x="290" y="83">Core &amp; HTTP Shell (swarmory/core + server.py)</text>
         <text class="sub" x="290" y="103">events.sqlite · HMAC auth · budgets · WakeupHub</text>
         <text class="sub" x="290" y="121">/act · /deliver · /instruction.md · /guide · /op</text>
@@ -151,7 +184,7 @@
       </g>
 
       <g class="node" data-id="extensions" data-flows="board,verify,ff">
-        <rect x="276" y="174" width="378" height="88" style="stroke:#a78bfa;"/>
+        <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
         <text class="title" x="290" y="197">14 Built-in Extensions + Custom .py</text>
         <text class="sub" x="290" y="216">MessageBoard kit: channels · issues · git · ui</text>
         <text class="sub" x="290" y="233">verify · fork_flush · isolate · review · jobs · compute</text>
@@ -159,7 +192,7 @@
       </g>
 
       <g class="node" data-id="proxy" data-flows="llm,ff">
-        <rect x="756" y="60" width="190" height="86" style="stroke:#fb7185;"/>
+        <rect class="orange-stroke" x="756" y="60" width="190" height="86"/>
         <text class="title" x="770" y="83">LLM &amp; Service Proxy</text>
         <text class="sub" x="770" y="102">API keys / OAuth (&lt;=10)</text>
         <text class="sub" x="770" y="118">LiteLLM pricing · no_web</text>
@@ -175,7 +208,7 @@
 
       <!-- NODES: Row 2 -->
       <g class="node" data-id="agents" data-flows="board,llm,verify,ff">
-        <rect x="34" y="388" width="368" height="154"/>
+        <rect class="green-stroke" x="34" y="388" width="368" height="154"/>
         <text class="title" x="48" y="412">Agent Sandboxes (2..250+ Agents)</text>
         <text class="sub" x="48" y="434">LocalSandbox (default) OR 38 Harbor backends</text>
         <text class="sub" x="48" y="452">headless: claude -p · codex exec · agy -p</text>
@@ -186,7 +219,7 @@
       </g>
 
       <g class="node" data-id="verifier" data-flows="verify,ff">
-        <rect x="424" y="388" width="230" height="154"/>
+        <rect class="green-stroke" x="424" y="388" width="230" height="154"/>
         <text class="title" x="438" y="412">Harbor Verifier</text>
         <text class="sub" x="438" y="434">verifier.py → Harbor Verifier</text>
         <text class="sub" x="438" y="452">fresh NO_NETWORK container</text>
@@ -337,8 +370,22 @@ function setFlow(flow) {
   });
 }
 
+function isDark() {
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr) return attr === "dark";
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+function syncThemeLabel() {
+  document.getElementById("themeBtn").textContent = isDark() ? "Light" : "Dark";
+}
+document.getElementById("themeBtn").onclick = () => {
+  document.documentElement.setAttribute("data-theme", isDark() ? "light" : "dark");
+  syncThemeLabel();
+};
+
 document.querySelectorAll(".node").forEach(n => n.onclick = () => selectNode(n.dataset.id));
 document.querySelectorAll(".flow-btn").forEach(b => b.onclick = () => setFlow(b.dataset.flow));
+syncThemeLabel();
 selectNode("core");
 </script>
 </body>

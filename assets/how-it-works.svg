@@ -1,34 +1,40 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 944 468" role="img" aria-label="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core extended by Python Extensions such as message board, git repo, Harbor verify and jobs, or your own file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in local processes or any of 38 Harbor sandboxes with no API keys.">
   <style>
-    text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
-    .small { font-size: 11px; fill: #59636e; }
+    text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #17140F; }
+    .small { font-size: 11px; fill: #5C554A; }
     .title { font-weight: 600; }
-    .box { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
-    .server { fill: #f3f8ff; stroke: #0969da; stroke-width: 1.6; }
-    .proxy { fill: #f0f7ff; stroke: #0969da; stroke-width: 1.5; }
-    .band { fill: none; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 5 4; }
-    .extband { fill: #ffffff; stroke: #b6c8e3; stroke-width: 1.1; stroke-dasharray: 4 3; }
-    .part { fill: #ffffff; stroke: #b6c8e3; stroke-width: 1; }
-    .ext { fill: #ffffff; stroke: #0969da; stroke-width: 1.1; stroke-dasharray: 4 3; }
-    .line { stroke: #8c959f; stroke-width: 1.3; fill: none; }
-    .key { stroke: #0969da; stroke-width: 1.6; fill: none; }
+    .box { fill: #FBF8F2; stroke: #B8AE9E; stroke-width: 1.2; }
+    .server { fill: #EEF2FB; stroke: #0033CC; stroke-width: 1.6; }
+    .proxy { fill: #FFF4EA; stroke: #FF7900; stroke-width: 1.5; }
+    .band { fill: #F5F0E6; stroke: #B8AE9E; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .extband { fill: #FBF8F2; stroke: #A3B5E8; stroke-width: 1.1; stroke-dasharray: 4 3; }
+    .part { fill: #FBF8F2; stroke: #B6C4EC; stroke-width: 1; }
+    .part-proxy { fill: #FBF8F2; stroke: #F5C392; stroke-width: 1; }
+    .ext { fill: #FBF8F2; stroke: #0033CC; stroke-width: 1.1; stroke-dasharray: 4 3; }
+    .line { stroke: #9A9080; stroke-width: 1.3; fill: none; }
+    .key { stroke: #0033CC; stroke-width: 1.6; fill: none; }
+    .okey { stroke: #FF7900; stroke-width: 1.6; fill: none; }
     .dash { stroke-dasharray: 4 3; }
-    .head { fill: #8c959f; }
-    .headkey { fill: #0969da; }
+    .head { fill: #9A9080; }
+    .headkey { fill: #0033CC; }
+    .headokey { fill: #FF7900; }
     @media (prefers-color-scheme: dark) {
-      text { fill: #e6edf3; }
-      .small { fill: #9198a1; }
-      .box { fill: #0d1117; stroke: #656c76; }
-      .server { fill: #0d1b2e; stroke: #4493f8; }
-      .proxy { fill: #0c192b; stroke: #4493f8; }
-      .band { stroke: #656c76; }
-      .extband { fill: #0d1117; stroke: #2f4a6f; }
-      .part { fill: #0d1117; stroke: #2f4a6f; }
-      .ext { fill: #0d1117; stroke: #4493f8; }
-      .line { stroke: #656c76; }
-      .key { stroke: #4493f8; }
-      .head { fill: #656c76; }
-      .headkey { fill: #4493f8; }
+      text { fill: #F3EEE4; }
+      .small { fill: #B3AA9B; }
+      .box { fill: #1C1915; stroke: #4A443B; }
+      .server { fill: #141A29; stroke: #6E95FF; }
+      .proxy { fill: #25190E; stroke: #FF8A1F; }
+      .band { fill: #171512; stroke: #4A443B; }
+      .extband { fill: #1C1915; stroke: #354A80; }
+      .part { fill: #1C1915; stroke: #354A80; }
+      .part-proxy { fill: #1C1915; stroke: #6E441B; }
+      .ext { fill: #1C1915; stroke: #6E95FF; }
+      .line { stroke: #6E665A; }
+      .key { stroke: #6E95FF; }
+      .okey { stroke: #FF8A1F; }
+      .head { fill: #6E665A; }
+      .headkey { fill: #6E95FF; }
+      .headokey { fill: #FF8A1F; }
     }
   </style>
   <defs>
@@ -37,6 +43,9 @@
     </marker>
     <marker id="k" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L8 4 L0 8 z" class="headkey"/>
+    </marker>
+    <marker id="o" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L8 4 L0 8 z" class="headokey"/>
     </marker>
   </defs>
 
@@ -88,7 +97,7 @@
   <rect class="proxy" x="652" y="16" width="142" height="196" rx="10"/>
   <text class="title" x="723" y="40" text-anchor="middle">model proxy</text>
   <text class="small" x="723" y="57" text-anchor="middle">separate process</text>
-  <rect class="part" x="664" y="70" width="118" height="130" rx="6"/>
+  <rect class="part-proxy" x="664" y="70" width="118" height="130" rx="6"/>
   <text class="small" x="723" y="102" text-anchor="middle">holds API keys</text>
   <text class="small" x="723" y="120" text-anchor="middle">or OAuth plans</text>
   <text class="small" x="723" y="148" text-anchor="middle">LiteLLM costs</text>
@@ -102,7 +111,7 @@
   <text class="title" x="873" y="105" text-anchor="middle">providers</text>
   <text class="small" x="873" y="123" text-anchor="middle">Anthropic, OpenAI,</text>
   <text class="small" x="873" y="137" text-anchor="middle">Gemini, vLLM</text>
-  <line class="key" x1="796" y1="113" x2="815" y2="113" marker-end="url(#k)"/>
+  <line class="okey" x1="796" y1="113" x2="815" y2="113" marker-end="url(#o)"/>
 
   <!-- Vertical links: Server & Proxy <-> Agents -->
   <line class="line" x1="274" y1="215" x2="274" y2="292" marker-start="url(#a)" marker-end="url(#a)"/>
@@ -113,7 +122,7 @@
   <text class="small" x="492" y="250">git push / pull,</text>
   <text class="small" x="492" y="264">traces, verify</text>
 
-  <line class="key" x1="723" y1="215" x2="723" y2="292" marker-start="url(#k)" marker-end="url(#k)"/>
+  <line class="okey" x1="723" y1="215" x2="723" y2="292" marker-start="url(#o)" marker-end="url(#o)"/>
   <text class="small" x="731" y="250">model calls</text>
   <text class="small" x="731" y="264">(no keys in agent)</text>
 
