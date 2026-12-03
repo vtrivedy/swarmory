@@ -589,6 +589,7 @@ class ForkFlushExtension(BaseExtension):
         )
         next_t = self.triggers[self._next_trigger_idx] if self._next_trigger_idx < len(self.triggers) else None
         next_note = f" until {int(round(next_t * 100))}% budget" if next_t is not None else " for the remainder of the run"
+        pub_score = self._best_score if (vext is None or bool(getattr(vext, "live_feedback", False))) else None
         rt.append(
             "ext:fork_flush",
             "fork_flush.trunk",
@@ -596,7 +597,7 @@ class ForkFlushExtension(BaseExtension):
                 "round": self._round,
                 "branch": winner,
                 "sha": self._best_sha,
-                "score": self._best_score,
+                "score": pub_score,
                 "next_trigger": next_t,
                 "text": (
                     f"Your branch `{winner}` won round {self._round} and now holds the trunk (`{self.trunk}` @ "
@@ -650,7 +651,8 @@ class ForkFlushExtension(BaseExtension):
         self._round_base_sha = self._best_sha or git_ext.branch_tip(self.trunk) or git_ext.seed_sha()
         self._fanout_soft_end, self._fanout_hard_end = self._compute_fanout_window(prog, axis)
 
-        score_note = f", score={self._best_score}" if self._best_score is not None else ""
+        pub_score = self._best_score if (vext is None or bool(getattr(vext, "live_feedback", False))) else None
+        score_note = f", score={pub_score}" if pub_score is not None else ""
         branch_resets: dict[str, str | None] = {}
         restart_ops: list[dict[str, Any]] = []
 
@@ -714,7 +716,7 @@ class ForkFlushExtension(BaseExtension):
                     "reset_to": reset_sha if self.fork else None,
                     "flushed": self.flush,
                     "incumbent_sha": short_sha or None,
-                    "incumbent_score": self._best_score,
+                    "incumbent_score": pub_score,
                     "progress": round(prog, 4),
                     "axis": axis,
                     "text": text,
