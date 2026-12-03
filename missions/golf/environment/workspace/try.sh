@@ -7,7 +7,7 @@ cp -R solution.py check "$t"
 cat "$t/out"
 python3 -B -c "
 import os
-skip = ('check/', 'try.sh', 'BRIEF.md', '.git/', '__pycache__/')
+skip = ('check/', 'try.sh', 'instruction.md', '.git/', '__pycache__/')
 total = 0
 for d, ds, fs in os.walk('.'):
     ds[:] = [x for x in ds if x not in ('.git', '__pycache__')]

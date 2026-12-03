@@ -1,6 +1,6 @@
 # Missions
 
-A mission defines what a swarm works on, what files every agent starts with, and optionally how results are verified. Swarmory supports two kinds of missions through one command: open-ended missions (`BRIEF.md`, a repository, or `--goal`) and verified missions built on standard [Harbor](https://github.com/laude-institute/harbor) task files. Both kinds run on zero-Docker `--sandbox local` processes or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
+A mission defines what a swarm works on, what files every agent starts with, and optionally how results are verified. Swarmory supports two kinds of missions through one command: open-ended missions (`instruction.md`, a repository, or `--goal`) and verified missions built on standard [Harbor](https://github.com/laude-institute/harbor) task files. Both kinds run on zero-Docker `--sandbox local` processes or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
 
 Pass any mission folder directly to `swarmory run`:
 
@@ -14,11 +14,11 @@ uv run swarmory run ./my-mission \
 
 ## Open-ended missions
 
-For coding, research, or repository work, an open-ended mission is any folder or repository with an optional `BRIEF.md` and `swarmory.toml`. You can also skip the folder and pass `--goal "..."` on the command line.
+For coding, research, or repository work, an open-ended mission is any folder or repository with an optional `instruction.md` and `swarmory.toml`. You can also skip the folder and pass `--goal "..."` on the command line.
 
 ```text
 my-mission/
-  BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or --goal)
+  instruction.md          # Goal, constraints, and team rules (or instruction.md, or --goal)
   swarmory.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   decisions_ext.py  # Optional: local Python Extension referenced by swarmory.toml
   environment/      # Optional: Dockerfile or docker-compose.yaml for Harbor container sandboxes
@@ -27,7 +27,7 @@ my-mission/
 
 When you launch a mission, Swarmory uses one progressive loader across open-ended and verified missions:
 
-1. **Brief.** Resolves `--goal`, else `instruction.md` (with canary lines stripped), else `BRIEF.md`. The server serves it via `GET /brief.md` into `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copies a generated `BRIEF.md` into `store.git`.
+1. **Brief.** Resolves `--goal`, else `instruction.md` (with canary lines stripped), else `instruction.md`. The server serves it via `GET /instruction.md` into `$SWARMORY_DIR/instruction.md` outside the git working tree and never copies a generated `instruction.md` into `store.git`.
 2. **Environment.** Recognizes `environment/Dockerfile` or `environment/docker-compose.yaml` in any mission folder, even without `task.toml`, so open-ended missions can define a standard Harbor container environment directly.
 3. **Seed files.** Seeds `store.git` from `environment/workspace/` if present, else bootstraps the container working directory when `environment/Dockerfile` or `docker_image` exists, else snapshots the folder itself (stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks; keeping `tests/` in regular repos while excluding `environment/`, `tests/`, `solution/`, `steps/`, `task.toml`, and `instruction.md` when `task.toml` is present).
 4. **Config and verification.** Loads `swarmory.toml` automatically when present (or use `--config <file>`). Open-ended missions do not auto-enable `verify` and run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
@@ -94,7 +94,7 @@ Swarmory ships with three ready-to-run missions in `missions/`:
 | --- | --- | --- |
 | [`missions/build`](../missions/build) | Verified mission (Harbor task, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
 | [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
-| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`BRIEF.md` and mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
+| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md` and mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
 
 Run a verified mission with `--kit eval` (`no_web = true`, `isolate`, and `verify`):
 

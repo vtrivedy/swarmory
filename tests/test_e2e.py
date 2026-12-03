@@ -148,10 +148,10 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             assert "hi @bob" in json.loads(await _run(["inbox", "--hook"], env=env_b))["hookSpecificOutput"]["additionalContext"]
             assert (await _run(["inbox", "--hook"], env=env_b)).strip() == ""
 
-            # /api/state/{ext} awaits async_snapshot, AgentClient.fetch_text reads /brief.md, and live.json-only CLI/MCP/Viewer fallback works
+            # /api/state/{ext} awaits async_snapshot, AgentClient.fetch_text reads /instruction.md, and live.json-only CLI/MCP/Viewer fallback works
             async with httpx.AsyncClient(base_url=url) as hc:
                 assert (await hc.get("/api/state/async_ext?item=42", headers=_hdr(rt.view_token))).json() == {"async": True, "item": "42", "agents": ["alice", "bob"]}
-            assert "Live Brief" in await asyncio.to_thread(AgentClient(url, rt.agent_token("alice"), "alice").fetch_text, "/brief.md")
+            assert "Live Brief" in await asyncio.to_thread(AgentClient(url, rt.agent_token("alice"), "alice").fetch_text, "/instruction.md")
 
             live_runs = tmp_path / "remote_runs"
             live_dir = live_runs / "agent-cli"
@@ -365,7 +365,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     ns_sb = p.parse_args(["run", "--agents", "mock:mock=1", "--sandbox", "docker", "--server-url", "https://srv.test", "--proxy-url", "https://prx.test"])
     assert ns_sb.sandbox == "docker" and ns_sb.server_url == "https://srv.test" and ns_sb.proxy_url == "https://prx.test"
 
-    # Harbor task auto-detection: strips canary, reads [metadata.swarmory], keeps workdir clean of BRIEF.md, inserts verify before fork_flush
+    # Harbor task auto-detection: strips canary, reads [metadata.swarmory], keeps workdir clean of instruction.md, inserts verify before fork_flush
     tdir = tmp_path / "harbor_golf"
     (tdir / "environment" / "workspace").mkdir(parents=True)
     (tdir / "environment" / "workspace" / "sol.py").write_text("ans = 1\n", encoding="utf-8")
@@ -383,7 +383,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     try:
         assert tdir_out == tdir.resolve() and cfg_h["task_dir"] == str(tdir.resolve())
         assert brief_h is not None and "Minimize sol.py." in brief_h and "canary GUID 999" not in brief_h
-        assert (rdir_h / "BRIEF.md").is_file() and (seed_h / "sol.py").is_file() and not (seed_h / "BRIEF.md").exists()
+        assert (rdir_h / "instruction.md").is_file() and (seed_h / "sol.py").is_file() and not (seed_h / "instruction.md").exists()
         ext_uses = [e["use"] for e in cfg_h["extension"]]
         assert "verify" in ext_uses and ext_uses.index("verify") < ext_uses.index("fork_flush")
         v_cfg = next(e for e in cfg_h["extension"] if e["use"] == "verify")
@@ -416,7 +416,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
         try:
             v_ship = next(e for e in cfg_ship["extension"] if e["use"] == "verify")
             assert v_ship["live_feedback"] is want_live and v_ship["metric"] == want_metric and v_ship["better"] == want_better
-            assert brief_ship and seed_ship and not (seed_ship / "BRIEF.md").exists()
+            assert brief_ship and seed_ship and not (seed_ship / "instruction.md").exists()
         finally:
             if staged_ship:
                 shutil.rmtree(staged_ship, ignore_errors=True)
@@ -432,8 +432,8 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     )
     try:
         assert tdir_eo == env_only.resolve() and cfg_eo["task_dir"] == str(env_only.resolve())
-        assert brief_eo == "Open mission goal.\n" and (rdir_eo / "BRIEF.md").read_text(encoding="utf-8") == "Open mission goal.\n"
-        assert seed_eo is not None and (seed_eo / "app.py").is_file() and not (seed_eo / "BRIEF.md").exists()
+        assert brief_eo == "Open mission goal.\n" and (rdir_eo / "instruction.md").read_text(encoding="utf-8") == "Open mission goal.\n"
+        assert seed_eo is not None and (seed_eo / "app.py").is_file() and not (seed_eo / "instruction.md").exists()
         assert all(e["use"] != "verify" for e in cfg_eo["extension"])
     finally:
         if staged_eo:
@@ -444,24 +444,24 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     (open_repo_env / "environment").mkdir(parents=True)
     (open_repo_env / "src").mkdir(parents=True)
     (open_repo_env / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
-    (open_repo_env / "BRIEF.md").write_text("Fix src/app.py.\n", encoding="utf-8")
+    (open_repo_env / "instruction.md").write_text("Fix src/app.py.\n", encoding="utf-8")
     (open_repo_env / "src" / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
     cfg_ore, rdir_ore, seed_ore, tdir_ore, brief_ore, staged_ore = prepare_run_config(
         p.parse_args(["run", str(open_repo_env), "--agents", "mock:mock=1", "--kit", "default", "--out", str(tmp_path / "rore")])
     )
     try:
-        assert tdir_ore == open_repo_env.resolve() and brief_ore == "Fix src/app.py.\n" and (rdir_ore / "BRIEF.md").is_file()
+        assert tdir_ore == open_repo_env.resolve() and brief_ore == "Fix src/app.py.\n" and (rdir_ore / "instruction.md").is_file()
         assert seed_ore is not None and (seed_ore / "src" / "app.py").is_file() and not (seed_ore / "environment").exists()
         assert all(e["use"] != "verify" for e in cfg_ore["extension"])
     finally:
         if staged_ore:
             shutil.rmtree(staged_ore, ignore_errors=True)
 
-    # Container-only mission (environment/Dockerfile + BRIEF.md, no host code) leaves seed_src=None for container bootstrap
+    # Container-only mission (environment/Dockerfile + instruction.md, no host code) leaves seed_src=None for container bootstrap
     cont_only = tmp_path / "container_only_env"
     (cont_only / "environment").mkdir(parents=True)
     (cont_only / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
-    (cont_only / "BRIEF.md").write_text("Work inside container.\n", encoding="utf-8")
+    (cont_only / "instruction.md").write_text("Work inside container.\n", encoding="utf-8")
     _, _, seed_co, tdir_co, _, staged_co = prepare_run_config(
         p.parse_args(["run", str(cont_only), "--agents", "mock:mock=1", "--kit", "default", "--out", str(tmp_path / "rco")])
     )
@@ -500,7 +500,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     long_goal = "Implement feature " + ("x" * 350)
     _, rdir, eff_seed, _, brief, staged = prepare_run_config(p.parse_args(["run", str(seed), "--agents", "mock:mock=1", "--kit", "default", "--goal", long_goal, "--out", str(tmp_path / "r4")]))
     try:
-        assert brief == long_goal + "\n" and (rdir / "BRIEF.md").read_text(encoding="utf-8") == long_goal + "\n" and not (eff_seed / "BRIEF.md").exists()
+        assert brief == long_goal + "\n" and (rdir / "instruction.md").read_text(encoding="utf-8") == long_goal + "\n" and not (eff_seed / "instruction.md").exists()
         assert (eff_seed / "app.py").is_file() and (eff_seed / "tests" / "test_app.py").is_file() and (eff_seed / "ok_link.py").is_symlink()
         assert all((eff_seed / f).is_file() for f in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/CLAUDE.md"))
         for stripped in (".env", ".env.local", "cert.pem", "priv.key", "escape_link.txt"):

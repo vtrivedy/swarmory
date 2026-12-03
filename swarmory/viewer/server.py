@@ -119,7 +119,7 @@ class ViewerState:
             raise PermissionError("valid viewer token required")
 
     def brief_text(self) -> str:
-        if (bf := self.run_dir / "BRIEF.md").is_file():
+        if (bf := self.run_dir / "instruction.md").is_file():
             return bf.read_text(encoding="utf-8", errors="replace")
         if self.runtime is not None and (b := self.runtime.config.get("brief")):
             return str(b)

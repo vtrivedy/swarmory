@@ -49,12 +49,12 @@ Credentials before a real run:
 
 ## 2. Missions
 
-A mission is either an open-ended mission (`BRIEF.md`, a repository, `swarmory.toml`, or inline `--goal`) or a verified mission using standard Harbor task files. Both kinds run on zero-Docker `--sandbox local` or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, and others):
+A mission is either an open-ended mission (`instruction.md`, a repository, `swarmory.toml`, or inline `--goal`) or a verified mission using standard Harbor task files. Both kinds run on zero-Docker `--sandbox local` or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, and others):
 
 ```text
 # Open-ended mission (zero boilerplate; runs on local or any Harbor sandbox)
 my-mission/
-  BRIEF.md          # Goal, constraints, and team rules (or instruction.md, or pass --goal "...")
+  instruction.md          # Goal, constraints, and team rules (or instruction.md, or pass --goal "...")
   swarmory.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   environment/      # Optional: Dockerfile or docker-compose.yaml (works even without task.toml)
   skills/*/SKILL.md # Optional: skills auto-linked into agent directories
@@ -72,13 +72,13 @@ my-verified-mission/
     solve.sh              # Reference solution for `harbor run -a oracle`
 ```
 
-Briefs (`--goal`, else `instruction.md`, else `BRIEF.md`) are served to `$SWARMORY_DIR/BRIEF.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `swarmory.toml`.
+Briefs (`--goal`, else `instruction.md`, else `instruction.md`) are served to `$SWARMORY_DIR/instruction.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `swarmory.toml`.
 
 Built-in example missions in `missions/`:
 
 - `missions/build`: Verified mission (`swarmory/build`, Harbor task) with 6 Python utility functions in `environment/workspace/` and private `on_stop` grading (`live_feedback = false`).
 - `missions/golf`: Verified mission (`swarmory/golf`, Harbor task) with `[metadata.swarmory]` (`live_feedback = true`, `metric = "bytes"`, `better = "lower"`) for iterative `verify.submit` optimization.
-- `missions/eval-factory`: Open-ended mission (`BRIEF.md` and mission skills).
+- `missions/eval-factory`: Open-ended mission (`instruction.md` and mission skills).
 
 ## 3. Running swarms
 

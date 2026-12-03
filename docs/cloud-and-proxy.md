@@ -47,7 +47,7 @@ A single `--sandbox` flag selects between local OS subprocesses and any of the 3
 
 `HarborSandbox` (`swarmory/sandboxes/harbor.py`) builds one content-addressed overlay Dockerfile per `(base_env_hash, needed_agent_CLIs)`. It installs `git`, `python3` when missing, `ca-certificates`, `curl`, and only the agent CLIs used in the run (`claude-code`, `codex`, `agy`). At container startup, it uploads the stdlib `swarmory` package to `/opt/swarmory` and `/usr/local/bin/swarmory` in under 50 ms so edits to Swarmory never bust the container image cache.
 
-Inside each container, `worker.py` initializes git in place in `SWARMORY_WORKDIR` (such as `/app` or `/testbed`) without deleting pre-installed files. It writes fetched `BRIEF.md` to `$SWARMORY_DIR/BRIEF.md` outside the repository and records pre-existing untracked directories (`.venv`, `node_modules`, datasets) in `.git/info/exclude` so `git status` stays clean and `fork_flush` resets preserve them.
+Inside each container, `worker.py` initializes git in place in `SWARMORY_WORKDIR` (such as `/app` or `/testbed`) without deleting pre-installed files. It writes fetched `instruction.md` to `$SWARMORY_DIR/instruction.md` outside the repository and records pre-existing untracked directories (`.venv`, `node_modules`, datasets) in `.git/info/exclude` so `git status` stays clean and `fork_flush` resets preserve them.
 
 ### Local Docker and Podman networking
 

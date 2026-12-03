@@ -99,7 +99,7 @@ def server_asgi_app() -> Any:
         except Exception as exc:
             logger.warning("Modal Volume reload failed for %s: %s", vol_name, exc)
 
-    for rel, is_dir in (("events.sqlite", False), ("BRIEF.md", False), ("store.git", True), ("traces", True), ("ext", True)):
+    for rel, is_dir in (("events.sqlite", False), ("instruction.md", False), ("store.git", True), ("traces", True), ("ext", True)):
         src, dst = backup_run / rel, work_run / rel
         if not dst.exists():
             if is_dir and src.is_dir(): shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -251,11 +251,11 @@ def _upload_volume_inputs(
         tmp = Path(td)
         cfg_file = tmp / "config.json"
         cfg_file.write_text(json.dumps(upload_cfg, indent=2), encoding="utf-8")
-        brief_file = (tmp / "BRIEF.md") if brief_text is not None else None
+        brief_file = (tmp / "instruction.md") if brief_text is not None else None
         if brief_file is not None: brief_file.write_text(brief_text, encoding="utf-8")
         with vol.batch_upload(force=True) as batch:
             batch.put_file(str(cfg_file), f"{prefix}/config.json")
-            if brief_file is not None: batch.put_file(str(brief_file), f"{prefix}/BRIEF.md")
+            if brief_file is not None: batch.put_file(str(brief_file), f"{prefix}/instruction.md")
             for src, rel_dst in ext_uploads: batch.put_file(str(src), f"{prefix}/{rel_dst}")
             if seed_path and Path(seed_path).is_dir(): _put_tree(batch, Path(seed_path), "seed")
             if task_dir and Path(task_dir).is_dir(): _put_tree(batch, Path(task_dir), "task")

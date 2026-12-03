@@ -442,7 +442,7 @@ button.drow:hover { background: var(--hover); }
         <button class="search-trigger" id="openSearchBtn" title="Search messages, issues, commits & traces (⌘K)">
           <span>⌕ Search</span><span class="kbd">⌘K</span>
         </button>
-        <button class="iconbtn" id="briefBtn" title="Mission brief (BRIEF.md)">📄 Brief</button>
+        <button class="iconbtn" id="briefBtn" title="Mission brief (instruction.md)">📄 Brief</button>
         <button class="iconbtn" id="themeBtn" title="Toggle light / dark theme">◐</button>
       </div>
     </div>
@@ -1219,8 +1219,8 @@ button.drow:hover { background: var(--hover); }
   $("#dclose").onclick = closeDrawer;
 
   $("#briefBtn").onclick = () => {
-    const txt = S.brief || "(No BRIEF.md found for this run)";
-    openDrawer("Mission Brief (BRIEF.md)", `<div class="tx">${fmtText(txt)}</div>`);
+    const txt = S.brief || "(No instruction.md found for this run)";
+    openDrawer("Mission Brief (instruction.md)", `<div class="tx">${fmtText(txt)}</div>`);
   };
 
   async function openCommitDrawer(sha) {

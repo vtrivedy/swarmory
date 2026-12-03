@@ -122,7 +122,7 @@ class ServerRuntime:
             return None
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         dest = self.rt.backup_to(self.backup_dir / "events.sqlite")
-        for fn in ("config.json", "BRIEF.md"):
+        for fn in ("config.json", "instruction.md"):
             if (src := self.folder / fn).is_file():
                 shutil.copy2(src, self.backup_dir / fn)
         if not (self.backup_dir / "config.json").is_file():
@@ -303,8 +303,8 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
     async def handle_brief_md(req: Request) -> Response:
         srt.auth_view(req)
         text = srt.viewer.brief_text()
-        if not text and not (srt.folder / "BRIEF.md").is_file():
-            return _err(404, "not_found", "no BRIEF.md configured")
+        if not text and not (srt.folder / "instruction.md").is_file():
+            return _err(404, "not_found", "no instruction.md configured")
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_op(req: Request) -> Response:
@@ -344,7 +344,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         *viewer_routes(srt.viewer),
         Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended, "stop_done": srt._stop_done}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
-        Route("/brief.md", handle_brief_md, methods=["GET"]),
+        Route("/instruction.md", handle_brief_md, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),
         Route("/heartbeat", _agent_post(runtime.heartbeat), methods=["POST"]),

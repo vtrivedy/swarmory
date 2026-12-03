@@ -474,14 +474,14 @@ class ForkFlushExtension(BaseExtension):
         labeled = [{**item, "label": lbl} for lbl, item in zip(labels, pool)]
 
         brief = str(rt.config.get("brief") or "").strip()
-        if not brief and (rt.folder / "BRIEF.md").is_file():
+        if not brief and (rt.folder / "instruction.md").is_file():
             with contextlib.suppress(OSError):
-                brief = (rt.folder / "BRIEF.md").read_text(encoding="utf-8", errors="replace").strip()
+                brief = (rt.folder / "instruction.md").read_text(encoding="utf-8", errors="replace").strip()
 
         sections = [
             "You are a blind comparative evaluator selecting the best candidate workspace for a software/research goal.",
             "Candidates are anonymized and randomly ordered. Judge purely on correctness, completeness, and quality against the goal.",
-            f"## Goal\n{brief[:4000] if brief else '(no BRIEF.md provided)'}",
+            f"## Goal\n{brief[:4000] if brief else '(no instruction.md provided)'}",
         ]
         if self.rubric:
             sections.append(f"## Evaluation Rubric\n{self.rubric}")

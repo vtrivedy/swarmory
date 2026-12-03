@@ -209,7 +209,7 @@ class AgentWorker:
         self.in_place_work = bool(raw_workdir)
         self.work = Path(raw_workdir) if raw_workdir else (self.dir / "work")
         self.sessions, self.resumable = self.dir / "sessions", self.dir / "resumable"
-        self.brief_file = self.dir / "BRIEF.md"
+        self.brief_file = self.dir / "instruction.md"
         self.conversations = (self._agent_home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
@@ -317,11 +317,11 @@ class AgentWorker:
         self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
 
     def _fetch_brief_md(self) -> None:
-        """Fetch BRIEF.md into $SWARMORY_DIR/BRIEF.md without contaminating the git workdir."""
+        """Fetch instruction.md into $SWARMORY_DIR/instruction.md without contaminating the git workdir."""
         if self.brief_file.is_file() and self.brief_file.read_text(encoding="utf-8", errors="replace").strip():
             return
         with contextlib.suppress(Exception):
-            text = self.client.fetch_text("/brief.md", timeout=15.0)
+            text = self.client.fetch_text("/instruction.md", timeout=15.0)
             if text and text.strip():
                 self.dir.mkdir(parents=True, exist_ok=True)
                 self.brief_file.write_text(text, encoding="utf-8")
@@ -480,7 +480,7 @@ class AgentWorker:
     def _build_first_prompt(self, events_text: str, extra: str) -> str:
         self._fetch_brief_md()
         parts: list[str] = []
-        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "BRIEF.md")
+        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "instruction.md")
         if brief_path.is_file():
             parts.append(brief_path.read_text(encoding="utf-8").rstrip("\n"))
         if self.guide_url and not self.guide_path.is_file():

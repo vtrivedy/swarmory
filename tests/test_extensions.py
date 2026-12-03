@@ -701,7 +701,7 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     m_dir = tmp_path / "mission_auto"
     m_dir.mkdir()
     (m_dir / "swarmory.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
-    (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
+    (m_dir / "instruction.md").write_text("Smoke goal\n", encoding="utf-8")
     ns = argparse.Namespace(path=str(m_dir), config=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:

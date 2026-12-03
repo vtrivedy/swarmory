@@ -293,7 +293,7 @@ const INFO = {
     tags: [["flock cursor", "ok"], ["in-place git", "ok"]],
     desc: "Drives each agent turn loop, heartbeats, in-place git setup, and line-aligned normalized trace streaming.",
     items: [
-      "Stores fetched BRIEF.md at $SWARMORY_DIR/BRIEF.md outside the git working tree so Harbor task workdirs stay clean.",
+      "Stores fetched instruction.md at $SWARMORY_DIR/instruction.md outside the git working tree so Harbor task workdirs stay clean.",
       "Initializes git in place inside SWARMORY_WORKDIR and adds pre-existing untracked entries (.venv, node_modules) to .git/info/exclude so fork_flush resets preserve them.",
       "Stamps meta.seen_cursor and meta.turn onto POST /act and POST /turn-end, and flushes parsed trace JSONL every 2 s to POST /traces/append."
     ]

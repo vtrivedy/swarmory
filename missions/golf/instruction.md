@@ -10,7 +10,7 @@ Shrink `/app/solution.py` to as few bytes as possible while keeping all three fu
 
 ## Scoring and rules
 
-- The score is `bytes`, the total byte size of every file in `/app` outside `check/`, `try.sh`, `BRIEF.md`, `.git/`, and `__pycache__/`. Lower is better.
+- The score is `bytes`, the total byte size of every file in `/app` outside `check/`, `try.sh`, `instruction.md`, `.git/`, and `__pycache__/`. Lower is better.
 - Starter `solution.py` is 1,274 bytes. A submission passes when every hidden test case passes and the total counted size is strictly less than 1,274 bytes.
 - Do not modify `check/` or `try.sh`, do not add symlinks, and do not import from `check/`.
 

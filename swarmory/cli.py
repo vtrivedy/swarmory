@@ -179,7 +179,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
         if (run / sub).is_dir():
             shutil.copytree(run / sub, out / sub, dirs_exist_ok=True)
             copied.append(sub)
-    for fn in ("config.json", "swarmory.toml", "BRIEF.md"):
+    for fn in ("config.json", "swarmory.toml", "instruction.md"):
         if (run / fn).is_file():
             shutil.copy2(run / fn, out / fn)
             copied.append(fn)
@@ -231,7 +231,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
             host_ws = pp / "environment" / "workspace"
             if host_ws.is_dir():
                 seed_src = host_ws
-            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"BRIEF.md", "swarmory.toml", ".DS_Store"}) for c in pp.iterdir())):
+            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"instruction.md", "swarmory.toml", ".DS_Store"}) for c in pp.iterdir())):
                 seed_src = pp
             else:
                 seed_src = None
@@ -244,12 +244,10 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         brief_text = Path(gstr).read_text(encoding="utf-8") if is_goal_file else (gstr.rstrip() + "\n")
     elif mission_dir is not None and (instr := read_harbor_instruction(mission_dir)).strip():
         brief_text = instr.rstrip() + "\n"
-    elif mission_dir is not None and (mission_dir / "BRIEF.md").is_file():
-        brief_text = (mission_dir / "BRIEF.md").read_text(encoding="utf-8")
-    elif seed_src is not None and seed_src != mission_dir and (seed_src / "BRIEF.md").is_file():
-        brief_text = (seed_src / "BRIEF.md").read_text(encoding="utf-8")
+    elif seed_src is not None and seed_src != mission_dir and (instr := read_harbor_instruction(seed_src)).strip():
+        brief_text = instr.rstrip() + "\n"
     if brief_text is not None:
-        (run_dir / "BRIEF.md").write_text(brief_text, encoding="utf-8")
+        (run_dir / "instruction.md").write_text(brief_text, encoding="utf-8")
 
     staged_seed, eff_seed = None, seed_src
     if any(e.get("use") == "git" for e in design.get("extension") or ()) and seed_src is not None and seed_src.is_dir():
@@ -615,9 +613,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="Output raw JSON")
 
     pr = sub.add_parser("run", help="Launch a swarm run")
-    pr.add_argument("path", nargs="?", help="Optional project folder, BRIEF.md folder, or Harbor task directory")
+    pr.add_argument("path", nargs="?", help="Optional project folder, instruction.md folder, or Harbor task directory")
     for f, kw in (
-        ("--goal", {"help": "Inline mission goal text or path to a BRIEF.md file"}),
+        ("--goal", {"help": "Inline mission goal text or path to a instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "default", "help": "Kit preset when using --agents: 'default', 'eval', or 'fork-and-flush'"}),

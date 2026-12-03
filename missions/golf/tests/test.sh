@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 BASELINE_BYTES = 1274
-SKIP_TOP = {"check", "try.sh", "BRIEF.md", ".git", "__pycache__"}
+SKIP_TOP = {"check", "try.sh", "instruction.md", ".git", "__pycache__"}
 
 work = Path(sys.argv[1])
 meta = Path(sys.argv[2])
