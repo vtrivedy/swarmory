@@ -1,1328 +1,468 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Swarmory — Golden Architecture Diagram</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swarmory — Interactive Architecture Diagram</title>
 <style>
   :root {
-    --bg: #f8f7f4;
-    --surface: #ffffff;
-    --surface-2: #f3f2ee;
-    --ink: #111827;
-    --ink-2: #374151;
-    --muted: #6b7280;
-    --border: #e5e2da;
-    --border-strong: #cfc9bc;
-
-    --blue: #1d4ed8;
-    --blue-bg: #eff6ff;
-    --blue-bd: #bfdbfe;
-
-    --indigo: #4f46e5;
-    --indigo-bg: #eef2ff;
-    --indigo-bd: #c7d2fe;
-
-    --amber: #b45309;
-    --amber-bg: #fffbeb;
-    --amber-bd: #fde68a;
-
-    --green: #047857;
-    --green-bg: #ecfdf5;
-    --green-bd: #a7f3d0;
-
-    --purple: #6d28d9;
-    --purple-bg: #f5f3ff;
-    --purple-bd: #ddd6fe;
-
-    --rose: #be123c;
-    --rose-bg: #fff1f2;
-    --rose-bd: #fecdd3;
-
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
-    --shadow: 0 1px 2px rgba(17, 24, 39, 0.05), 0 4px 12px rgba(17, 24, 39, 0.04);
+    --bg: #0b0e14; --panel: #131823; --card: #192030; --line: #283247;
+    --fg: #e8edf5; --muted: #8b98b0; --blue: #60a5fa; --green: #34d399;
+    --amber: #fbbf24; --purple: #a78bfa; --rose: #fb7185; --cyan: #22d3ee;
   }
-
   * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: var(--bg);
-    color: var(--ink);
-    font-family: var(--sans);
-    line-height: 1.45;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  header {
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    padding: 18px 24px 14px;
-    position: sticky;
-    top: 0;
-    z-index: 30;
-  }
-  .hdr-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    max-width: 1520px;
-    margin: 0 auto;
-  }
-  .title-wrap h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-  .title-wrap p {
-    margin: 3px 0 0;
-    font-size: 13px;
-    color: var(--muted);
-  }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    font-size: 11.5px;
-    color: var(--ink-2);
-  }
-  .legend span {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 99px;
-    display: inline-block;
-  }
-
-  .flow-bar {
-    max-width: 1520px;
-    margin: 12px auto 0;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .flow-label {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-    margin-right: 4px;
-  }
-  .flow-btn {
-    border: 1px solid var(--border-strong);
-    background: var(--surface-2);
-    color: var(--ink-2);
-    font-family: var(--sans);
-    font-size: 12px;
-    font-weight: 500;
-    padding: 5px 11px;
-    border-radius: 999px;
-    cursor: pointer;
-    transition: all 0.14s ease;
-  }
-  .flow-btn:hover {
-    border-color: var(--ink);
-    color: var(--ink);
-    background: var(--surface);
-  }
-  .flow-btn.active {
-    background: var(--ink);
-    border-color: var(--ink);
-    color: #fff;
-  }
-
-  .trace-strip {
-    max-width: 1520px;
-    margin: 10px auto 0;
-    padding: 9px 12px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    font-size: 12.5px;
-    display: none;
-  }
-  .trace-strip.visible { display: block; }
-  .trace-title {
-    font-weight: 700;
-    margin-bottom: 5px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-  }
-  .trace-steps {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .trace-step {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
-    cursor: pointer;
-    transition: border-color 0.12s, background 0.12s;
-  }
-  .trace-step:hover, .trace-step.active {
-    border-color: var(--blue);
-    background: var(--blue-bg);
-  }
-  .trace-num {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 17px;
-    height: 17px;
-    border-radius: 999px;
-    background: var(--ink);
-    color: #fff;
-    font-size: 10px;
-    font-weight: 700;
-    margin-right: 5px;
-  }
-
-  .workspace {
-    max-width: 1520px;
-    margin: 18px auto 32px;
-    padding: 0 24px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 360px;
-    gap: 18px;
-    align-items: start;
-  }
-  @media (max-width: 1180px) {
-    .workspace { grid-template-columns: 1fr; }
-  }
-
-  /* Master Diagram Canvas */
-  .canvas-wrap {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 18px;
-    box-shadow: var(--shadow);
-    overflow: hidden;
-  }
-  svg.wires {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
-    z-index: 1;
-  }
-  .canvas-grid {
-    position: relative;
-    z-index: 2;
-    display: grid;
-    grid-template-columns: 235px minmax(0, 1.35fr) minmax(0, 1.05fr);
-    gap: 24px;
-    align-items: start;
-  }
-  @media (max-width: 900px) {
-    .canvas-grid { grid-template-columns: 1fr; }
-  }
-
-  .zone {
-    border: 1.5px dashed var(--border-strong);
-    border-radius: 12px;
-    padding: 12px;
-    background: rgba(248, 247, 244, 0.55);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .zone.trusted {
-    border-color: #93c5fd;
-    background: rgba(239, 246, 255, 0.32);
-  }
-  .zone.untrusted {
-    border-color: #6ee7b7;
-    background: rgba(236, 253, 245, 0.34);
-  }
-  .zone-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-bottom: 6px;
-    border-bottom: 1px solid rgba(17, 24, 39, 0.08);
-  }
-  .zone-title {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--ink-2);
-  }
-  .zone-badge {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--muted);
-  }
-  .zone-badge.keys { background: var(--amber-bg); border-color: var(--amber-bd); color: var(--amber); }
-  .zone-badge.nokeys { background: var(--rose-bg); border-color: var(--rose-bd); color: var(--rose); }
-
-  /* Clickable Architecture Nodes */
-  .node {
-    position: relative;
-    background: var(--surface);
-    border: 1.5px solid var(--border-strong);
-    border-radius: 10px;
-    padding: 10px 11px;
-    cursor: pointer;
-    transition: transform 0.12s ease, box-shadow 0.14s ease, border-color 0.14s ease, opacity 0.18s ease;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  }
-  .node:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(17, 24, 39, 0.09);
-  }
-  .node.selected {
-    outline: 2.5px solid var(--ink);
-    outline-offset: 1px;
-  }
-  .node.dimmed { opacity: 0.3; }
-  .node.highlighted {
-    box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.2), 0 6px 16px rgba(17, 24, 39, 0.1);
-  }
-
-  .node.blue   { border-color: var(--blue-bd);   background: linear-gradient(180deg, #fff 0%, var(--blue-bg) 100%); }
-  .node.indigo { border-color: var(--indigo-bd); background: linear-gradient(180deg, #fff 0%, var(--indigo-bg) 100%); }
-  .node.amber  { border-color: var(--amber-bd);  background: linear-gradient(180deg, #fff 0%, var(--amber-bg) 100%); }
-  .node.green  { border-color: var(--green-bd);  background: linear-gradient(180deg, #fff 0%, var(--green-bg) 100%); }
-  .node.purple { border-color: var(--purple-bd); background: linear-gradient(180deg, #fff 0%, var(--purple-bg) 100%); }
-
-  .node-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 4px;
-  }
-  .node-name {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--ink);
-  }
-  .node-tag {
-    font-family: var(--mono);
-    font-size: 10px;
-    padding: 1px 6px;
-    border-radius: 5px;
-    background: rgba(17, 24, 39, 0.06);
-    color: var(--ink-2);
-    white-space: nowrap;
-  }
-  .node-desc {
-    font-size: 11.5px;
-    color: var(--ink-2);
-    margin: 0;
-  }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    margin-top: 7px;
-  }
-  .chip {
-    font-family: var(--mono);
-    font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.85);
-    border: 1px solid rgba(17, 24, 39, 0.12);
-    color: var(--ink);
-  }
-  .chip.strong { font-weight: 600; }
-
-  .step-badges {
-    position: absolute;
-    top: -9px;
-    right: -6px;
-    display: flex;
-    gap: 3px;
-  }
-  .step-badge {
-    width: 20px;
-    height: 20px;
-    border-radius: 999px;
-    background: var(--blue);
-    color: #fff;
-    font-size: 10.5px;
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 2px 5px rgba(29, 78, 216, 0.35);
-    border: 1.5px solid #fff;
-  }
-
-  /* Hook Pipeline Mini-Strip inside Core */
-  .hook-strip {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    margin-top: 7px;
-  }
-  .hook-pill {
-    font-family: var(--mono);
-    font-size: 9.8px;
-    padding: 3px 5px;
-    border-radius: 5px;
-    background: #fff;
-    border: 1px solid var(--indigo-bd);
-    color: var(--indigo);
-    text-align: center;
-    font-weight: 600;
-  }
-
-  .sub-grid-2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  @media (max-width: 600px) {
-    .sub-grid-2 { grid-template-columns: 1fr; }
-  }
-
-  /* Extension Groups */
-  .ext-group-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    margin-top: 7px;
-  }
-  .ext-box {
-    background: rgba(255, 255, 255, 0.85);
-    border: 1px solid var(--indigo-bd);
-    border-radius: 7px;
-    padding: 6px 7px;
-  }
-  .ext-box-title {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--indigo);
-    margin-bottom: 3px;
-  }
-  .ext-list {
-    font-family: var(--mono);
-    font-size: 10.2px;
-    color: var(--ink-2);
-    line-height: 1.45;
-  }
-
-  /* Inspector Panel */
-  .inspector {
-    position: sticky;
-    top: 122px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 18px;
-    box-shadow: var(--shadow);
-  }
-  .insp-eyebrow {
-    font-size: 10.5px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--muted);
-  }
-  .insp-title {
-    margin: 3px 0 6px;
-    font-size: 17px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-  .insp-eli5 {
-    font-size: 13px;
-    color: var(--ink-2);
-    margin: 0 0 12px;
-    padding: 9px 11px;
-    background: var(--surface-2);
-    border-radius: 8px;
-    border-left: 3px solid var(--ink);
-  }
-  .insp-sec {
-    margin-top: 12px;
-  }
-  .insp-sec h4 {
-    margin: 0 0 5px;
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--muted);
-  }
-  .insp-sec ul {
-    margin: 0;
-    padding-left: 16px;
-    font-size: 12.2px;
-    color: var(--ink-2);
-  }
-  .insp-sec li { margin-bottom: 4px; }
-  .insp-sec code {
-    font-family: var(--mono);
-    font-size: 11px;
-    background: var(--surface-2);
-    padding: 1px 4px;
-    border-radius: 4px;
-    color: var(--ink);
-  }
-
-  /* Bottom Reference Cards (Contract & Progressive Folder) */
-  .bottom-grid {
-    max-width: 1520px;
-    margin: 0 auto 48px;
-    padding: 0 24px;
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 16px;
-  }
-  @media (max-width: 1040px) {
-    .bottom-grid { grid-template-columns: 1fr; }
-  }
-  .ref-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 15px 17px;
-    box-shadow: var(--shadow);
-  }
-  .ref-card h3 {
-    margin: 0 0 8px;
-    font-size: 14px;
-    font-weight: 700;
-  }
-  .ref-card p {
-    margin: 0 0 8px;
-    font-size: 12.3px;
-    color: var(--ink-2);
-  }
-  table.mini {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 11.8px;
-  }
-  table.mini th, table.mini td {
-    text-align: left;
-    padding: 5px 6px;
-    border-bottom: 1px solid var(--border);
-    vertical-align: top;
-  }
-  table.mini th {
-    font-size: 10.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-    font-weight: 700;
-  }
-  table.mini code {
-    font-family: var(--mono);
-    font-size: 10.8px;
-    background: var(--surface-2);
-    padding: 1px 4px;
-    border-radius: 4px;
-  }
-  pre.tree {
-    margin: 0;
-    padding: 10px 12px;
-    background: #18181b;
-    color: #e4e4e7;
-    border-radius: 8px;
-    font-family: var(--mono);
-    font-size: 11.2px;
-    line-height: 1.55;
-    overflow-x: auto;
-  }
-  .t-green { color: #6ee7b7; }
-  .t-blue  { color: #93c5fd; }
-  .t-amber { color: #fcd34d; }
-  .t-dim   { color: #a1a1aa; }
-
-  .wire-label {
-    font-family: var(--mono);
-    font-size: 9.5px;
-    fill: #4b5563;
-    paint-order: stroke;
-    stroke: #ffffff;
-    stroke-width: 3px;
-  }
-  .wire-label.active {
-    fill: #1d4ed8;
-    font-weight: 700;
-  }
+  body { margin: 0; font: 13px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.01em; }
+  .badge { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--cyan); }
+  .flows { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+  .flow-btn { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; transition: 0.15s; }
+  .flow-btn:hover { border-color: var(--blue); }
+  .flow-btn.active { background: #1e2d4d; border-color: var(--blue); color: #bfdbfe; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: calc(100vh - 58px); }
+  @media (max-width: 1024px) { .layout { grid-template-columns: 1fr; } }
+  .canvas-wrap { padding: 16px; overflow: auto; display: flex; align-items: flex-start; justify-content: center; }
+  svg { width: 100%; max-width: 1080px; height: auto; display: block; }
+  .zone { fill: rgba(25, 32, 48, 0.55); stroke: var(--line); stroke-width: 1.5; rx: 12; }
+  .zone-title { font: 600 11px ui-monospace, Menlo, monospace; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .node { cursor: pointer; transition: opacity 0.2s, filter 0.2s; }
+  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; rx: 8; transition: stroke 0.15s, stroke-width 0.15s; }
+  .node:hover rect, .node.selected rect { stroke: var(--blue); stroke-width: 2.2; }
+  .node text.title { font: 600 12px ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
+  .node text.sub { font: 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); }
+  .edge { fill: none; stroke: #465470; stroke-width: 1.6; marker-end: url(#arrow); transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+  .edge.dashed { stroke-dasharray: 5 4; }
+  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); transition: opacity 0.2s, fill 0.2s; }
+  .dimmed { opacity: 0.18; }
+  .edge.hl { stroke: var(--cyan); stroke-width: 2.6; opacity: 1; marker-end: url(#arrow-hl); }
+  .edge-label.hl { fill: #cffafe; opacity: 1; font-weight: 600; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 18px; overflow-y: auto; }
+  aside h2 { margin: 0 0 6px; font-size: 15px; color: var(--fg); }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .tag { font: 11px ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--muted); }
+  .tag.sec { color: var(--rose); border-color: #5b2333; }
+  .tag.ok { color: var(--green); border-color: #1c5442; }
+  .tag.ext { color: var(--purple); border-color: #3f2f6b; }
+  aside p { color: #c7d1e0; margin: 0 0 12px; }
+  aside h3 { font: 600 11px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 0 6px; }
+  aside ul { margin: 0; padding-left: 18px; color: #c7d1e0; }
+  aside li { margin-bottom: 5px; }
+  code { font: 11.5px ui-monospace, Menlo, monospace; background: #0e131d; padding: 1px 5px; border-radius: 4px; color: #93c5fd; }
 </style>
 </head>
 <body>
-
 <header>
-  <div class="hdr-top">
-    <div class="title-wrap">
-      <h1>Swarmory — Golden Architecture</h1>
-      <p>One SQLite event-log core, modular Python Extensions, a zero-key LLM proxy, and Harbor for sandboxes &amp; grading. Click any box or trace a scenario.</p>
-    </div>
-    <div class="legend">
-      <span><i class="dot" style="background:var(--purple)"></i>Inputs &amp; Human UI</span>
-      <span><i class="dot" style="background:var(--blue)"></i>Swarmory Core &amp; Launcher</span>
-      <span><i class="dot" style="background:var(--indigo)"></i>Extensions</span>
-      <span><i class="dot" style="background:var(--amber)"></i>Proxy &amp; Secrets</span>
-      <span><i class="dot" style="background:var(--green)"></i>Sandboxes &amp; Harbor Verifier</span>
-    </div>
-  </div>
-
-  <div class="flow-bar" id="flowBar">
-    <span class="flow-label">Trace Scenario:</span>
-    <button class="flow-btn active" data-flow="overview">All Systems</button>
-    <button class="flow-btn" data-flow="local30">1. Local 30-Agent Open-Ended</button>
-    <button class="flow-btn" data-flow="docker_priv">2. Docker Private Benchmark (build)</button>
-    <button class="flow-btn" data-flow="golf_live">3. Live Scoreboard (golf)</button>
-    <button class="flow-btn" data-flow="teams_cadence">4. Multi-Team + Roles + Cadence</button>
-    <button class="flow-btn" data-flow="fork_flush">5. Fork-and-Flush Search</button>
-  </div>
-
-  <div class="trace-strip" id="traceStrip">
-    <div class="trace-title">
-      <span id="traceTitle"></span>
-      <span style="font-size:11px;font-weight:500;color:var(--muted)">Click any step pill to inspect that component</span>
-    </div>
-    <div class="trace-steps" id="traceSteps"></div>
+  <h1>Swarmory (0.5.0) Architecture</h1>
+  <span class="badge">Pure sync core · SQLite event log</span>
+  <span class="badge">38 Harbor Sandboxes &amp; Verifier</span>
+  <div class="flows">
+    <button class="flow-btn active" data-flow="all">All Flows</button>
+    <button class="flow-btn" data-flow="llm">LLM Proxy</button>
+    <button class="flow-btn" data-flow="coord">Channels &amp; Issues</button>
+    <button class="flow-btn" data-flow="git">git.land &amp; Verify</button>
+    <button class="flow-btn" data-flow="ff">Fork-and-Flush</button>
+    <button class="flow-btn" data-flow="traces">Traces &amp; Viewer</button>
+    <button class="flow-btn" data-flow="modal">Modal Security Boundary</button>
   </div>
 </header>
 
-<main class="workspace">
-  <div class="canvas-wrap" id="canvasWrap">
-    <svg class="wires" id="wiresSvg"></svg>
+<div class="layout">
+  <div class="canvas-wrap">
+    <svg viewBox="0 0 1060 720" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#465470"/>
+        </marker>
+        <marker id="arrow-hl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee"/>
+        </marker>
+      </defs>
 
-    <div class="canvas-grid">
-      <!-- COLUMN 1: INPUTS & HUMAN -->
-      <section class="zone">
-        <div class="zone-hdr">
-          <span class="zone-title">1. Inputs &amp; Human</span>
-          <span class="zone-badge">Host</span>
-        </div>
+      <!-- Zones -->
+      <rect class="zone" x="16" y="16" width="238" height="446"/>
+      <text class="zone-title" x="30" y="38">Local or Harbor Sandboxes (0 Keys)</text>
 
-        <div class="node purple" id="node-mission" data-node="mission">
-          <div class="node-top">
-            <span class="node-name">Mission Folder</span>
-            <span class="node-tag">progressive</span>
-          </div>
-          <p class="node-desc">Start with one file; add Harbor files only when needed.</p>
-          <div class="chips">
-            <span class="chip strong">instruction.md</span>
-            <span class="chip">swarmory.toml</span>
-            <span class="chip">environment/</span>
-            <span class="chip">task.toml</span>
-            <span class="chip">tests/test.sh</span>
-          </div>
-        </div>
+      <rect class="zone" x="288" y="16" width="474" height="534" style="stroke:#38bdf8;"/>
+      <text class="zone-title" x="304" y="38" style="fill:#7dd3fc;">1 Modal App: swarmory (or 2 Local Processes)</text>
 
-        <div class="node purple" id="node-cli" data-node="cli">
-          <div class="node-top">
-            <span class="node-name">CLI &amp; MCP</span>
-            <span class="node-tag">cli.py / mcp.py</span>
-          </div>
-          <p class="node-desc">Auto-detects mission files, picks kit/extensions, boots server + proxy + launcher.</p>
-          <div class="chips">
-            <span class="chip">swarmory run</span>
-            <span class="chip">steer / stop</span>
-            <span class="chip">diff / apply</span>
-            <span class="chip">mcp</span>
-          </div>
-        </div>
+      <rect class="zone" x="304" y="54" width="442" height="122" style="stroke:#fb7185;fill:rgba(50,20,32,0.35);"/>
+      <text class="zone-title" x="318" y="74" style="fill:#fda4af;">@app.asgi_app: proxy — Volume-FREE · LLM &amp; /svc Keys ONLY</text>
 
-        <div class="node purple" id="node-viewer" data-node="viewer">
-          <div class="node-top">
-            <span class="node-name">Live Viewer &amp; UI</span>
-            <span class="node-tag">swarmory view</span>
-          </div>
-          <p class="node-desc">Replayable timeline, chat, diffs, spend, and agent-built Review Interfaces.</p>
-          <div class="chips">
-            <span class="chip">events.sqlite</span>
-            <span class="chip">ui.publish</span>
-            <span class="chip">window.swarmory</span>
-          </div>
-        </div>
-      </section>
+      <rect class="zone" x="304" y="192" width="442" height="342" style="stroke:#34d399;fill:rgba(16,45,38,0.3);"/>
+      <text class="zone-title" x="318" y="212" style="fill:#6ee7b7;">@app.asgi_app: server (max_containers=1) — ZERO LLM Keys</text>
 
-      <!-- COLUMN 2: SWARMORY HOST (TRUSTED) -->
-      <section class="zone trusted">
-        <div class="zone-hdr">
-          <span class="zone-title">2. Swarmory Host (Trusted Control Plane)</span>
-          <span class="zone-badge keys">Holds Secrets &amp; State</span>
-        </div>
+      <rect class="zone" x="794" y="16" width="250" height="534"/>
+      <text class="zone-title" x="808" y="38">External &amp; Persistent Storage</text>
 
-        <div class="node blue" id="node-core" data-node="core">
-          <div class="node-top">
-            <span class="node-name">Swarmory Core + HTTP Server</span>
-            <span class="node-tag">swarmory/core/</span>
-          </div>
-          <p class="node-desc">Tiny event-sourced referee. Knows zero git, chat, or Harbor — only logs, tokens, budgets, turns, and the plugin socket.</p>
-          <div class="chips">
-            <span class="chip strong">events.sqlite</span>
-            <span class="chip">HMAC auth</span>
-            <span class="chip">budgets</span>
-            <span class="chip">/act /deliver /read</span>
-            <span class="chip">/instruction.md /guide</span>
-          </div>
-          <div class="hook-strip" title="The 6 deterministic Extension hooks">
-            <div class="hook-pill">check_action</div>
-            <div class="hook-pill">apply_event</div>
-            <div class="hook-pill">route_event</div>
-            <div class="hook-pill">react</div>
-            <div class="hook-pill">wake_at</div>
-            <div class="hook-pill">read_state</div>
-          </div>
-        </div>
+      <rect class="zone" x="16" y="576" width="1028" height="126"/>
+      <text class="zone-title" x="30" y="598">Operator, Read-Only Viewer &amp; Offline Analysis</text>
 
-        <div class="node indigo" id="node-extensions" data-node="extensions">
-          <div class="node-top">
-            <span class="node-name">Modular Extensions (Kits + Custom .py)</span>
-            <span class="node-tag">swarmory/extensions/</span>
-          </div>
-          <p class="node-desc">Every feature is an extension plugged into the 6 rule hooks (+ <code>on_start</code>, <code>on_stop</code>, <code>before_tick</code>, <code>http_routes</code>).</p>
-          <div class="ext-group-row">
-            <div class="ext-box">
-              <div class="ext-box-title">Collaboration</div>
-              <div class="ext-list">channels · issues · git (store.git)<br>review · ui (Review Interfaces)</div>
-            </div>
-            <div class="ext-box">
-              <div class="ext-box-title">Auto-Guardrails</div>
-              <div class="ext-list">stagger (waves of 10) · wake<br>stall · winddown</div>
-            </div>
-            <div class="ext-box">
-              <div class="ext-box-title">Topology &amp; Search</div>
-              <div class="ext-list">isolate (share_every cadence)<br>fork_flush (fan-out + flush)</div>
-            </div>
-            <div class="ext-box">
-              <div class="ext-box-title">Verify &amp; Ops</div>
-              <div class="ext-list">verify (private / live_feedback)<br>jobs (Harbor) · compute</div>
-            </div>
-          </div>
-        </div>
+      <!-- Edges -->
+      <path class="edge" data-flows="llm,modal,ff" d="M 238 118 L 320 118"/>
+      <text class="edge-label" data-flows="llm,modal,ff" x="252" y="110">proxy_token</text>
 
-        <div class="sub-grid-2">
-          <div class="node amber" id="node-proxy" data-node="proxy">
-            <div class="node-top">
-              <span class="node-name">LLM &amp; Service Proxy</span>
-              <span class="node-tag">swarmory/proxy/</span>
-            </div>
-            <p class="node-desc">Holds all real API keys &amp; OAuth. Places USD hold → calls Anthropic/OpenAI/Gemini → charges exact LiteLLM cost. Strips web tools if <code>no_web</code>.</p>
-          </div>
+      <path class="edge" data-flows="llm,modal" d="M 730 118 L 810 118"/>
+      <text class="edge-label" data-flows="llm,modal" x="742" y="110">raw SSE</text>
 
-          <div class="node blue" id="node-launcher" data-node="launcher">
-            <div class="node-top">
-              <span class="node-name">AsyncLauncher</span>
-              <span class="node-tag">launcher.py</span>
-            </div>
-            <p class="node-desc">Spawns, monitors, and restarts workers on <code>op.add</code> / <code>op.restart</code> / <code>compute.resize</code> via either sandbox backend.</p>
-          </div>
-        </div>
-      </section>
+      <path class="edge" data-flows="llm,modal" d="M 525 162 L 525 224"/>
+      <text class="edge-label" data-flows="llm,modal" x="534" y="198">/internal/{hold,charge,pause}</text>
 
-      <!-- COLUMN 3: SANDBOXES & VERIFIER (UNTRUSTED / ISOLATED) -->
-      <section class="zone untrusted">
-        <div class="zone-hdr">
-          <span class="zone-title">3. Execution &amp; Grading (Isolated)</span>
-          <span class="zone-badge nokeys">Zero API Keys Inside</span>
-        </div>
+      <path class="edge" data-flows="coord,git,ff,traces,modal" d="M 238 258 L 320 258"/>
+      <text class="edge-label" data-flows="coord,git,ff,traces,modal" x="252" y="250">agent_token</text>
 
-        <div class="sub-grid-2">
-          <div class="node green" id="node-local" data-node="local">
-            <div class="node-top">
-              <span class="node-name">LocalSandbox</span>
-              <span class="node-tag">--sandbox local</span>
-            </div>
-            <p class="node-desc"><strong>Default.</strong> Plain OS subprocesses in temp folders. Zero Docker. Runs 30+ agents easily on a laptop.</p>
-          </div>
+      <path class="edge" data-flows="coord,git,ff,llm" d="M 416 292 L 416 322"/>
+      <path class="edge" data-flows="coord,git,ff" d="M 498 360 L 538 360"/>
+      <path class="edge" data-flows="coord,git,ff,llm" d="M 416 400 L 416 436"/>
+      <path class="edge" data-flows="traces" d="M 634 292 L 634 436"/>
 
-          <div class="node green" id="node-harbor" data-node="harbor">
-            <div class="node-top">
-              <span class="node-name">HarborSandbox</span>
-              <span class="node-tag">38 backends</span>
-            </div>
-            <p class="node-desc">Docker, Modal, Daytona, E2B, GKE, EC2 via Harbor <code>EnvironmentFactory</code> + fail-closed <code>NetworkPolicy</code>.</p>
-          </div>
-        </div>
+      <path class="edge dashed" data-flows="modal" d="M 498 474 L 810 340"/>
+      <text class="edge-label" data-flows="modal" x="742" y="425">backup_to()</text>
 
-        <div class="node green" id="node-worker" data-node="worker">
-          <div class="node-top">
-            <span class="node-name">Inside Every Agent (worker.py + Harness)</span>
-            <span class="node-tag">sleep at $0</span>
-          </div>
-          <p class="node-desc">Thin stdlib turn loop wrapping <code>claude-code</code>, <code>codex</code>, or <code>agy</code>. Sleeps between waking events; never polls.</p>
-          <div class="chips">
-            <span class="chip strong">$SWARMORY_DIR/instruction.md</span>
-            <span class="chip">guide.md (role + actions)</span>
-            <span class="chip">git checkout (store.git)</span>
-            <span class="chip">SWARMORY_TOKEN (session-fenced)</span>
-            <span class="chip">SWARMORY_PROXY_URL</span>
-          </div>
-        </div>
+      <path class="edge" data-flows="git,ff" d="M 730 360 L 810 232"/>
+      <text class="edge-label" data-flows="git,ff" x="738" y="305">merge-tree</text>
 
-        <div class="node green" id="node-verifier" data-node="verifier">
-          <div class="node-top">
-            <span class="node-name">Harbor Verifier Bridge</span>
-            <span class="node-tag">verifier.py</span>
-          </div>
-          <p class="node-desc">Grades a git commit in a fresh <code>NO_NETWORK</code> Harbor container: applies <code>git diff-tree refs/seed &lt;sha&gt;</code> → runs Harbor's <code>Verifier.verify()</code> → returns <code>reward.json</code>.</p>
-          <div class="chips">
-            <span class="chip">private: once at on_stop</span>
-            <span class="chip">live_feedback: verify.submit</span>
-            <span class="chip">separate verifier image</span>
-          </div>
-        </div>
-      </section>
-    </div>
+      <path class="edge dashed" data-flows="git,ff,modal" d="M 238 386 L 810 474"/>
+      <text class="edge-label" data-flows="git,ff,modal" x="256" y="422">NO_NETWORK · delta sync</text>
+
+      <path class="edge" data-flows="traces,modal" d="M 320 618 L 416 534"/>
+      <text class="edge-label" data-flows="traces,modal" x="260" y="564">ViewToken (RO 403 writes)</text>
+
+      <path class="edge dashed" data-flows="traces" d="M 898 400 L 898 618"/>
+      <text class="edge-label" data-flows="traces" x="906" y="544">export / explain / fork</text>
+
+      <!-- Nodes: Sandboxes -->
+      <g class="node" data-id="agents" data-flows="llm,coord,git,ff,traces,modal">
+        <rect x="32" y="66" width="206" height="106"/>
+        <text class="title" x="46" y="90">Agents (2..250+)</text>
+        <text class="sub" x="46" y="109">claude -p · codex exec · agy -p</text>
+        <text class="sub" x="46" y="126">local OR 38 Harbor backends</text>
+        <text class="sub" x="46" y="143">cached overlay + stdlib CLI</text>
+        <text class="sub" x="46" y="160">NetworkPolicy(ALLOWLIST)</text>
+      </g>
+
+      <g class="node" data-id="agent_cli" data-flows="coord,git,ff,traces">
+        <rect x="32" y="206" width="206" height="104"/>
+        <text class="title" x="46" y="230">Worker Loop &amp; Traces</text>
+        <text class="sub" x="46" y="249">GET /instruction.md &amp; /guide</text>
+        <text class="sub" x="46" y="266">GET /deliver (sleep at $0)</text>
+        <text class="sub" x="46" y="283">in-place git (.git/info/exclude)</text>
+        <text class="sub" x="46" y="300">live traces · fork_flush reset</text>
+      </g>
+
+      <g class="node" data-id="verifier" data-flows="git,ff,modal">
+        <rect x="32" y="344" width="206" height="98"/>
+        <text class="title" x="46" y="368">Harbor Verifier Containers</text>
+        <text class="sub" x="46" y="387">verifier.py → Harbor Verifier</text>
+        <text class="sub" x="46" y="404">git diff-tree refs/seed &lt;sha&gt;</text>
+        <text class="sub" x="46" y="421">NO_NETWORK · reward.json</text>
+      </g>
+
+      <!-- Nodes: Proxy -->
+      <g class="node" data-id="proxy" data-flows="llm,ff,modal">
+        <rect x="320" y="88" width="410" height="74" style="stroke:#fb7185;"/>
+        <text class="title" x="336" y="110">swarmory/proxy/ — Minimal-Mutation Async Relay</text>
+        <text class="sub" x="336" y="128">Starlette + httpx · LiteLLM pricing · no_web policy · /svc/*</text>
+        <text class="sub" x="336" y="145">incremental UsageExtractor · shield(post_charge) · OAuth &lt;=10</text>
+      </g>
+
+      <!-- Nodes: Server -->
+      <g class="node" data-id="http_shell" data-flows="llm,coord,git,ff,traces,modal">
+        <rect x="320" y="224" width="410" height="68" style="stroke:#34d399;"/>
+        <text class="title" x="336" y="246">swarmory/server.py — Async Starlette + WakeupHub</text>
+        <text class="sub" x="336" y="264">/act · /deliver · /instruction.md · /guide · /state/{ext} · /op</text>
+        <text class="sub" x="336" y="280">/internal/* (proxy_auth) · /api/* (RO ViewToken) · http_routes</text>
+      </g>
+
+      <g class="node" data-id="core" data-flows="llm,coord,git,ff,modal">
+        <rect x="320" y="322" width="178" height="78" style="stroke:#60a5fa;"/>
+        <text class="title" x="334" y="344">core/ (sync log &amp; runtime)</text>
+        <text class="sub" x="334" y="362">event_log · auth · budgets</text>
+        <text class="sub" x="334" y="378">check_action · apply_event</text>
+        <text class="sub" x="334" y="393">route_event · react · wake_at</text>
+      </g>
+
+      <g class="node" data-id="extensions" data-flows="coord,git,ff">
+        <rect x="538" y="322" width="192" height="78" style="stroke:#a78bfa;"/>
+        <text class="title" x="552" y="344">14 Built-in Extensions + Custom</text>
+        <text class="sub" x="552" y="362">channels · issues · git · ui</text>
+        <text class="sub" x="552" y="378">verify · fork_flush · isolate</text>
+        <text class="sub" x="552" y="393">review · jobs · compute · pacing</text>
+      </g>
+
+      <g class="node" data-id="sqlite_wal" data-flows="coord,git,ff,llm,modal">
+        <rect x="320" y="436" width="178" height="82"/>
+        <text class="title" x="334" y="458">Local events.sqlite</text>
+        <text class="sub" x="334" y="476">WAL · synchronous=NORMAL</text>
+        <text class="sub" x="334" y="492">event_topics WITHOUT ROWID</text>
+        <text class="sub" x="334" y="508">indexed team_seq cursor</text>
+      </g>
+
+      <g class="node" data-id="traces_store" data-flows="traces">
+        <rect x="538" y="436" width="192" height="82"/>
+        <text class="title" x="552" y="458">traces.sqlite (Trace Search)</text>
+        <text class="sub" x="552" y="476">live normalized JSONL</text>
+        <text class="sub" x="552" y="492">in-memory (count, bytes) quota</text>
+        <text class="sub" x="552" y="508">GET /api/traces?q=...</text>
+      </g>
+
+      <!-- Nodes: External & Storage -->
+      <g class="node" data-id="upstreams" data-flows="llm,modal">
+        <rect x="810" y="74" width="218" height="88"/>
+        <text class="title" x="824" y="96">Model Upstreams &amp; /svc/*</text>
+        <text class="sub" x="824" y="114">Anthropic · OpenAI · Gemini</text>
+        <text class="sub" x="824" y="130">async LiteLLM pricing + unpriced</text>
+        <text class="sub" x="824" y="146">vLLM / [[proxy_service]] APIs</text>
+      </g>
+
+      <g class="node" data-id="git_store" data-flows="git,ff">
+        <rect x="810" y="190" width="218" height="96"/>
+        <text class="title" x="824" y="212">Bare store.git + seed.bundle</text>
+        <text class="sub" x="824" y="230">1 ref/agent: refs/agents/*/head</text>
+        <text class="sub" x="824" y="246">bare merge-tree + atomic main</text>
+        <text class="sub" x="824" y="262">gc.auto=0 · Semaphore(16)</text>
+        <text class="sub" x="824" y="278">views/&lt;team&gt;.git under isolate</text>
+      </g>
+
+      <g class="node" data-id="volume" data-flows="modal,traces">
+        <rect x="810" y="314" width="218" height="86"/>
+        <text class="title" x="824" y="336">Modal Volume / Backup Dir</text>
+        <text class="sub" x="824" y="354">periodic sqlite3.backup()</text>
+        <text class="sub" x="824" y="370">atomic os.replace() + on end</text>
+        <text class="sub" x="824" y="386">NOT mounted on proxy or agents</text>
+      </g>
+
+      <g class="node" data-id="launcher" data-flows="modal,git,ff">
+        <rect x="810" y="428" width="218" height="96"/>
+        <text class="title" x="824" y="450">AsyncLauncher + HarborSandbox</text>
+        <text class="sub" x="824" y="468">2s preflight · Local or Harbor</text>
+        <text class="sub" x="824" y="484">stagger waves (10 / 30s)</text>
+        <text class="sub" x="824" y="500">live op.{add,remove,restart}</text>
+        <text class="sub" x="824" y="516">shielded 0-leak teardown</text>
+      </g>
+
+      <!-- Bottom Bar: Viewer, CLI, Tools -->
+      <g class="node" data-id="viewer" data-flows="traces,modal">
+        <rect x="32" y="612" width="310" height="74"/>
+        <text class="title" x="46" y="634">Read-Only Web Viewer &amp; Review Interfaces</text>
+        <text class="sub" x="46" y="652">ui.fact · ui.publish (window.swarmory) · diffs · traces</text>
+        <text class="sub" x="46" y="668">True RO offline mode · ViewToken RO (403 writes)</text>
+      </g>
+
+      <g class="node" data-id="cli" data-flows="coord,git,ff,modal">
+        <rect x="374" y="612" width="310" height="74"/>
+        <text class="title" x="388" y="634">CLI &amp; Stdlib MCP (Progressive Missions)</text>
+        <text class="sub" x="388" y="652">instruction.md · swarmory.toml · task.toml · --sandbox</text>
+        <text class="sub" x="388" y="668">run · status · view · mcp · steer · diff · apply · check</text>
+      </g>
+
+      <g class="node" data-id="tools" data-flows="traces,git">
+        <rect x="716" y="612" width="312" height="74"/>
+        <text class="title" x="730" y="634">Offline Research Tools (swarmory/tools/)</text>
+        <text class="sub" x="730" y="652">explain (seen_cursor) · fork (SQLite + git rewind)</text>
+        <text class="sub" x="730" y="668">compare (equal-budget *.score + comms) · trajectories</text>
+      </g>
+    </svg>
   </div>
 
-  <!-- RIGHT INSPECTOR -->
-  <aside class="inspector" id="inspector">
-    <div class="insp-eyebrow" id="inspEyebrow">Component Inspector</div>
-    <h2 class="insp-title" id="inspTitle">Swarmory Core + HTTP Server</h2>
-    <p class="insp-eli5" id="inspEli5"></p>
-    <div class="insp-sec">
-      <h4>What It Owns &amp; How It Behaves</h4>
-      <ul id="inspBehavior"></ul>
-    </div>
-    <div class="insp-sec">
-      <h4>Connected Wires</h4>
-      <ul id="inspWires"></ul>
-    </div>
-    <div class="insp-sec">
-      <h4>Source Files</h4>
-      <ul id="inspFiles"></ul>
-    </div>
+  <aside id="inspector">
+    <h2 id="ins-title">Click any component</h2>
+    <div class="meta-row" id="ins-tags"></div>
+    <p id="ins-desc">Select a node in the diagram to inspect its exact modules, contracts, and security boundaries, or use the flow buttons above to trace a request path.</p>
+    <h3>Key Details</h3>
+    <ul id="ins-list">
+      <li>Pure sync core: zero <code>git</code>, <code>harbor</code>, or HTTP imports.</li>
+      <li>38 Harbor sandboxes + zero-Docker <code>--sandbox local</code> through one <code>AsyncLauncher</code>.</li>
+      <li>3 kits: <code>default</code> (channels, issues, git, ui), <code>eval</code> (isolate, verify, <code>no_web</code>), and <code>fork-and-flush</code> (+ auto pacing: <code>wake</code>, <code>stagger</code>, <code>winddown</code> at 3 min, <code>stall</code>).</li>
+    </ul>
   </aside>
-</main>
-
-<!-- BOTTOM REFERENCE STRIP -->
-<section class="bottom-grid">
-  <div class="ref-card">
-    <h3>Progressive Mission Folder (One Format)</h3>
-    <p>Every folder level works with the exact same <code>swarmory run &lt;path&gt;</code> command. Harbor files never collide with Swarmory files.</p>
-    <pre class="tree">my-mission/
-├── <span class="t-green">instruction.md</span>          <span class="t-dim"># Goal (Harbor standard; always in agent prompt + $SWARMORY_DIR)</span>
-├── <span class="t-blue">swarmory.toml</span>           <span class="t-dim"># Optional: kit, [[team]], [[agent]] roles, [[extension]], [sandbox]</span>
-├── <span class="t-dim">src/ ...</span>                <span class="t-dim"># Optional: starter repo seeded into store.git</span>
-├── <span class="t-amber">environment/Dockerfile</span>  <span class="t-dim"># Optional: custom Harbor container image &amp; pre-baked data</span>
-├── <span class="t-amber">task.toml</span>               <span class="t-dim"># Optional: Harbor task spec + [metadata.swarmory]</span>
-└── <span class="t-amber">tests/test.sh</span>           <span class="t-dim"># Optional: Harbor verifier (auto-enables verify extension)</span></pre>
-  </div>
-
-  <div class="ref-card">
-    <h3>The 10 Extension Hooks (Plain English)</h3>
-    <p>Core stays tiny (~650 LOC logic) because all features plug into these two small surfaces:</p>
-    <table class="mini">
-      <thead><tr><th>Hook</th><th>When it runs &amp; what it does</th></tr></thead>
-      <tbody>
-        <tr><td><code>check_action</code></td><td>Before commit — allow or reject any agent action (even another extension's).</td></tr>
-        <tr><td><code>apply_event</code></td><td>On every commit &amp; replay — fold event into in-memory state.</td></tr>
-        <tr><td><code>route_event</code></td><td>After commit — pick visible topics, per-team seqs, and who wakes up.</td></tr>
-        <tr><td><code>react</code></td><td>After commit — automatically emit follow-up events (nudges, shares, warnings).</td></tr>
-        <tr><td><code>wake_at</code></td><td>On <code>/deliver</code> — return earliest tick to wake agent, or <code>None</code> to keep parked.</td></tr>
-        <tr><td><code>read_state</code></td><td>On <code>swarmory read &lt;ext&gt;</code> &amp; viewer — return read-only JSON snapshot.</td></tr>
-        <tr><td><code>on_start / on_stop</code></td><td>Server boot/shutdown — background loops, git init, final Harbor grading.</td></tr>
-        <tr><td><code>before_tick / http_routes</code></td><td>Hold lockstep ticks / mount custom HTTP routes (e.g. <code>/git/*</code>).</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="ref-card">
-    <h3>Clean Ownership Boundary (Swarmory vs. Harbor)</h3>
-    <p>Zero duplicate container drivers, zero duplicate verifiers, zero overlap in config schemas:</p>
-    <table class="mini">
-      <thead><tr><th>Concern</th><th>Owner</th><th>Why</th></tr></thead>
-      <tbody>
-        <tr><td>Container lifecycle &amp; egress</td><td><strong>Harbor</strong></td><td><code>EnvironmentFactory</code> gives 38 backends + fail-closed <code>NetworkPolicy</code>.</td></tr>
-        <tr><td>Grading &amp; reward parsing</td><td><strong>Harbor</strong></td><td><code>Verifier.verify()</code> runs <code>tests/test.sh</code> &amp; parses <code>reward.json</code>.</td></tr>
-        <tr><td>Multi-agent teams &amp; roles</td><td><strong>Swarmory</strong></td><td><code>[[team]]</code>, <code>[[agent]]</code> (<code>role</code>, <code>private_prompt</code>, <code>actions</code>).</td></tr>
-        <tr><td>Shared git, chat, issues, UI</td><td><strong>Swarmory</strong></td><td>Extensions on one replayable SQLite log + bare <code>store.git</code>.</td></tr>
-        <tr><td>Budgets &amp; API key isolation</td><td><strong>Swarmory</strong></td><td>Host LLM proxy holds keys, enforces USD holds/charges &amp; <code>no_web</code>.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</section>
+</div>
 
 <script>
-const NODES = {
-  mission: {
-    eyebrow: "Input Layer",
-    title: "Progressive Mission Folder",
-    eli5: "One folder format that scales from a single markdown goal all the way up to a full Harbor benchmark task with custom Dockerfiles and hidden verifiers.",
-    behavior: [
-      "<code>instruction.md</code> (Harbor standard) is served read-only via <code>/instruction.md</code> into every agent's <code>$SWARMORY_DIR/instruction.md</code> AND inlined into their first prompt. It stays out of <code>store.git</code> so your target repo's git diff and byte-count checks stay clean.",
-      "<code>swarmory.toml</code> (optional) declares kits, <code>[[team]]</code> branches, <code>[[agent]]</code> roles/models/private prompts/action allowlists, extra <code>[[extension]]</code> blocks, budgets, and <code>[sandbox]</code> packages.",
-      "<code>environment/Dockerfile</code> (optional) gives agents a custom container without even needing <code>task.toml</code>.",
-      "<code>task.toml</code> + <code>tests/test.sh</code> (optional) makes it a standard Harbor task (passes <code>harbor lint</code> &amp; <code>harbor run</code>) and auto-attaches the <code>verify</code> extension."
-    ],
-    wires: [
-      "<strong>Out → CLI:</strong> <code>prepare_run_config()</code> inspects the folder and merges CLI overrides (<code>--goal</code>, <code>--agents</code>, <code>--config</code>, <code>--sandbox</code>, <code>--budget</code>)."
-    ],
-    files: [
-      "<code>swarmory/cli.py</code> (progressive loader)",
-      "<code>swarmory/config.py</code> (<code>swarmory.toml</code> + kit expansion)",
-      "<code>missions/build/</code>, <code>missions/golf/</code>, <code>missions/eval-factory/</code>"
+const INFO = {
+  agents: {
+    title: "Local or Harbor Agent Sandboxes",
+    tags: [["zero secrets", "sec"], ["38 Harbor backends", "ok"], ["2..250+ agents", ""]],
+    desc: "Each agent runs headless Claude Code (claude -p), Codex (codex exec), or Agy (agy -p) in a local subprocess (--sandbox local) or any Harbor EnvironmentFactory backend (docker, modal, daytona, e2b, podman, gke, ec2, ...).",
+    items: [
+      "Cached content-addressed overlay Dockerfile layers only the requested CLIs + [sandbox] apt/pip/run/env onto the mission's environment/Dockerfile (or python:3.12-slim).",
+      "Uploads pure-stdlib swarmory into /opt/swarmory in <50 ms so Swarmory edits never bust the image cache.",
+      "Harbor NetworkPolicy(ALLOWLIST) restricts container egress to server and proxy hosts only (fail-closed when no_web=true)."
     ]
   },
-  cli: {
-    eyebrow: "Entry Point",
-    title: "CLI & MCP Control Surface",
-    eli5: "The steering wheel you (or another AI agent via MCP) use to start runs, steer live teams, inspect status, and apply landed git commits back to your workspace.",
-    behavior: [
-      "Starts three things in one command: the Swarmory HTTP Server, the LLM Proxy, and <code>AsyncLauncher</code> (or deploys server + proxy to Modal when <code>--sandbox modal</code>).",
-      "Auto-injects the 4 guardrail extensions (<code>stagger</code>, <code>wake</code>, <code>stall</code>, <code>winddown</code>) unless overridden in <code>swarmory.toml</code>.",
-      "If a Harbor task has starter files baked only inside its Docker image, extracts them once at boot into <code>store.git</code> (<code>bootstrap_task_seed</code>).",
-      "Agent-side commands (<code>swarmory act</code>, <code>inbox</code>, <code>read</code>) use pure Python stdlib (~22ms startup) so containers need zero heavy dependencies."
-    ],
-    wires: [
-      "<strong>In ← Mission Folder:</strong> reads <code>instruction.md</code>, <code>swarmory.toml</code>, <code>task.toml</code>.",
-      "<strong>Out → Core / Proxy / Launcher:</strong> boots local uvicorn servers or Modal cloud app."
-    ],
-    files: [
-      "<code>swarmory/cli.py</code>",
-      "<code>swarmory/mcp.py</code> (14-tool stdio MCP server)",
-      "<code>swarmory/sandboxes/modal_cloud.py</code>"
-    ]
-  },
-  viewer: {
-    eyebrow: "Human Interface",
-    title: "Live Viewer & Review Interfaces",
-    eli5: "Your live window into the swarm: watch chat, issues, git diffs, spend, and custom HTML dashboards agents publish for you — or scrub backward through the SQLite log.",
-    behavior: [
-      "Reads live state from the running server (or offline directly from <code>events.sqlite</code> + <code>store.git</code> after the run ends).",
-      "Displays agent-curated facts (<code>ui.fact</code>) and versioned Review Interfaces (<code>ui.publish</code>) inside a sandboxed iframe with a read-only <code>window.swarmory</code> bridge.",
-      "Supports human-in-the-loop proposals (<code>swarmory.propose()</code>) that require your click before sending an <code>op.steer</code>."
-    ],
-    wires: [
-      "<strong>In ← Core &amp; Extensions:</strong> reads <code>events.sqlite</code>, <code>read_state()</code> snapshots, <code>store.git</code> diffs, and <code>/instruction.md</code>.",
-      "<strong>Out → Core:</strong> operator <code>steer</code> / <code>stop</code> / <code>budget</code> actions."
-    ],
-    files: [
-      "<code>swarmory/viewer/server.py</code>",
-      "<code>swarmory/viewer/view.html</code>",
-      "<code>swarmory/reader.py</code>"
-    ]
-  },
-  core: {
-    eyebrow: "Trusted Kernel",
-    title: "Swarmory Core + HTTP Server",
-    eli5: "A tiny, rock-solid referee + append-only notebook. Core doesn't know what chat, git, issues, or Harbor are — it just records events, checks tokens/budgets, wakes agents, and calls extension hooks.",
-    behavior: [
-      "<strong>EventLog:</strong> single SQLite WAL database (<code>events.sqlite</code>) + indexed <code>event_topics</code> table for O(1) cursor-based inbox delivery.",
-      "<strong>Auth:</strong> session-fenced HMAC tokens (<code>agent.session.sig</code>). Restarting an agent bumps its session counter, immediately invalidating old containers with 403.",
-      "<strong>Budgets:</strong> tracks multi-axis caps (<code>usd</code>, <code>tokens</code>, <code>ticks</code>) with in-flight USD holds so parallel agents can't race past your dollar cap.",
-      "<strong>Deterministic Replay:</strong> restarting the server replays <code>events.sqlite</code> through every extension's <code>apply_event()</code> to rebuild exact state.",
-      "<strong>Guide Generator:</strong> serves per-agent <code>/guide</code> tailored to that agent's role, teammates, enabled extensions, and allowed <code>actions</code>."
-    ],
-    wires: [
-      "<strong>In ← Workers:</strong> <code>/act</code>, <code>/deliver</code>, <code>/read/{ext}</code>, <code>/heartbeat</code>, <code>/turn_end</code>, <code>/instruction.md</code>, <code>/guide</code>.",
-      "<strong>In ← Proxy:</strong> <code>/internal/hold</code>, <code>/internal/charge</code>, <code>/internal/pause</code>.",
-      "<strong>Bidirectional ↔ Extensions:</strong> dispatches the 6 pure hooks + 4 lifecycle/HTTP hooks."
-    ],
-    files: [
-      "<code>swarmory/core/runtime.py</code>, <code>extensions.py</code>, <code>event_log.py</code>, <code>auth.py</code>, <code>budgets.py</code>",
-      "<code>swarmory/server.py</code>, <code>swarmory/guide.py</code>"
-    ]
-  },
-  extensions: {
-    eyebrow: "Pluggable Behavior Layer",
-    title: "Modular Extensions (Kits + Custom .py)",
-    eli5: "Every real feature in Swarmory is an extension cartridge plugged into Core. A Kit (default, eval, fork-and-flush) is just a preset list of extensions.",
-    behavior: [
-      "<strong>Collaboration:</strong> <code>channels</code> (rooms/DMs), <code>issues</code> (task board with leases), <code>git</code> (bare <code>store.git</code> + HTTP <code>/git/*</code> + landing), <code>review</code> (peer approvals gating <code>git.land</code>), <code>ui</code> (facts + HTML Review Interfaces).",
-      "<strong>Auto-Guardrails:</strong> <code>stagger</code> (wakes 30+ agents in waves of 10), <code>wake</code> (turn pacing), <code>stall</code> (heartbeat/activity watchdog), <code>winddown</code> (wrap-up notice at 3 min / 2 ticks / 90% budget).",
-      "<strong>Topology &amp; Search:</strong> <code>isolate</code> (hard cross-team walls + periodic <code>share_every</code> syncs), <code>fork_flush</code> (parallel branch exploration + winner promotion + context flush).",
-      "<strong>Verification &amp; Compute:</strong> <code>verify</code> (private end-of-run grading OR <code>live_feedback</code> scoreboard), <code>jobs</code> (Harbor job runner), <code>compute</code> (live CPU/RAM/GPU resize)."
-    ],
-    wires: [
-      "<strong>In ← Core:</strong> receives every event via <code>apply_event</code>, vets actions via <code>check_action</code>, controls delivery via <code>route_event</code> &amp; <code>wake_at</code>.",
-      "<strong>Out → Verifier:</strong> <code>verify</code> calls <code>verifier.py</code>; <code>git</code> serves <code>/git/*</code> directly to agents."
-    ],
-    files: [
-      "<code>swarmory/extensions/*.py</code> (14 built-in extensions)",
-      "<code>swarmory/kits/{default,eval,fork-and-flush}.toml</code>"
-    ]
-  },
-  proxy: {
-    eyebrow: "Security & Cost Boundary",
-    title: "LLM & External Service Proxy",
-    eli5: "The vault on your host machine. Agents NEVER hold real Anthropic/OpenAI/Gemini API keys — they send a scoped proxy token here, and the proxy checks budget, strips web tools if locked down, and forwards the call.",
-    behavior: [
-      "Before forwarding any LLM call, asks Core for an in-flight USD hold (<code>/internal/hold</code>). If over budget, returns 402 immediately.",
-      "Prices exact token usage via LiteLLM and posts <code>/internal/charge</code> into <code>events.sqlite</code>.",
-      "When <code>no_web = true</code>, strips provider-side web search / fetch / hosted tools from requests.",
-      "Can also proxy configured external APIs (<code>/svc/&lt;name&gt;</code>) with host-injected credentials and method/path allowlists."
-    ],
-    wires: [
-      "<strong>In ← Agents:</strong> HTTP LLM calls carrying <code>SWARMORY_PROXY_TOKEN</code>.",
-      "<strong>Out → Providers:</strong> Anthropic, OpenAI, Gemini, or custom <code>--upstream-proxy</code>.",
-      "<strong>Out → Core:</strong> <code>/internal/hold</code>, <code>/internal/charge</code>, <code>/internal/pause</code>."
-    ],
-    files: [
-      "<code>swarmory/proxy/server.py</code>",
-      "<code>swarmory/proxy/pricing.py</code>"
-    ]
-  },
-  launcher: {
-    eyebrow: "Process & Container Orchestrator",
-    title: "AsyncLauncher",
-    eli5: "The fleet manager. It spawns every agent using whichever sandbox backend you chose, watches for crashes, and cleanly restarts containers when you add/restart agents or resize compute.",
-    behavior: [
-      "Single unified launcher path used identically for local runs, Docker runs, and inside the Modal cloud server.",
-      "Handles <code>op.add</code>, <code>op.remove</code>, and <code>op.restart</code> (including <code>fork_flush</code> round resets and <code>compute.resize</code> hardware changes).",
-      "Race-free shutdown lock ensures in-flight container startups are always torn down cleanly with zero leaked containers."
-    ],
-    wires: [
-      "<strong>In ← Core:</strong> receives operator callbacks (<code>reconcile_op</code>) and reads agent configs/tokens.",
-      "<strong>Out → LocalSandbox or HarborSandbox:</strong> calls <code>start()</code> / <code>stop()</code> per agent."
-    ],
-    files: [
-      "<code>swarmory/launcher.py</code>",
-      "<code>swarmory/sandboxes/__init__.py</code>"
-    ]
-  },
-  local: {
-    eyebrow: "Zero-Docker Execution (Default)",
-    title: "LocalSandbox (--sandbox local)",
-    eli5: "Fast, zero-Docker local execution. Each agent is just a normal OS subprocess in its own temp directory — ideal for fast iteration and running 30+ agents on a Mac.",
-    behavior: [
-      "Default when you omit <code>--sandbox</code>. Does NOT invoke Harbor to spawn agents.",
-      "Spawns <code>python -m swarmory.worker</code> in <code>runs/&lt;id&gt;/agents/&lt;name&gt;/work</code> with a scrubbed environment (zero raw provider API keys).",
-      "30 agents sit idle waiting on HTTP responses most of the time, so your Mac handles them easily (API rate limits are the real cap).",
-      "Tradeoff: no container wall and no custom Dockerfile packages."
-    ],
-    wires: [
-      "<strong>In ← AsyncLauncher:</strong> <code>start(spec)</code> / <code>stop(sid)</code>.",
-      "<strong>Spawns → Agent Worker:</strong> local subprocess."
-    ],
-    files: [
-      "<code>swarmory/sandboxes/local.py</code>"
-    ]
-  },
-  harbor: {
-    eyebrow: "Container & Cloud Execution",
-    title: "HarborSandbox (38 Backends)",
-    eli5: "One thin adapter wrapping Harbor's EnvironmentFactory so Swarmory gets Docker, Modal, Daytona, E2B, Podman, GKE, EC2, and 30+ other sandboxes for free.",
-    behavior: [
-      "Caches a lightweight overlay Dockerfile adding the requested agent harnesses (<code>claude-code</code>, <code>codex</code>, <code>agy</code>) on top of the mission's base image.",
-      "Uploads the pure-stdlib <code>swarmory</code> package in &lt;50ms and enforces non-root <code>[agent] user</code> permissions.",
-      "Applies fail-closed <code>NetworkPolicy(ALLOWLIST)</code> when <code>no_web = true</code> — containers can ONLY reach the Swarmory server &amp; proxy (e.g., <code>host.docker.internal</code>), blocking the public internet.",
-      "Merges <code>[sandbox]</code> packages and per-agent <code>resources</code> / <code>compute.resize</code> CPU/RAM/GPU overrides."
-    ],
-    wires: [
-      "<strong>In ← AsyncLauncher:</strong> <code>start(spec)</code> / <code>stop(sid)</code>.",
-      "<strong>Spawns → Agent Worker:</strong> isolated container running <code>worker.py</code>."
-    ],
-    files: [
-      "<code>swarmory/sandboxes/harbor.py</code>",
-      "<code>swarmory/sandboxes/modal_cloud.py</code>"
-    ]
-  },
-  worker: {
-    eyebrow: "Agent Runtime (Untrusted)",
-    title: "Inside Every Agent (worker.py + Harness)",
-    eli5: "What actually runs for each agent. A tiny stdlib loop that sleeps at $0 until an event wakes it, then runs one turn of Claude Code / Codex / Agy.",
-    behavior: [
-      "Fetches <code>/instruction.md</code> → <code>$SWARMORY_DIR/instruction.md</code> and <code>/guide</code> → <code>$SWARMORY_DIR/guide.md</code> (always readable, never committed to git).",
-      "Checks out the team branch from <code>store.git</code> in-place, preserving pre-baked image data/<code>.venv</code> via <code>.git/info/exclude</code>.",
-      "Blocks on long-poll <code>/deliver</code> at $0 cost. Wakes only on relevant events (DMs, @mentions, channel posts, steer, or round start), runs one harness turn, streams traces back, and calls <code>/turn_end</code>.",
-      "On a <code>fork_flush.round</code> event, resets the workspace to the promoted trunk and flushes the harness conversation session."
-    ],
-    wires: [
-      "<strong>Out → Core:</strong> <code>/deliver</code>, <code>/act</code>, <code>/read</code>, <code>/heartbeat</code>, <code>/turn_end</code>, <code>/git/*</code>.",
-      "<strong>Out → Proxy:</strong> all LLM API traffic via <code>SWARMORY_PROXY_URL</code>."
-    ],
-    files: [
-      "<code>swarmory/worker.py</code>",
-      "<code>swarmory/harnesses/{claude_code,codex,agy,mock}.py</code>"
+  agent_cli: {
+    title: "AgentWorker & Stdlib AgentClient",
+    tags: [["sleep at $0", "ok"], ["in-place git", "ok"], ["live traces", ""]],
+    desc: "Drives each agent's sleep/wake turn loop, heartbeats, in-place git checkout, and live normalized trace streaming.",
+    items: [
+      "Fetches /instruction.md to $SWARMORY_DIR/instruction.md (inlined into first prompt, never pollutes store.git) and /guide tailored to the agent's role & allowed actions.",
+      "Checks out the team branch in place inside SWARMORY_WORKDIR while adding pre-baked .venv/datasets to .git/info/exclude.",
+      "On fork_flush.round, resets workspace to promoted main and flushes the harness conversation session."
     ]
   },
   verifier: {
-    eyebrow: "Isolated Grading",
-    title: "Harbor Verifier Bridge (verifier.py)",
-    eli5: "Harbor's own Verifier grades a live single-agent container. Since Swarmory agents push git commits, this thin bridge puts a commit's diff into a fresh no-internet Harbor container and calls Harbor's Verifier directly.",
-    behavior: [
-      "Starts a brand-new <code>NO_NETWORK</code> Harbor container (supporting separate verifier images via <code>environment_mode = 'separate'</code>).",
-      "Computes <code>git diff-tree refs/seed &lt;sha&gt;</code> (handles adds, edits, deletes, symlinks, dir↔file swaps) and applies ONLY that delta so pre-baked image datasets stay intact.",
-      "Delegates grading to <code>harbor.verifier.Verifier.verify()</code>, which uploads <code>/tests</code>, runs <code>tests/test.sh</code>, and parses <code>/logs/verifier/reward.json</code>.",
-      "<strong>Private mode (default):</strong> runs once at <code>on_stop</code>; scores hidden from agents. <strong>Live scoreboard (<code>live_feedback = true</code>):</strong> runs on <code>verify.submit</code>, returns numeric score only, and auto-lands commits that beat the best."
-    ],
-    wires: [
-      "<strong>In ← verify extension:</strong> called with <code>(task_dir, store.git, commit_sha)</code>.",
-      "<strong>Out → Core log:</strong> <code>verify</code> extension writes numeric-only <code>verify.score</code> event (never test stdout)."
-    ],
-    files: [
-      "<code>swarmory/verifier.py</code> (Harbor bridge)",
-      "<code>swarmory/extensions/verify.py</code> (private / live scoreboard extension)"
+    title: "Harbor Verifier Containers (verifier.py)",
+    tags: [["NO_NETWORK", "sec"], ["Harbor Verifier", "ok"], ["private / live_feedback", "ext"]],
+    desc: "Thin bridge from Swarmory git commits to harbor.verifier.Verifier: starts a fresh no-internet Harbor container, syncs only the commit diff, and parses /logs/verifier/reward.json.",
+    items: [
+      "Applies git diff-tree refs/seed <sha> (adds, edits, deletes, symlinks, dir-to-file) without wiping pre-baked image data, and supports Harbor environment_mode='separate'.",
+      "Private mode (live_feedback=false, default): verify.submit disabled, scores hidden from agents, graded once in on_stop.",
+      "Live scoreboard mode (live_feedback=true): agents call verify.submit, receive numeric score only (never test stdout), and commits that beat the best auto-land on the branch."
+    ]
+  },
+  proxy: {
+    title: "Minimal-Mutation Async LLM & Service Proxy",
+    tags: [["Volume-FREE", "sec"], ["LLM & /svc keys ONLY", "sec"], ["no_web policy", "ok"]],
+    desc: "Stateless Starlette + httpx pass-through relay authenticating /internal/hold BEFORE any OAuth refresh or upstream signing.",
+    items: [
+      "Provider-side WebSearch works via proxy when no_web=false; --no-web or kit='eval' strips web_search*/web_fetch* tools.",
+      "Async LiteLLM cache-aware pricing + explicit unpriced counters; asyncio.shield(post_charge) commits before SSE EOF.",
+      "[[proxy_service]] exposes external APIs (and remote HTTP/SSE MCPs) at $SWARMORY_PROXY_URL/svc/<name> with host-injected credentials."
+    ]
+  },
+  http_shell: {
+    title: "Unified Async Server Shell",
+    tags: [["Starlette", "ok"], ["WakeupHub", ""], ["max_containers=1", "sec"]],
+    desc: "Wraps pure sync Runtime in async Starlette with per-topic and per-agent asyncio.Event wakeups bridged via loop.call_soon_threadsafe.",
+    items: [
+      "Zero race conditions: /deliver captures Event handles before querying SQLite event_topics.",
+      "Strict auth separation: agent tokens (/act, /deliver, /instruction.md, /guide), op token (/op), RO ViewToken (/api/*, 403 on writes), proxy_auth (/internal/*).",
+      "Mounts ServiceExtension.http_routes() (/git/*, /seed.bundle) and periodic sqlite3.backup()."
+    ]
+  },
+  core: {
+    title: "5-File Pure Synchronous Core",
+    tags: [["pure sync", "ok"], ["zero git/Harbor imports", "sec"]],
+    desc: "Readable, deterministic event-sourced core under swarmory/core/{event_log,auth,budgets,extensions,runtime}.py.",
+    items: [
+      "6 pure Extension hooks: check_action, apply_event, route_event, react, wake_at, read_state (+ 4 optional ServiceExtension hooks: on_start, on_stop, before_tick, http_routes).",
+      "Zero hardcoded extension names in core/runtime.py (team isolation uses enables_isolation + RouteDirective.topic_seqs).",
+      "Depth-1 react guard, in-memory 300s USD holds, durable multi-axis budgets, and team-isolated RunView."
+    ]
+  },
+  extensions: {
+    title: "14 Built-in Extensions + External Loader",
+    tags: [["incremental state", "ok"], ["AST config_hash", "ext"]],
+    desc: "All coordination, git hosting, Harbor verification, Fork-and-Flush, isolation, and pacing live outside core in swarmory/extensions/ or external ./my_ext.py:Ext files.",
+    items: [
+      "Collaboration: channels, issues (300s leases), git, review (gates git.land via check_action), ui (facts & Review Interfaces).",
+      "Search & Verify: verify (private or live_feedback), fork_flush (verify or blind LLM judge + context flush), isolate (cross-team wall + share_every cadence), jobs, compute.",
+      "Auto-guardrails: wake, stagger (waves of 10 / 30s), winddown (3 min / 2 ticks / 90% USD), stall."
+    ]
+  },
+  sqlite_wal: {
+    title: "Local SQLite Event Log",
+    tags: [["WAL", "ok"], ["WITHOUT ROWID", ""]],
+    desc: "Single append-only SQLite event log with UNIQUE(by, kind, key) idempotency and indexed cursor delivery.",
+    items: [
+      "events table enforces SHA-256 payload_hash KeyMismatch checks and replays through every extension's apply_event() on restart.",
+      "event_topics(topic, team_seq, event_seq) WITHOUT ROWID powers O(1) cursor pagination.",
+      "Rebuilds event_topics automatically when replaying imported JSONL logs."
+    ]
+  },
+  traces_store: {
+    title: "Live Normalized Traces & Search",
+    tags: [["Trace Search", "ok"], ["path guard", "sec"]],
+    desc: "Local JSONL + SQLite full-text trace store (swarmory/traces.py) with in-memory per-agent (count, bytes) quota cache.",
+    items: [
+      "Cross-agent search via GET /api/traces?q=&agent=&kind=&limit=50.",
+      "Strict ERR_FILE_RE + is_relative_to() path-traversal validation on .err uploads.",
+      "export_trajectories() merges events, *.score outcomes, traces, and optional llm_calls."
+    ]
+  },
+  upstreams: {
+    title: "Model Upstreams & Proxied Services",
+    tags: [["pass-through", "ok"], ["async LiteLLM pricing", ""]],
+    desc: "Native Anthropic, OpenAI (with --upstream-proxy override for vLLM/LiteLLM/OpenRouter), Google Gemini, and configured [[proxy_service]] endpoints.",
+    items: [
+      "Single-source async LiteLLM pricing with compact fallback table and explicit unpriced counters.",
+      "On Modal, all provider and proxy_service secrets live exclusively in the Volume-free proxy function."
+    ]
+  },
+  git_store: {
+    title: "Bare store.git & Merge Queue (git.land)",
+    tags: [["bare merge-tree", "ok"], ["1 ref/agent", "sec"]],
+    desc: "Shared bare repository with static seed.bundle, gc.auto=0, Semaphore(16) on git http-backend, and millisecond bare merge-tree landing.",
+    items: [
+      "Pre-receive hook enforces REMOTE_USER == SWARMORY_AGENT, refs/agents/<agent>/head only, and path/mode/collision guards.",
+      "git.land performs bare git merge-tree --write-tree + atomic update-ref; instruction.md is never committed into store.git.",
+      "Isolated views/<team>.git created only when isolate is active."
+    ]
+  },
+  volume: {
+    title: "Modal Volume / Backup Destination",
+    tags: [["server-only mount", "sec"], ["atomic replace", "ok"]],
+    desc: "Durable persistence via sqlite3.Connection.backup() + atomic os.replace() every 30s and on shutdown.",
+    items: [
+      "Never mounted on the proxy function or agent containers.",
+      "Cold-starting Modal server restores events.sqlite, instruction.md, store.git, traces, and ext/ back onto fast local disk automatically."
+    ]
+  },
+  launcher: {
+    title: "AsyncLauncher + Local / HarborSandbox",
+    tags: [["2s preflight", "ok"], ["0-leak teardown", "ok"]],
+    desc: "Single unified launcher running locally, on Docker, or inside Modal's server lifespan, reconciling LocalSandbox or HarborSandbox containers.",
+    items: [
+      "Preflight checks sandbox, agents, harnesses, model routes, credentials, and OAuth <=10 guards.",
+      "Handles live op.{add,remove,restart,budget,steer,stop}, compute.resize respawns, and race-free shielded container teardown."
+    ]
+  },
+  viewer: {
+    title: "Read-Only Web Viewer & Review Interfaces",
+    tags: [["zero-build HTML", "ok"], ["Review Interfaces", "ext"], ["RO ViewToken 403", "sec"]],
+    desc: "Single-file zero-build UI (swarmory/viewer/view.html or --ui) showing Overview, Review Interfaces, Issues, Code diffs, Messages, Traces, and replay.",
+    items: [
+      "Renders agent-published ui.fact notes and sandboxed HTML/Markdown ui.publish pages with a read-only window.swarmory bridge and human-confirmed actions.",
+      "Offline ViewerState opens TraceStore(read_only=True) without mutating disk; all writes to /api/* return 403."
+    ]
+  },
+  cli: {
+    title: "CLI & Stdlib MCP (Progressive Missions)",
+    tags: [["instruction.md", "ok"], ["swarmory.toml", "ok"], ["stdio MCP", ""]],
+    desc: "One progressive loader for open-ended folders and Harbor tasks, plus a 14-tool stdlib stdio MCP server.",
+    items: [
+      "Auto-detects instruction.md, swarmory.toml (--config), environment/Dockerfile, and task.toml + tests/test.sh (auto-enabling verify).",
+      "Operator: run, status, view, mcp, steer, stop, agent, budget, diff, apply, export, explain, fork, compare, check.",
+      "Agent (pure stdlib, ~22 ms): act, read <ext|overview>, git-credential, inbox [--hook]."
+    ]
+  },
+  tools: {
+    title: "Standalone Offline Research Tools",
+    tags: [["zero core weight", "ext"]],
+    desc: "Post-run analysis directly over exported events.sqlite, traces, and store.git.",
+    items: [
+      "explain.py explains event visibility via meta.seen_cursor checkpoints and event_topics.",
+      "fork.py truncates events.sqlite at at_seq and rewinds refs/agents/*/head and refs/heads/*.",
+      "compare.py computes equal-budget *.score outcomes, messages, broadcasts, and silent_agent_rate."
     ]
   }
 };
 
-const WIRES = [
-  { id: "w-mission-cli", from: "mission", to: "cli", label: "files" },
-  { id: "w-cli-core", from: "cli", to: "core", label: "boot + op" },
-  { id: "w-viewer-core", from: "viewer", to: "core", label: "events + steer" },
-  { id: "w-core-ext", from: "core", to: "extensions", label: "6+4 hooks" },
-  { id: "w-proxy-core", from: "proxy", to: "core", label: "hold/charge" },
-  { id: "w-core-launcher", from: "core", to: "launcher", label: "op.add/restart" },
-  { id: "w-launcher-local", from: "launcher", to: "local", label: "local" },
-  { id: "w-launcher-harbor", from: "launcher", to: "harbor", label: "38 envs" },
-  { id: "w-local-worker", from: "local", to: "worker", label: "spawn" },
-  { id: "w-harbor-worker", from: "harbor", to: "worker", label: "container" },
-  { id: "w-worker-core", from: "worker", to: "core", label: "/act /deliver /git" },
-  { id: "w-worker-proxy", from: "worker", to: "proxy", label: "LLM calls" },
-  { id: "w-ext-verifier", from: "extensions", to: "verifier", label: "verify_commit()" }
-];
+function selectNode(id) {
+  document.querySelectorAll(".node").forEach(n => n.classList.toggle("selected", n.dataset.id === id));
+  const d = INFO[id];
+  if (!d) return;
+  document.getElementById("ins-title").textContent = d.title;
+  document.getElementById("ins-tags").innerHTML = d.tags.map(([t, c]) => `<span class="tag ${c}">${t}</span>`).join("");
+  document.getElementById("ins-desc").textContent = d.desc;
+  document.getElementById("ins-list").innerHTML = d.items.map(x => `<li>${x}</li>`).join("");
+}
 
-const FLOWS = {
-  overview: {
-    title: "All Systems",
-    steps: []
-  },
-  local30: {
-    title: "1. Local 30-Agent Open-Ended Run (Zero Docker)",
-    steps: [
-      { node: "mission", text: "Folder with instruction.md (+ optional repo)" },
-      { node: "cli", text: "swarmory run ./proj --agents ...=30 (defaults to --sandbox local)" },
-      { node: "core", text: "Server boots SQLite log; default kit + auto-guardrails load" },
-      { node: "extensions", text: "stagger wakes agents in waves of 10; channels + issues + git + ui active" },
-      { node: "launcher", text: "AsyncLauncher hands specs to LocalSandbox" },
-      { node: "local", text: "30 lightweight OS subprocesses (no Docker)" },
-      { node: "worker", text: "Each reads instruction.md + guide.md, pushes code, sleeps at $0 between turns" },
-      { node: "proxy", text: "Holds API keys on host, tracks USD budget across all 30 agents" },
-      { node: "viewer", text: "Watch live timeline, diffs, and agent-built Review Interfaces" }
-    ],
-    wires: ["w-mission-cli", "w-cli-core", "w-core-ext", "w-core-launcher", "w-launcher-local", "w-local-worker", "w-worker-core", "w-worker-proxy", "w-proxy-core", "w-viewer-core"]
-  },
-  docker_priv: {
-    title: "2. Docker Private Benchmark (missions/build — Exam Mode)",
-    steps: [
-      { node: "mission", text: "Harbor task: instruction.md + task.toml + environment/ + tests/test.sh" },
-      { node: "cli", text: "swarmory run missions/build --sandbox docker --no-web" },
-      { node: "extensions", text: "Auto-attaches verify (live_feedback=false: verify.submit disabled, scores hidden)" },
-      { node: "harbor", text: "HarborSandbox starts Docker containers with ALLOWLIST egress (no public web)" },
-      { node: "worker", text: "Agents collaborate via channels/git and land commits on main" },
-      { node: "proxy", text: "Strips web search/fetch tools; enforces USD cap" },
-      { node: "verifier", text: "At on_stop, verifier.py syncs git diff into fresh NO_NETWORK verifier container → Harbor Verifier grades reward.json privately" }
-    ],
-    wires: ["w-mission-cli", "w-cli-core", "w-core-ext", "w-core-launcher", "w-launcher-harbor", "w-harbor-worker", "w-worker-core", "w-worker-proxy", "w-proxy-core", "w-ext-verifier"]
-  },
-  golf_live: {
-    title: "3. Live Scoreboard Optimization (missions/golf — Kaggle Mode)",
-    steps: [
-      { node: "mission", text: "missions/golf sets live_feedback = true, metric = 'bytes', better = 'lower'" },
-      { node: "harbor", text: "Agents run in isolated Harbor containers (tests/test.sh NOT inside agent container)" },
-      { node: "worker", text: "Agent pushes commit and runs swarmory act verify.submit" },
-      { node: "core", text: "Core validates action & hands off to verify extension" },
-      { node: "verifier", text: "Fresh NO_NETWORK container runs Harbor Verifier → returns numeric bytes only (e.g. 330)" },
-      { node: "extensions", text: "Beats previous best? verify auto-lands commit on main & broadcasts new best score" }
-    ],
-    wires: ["w-mission-cli", "w-cli-core", "w-core-ext", "w-launcher-harbor", "w-harbor-worker", "w-worker-core", "w-ext-verifier"]
-  },
-  teams_cadence: {
-    title: "4. Multi-Team + Different Roles + Periodic Sync Cadence",
-    steps: [
-      { node: "mission", text: "swarmory.toml defines [[team]] blocks + [[agent]] role, private_prompt, actions allowlist" },
-      { node: "core", text: "Core enforces per-agent actions allowlist (e.g. reviewer can't call git.land) & renders role-specific /guide" },
-      { node: "extensions", text: "isolate walls off teams (separate branches & chat); every share_every ticks, react() delivers isolate.share updates across teams" },
-      { node: "worker", text: "Teammates see each other's roles in guide.md and coordinate within their team between sync ticks" },
-      { node: "viewer", text: "Human viewer inspects all teams side by side" }
-    ],
-    wires: ["w-mission-cli", "w-cli-core", "w-core-ext", "w-worker-core", "w-viewer-core"]
-  },
-  fork_flush: {
-    title: "5. Fork-and-Flush Parallel Search (kit = 'fork-and-flush')",
-    steps: [
-      { node: "mission", text: "kit = 'fork-and-flush' with multiple isolated branches (solo or mini-swarm teams)" },
-      { node: "extensions", text: "Teams explore independently; at time/USD checkpoint, fork_flush evaluates every branch" },
-      { node: "verifier", text: "Scores each branch via verify (Harbor) — or blind LLM judge via Proxy if open-ended" },
-      { node: "core", text: "Promotes winning commit to main and issues op.restart (fresh_session=true)" },
-      { node: "launcher", text: "Restarts workers on promoted main commit" },
-      { node: "worker", text: "Context window flushed cleanly; every branch forks from the new incumbent for round N+1" }
-    ],
-    wires: ["w-mission-cli", "w-cli-core", "w-core-ext", "w-ext-verifier", "w-core-launcher", "w-launcher-harbor", "w-harbor-worker", "w-worker-core", "w-worker-proxy"]
-  }
-};
-
-let selectedNode = "core";
-let activeFlow = "overview";
-
-function renderInspector(nodeId) {
-  selectedNode = nodeId;
-  const info = NODES[nodeId];
-  if (!info) return;
-  document.getElementById("inspEyebrow").textContent = info.eyebrow;
-  document.getElementById("inspTitle").textContent = info.title;
-  document.getElementById("inspEli5").textContent = info.eli5;
-  document.getElementById("inspBehavior").innerHTML = info.behavior.map(s => `<li>${s}</li>`).join("");
-  document.getElementById("inspWires").innerHTML = info.wires.map(s => `<li>${s}</li>`).join("");
-  document.getElementById("inspFiles").innerHTML = info.files.map(s => `<li>${s}</li>`).join("");
-
-  document.querySelectorAll(".node").forEach(el => {
-    el.classList.toggle("selected", el.dataset.node === nodeId);
+function setFlow(flow) {
+  document.querySelectorAll(".flow-btn").forEach(b => b.classList.toggle("active", b.dataset.flow === flow));
+  document.querySelectorAll(".node").forEach(n => {
+    const match = flow === "all" || (n.dataset.flows || "").split(",").includes(flow);
+    n.classList.toggle("dimmed", !match);
+  });
+  document.querySelectorAll(".edge, .edge-label").forEach(el => {
+    const match = flow === "all" || (el.dataset.flows || "").split(",").includes(flow);
+    el.classList.toggle("dimmed", !match);
+    el.classList.toggle("hl", flow !== "all" && match);
   });
 }
 
-function applyFlow(flowId) {
-  activeFlow = flowId;
-  const flow = FLOWS[flowId];
-
-  document.querySelectorAll(".flow-btn").forEach(b => {
-    b.classList.toggle("active", b.dataset.flow === flowId);
-  });
-
-  // Clear old step badges
-  document.querySelectorAll(".step-badges").forEach(el => el.remove());
-
-  const strip = document.getElementById("traceStrip");
-  if (!flow.steps.length) {
-    strip.classList.remove("visible");
-    document.querySelectorAll(".node").forEach(el => {
-      el.classList.remove("dimmed", "highlighted");
-    });
-  } else {
-    strip.classList.add("visible");
-    document.getElementById("traceTitle").textContent = flow.title;
-    const stepsEl = document.getElementById("traceSteps");
-    stepsEl.innerHTML = flow.steps.map((st, idx) =>
-      `<div class="trace-step" data-node="${st.node}"><span class="trace-num">${idx + 1}</span>${st.text}</div>`
-    ).join("");
-    stepsEl.querySelectorAll(".trace-step").forEach(el => {
-      el.addEventListener("click", () => {
-        stepsEl.querySelectorAll(".trace-step").forEach(x => x.classList.remove("active"));
-        el.classList.add("active");
-        renderInspector(el.dataset.node);
-      });
-    });
-
-    const nodeSteps = {};
-    flow.steps.forEach((st, idx) => {
-      (nodeSteps[st.node] = nodeSteps[st.node] || []).push(idx + 1);
-    });
-
-    document.querySelectorAll(".node").forEach(el => {
-      const id = el.dataset.node;
-      const nums = nodeSteps[id];
-      el.classList.toggle("dimmed", !nums);
-      el.classList.toggle("highlighted", !!nums);
-      if (nums) {
-        const wrap = document.createElement("div");
-        wrap.className = "step-badges";
-        wrap.innerHTML = nums.map(n => `<span class="step-badge">${n}</span>`).join("");
-        el.appendChild(wrap);
-      }
-    });
-    renderInspector(flow.steps[0].node);
-  }
-  drawWires();
-}
-
-function anchorPoint(el, targetEl, containerRect) {
-  const r = el.getBoundingClientRect();
-  const t = targetEl.getBoundingClientRect();
-  const cx = r.left + r.width / 2 - containerRect.left;
-  const cy = r.top + r.height / 2 - containerRect.top;
-  const tcx = t.left + t.width / 2 - containerRect.left;
-  const tcy = t.top + t.height / 2 - containerRect.top;
-  const dx = tcx - cx;
-  const dy = tcy - cy;
-
-  if (Math.abs(dx) > Math.abs(dy) * 0.9) {
-    return {
-      x: (dx > 0 ? r.right : r.left) - containerRect.left,
-      y: cy,
-      side: dx > 0 ? "right" : "left"
-    };
-  }
-  return {
-    x: cx,
-    y: (dy > 0 ? r.bottom : r.top) - containerRect.top,
-    side: dy > 0 ? "bottom" : "top"
-  };
-}
-
-function drawWires() {
-  const wrap = document.getElementById("canvasWrap");
-  const svg = document.getElementById("wiresSvg");
-  const rect = wrap.getBoundingClientRect();
-  svg.setAttribute("viewBox", `0 0 ${rect.width} ${rect.height}`);
-
-  const flow = FLOWS[activeFlow];
-  const activeSet = flow.wires ? new Set(flow.wires) : null;
-
-  const defs = `
-    <defs>
-      <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#9ca3af"/>
-      </marker>
-      <marker id="arr-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8"/>
-      </marker>
-    </defs>`;
-
-  let paths = "";
-  for (const w of WIRES) {
-    const aEl = document.getElementById("node-" + w.from);
-    const bEl = document.getElementById("node-" + w.to);
-    if (!aEl || !bEl) continue;
-
-    const p1 = anchorPoint(aEl, bEl, rect);
-    const p2 = anchorPoint(bEl, aEl, rect);
-    const isActive = activeSet ? activeSet.has(w.id) : false;
-    const isDim = activeSet && !isActive;
-
-    let d;
-    const midX = (p1.x + p2.x) / 2;
-    const midY = (p1.y + p2.y) / 2;
-    if (p1.side === "left" || p1.side === "right") {
-      d = `M ${p1.x} ${p1.y} C ${midX} ${p1.y}, ${midX} ${p2.y}, ${p2.x} ${p2.y}`;
-    } else {
-      d = `M ${p1.x} ${p1.y} C ${p1.x} ${midY}, ${p2.x} ${midY}, ${p2.x} ${p2.y}`;
-    }
-
-    const stroke = isActive ? "#1d4ed8" : "#9ca3af";
-    const width = isActive ? 2.2 : 1.3;
-    const opacity = isDim ? 0.16 : (isActive ? 0.95 : 0.65);
-    const marker = isActive ? "url(#arr-active)" : "url(#arr)";
-
-    paths += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}" opacity="${opacity}" marker-end="${marker}" />`;
-    if (!isDim) {
-      paths += `<text x="${midX}" y="${midY - 3}" text-anchor="middle" class="wire-label ${isActive ? "active" : ""}" opacity="${opacity}">${w.label}</text>`;
-    }
-  }
-  svg.innerHTML = defs + paths;
-}
-
-document.querySelectorAll(".node").forEach(el => {
-  el.addEventListener("click", () => renderInspector(el.dataset.node));
-});
-document.querySelectorAll(".flow-btn").forEach(btn => {
-  btn.addEventListener("click", () => applyFlow(btn.dataset.flow));
-});
-window.addEventListener("resize", () => requestAnimationFrame(drawWires));
-
-renderInspector("core");
-requestAnimationFrame(drawWires);
+document.querySelectorAll(".node").forEach(n => n.onclick = () => selectNode(n.dataset.id));
+document.querySelectorAll(".flow-btn").forEach(b => b.onclick = () => setFlow(b.dataset.flow));
+selectNode("core");
 </script>
 </body>
 </html>
