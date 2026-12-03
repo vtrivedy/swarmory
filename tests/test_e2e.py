@@ -450,7 +450,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     )
     try:
         assert tdir_op is None and brief_op == "Build widget.\n" and (rdir_op / "instruction.md").read_text(encoding="utf-8") == "Build widget.\n"
-        assert seed_op is not None and (seed_op / "app.py").is_file() and not (seed_op / "instruction.md").exists()
+        assert seed_op is not None and (seed_op / "app.py").is_file() and not (seed_op / "instruction.md").exists() and not (seed_op / "swarmory.toml").exists()
         assert all(e["use"] != "verify" for e in cfg_op["extension"])
     finally:
         if staged_op:

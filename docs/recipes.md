@@ -25,19 +25,24 @@ class ProofGateExtension(BaseExtension):
     }
 
     def __init__(self) -> None:
-        self.verified_commits: set[str] = set()
+        self.verified_commits: dict[str, set[str]] = {}
         self.notes: list[dict] = []
 
     def apply_event(self, ev) -> None:
         if ev.kind == "jobs.completed" and ev.body.get("ok") and ev.body.get("commit"):
-            self.verified_commits.add(str(ev.body["commit"]))
+            self.verified_commits.setdefault(ev.team or "default", set()).add(str(ev.body["commit"]))
         elif ev.kind == "notebook.recorded":
-            self.notes.append(dict(ev.body))
+            self.notes.append({"team": ev.team, **ev.body})
+        elif ev.kind == "isolate.share" and ev.body.get("kind") == "notebook.recorded":
+            self.notes.append({"team": ev.team, "from_team": ev.body.get("from_team"), **(ev.body.get("body") or {})})
 
     def check_action(self, act, view) -> Refusal | None:
         if act.action == "git.land":
             sha = str(act.body.get("commit") or "")
-            if not any(c.startswith(sha) and sha for c in self.verified_commits):
+            if not sha and view.has_ext("git"):
+                sha = view.ext("git").resolve_agent_commit(act.by, None, team=act.team)[0] or ""
+            verified = self.verified_commits.get(act.team, ())
+            if not any(sha and c.startswith(sha) for c in verified):
                 return Refusal("proof_required", "Run a passing check on this commit before landing.")
         return None
 
@@ -47,7 +52,14 @@ class ProofGateExtension(BaseExtension):
         return []
 
     def read_state(self, params, view) -> dict:
-        return {"verified_commits": len(self.verified_commits), "notes": list(self.notes)}
+        team = view.viewer_team
+        notes = [n for n in self.notes if team is None or n.get("team") == team]
+        verified_count = (
+            len(self.verified_commits.get(team, ()))
+            if team is not None
+            else sum(len(s) for s in self.verified_commits.values())
+        )
+        return {"verified_commits": verified_count, "notes": notes}
 ```
 
 ```toml
@@ -78,6 +90,9 @@ harness = "claude-code"
 model = "claude-opus-5-5"
 team = "team_b"
 count = 4
+
+[[extension]]
+use = "jobs"
 
 [[extension]]
 use = "isolate"
@@ -260,4 +275,4 @@ count = 2
 
 ## Custom communication topologies
 
-To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all 7 hooks.
+To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all Extension hooks.

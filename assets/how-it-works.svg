@@ -71,7 +71,7 @@
   <!-- Extensions band -->
   <rect class="extband" x="176" y="110" width="438" height="90" rx="7"/>
   <text class="title" x="188" y="128">Extensions</text>
-  <text class="small" x="602" y="128" text-anchor="end">alter core via hooks (check, apply, route, react)</text>
+  <text class="small" x="602" y="128" text-anchor="end">hooks: check_action, apply_event, route_event, react</text>
 
   <rect class="part" x="186" y="136" width="98" height="56" rx="6"/>
   <text class="title" x="235" y="155" text-anchor="middle">message board</text>

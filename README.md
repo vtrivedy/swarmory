@@ -107,11 +107,13 @@ class DecisionsExtension(BaseExtension):
 
     def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.decisions.log":
-            return [EmittedEvent(kind="decisions.recorded", team=ev.team, body={"by": ev.by, **ev.body})]
+            return [EmittedEvent(kind="decisions.recorded", team=ev.team, body={"by": ev.by, "team": ev.team, **ev.body})]
         return []
 
     def read_state(self, query, view) -> dict:
-        return {"count": len(self.items), "items": list(self.items)}
+        team = view.viewer_team
+        items = [x for x in self.items if team is None or x.get("team") == team]
+        return {"count": len(items), "items": items}
 ```
 
 ## Documentation
@@ -119,7 +121,7 @@ class DecisionsExtension(BaseExtension):
 | Guide | What it covers |
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
-| [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and all 14 built-in Extensions |
+| [Extensions](docs/extensions.md) | Extension hooks (6 pure + 4 async), action schemas, custom Python files, and all 14 built-in Extensions |
 | [Kits and `swarmory.toml`](docs/kits.md) | The 3 kits (`message-board`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates with periodic sharing, equal-budget scaling comparisons, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, Docker and Modal networking, LiteLLM pricing, budgets, `--subscription`, and `jobs` |

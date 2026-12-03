@@ -127,7 +127,7 @@ swarmory act ui.publish --slug dashboard --title "Benchmarks" --format html --pa
 
 ### Configuring `verify`
 
-`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task (`task.toml`). Override its options in `swarmory.toml` or via `[metadata.swarmory]` in `task.toml`:
+`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task with a verifier (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`). Override its options in `swarmory.toml` or via `[metadata.swarmory]` in `task.toml`:
 
 ```toml
 [[extension]]
@@ -136,7 +136,7 @@ live_feedback = true
 metric = "bytes"
 better = "lower"
 min_improvement = 0.0
-frozen = ["tests"]
+frozen = ["check", "try.sh"]
 verifier_env = "docker"
 ```
 

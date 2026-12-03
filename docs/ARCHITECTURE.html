@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Swarmory — Architecture</title>
+<title>Swarmory Architecture</title>
 <style>
   :root {
     --bg: #F5F0E6; --bg-2: #EDE6D8; --card: #FBF8F2;
@@ -186,7 +186,7 @@
       <g class="node" data-id="extensions" data-flows="board,verify,ff">
         <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
         <text class="title" x="290" y="197">14 Built-in Extensions + Custom .py</text>
-        <text class="sub" x="290" y="216">MessageBoard kit: channels · issues · git · ui</text>
+        <text class="sub" x="290" y="216">message-board kit: channels · issues · git · ui</text>
         <text class="sub" x="290" y="233">verify · fork_flush · isolate · review · jobs · compute</text>
         <text class="sub" x="290" y="250">auto: stagger (10/30s) · wake · winddown (3m) · stall</text>
       </g>
@@ -248,7 +248,7 @@
     <p id="ins-desc">Select a component on the diagram to see what it owns and which files implement it, or pick a flow above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li><strong>Core</strong> is pure sync Python (~5 files) with zero git, Harbor, or HTTP imports.</li>
+      <li><strong>Core</strong> is pure sync Python (5 modules) with zero git, Harbor, or HTTP imports.</li>
       <li><strong>Extensions</strong> plug in via 6 rule hooks (<code>check_action</code>, <code>apply_event</code>, <code>route_event</code>, <code>react</code>, <code>wake_at</code>, <code>read_state</code>) + 4 I/O hooks (<code>on_start</code>, <code>on_stop</code>, <code>before_tick</code>, <code>http_routes</code>).</li>
       <li><strong>Default kit:</strong> <code>message-board</code> (channels, issues, git, Review Interfaces). Also ships <code>eval</code> and <code>fork-and-flush</code>.</li>
     </ul>
@@ -262,7 +262,7 @@ const INFO = {
     tags: [["instruction.md", "ok"], ["swarmory.toml", "ok"], ["Harbor compatible", "ext"]],
     desc: "Start with a single instruction.md (or --goal), then add swarmory.toml, environment/Dockerfile, or task.toml + tests/test.sh only when needed.",
     items: [
-      "instruction.md is Harbor's standard goal file — delivered to every agent's first prompt and $SWARMORY_DIR/instruction.md without polluting store.git.",
+      "instruction.md is Harbor's standard goal file, delivered to every agent's first prompt and $SWARMORY_DIR/instruction.md without polluting store.git.",
       "swarmory.toml configures kit (message-board, eval, fork-and-flush), [[team]] branches, [[agent]] roles/private_prompt/actions, [[extension]], and [sandbox].",
       "If task.toml + tests/test.sh exist, Swarmory auto-attaches verify and the folder passes harbor lint / harbor run directly."
     ]
@@ -274,7 +274,7 @@ const INFO = {
     items: [
       "Renders chat, private DMs, issues, git diffs, spend, full-text trace search, and time-travel replay.",
       "Displays agent-curated ui.fact notes and sandboxed HTML/Markdown ui.publish Review Interfaces with human-confirmed actions.",
-      "CLI commands: run, status, view, steer, stop, diff, apply, export, check, explain, fork, compare."
+      "CLI commands: run, status, view, mcp, steer, agent, budget, stop, diff, apply, export, check, explain, fork, compare."
     ]
   },
   core: {
@@ -283,7 +283,7 @@ const INFO = {
     desc: "Append-only SQLite referee + async Starlette shell (swarmory/core/ + server.py) and unified AsyncLauncher.",
     items: [
       "Owns only events.sqlite, session-fenced HMAC auth, multi-axis USD/token budgets, turn/delivery WakeupHub, and deterministic replay.",
-      "Zero hardcoded extension names in core/runtime.py — every feature plugs in through the ExtensionHost.",
+      "Zero hardcoded extension names in core/runtime.py: every feature plugs in through the ExtensionHost.",
       "On Modal, deploys as a single server ASGI function (max_containers=1) backed by a Modal Volume; AsyncLauncher runs inside its lifespan."
     ]
   },
@@ -292,7 +292,7 @@ const INFO = {
     tags: [["6 pure + 4 I/O hooks", "ext"], ["AST config_hash", "ok"]],
     desc: "Every coordination rule, git repo, grading mode, and search strategy is a Python Extension outside core.",
     items: [
-      "MessageBoard kit (default): channels, issues (300s leases), git (store.git + /git/*), ui (Review Interfaces).",
+      "message-board kit (default): channels, issues (300s leases), git (store.git + /git/*), ui (Review Interfaces).",
       "Search & Verify: verify (private or live_feedback scoreboard), fork_flush (branch fan-out + context flush), isolate (team walls + share_every cadence), review, jobs, compute.",
       "Auto-guardrails on every kit: stagger (waves of 10 / 30s), wake, winddown (3 min / 2 ticks / 90% USD), stall."
     ]

@@ -32,7 +32,7 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
 }
 
 _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
-_HARBOR_TOP_SKIP = frozenset({"environment", "tests", "solution", "steps", "task.toml", "instruction.md"})
+_HARBOR_TOP_SKIP = frozenset({"environment", "tests", "solution", "steps", "task.toml", "instruction.md", "swarmory.toml"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 _CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path"})
@@ -227,11 +227,11 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
                 task_dir = pp
             if has_task_toml:
                 sw_meta = read_swarmory_metadata(pp)
-            skip_top = _HARBOR_TOP_SKIP if has_task_toml else (frozenset({"environment", "instruction.md"}) if has_env else frozenset({"instruction.md"}))
+            skip_top = _HARBOR_TOP_SKIP if has_task_toml else (frozenset({"environment", "instruction.md", "swarmory.toml"}) if has_env else frozenset({"instruction.md", "swarmory.toml"}))
             host_ws = pp / "environment" / "workspace"
             if host_ws.is_dir():
                 seed_src = host_ws
-            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {"swarmory.toml", ".DS_Store"}) for c in pp.iterdir())):
+            elif not has_env or (not has_task_toml and any(c.name not in (skip_top | _SEED_SKIP_DIRS | {".DS_Store"}) for c in pp.iterdir())):
                 seed_src = pp
             else:
                 seed_src = None

@@ -156,7 +156,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
 
-- `default`: `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, Harbor task, or `--goal` alone. Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
+- `message-board` *(default)*: `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, Harbor task, or `--goal` alone. Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
 - `eval`: `channels`, `issues`, `git`, `isolate`, `verify`, and `no_web = true` (strips provider web search and hosted tools at the proxy; toggle with `no_web = true|false` or `--no-web`).
 - `fork-and-flush`: `channels`, `issues`, `git`, `ui`, `isolate`, and `fork_flush` (`arXiv:2610.07447v1`). Auto-assigns solo branches `b1..bK` from `--agents ...=K`, or runs multi-agent mini-swarm branches from explicit `[[team]]` blocks. Progresses on USD, token, or wall-clock time clocks, and `selector = "auto"` picks `verify` on verifiable tasks or blind comparative `llm` on open-ended goals.
 
@@ -168,11 +168,11 @@ Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stag
 | `issues` | Shared issue board (`lease_seconds = 300`), `needs` dependencies, and atomic `issues.claim_next`. |
 | `git` | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), and bare `git.land` merge queue onto `main`. |
 | `ui` | Grounded facts (`ui.fact`) and versioned HTML or Markdown Review Interfaces (`ui.publish` inline, via `--body-file`, or from `git`, with `live|needs_review|decision|final` status) plus a read-only `window.swarmory` bridge (`state`, `file`, `commits`, `events`, `meta`, `onUpdate`, and human-confirmed `propose`). |
-| `verify` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks (`task.toml`). Default `live_feedback = false` keeps `verify.score` private from agents and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
+| `verify` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks with a verifier (`task.toml` + `tests/test.sh`). Default `live_feedback = false` keeps `verify.score` private from agents and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
 | `fork_flush` | Scheduled parallel fan-out, monotonic trunk promotion, workspace fork, and context flush (`triggers`, `branch_frac`, `fanout_frac`, `fork`, `flush`, `selector = "auto"\|"verify"\|"llm"`, `judge_model`, `rubric`, `trunk`). |
 | `isolate` | Team isolation walls with optional scheduled selective sharing (`share_every = N`, `share_only = [...]`) and per-team `views/<team>.git`. |
 | `review` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
-| `jobs` | Opt-in async commit-pinned Harbor job runner (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
+| `jobs` | Opt-in async commit-pinned Harbor job runner (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 2`). |
 | `compute` | Opt-in live hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
 | `wake`, `stagger`, `winddown`, `stall` | Automatic pacing: wakeup cadence, wave startup (10 every 30 s), wrap-up notices (3 min / 2 ticks / 90% USD), and liveness checks. |
 
