@@ -314,10 +314,11 @@ class HarborSandbox:
                 env, _ = _create_trial_env(self.kind, env_dir=env_dir, env_name=env_name, session_id=sid, trial_dir=trial_dir, env_cfg=env_cfg, net_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC), extra_compose=extra_compose, res_kw=res_kw, env_factory=self._env_factory)
             await env.start(force_build=False)
             await _upload_swarmory_runtime(env, self._get_staged_pkg())
-        except Exception as exc:
+        except BaseException as exc:
             if env is not None:
                 with contextlib.suppress(Exception): await env.stop(delete=True)
             shutil.rmtree(trial_dir, ignore_errors=True)
+            if isinstance(exc, asyncio.CancelledError): raise
             raise SandboxError(f"HarborSandbox({self.kind}) failed to start: {exc}") from exc
 
         cmd_str, timeout_sec = shlex.join(list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))), int(spec.get("timeout") or 3600)
@@ -350,19 +351,23 @@ class HarborSandbox:
                 await self._cleanup_session(sid, cancel_task=False)
 
         self._exit_codes[sid] = None
-        self._sessions[sid] = {"env": env, "task": asyncio.create_task(_run_worker()), "tags": {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}, "trial_dir": trial_dir, "stopped": False}
+        self._sessions[sid] = {"env": env, "task": asyncio.create_task(_run_worker()), "tags": {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}, "trial_dir": trial_dir, "stop_task": None}
         return sid
 
     async def _cleanup_session(self, sid: str, *, cancel_task: bool) -> None:
         if (rec := self._sessions.get(sid)) is None: return
-        if cancel_task and not rec["task"].done():
+        if cancel_task and not rec["task"].done() and rec["stop_task"] is None:
             rec["task"].cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception): await rec["task"]
-        if not rec["stopped"]:
-            rec["stopped"] = True
-            with contextlib.suppress(Exception): await rec["env"].stop(delete=True)
-            shutil.rmtree(rec["trial_dir"], ignore_errors=True)
-        self._sessions.pop(sid, None)
+        if (st := rec["stop_task"]) is None:
+            async def _teardown() -> None:
+                try:
+                    with contextlib.suppress(Exception): await rec["env"].stop(delete=True)
+                finally:
+                    shutil.rmtree(rec["trial_dir"], ignore_errors=True)
+                    self._sessions.pop(sid, None)
+            st = rec["stop_task"] = asyncio.create_task(_teardown())
+        await asyncio.shield(st)
 
     def poll_exit(self, sandbox_id: str) -> int | None: return self._exit_codes.get(sandbox_id)
 

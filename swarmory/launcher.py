@@ -435,9 +435,13 @@ class AsyncLauncher:
 
     async def start_agent(self, name: str, *, reset_to: str | None = None, fresh_session: bool = False) -> str | None:
         agent = self.rt.agents.get(name)
-        if agent is None or not self._is_runnable(agent) or self.rt.agent_states.get(name) == "removed" or self.rt.ended:
+        if agent is None or not self._is_runnable(agent) or self.rt.agent_states.get(name) == "removed" or self.rt.ended or self._stop_event.is_set():
             return None
         sid = await self.sandbox.start(self.build_agent_spec(agent, reset_to=reset_to, fresh_session=fresh_session))
+        if self.rt.ended or self._stop_event.is_set() or self.rt.agent_states.get(name) == "removed":
+            with contextlib.suppress(Exception):
+                await self.sandbox.stop(sid)
+            return None
         self.sandbox_ids[name] = sid
         self.agent_gens[name] = int(self.rt.sessions.get(name, 1))
         self.stale_agents.discard(name)
@@ -488,7 +492,7 @@ class AsyncLauncher:
                 await self.restart_agent(body["agent"], reset_to=body.get("reset_to"), fresh_session=bool(body.get("fresh_session")))
             elif kind == "op.stop":
                 self._stop_event.set()
-                await self.stop_all()
+                await self._stop_all_locked()
 
     async def apply_op(self, req: dict[str, Any]) -> Any:
         """Apply an operator command (`add`, `remove`, `restart`, `budget`, `steer`, `stop`) and reconcile sandboxes."""
@@ -542,7 +546,7 @@ class AsyncLauncher:
 
         return {"live": len(self.sandbox_ids), "restarted": restarted, "exited": exited, "stale": newly_stale}
 
-    async def stop_all(self) -> None:
+    async def _stop_all_locked(self) -> None:
         ids = list(dict.fromkeys([*self.sandbox_ids.values(), *(i["id"] for i in await self.sandbox.list_live({"run": self.run_id, "role": "agent"}))]))
         self.sandbox_ids.clear()
         sem = asyncio.Semaphore(self.wave_concurrency)
@@ -557,6 +561,11 @@ class AsyncLauncher:
         if callable(getattr(self.sandbox, "close", None)):
             with contextlib.suppress(Exception):
                 self.sandbox.close()
+
+    async def stop_all(self) -> None:
+        self._stop_event.set()
+        async with self._op_lock:
+            await self._stop_all_locked()
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
