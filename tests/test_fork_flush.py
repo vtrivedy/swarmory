@@ -308,10 +308,23 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
         d_a2 = rt.deliver("a2", after=0, limit=100)
         assert not any(e["kind"] == "verify.score" for e in d_a2["events"])
         assert "PRIVATE_VERIFIER_TRACE" not in str(d_a2)
+        # Private mode must not leak verifier score in agent-delivered fork_flush.trunk or fork_flush.round
+        trunk_ev = next(e for e in d_a2["events"] if e["kind"] == "fork_flush.trunk")
+        assert trunk_ev["body"]["score"] is None
+
+        clock_state["prog"] = 0.52
+        assert await ff.step_once() == "forked"
+        round_evs = [e for e in rt.log.iter_events() if e.kind == "fork_flush.round"]
+        assert round_evs and all(e.body["incumbent_score"] is None and "score=" not in e.body["text"] for e in round_evs)
     finally:
+        # Shutdown order: fork_flush.on_stop promotes trunk before verify.on_stop grades ONLY trunk using cached result
+        calls_before_stop = len(graded_commits)
         await ff.on_stop(srt, "test")
         await verify_ext.on_stop(srt, "test")
         await git_ext.on_stop(srt, "test")
+        final_evs = [e for e in rt.log.iter_events() if e.kind == "verify.score" and e.body.get("final")]
+        assert len(final_evs) == 1 and final_evs[0].body["branch"] == "main" and final_evs[0].body["score"] == 1.0
+        assert len(graded_commits) == calls_before_stop
         rt.close()
 
 

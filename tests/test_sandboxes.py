@@ -315,16 +315,23 @@ def test_harbor_sandbox_url_rewrite_extra_hosts_resources_and_dockerfile_cache(t
     df2 = (d2 / "Dockerfile").read_text(encoding="utf-8")
     assert "numpy" in df2 and "@anthropic-ai/claude-code" in df2 and "@openai/codex" in df2
 
-    # Harbor task with custom Dockerfile preserves final WORKDIR and non-root USER
+    # Harbor task with custom Dockerfile preserves final WORKDIR, non-root USER, and chowns created workdir
     tdir = tmp_path / "harbor-task"
     (tdir / "environment").mkdir(parents=True)
-    (tdir / "task.toml").write_text('[task]\nname = "demo/t1"\n[environment]\n', encoding="utf-8")
+    (tdir / "task.toml").write_text('[task]\nname = "demo/t1"\n[agent]\nuser = "agent"\n[environment]\n', encoding="utf-8")
     (tdir / "instruction.md").write_text("Solve the task.\n", encoding="utf-8")
     (tdir / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /testbed\nUSER agent\n", encoding="utf-8")
     dt, _, cfgt, wdt = prepare_agent_env_dir(cache, task_dir=tdir, harnesses=["mock"])
     dft = (dt / "Dockerfile").read_text(encoding="utf-8")
-    assert wdt == "/testbed" and cfgt.workdir == "/testbed"
+    assert wdt == "/testbed" and cfgt.workdir == "/testbed" and "chown agent /testbed" in dft
     assert dft.rstrip().splitlines()[-2:] == ["WORKDIR /testbed", "USER agent"]
+
+    # Plain open-ended folder with environment/Dockerfile (no task.toml) builds cleanly too
+    plain_env = tmp_path / "plain-env-folder"
+    (plain_env / "environment").mkdir(parents=True)
+    (plain_env / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /workspace\n", encoding="utf-8")
+    dp, _, cfgp, wdp = prepare_agent_env_dir(cache, task_dir=plain_env, harnesses=["mock"])
+    assert wdp == "/workspace" and cfgp.workdir == "/workspace" and "FROM ubuntu:24.04" in (dp / "Dockerfile").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -347,6 +354,7 @@ async def test_harbor_sandbox_runtime_lifecycle_and_bootstrap_seed(tmp_path: Pat
 
     sb = HarborSandbox(
         "docker",
+        sandbox_cfg={"cpu": 4.0, "memory": 4096},
         cache_root=tmp_path / "cache",
         work_root=tmp_path / "work",
         harnesses=["codex"],
@@ -363,7 +371,8 @@ async def test_harbor_sandbox_runtime_lifecycle_and_bootstrap_seed(tmp_path: Pat
             "SWARMORY_TOKEN": "a1.1.tok",
             "SWARMORY_TOKEN_FILE": "/host/path/ignored",
         },
-        "resources": {"cpu": 4.0, "memory": 4096, "gpu": "L4"},
+        # Partial agent override (gpu only) must preserve [sandbox] cpu and memory
+        "resources": {"gpu": "L4"},
         "tags": {"run": "r-hb", "role": "agent", "agent": "a1"},
         "log_path": str(log_path),
     })
@@ -400,13 +409,38 @@ async def test_harbor_sandbox_runtime_lifecycle_and_bootstrap_seed(tmp_path: Pat
     env_cmd = created[-1]
     assert env_cmd.create_kw["network_policy"].network_mode.value == "no-network" and env_cmd.stopped is True
 
-    # bootstrap_task_seed fast path returns environment/workspace/ with zero container startup
+    # close() cleans up the temporary staged swarmory package directory
+    stage_dir = sb._pkg_stage_dir
+    assert stage_dir is not None and stage_dir.is_dir()
+    sb.close()
+    assert not stage_dir.exists()
+
+    # Network fallback: backends without network_allowlist fall back to PUBLIC when no_web=False, stay strict ALLOWLIST when no_web=True
+    cap_envs: list[_StubHarborEnv] = []
+
+    def _no_allowlist_factory(**kw: Any) -> _StubHarborEnv:
+        inst = _StubHarborEnv(kw)
+        inst.capabilities = SimpleNamespace(network_allowlist=False)
+        cap_envs.append(inst)
+        return inst
+
+    sb_cap = HarborSandbox("ec2", cache_root=tmp_path / "cache", work_root=tmp_path / "work", env_factory=_no_allowlist_factory)
+    try:
+        sid_pub = await sb_cap.start({"net": ["srv.example.com"], "env": {"SWARMORY_AGENT": "a1"}, "no_web": False})
+        assert cap_envs[-1].create_kw["network_policy"].network_mode.value == "public"
+        await sb_cap.stop(sid_pub)
+
+        sid_strict = await sb_cap.start({"net": ["srv.example.com"], "env": {"SWARMORY_AGENT": "a2"}, "no_web": True})
+        assert cap_envs[-1].create_kw["network_policy"].network_mode.value == "allowlist"
+        await sb_cap.stop(sid_strict)
+    finally:
+        sb_cap.close()
+
+    # bootstrap_task_seed fast path works with or without task.toml when environment/workspace/ exists
     fast_task = tmp_path / "fast_task"
     (fast_task / "environment" / "workspace").mkdir(parents=True)
     (fast_task / "environment" / "workspace" / "main.py").write_text("x = 1\n", encoding="utf-8")
     (fast_task / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\nCOPY workspace/ /app/\n", encoding="utf-8")
-    (fast_task / "task.toml").write_text('[task]\nname = "demo/fast"\n[environment]\n', encoding="utf-8")
-    (fast_task / "instruction.md").write_text("Complete main.py.\n", encoding="utf-8")
     called_boot = False
 
     def _never_called(**_kw: Any) -> Any:
@@ -425,7 +459,7 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
     (tdir / "environment" / "workspace").mkdir(parents=True)
     (tdir / "tests").mkdir(parents=True)
     (tdir / "task.toml").write_text(
-        '[task]\nname = "swarmory/golf"\n[verifier]\ntimeout_sec = 30.0\n'
+        '[task]\nname = "swarmory/golf"\n[verifier]\ntimeout_sec = 30.0\nuser = "root"\n'
         '[metadata.swarmory]\nlive_feedback = true\nmetric = "bytes"\nbetter = "lower"\nfrozen = ["frozen.txt"]\n',
         encoding="utf-8",
     )
@@ -497,10 +531,10 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
 
     v_res = await verify_commit(tdir, git_ext.store_path, cand_sha, metric="bytes", env_factory=_ver_factory)
     assert v_res.ok is True and v_res.reward == 42.0 and v_res.rewards == {"reward": 1.0, "bytes": 42.0} and v_res.error is None
-    assert len(ver_envs) == 1 and ver_envs[0].stopped is True
+    assert len(ver_envs) == 1 and ver_envs[0].stopped is True and getattr(ver_envs[0], "default_user", None) == "root"
     assert ver_envs[0].create_kw["network_policy"].network_mode.value == "no-network"
-    rm_cmds = [c["command"] for c in ver_envs[0].exec_calls if c["command"].startswith("rm -rf --")]
-    assert rm_cmds and all(p in rm_cmds[0] for p in ("drop.txt", "to_dir", "old_dir"))
+    rm_calls = [c for c in ver_envs[0].exec_calls if c["command"].startswith("rm -rf --")]
+    assert rm_calls and rm_calls[0]["user"] == "root" and all(p in rm_calls[0]["command"] for p in ("drop.txt", "to_dir", "old_dir"))
     assert any(target == "/app" and {"keep.py", "added.py", "old_dir"} <= set(files) for _, target, files in ver_envs[0].uploaded_dirs)
 
 
