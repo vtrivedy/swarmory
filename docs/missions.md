@@ -1,44 +1,44 @@
-# Missions and Harbor tasks
+# Missions
 
-Swarmory runs on two kinds of inputs with the same command: open-ended project folders (or an inline `--goal`), and standard Harbor tasks for deterministic verification.
+A mission defines what a swarm works on, what files every agent starts with, and optionally how results are verified. Swarmory supports two kinds of missions through one command: open-ended missions (`BRIEF.md`, a repository, or `--goal`) and verified missions built on standard [Harbor](https://github.com/laude-institute/harbor) task files. Both kinds run on zero-Docker `--sandbox local` processes or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
 
-Pass any folder directly to `swarmory run`:
+Pass any mission folder directly to `swarmory run`:
 
 ```sh
-uv run swarmory run ./my-project \
+uv run swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --kit default \
   --budget 5.0 \
   --seconds 300
 ```
 
-## Open-ended folders and `--goal`
+## Open-ended missions
 
-For coding, research, or repository work, point `swarmory run` at any folder or repository. Add a `BRIEF.md` file to state the goal and team rules, or pass `--goal "..."` on the command line with no folder at all.
+For coding, research, or repository work, an open-ended mission is any folder or repository with an optional `BRIEF.md` and `design.toml`. You can also skip the folder and pass `--goal "..."` on the command line.
 
 ```text
-my-project/
+my-mission/
   BRIEF.md          # Goal, constraints, and team rules
   design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   decisions_ext.py  # Optional: local Python Extension referenced by design.toml
   src/              # Starting code, docs, tests, or data
 ```
 
-When you launch a run on an open-ended folder:
+When you launch an open-ended mission:
 
 1. Swarmory snapshots the folder into bare `store.git`, stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, and out-of-tree symlinks.
 2. Each agent clones that snapshot into its own working directory and receives `BRIEF.md` at `$SWARMORY_DIR/BRIEF.md` outside the git working tree.
-3. If the folder contains `design.toml`, `swarmory run ./my-project` loads it automatically. Pass `--design <file>` to use a different config file.
-4. Open-ended folders do not enable the `verify` Extension and require zero Docker containers when run with `--sandbox local`.
+3. If the folder contains `design.toml`, `swarmory run ./my-mission` loads it automatically. Pass `--design <file>` to use a different config file.
+4. Open-ended missions do not auto-enable `verify`. They run with zero Docker calls on `--sandbox local`, or inside isolated containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
 
-## Harbor tasks and `verify`
+## Verified missions (Harbor task format)
 
-For verifiable benchmarks and optimization tasks, use a standard [Harbor](https://github.com/laude-institute/harbor) task folder containing `task.toml`:
+Verified missions use standard Harbor task files (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`). Because they follow Harbor's task specification, they are natively verifiable and spawnable by Harbor itself (`harbor lint`, `harbor run`) as well as by Swarmory on any sandbox backend.
 
 ```text
-my-task/
+my-verified-mission/
   task.toml               # Harbor task config plus optional [metadata.swarmory]
-  instruction.md          # Task statement (canary lines stripped automatically)
+  instruction.md          # Mission brief (canary lines stripped automatically)
   environment/
     Dockerfile            # Container environment for agents and verifier
     workspace/            # Optional starter files copied into /app/
@@ -63,7 +63,7 @@ When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbo
 
 ### Iterative optimization mode (`live_feedback = true`)
 
-For optimization problems where agents need numeric scores to iterate, set `live_feedback = true` in `[metadata.swarmory]` inside `task.toml` (or on the `verify` Extension block in `design.toml`):
+For optimization missions where agents need numeric scores to iterate, set `live_feedback = true` in `[metadata.swarmory]` inside `task.toml` (or on the `verify` Extension block in `design.toml`):
 
 ```toml
 [task]
@@ -86,21 +86,21 @@ When `live_feedback = true`:
 
 ### Verifier backend (`verifier_env`)
 
-When you run a Harbor task with `--sandbox local`, `verify` defaults `verifier_env` to `"docker"` because Harbor `test.sh` writes to `/logs/verifier/`. When you run with any Harbor sandbox (`docker`, `modal`, `daytona`, `e2b`, or another backend), `verifier_env` defaults to that same backend. You can override `verifier_env` on the `verify` Extension in `design.toml`.
+When you run a verified mission with `--sandbox local`, `verify` defaults `verifier_env` to `"docker"` because Harbor `test.sh` writes to `/logs/verifier/`. When you run with any Harbor sandbox (`docker`, `modal`, `daytona`, `e2b`, or another backend), `verifier_env` defaults to that same backend. You can override `verifier_env` on the `verify` Extension in `design.toml`.
 
-For lightweight local checks without a Harbor task, configure `verify_cmd = ["pytest", "-q"]` on the `verify` Extension instead.
+For lightweight local checks on an open-ended mission without a Harbor task, configure `verify_cmd = ["pytest", "-q"]` on the `verify` Extension instead.
 
 ## Included example missions
 
-Swarmory ships with three ready-to-run folders in `missions/`:
+Swarmory ships with three ready-to-run missions in `missions/`:
 
-| Folder | Format | What it tests |
+| Mission | Type | What it tests |
 | --- | --- | --- |
-| [`missions/build`](../missions/build) | Harbor task (`swarmory/build`, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
-| [`missions/golf`](../missions/golf) | Harbor task (`swarmory/golf`, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
-| [`missions/eval-factory`](../missions/eval-factory) | Open-ended (`BRIEF.md` + mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
+| [`missions/build`](../missions/build) | Verified mission (Harbor task, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
+| [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
+| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`BRIEF.md` and mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
 
-Run a Harbor task with `--kit eval` (`no_web = true`, `isolate`, and `verify`):
+Run a verified mission with `--kit eval` (`no_web = true`, `isolate`, and `verify`):
 
 ```sh
 uv run swarmory run ./missions/golf \
@@ -111,7 +111,7 @@ uv run swarmory run ./missions/golf \
   --seconds 300
 ```
 
-Validate any Harbor task directly with Harbor's own CLI before running a swarm:
+Validate any verified mission directly with Harbor's own CLI before running a swarm:
 
 ```sh
 uv run harbor lint ./missions/build
@@ -119,9 +119,9 @@ uv run harbor run -p ./missions/build -a oracle --env docker
 uv run harbor run -p ./missions/build -a nop --env docker
 ```
 
-## Comparing runs on the same task
+## Comparing runs on the same mission
 
-Because every event, `verify.score`, and dollar charge lives in `events.sqlite`, you can run two teams or two Extension configs on the same task and compare them at equal spend:
+Because every event, `verify.score`, and dollar charge lives in `events.sqlite`, you can run two teams or two Extension configs on the same mission and compare them at equal spend:
 
 ```sh
 uv run swarmory compare runs/<run-a> runs/<run-b>

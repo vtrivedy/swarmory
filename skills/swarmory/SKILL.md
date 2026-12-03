@@ -47,21 +47,21 @@ Credentials before a real run:
 - **Open-weight or self-hosted models.** Pass `--upstream-proxy http://host:port/v1` (vLLM, LiteLLM, or OpenRouter).
 - **Agent CLIs.** Supported adapters are `claude-code` (`claude`), `codex` (`codex`), `agy` (`agy`), and `mock` (testing). On Harbor container backends (`docker`, `modal`, `daytona`, `e2b`, and others), Swarmory installs the needed agent CLIs inside a cached overlay image automatically.
 
-## 2. Folders and Harbor tasks
+## 2. Missions
 
-Swarmory accepts either an open-ended project folder (or inline `--goal`) or a standard Harbor task folder:
+A mission is either an open-ended mission (`BRIEF.md`, a repository, `design.toml`, or inline `--goal`) or a verified mission using standard Harbor task files. Both kinds run on zero-Docker `--sandbox local` or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, and others):
 
 ```text
-# Open-ended folder (zero boilerplate, zero Docker with --sandbox local)
-my-project/
+# Open-ended mission (zero boilerplate; runs on local or any Harbor sandbox)
+my-mission/
   BRIEF.md          # Goal, constraints, and team rules (or pass --goal "...")
   design.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   skills/*/SKILL.md # Optional: skills auto-linked into agent directories
 
-# Standard Harbor task (auto-enables verify Extension)
-my-task/
+# Verified mission (standard Harbor task; natively verifiable by Harbor and auto-enables verify)
+my-verified-mission/
   task.toml               # Harbor task config + optional [metadata.swarmory]
-  instruction.md          # Task statement (canary lines stripped automatically)
+  instruction.md          # Mission brief (canary lines stripped automatically)
   environment/
     Dockerfile            # Container environment
     workspace/            # Optional starter files copied into /app/
@@ -71,19 +71,19 @@ my-task/
     solve.sh              # Reference solution for `harbor run -a oracle`
 ```
 
-Built-in example folders in `missions/`:
+Built-in example missions in `missions/`:
 
-- `missions/build`: Harbor task (`swarmory/build`) with 6 Python utility functions in `environment/workspace/` and private `on_stop` grading (`live_feedback = false`).
-- `missions/golf`: Harbor task (`swarmory/golf`) with `[metadata.swarmory]` (`live_feedback = true`, `metric = "bytes"`, `better = "lower"`) for iterative `verify.submit` optimization.
-- `missions/eval-factory`: Open-ended `BRIEF.md` folder with mission skills.
+- `missions/build`: Verified mission (`swarmory/build`, Harbor task) with 6 Python utility functions in `environment/workspace/` and private `on_stop` grading (`live_feedback = false`).
+- `missions/golf`: Verified mission (`swarmory/golf`, Harbor task) with `[metadata.swarmory]` (`live_feedback = true`, `metric = "bytes"`, `better = "lower"`) for iterative `verify.submit` optimization.
+- `missions/eval-factory`: Open-ended mission (`BRIEF.md` and mission skills).
 
 ## 3. Running swarms
 
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm (kit=default: channels, issues, git, Review Interfaces, automatic pacing)
-swarmory run ./my-project \
+# 1. Default swarm on an open-ended mission (kit=default: channels, issues, git, Review Interfaces, automatic pacing)
+swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
 
@@ -91,7 +91,7 @@ swarmory run ./my-project \
 swarmory run --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
   --goal "Debate architecture tradeoffs and publish an interactive decision page" --budget 2.0
 
-# 3. Harbor-verified benchmark in Docker or Modal (kit=eval: verify + isolate + no_web=true)
+# 3. Verified mission in Docker or Modal (kit=eval: verify + isolate + no_web=true)
 swarmory run ./missions/golf \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
   --kit eval --sandbox docker --budget 5.0 --seconds 300
@@ -101,8 +101,8 @@ swarmory run ./missions/build \
   --agents codex:gpt-6-astra=4 \
   --kit fork-and-flush --sandbox docker --budget 5.0 --seconds 300
 
-# 5. Full experiment from design.toml (auto-loaded when inside ./my-project)
-swarmory run ./my-project --design ./design.toml --sandbox local --budget 5.0
+# 5. Full experiment from design.toml (auto-loaded when inside ./my-mission)
+swarmory run ./my-mission --design ./design.toml --sandbox local --budget 5.0
 ```
 
 Key `swarmory run` flags:

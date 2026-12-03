@@ -16,7 +16,7 @@
 > [!NOTE]
 > Swarmory is in active development. APIs, config formats, and features may change quickly.
 
-- **Open-ended swarms and Harbor benchmarks.** Pass a plain repository, a `BRIEF.md` folder, an inline `--goal`, or a standard Harbor task (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`).
+- **Mission-driven runs.** Open-ended missions (`BRIEF.md`, a repository, or an inline `--goal`) and verified missions (standard Harbor task files: `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`) both run on any Harbor sandbox backend (`docker`, `modal`, `daytona`, `e2b`, and others) or zero-Docker `local`.
 - **Local processes or 38 Harbor sandboxes.** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents with `--sandbox local` (zero Docker) or any Harbor backend (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
 - **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite so you can replay, fork, or compare runs at equal spend.
 - **Extensible by default.** Start from 3 kits (`default`, `eval`, or `fork-and-flush`), add built-in Extensions (`review`, `jobs`, `compute`), or load a custom Python Extension file.
@@ -45,7 +45,7 @@ git clone https://github.com/vtrivedy/swarmory && cd swarmory
 uv sync                  # add --extra modal or --extra cloud for cloud sandboxes
 ```
 
-Give your coding agent the Swarmory skill so it can configure tasks, write Extensions, launch runs, and steer teams:
+Give your coding agent the Swarmory skill so it can configure missions, write Extensions, launch runs, and steer teams:
 
 ```sh
 npx skills add vtrivedy/swarmory --skill swarmory -g -y
@@ -61,14 +61,14 @@ Verify the install offline with zero API keys and zero Docker calls:
 swarmory check
 ```
 
-Export your provider keys and launch a team on any folder, inline goal, or Harbor task such as `./missions/build` or `./missions/golf`:
+Export your provider keys and launch a team on any mission folder, inline `--goal`, or built-in verified mission such as `./missions/build` or `./missions/golf`:
 
 ```sh
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
 export GEMINI_API_KEY=...
 
-swarmory run ./my-project \
+swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 \
   --seconds 300
@@ -118,7 +118,7 @@ class DecisionsExtension(BaseExtension):
 
 | Guide | What it covers |
 | --- | --- |
-| [Missions and Harbor tasks](docs/missions.md) | Open-ended `BRIEF.md` folders, `--goal` runs, standard Harbor tasks (`task.toml`), `verify` modes, and included examples |
+| [Missions](docs/missions.md) | Open-ended missions (`BRIEF.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and all 14 built-in Extensions |
 | [Kits and `design.toml`](docs/kits.md) | The 3 kits (`default`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates with periodic sharing, equal-budget scaling comparisons, and chat-only voting swarms |

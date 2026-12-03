@@ -114,12 +114,12 @@ PYTHONUNBUFFERED = "1"
 - On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
 
-## Pairing `design.toml` with a folder or Harbor task
+## Pairing `design.toml` with a mission
 
-When a folder contains `design.toml`, `swarmory run ./my-project` loads it automatically. You can also pass an explicit `--design` file alongside any folder or Harbor task:
+When a mission folder contains `design.toml`, `swarmory run ./my-mission` loads it automatically. You can also pass an explicit `--design` file alongside any open-ended or verified mission:
 
 ```sh
 uv run swarmory run ./missions/build --design ./design.toml --sandbox docker
 ```
 
-See [Missions and Harbor tasks](missions.md) for open-ended folders, Harbor task layout, `verify` modes, and built-in examples.
+See [Missions](missions.md) for open-ended missions, verified missions (Harbor task format), `verify` modes, and built-in examples.
