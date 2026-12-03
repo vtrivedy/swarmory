@@ -4,7 +4,7 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so
 
 ## Built-in kits
 
-Swarmory ships with 3 kits. Every kit enables automatic runtime pacing (`wake_at`, `stagger`, `winddown`, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
+Swarmory ships with 3 kits. Every kit enables automatic runtime pacing (`wake`, `stagger`, `winddown` at 3 min / 2 ticks / 90% USD, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
 
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |

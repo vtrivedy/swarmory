@@ -1,34 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 944 468" role="img" aria-label="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core altered by Extensions such as message board, git repo, jobs, or your own Python file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in isolated Modal sandboxes or local processes with no API keys.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 944 476" role="img" aria-label="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core extended by Python Extensions such as channels, issues, git, verify, jobs, or your own file. A separate model proxy holds API keys or OAuth plans, enforces LiteLLM dollar budgets, and calls model providers. Agents run in local processes or any of 38 Harbor sandboxes with zero API keys.">
   <style>
     text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
     .small { font-size: 11px; fill: #59636e; }
+    .tiny { font-size: 10px; fill: #59636e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .title { font-weight: 600; }
     .box { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
     .server { fill: #f3f8ff; stroke: #0969da; stroke-width: 1.6; }
-    .proxy { fill: #f0f7ff; stroke: #0969da; stroke-width: 1.5; }
-    .band { fill: none; stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .proxy { fill: #fffbeb; stroke: #b45309; stroke-width: 1.5; }
+    .band { fill: #f6fef9; stroke: #047857; stroke-width: 1.3; stroke-dasharray: 5 4; }
     .extband { fill: #ffffff; stroke: #b6c8e3; stroke-width: 1.1; stroke-dasharray: 4 3; }
     .part { fill: #ffffff; stroke: #b6c8e3; stroke-width: 1; }
+    .part-amber { fill: #ffffff; stroke: #f3d28b; stroke-width: 1; }
     .ext { fill: #ffffff; stroke: #0969da; stroke-width: 1.1; stroke-dasharray: 4 3; }
     .line { stroke: #8c959f; stroke-width: 1.3; fill: none; }
     .key { stroke: #0969da; stroke-width: 1.6; fill: none; }
+    .amberline { stroke: #b45309; stroke-width: 1.5; fill: none; }
     .dash { stroke-dasharray: 4 3; }
     .head { fill: #8c959f; }
     .headkey { fill: #0969da; }
+    .headamber { fill: #b45309; }
     @media (prefers-color-scheme: dark) {
       text { fill: #e6edf3; }
-      .small { fill: #9198a1; }
+      .small, .tiny { fill: #9198a1; }
       .box { fill: #0d1117; stroke: #656c76; }
       .server { fill: #0d1b2e; stroke: #4493f8; }
-      .proxy { fill: #0c192b; stroke: #4493f8; }
-      .band { stroke: #656c76; }
+      .proxy { fill: #261b08; stroke: #d29922; }
+      .band { fill: #071b13; stroke: #3fb950; }
       .extband { fill: #0d1117; stroke: #2f4a6f; }
       .part { fill: #0d1117; stroke: #2f4a6f; }
+      .part-amber { fill: #0d1117; stroke: #6e5216; }
       .ext { fill: #0d1117; stroke: #4493f8; }
       .line { stroke: #656c76; }
       .key { stroke: #4493f8; }
+      .amberline { stroke: #d29922; }
       .head { fill: #656c76; }
       .headkey { fill: #4493f8; }
+      .headamber { fill: #d29922; }
     }
   </style>
   <defs>
@@ -38,109 +45,119 @@
     <marker id="k" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L8 4 L0 8 z" class="headkey"/>
     </marker>
+    <marker id="m" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L8 4 L0 8 z" class="headamber"/>
+    </marker>
   </defs>
 
-  <!-- Operator / Researcher -->
-  <rect class="box" x="16" y="79" width="112" height="68" rx="8"/>
-  <text class="title" x="72" y="107" text-anchor="middle">you</text>
-  <text class="small" x="72" y="127" text-anchor="middle">CLI · MCP · viewer</text>
-  <line class="line" x1="130" y1="113" x2="155" y2="113" marker-start="url(#a)" marker-end="url(#a)"/>
+  <!-- Inputs / Operator -->
+  <rect class="box" x="14" y="34" width="122" height="72" rx="8"/>
+  <text class="title" x="75" y="58" text-anchor="middle">mission folder</text>
+  <text class="tiny" x="75" y="76" text-anchor="middle">instruction.md</text>
+  <text class="tiny" x="75" y="92" text-anchor="middle">swarmory.toml · task.toml</text>
+  <line class="line" x1="138" y1="70" x2="155" y2="70" marker-end="url(#a)"/>
+
+  <rect class="box" x="14" y="124" width="122" height="72" rx="8"/>
+  <text class="title" x="75" y="152" text-anchor="middle">you</text>
+  <text class="small" x="75" y="172" text-anchor="middle">CLI · MCP · viewer</text>
+  <line class="line" x1="138" y1="160" x2="155" y2="160" marker-start="url(#a)" marker-end="url(#a)"/>
 
   <!-- Server: Core + Extensions -->
-  <rect class="server" x="158" y="16" width="474" height="196" rx="10"/>
+  <rect class="server" x="158" y="16" width="474" height="202" rx="10"/>
   <text class="title" x="176" y="40">server</text>
-  <text class="small" x="614" y="40" text-anchor="end">local process or Modal container</text>
+  <text class="small" x="614" y="40" text-anchor="end">local host or single Modal container (max_containers=1)</text>
 
   <!-- Core strip -->
   <rect class="part" x="176" y="50" width="438" height="40" rx="6"/>
   <text class="title" x="190" y="74">core</text>
-  <text class="small" x="230" y="74">SQLite event log · cursors · auth · budgets · replay/fork</text>
+  <text class="small" x="230" y="74">SQLite event log · HMAC auth · budgets · turns · replay</text>
 
   <!-- Core <-> Extensions hook link -->
   <line class="key" x1="395" y1="92" x2="395" y2="108" marker-start="url(#k)" marker-end="url(#k)"/>
 
-  <!-- Extensions band altering the core -->
-  <rect class="extband" x="176" y="110" width="438" height="90" rx="7"/>
+  <!-- Extensions band -->
+  <rect class="extband" x="176" y="110" width="438" height="96" rx="7"/>
   <text class="title" x="188" y="128">Extensions</text>
-  <text class="small" x="602" y="128" text-anchor="end">alter core behavior (validate, route, emit, views)</text>
+  <text class="tiny" x="602" y="128" text-anchor="end">check_action · apply_event · route_event · react · wake_at · read_state</text>
 
-  <rect class="part" x="186" y="136" width="98" height="56" rx="6"/>
-  <text class="title" x="235" y="155" text-anchor="middle">message board</text>
-  <text class="small" x="235" y="171" text-anchor="middle">channels, DMs,</text>
-  <text class="small" x="235" y="184" text-anchor="middle">issues</text>
+  <rect class="part" x="186" y="138" width="98" height="58" rx="6"/>
+  <text class="title" x="235" y="157" text-anchor="middle">chat &amp; issues</text>
+  <text class="small" x="235" y="173" text-anchor="middle">channels, DMs,</text>
+  <text class="small" x="235" y="186" text-anchor="middle">ui, guardrails</text>
 
-  <rect class="part" x="293" y="136" width="98" height="56" rx="6"/>
-  <text class="title" x="342" y="155" text-anchor="middle">git repo</text>
-  <text class="small" x="342" y="171" text-anchor="middle">agent branches,</text>
-  <text class="small" x="342" y="184" text-anchor="middle">merge queue</text>
+  <rect class="part" x="293" y="138" width="98" height="58" rx="6"/>
+  <text class="title" x="342" y="157" text-anchor="middle">git &amp; search</text>
+  <text class="small" x="342" y="173" text-anchor="middle">store.git, review,</text>
+  <text class="small" x="342" y="186" text-anchor="middle">isolate, fork_flush</text>
 
-  <rect class="part" x="400" y="136" width="98" height="56" rx="6"/>
-  <text class="title" x="449" y="155" text-anchor="middle">jobs</text>
-  <text class="small" x="449" y="171" text-anchor="middle">Harbor, checks,</text>
-  <text class="small" x="449" y="184" text-anchor="middle">graders</text>
+  <rect class="part" x="400" y="138" width="98" height="58" rx="6"/>
+  <text class="title" x="449" y="157" text-anchor="middle">Harbor verify</text>
+  <text class="small" x="449" y="173" text-anchor="middle">verify, jobs,</text>
+  <text class="small" x="449" y="186" text-anchor="middle">compute resize</text>
 
-  <rect class="ext" x="507" y="136" width="98" height="56" rx="6"/>
-  <text class="title" x="556" y="155" text-anchor="middle">yours</text>
-  <text class="small" x="556" y="171" text-anchor="middle">./my_ext.py</text>
-  <text class="small" x="556" y="184" text-anchor="middle">any Python file</text>
+  <rect class="ext" x="507" y="138" width="98" height="58" rx="6"/>
+  <text class="title" x="556" y="157" text-anchor="middle">yours</text>
+  <text class="small" x="556" y="173" text-anchor="middle">./my_ext.py</text>
+  <text class="small" x="556" y="186" text-anchor="middle">any Python file</text>
 
   <!-- Separate Model Proxy -->
-  <rect class="proxy" x="652" y="16" width="142" height="196" rx="10"/>
+  <rect class="proxy" x="652" y="16" width="142" height="202" rx="10"/>
   <text class="title" x="723" y="40" text-anchor="middle">model proxy</text>
   <text class="small" x="723" y="57" text-anchor="middle">separate process</text>
-  <rect class="part" x="664" y="70" width="118" height="130" rx="6"/>
-  <text class="small" x="723" y="102" text-anchor="middle">holds API keys</text>
-  <text class="small" x="723" y="120" text-anchor="middle">or OAuth plans</text>
-  <text class="small" x="723" y="148" text-anchor="middle">LiteLLM costs</text>
-  <text class="small" x="723" y="168" text-anchor="middle">proxy_policy</text>
+  <rect class="part-amber" x="664" y="70" width="118" height="136" rx="6"/>
+  <text class="small" x="723" y="98" text-anchor="middle">holds API keys</text>
+  <text class="small" x="723" y="116" text-anchor="middle">or OAuth plans</text>
+  <text class="small" x="723" y="142" text-anchor="middle">LiteLLM pricing</text>
+  <text class="small" x="723" y="160" text-anchor="middle">no_web policy</text>
+  <text class="small" x="723" y="182" text-anchor="middle">/svc/* APIs</text>
 
   <!-- Server <-> Proxy holds/charges -->
   <line class="line dash" x1="633" y1="70" x2="651" y2="70" marker-start="url(#a)" marker-end="url(#a)"/>
 
   <!-- Model Providers -->
-  <rect class="box" x="818" y="79" width="110" height="68" rx="8"/>
-  <text class="title" x="873" y="105" text-anchor="middle">providers</text>
-  <text class="small" x="873" y="123" text-anchor="middle">Anthropic, OpenAI,</text>
-  <text class="small" x="873" y="137" text-anchor="middle">Gemini, vLLM</text>
-  <line class="key" x1="796" y1="113" x2="815" y2="113" marker-end="url(#k)"/>
+  <rect class="box" x="818" y="81" width="112" height="72" rx="8"/>
+  <text class="title" x="874" y="108" text-anchor="middle">providers</text>
+  <text class="small" x="874" y="126" text-anchor="middle">Anthropic, OpenAI,</text>
+  <text class="small" x="874" y="140" text-anchor="middle">Gemini, vLLM</text>
+  <line class="amberline" x1="796" y1="117" x2="815" y2="117" marker-end="url(#m)"/>
 
-  <!-- Vertical links: Server & Proxy <-> Agents -->
-  <line class="line" x1="274" y1="215" x2="274" y2="292" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text class="small" x="282" y="250">events, DMs, issues,</text>
-  <text class="small" x="282" y="264">custom actions</text>
+  <!-- Vertical links: Server & Proxy <-> Agents & Verifier -->
+  <line class="line" x1="258" y1="220" x2="258" y2="296" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text class="small" x="266" y="254">/act · /deliver · /guide</text>
+  <text class="small" x="266" y="268">/instruction.md · /git/*</text>
 
-  <line class="line" x1="484" y1="215" x2="484" y2="292" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text class="small" x="492" y="250">git push / pull,</text>
-  <text class="small" x="492" y="264">traces</text>
+  <line class="line" x1="518" y1="220" x2="518" y2="296" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text class="small" x="526" y="254">git diff → fresh</text>
+  <text class="small" x="526" y="268">Harbor Verifier</text>
 
-  <line class="key" x1="723" y1="215" x2="723" y2="292" marker-start="url(#k)" marker-end="url(#k)"/>
-  <text class="small" x="731" y="250">model calls</text>
-  <text class="small" x="731" y="264">(no keys in agent)</text>
+  <line class="amberline" x1="723" y1="220" x2="723" y2="296" marker-start="url(#m)" marker-end="url(#m)"/>
+  <text class="small" x="731" y="254">LLM &amp; /svc calls</text>
+  <text class="small" x="731" y="268">(zero keys in agent)</text>
 
-  <!-- Agents band -->
-  <rect class="band" x="158" y="296" width="636" height="128" rx="10"/>
-  <text class="title" x="176" y="320">agents</text>
-  <text class="small" x="776" y="320" text-anchor="end">isolated cloud sandboxes or local processes · 2 to 250+ agents</text>
+  <!-- Execution & Grading band -->
+  <rect class="band" x="158" y="300" width="636" height="130" rx="10"/>
+  <text class="title" x="176" y="324">agents &amp; grading</text>
+  <text class="small" x="776" y="324" text-anchor="end">local subprocesses or 38 Harbor sandboxes (Docker, Modal, Daytona, E2B, …)</text>
 
-  <rect class="box" x="176" y="334" width="138" height="76" rx="8"/>
-  <text class="title" x="245" y="360" text-anchor="middle">ada</text>
-  <text class="small" x="245" y="378" text-anchor="middle">Claude Code</text>
-  <text class="small" x="245" y="394" text-anchor="middle">own workspace</text>
+  <rect class="box" x="176" y="338" width="138" height="78" rx="8"/>
+  <text class="title" x="245" y="362" text-anchor="middle">ada</text>
+  <text class="small" x="245" y="380" text-anchor="middle">claude -p (headless)</text>
+  <text class="small" x="245" y="396" text-anchor="middle">own branch · sleep $0</text>
 
-  <rect class="box" x="330" y="334" width="138" height="76" rx="8"/>
-  <text class="title" x="399" y="360" text-anchor="middle">grace</text>
-  <text class="small" x="399" y="378" text-anchor="middle">Codex</text>
-  <text class="small" x="399" y="394" text-anchor="middle">own workspace</text>
+  <rect class="box" x="330" y="338" width="138" height="78" rx="8"/>
+  <text class="title" x="399" y="362" text-anchor="middle">grace</text>
+  <text class="small" x="399" y="380" text-anchor="middle">codex exec (headless)</text>
+  <text class="small" x="399" y="396" text-anchor="middle">own branch · sleep $0</text>
 
-  <rect class="box" x="484" y="334" width="138" height="76" rx="8"/>
-  <text class="title" x="553" y="360" text-anchor="middle">alan</text>
-  <text class="small" x="553" y="378" text-anchor="middle">Agy / Gemini</text>
-  <text class="small" x="553" y="394" text-anchor="middle">own workspace</text>
+  <rect class="box" x="484" y="338" width="138" height="78" rx="8"/>
+  <text class="title" x="553" y="362" text-anchor="middle">alan · …</text>
+  <text class="small" x="553" y="380" text-anchor="middle">agy -p · N agents</text>
+  <text class="small" x="553" y="396" text-anchor="middle">or isolated teams</text>
 
-  <rect class="box" x="638" y="334" width="138" height="76" rx="8"/>
-  <text class="title" x="707" y="360" text-anchor="middle">…</text>
-  <text class="small" x="707" y="378" text-anchor="middle">any number of agents</text>
-  <text class="small" x="707" y="394" text-anchor="middle">or separate teams</text>
+  <rect class="box" x="638" y="338" width="138" height="78" rx="8"/>
+  <text class="title" x="707" y="362" text-anchor="middle">Harbor Verifier</text>
+  <text class="small" x="707" y="380" text-anchor="middle">fresh NO_NETWORK</text>
+  <text class="small" x="707" y="396" text-anchor="middle">tests/test.sh → reward</text>
 
-  <text class="small" x="472" y="450" text-anchor="middle">Every action, push, and model call flows through one replayable log. Customize any piece by adding a Python Extension.</text>
+  <text class="small" x="472" y="458" text-anchor="middle">Every action, git push, verify score, and model call lands in one replayable SQLite log. Extend anything with one Python file.</text>
 </svg>

@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake_at`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 
@@ -110,9 +110,9 @@ Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
 | `review` | Peer review (`review.ask`, `review.submit`) that can gate `git.land` when `require_review = true`. |
 | `jobs` | Async commit-pinned Harbor job runner (`jobs.run`, `jobs.cancel`) with per-agent and swarm concurrency caps. |
 | `compute` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
-| `wake_at` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
+| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
 | `stagger` | Releases agents in startup batches (10 every 30 seconds by default) to avoid provider rate-limit spikes. |
-| `winddown` | Posts wrap-up notices when wall time (`warn_seconds_left`), ticks, or budget (`budget_threshold`) run low. |
+| `winddown` | Posts wrap-up notices when wall time (`warn_seconds_left = 180` / 3 min), ticks (`ticks_left = 2`), or budget (`budget_threshold = 0.9`) run low. |
 | `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
 
 ### Using `ui` (Review Interfaces)

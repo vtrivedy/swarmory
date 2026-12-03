@@ -154,7 +154,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ### Preset kits (`swarmory/kits/*.toml`)
 
-Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake_at`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
+Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
 
 - `default`: `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, Harbor task, or `--goal` alone. Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
 - `eval`: `channels`, `issues`, `git`, `isolate`, `verify`, and `no_web = true` (strips provider web search and hosted tools at the proxy; toggle with `no_web = true|false` or `--no-web`).
@@ -174,7 +174,7 @@ Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake_at`, `s
 | `review` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
 | `jobs` | Opt-in async commit-pinned Harbor job runner (`max_concurrent_swarm = 8`, `max_concurrent_per_agent = 4`). |
 | `compute` | Opt-in live hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`). |
-| `wake_at`, `stagger`, `winddown`, `stall` | Automatic pacing: wakeup cadence, wave startup (10 every 30 s), wrap-up notices, and liveness checks. |
+| `wake`, `stagger`, `winddown`, `stall` | Automatic pacing: wakeup cadence, wave startup (10 every 30 s), wrap-up notices (3 min / 2 ticks / 90% USD), and liveness checks. |
 
 ## 6. Writing custom Extensions and other swarm setups
 

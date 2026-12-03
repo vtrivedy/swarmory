@@ -257,7 +257,7 @@ def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
 _PACING_SPECS: tuple[tuple[str, dict[str, Any], frozenset[str]], ...] = (
     ("wake", {"settle_ticks": 0}, frozenset({"settle_ticks", "cooldown_ticks", "max_turns", "wake_channels"})),
     ("stagger", {"batch_size": 10, "max_wait_seconds": 30}, frozenset({"batch_size", "max_wait_seconds"})),
-    ("winddown", {"warn_seconds_left": 60, "ticks_left": 2, "budget_threshold": 0.9}, frozenset({"warn_seconds_left", "ticks_left", "budget_threshold"})),
+    ("winddown", {"warn_seconds_left": 180, "ticks_left": 2, "budget_threshold": 0.9}, frozenset({"warn_seconds_left", "ticks_left", "budget_threshold"})),
     ("stall", {"heartbeat_timeout": 120, "activity_timeout_ticks": 10}, frozenset({"heartbeat_timeout", "activity_timeout_ticks"})),
 )
 _ALL_PACING_KEYS = frozenset().union(*(keys for _, _, keys in _PACING_SPECS))

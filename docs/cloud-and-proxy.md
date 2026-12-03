@@ -6,7 +6,7 @@ Swarmory separates the model proxy from the coordination server so agents never 
 
 Every agent CLI points its provider base URL at the Swarmory proxy and receives a revocable proxy token (`<agent>.<session>.<hmac>`) instead of a real API key.
 
-- **Zero default mutations.** Native Anthropic, OpenAI, and Gemini requests pass through unchanged unless `proxy_policy`, `no_web = true`, `--no-web`, or `--kit eval` is set.
+- **Zero default mutations & web search.** Native Anthropic, OpenAI, and Gemini requests pass through unchanged unless `proxy_policy`, `no_web = true`, `--no-web`, or `--kit eval` is set. Because provider-side web search (Anthropic `WebSearch`, OpenAI web search, Gemini grounding) runs on the provider's servers via the proxy, it works even when agent containers sit behind an `ALLOWLIST` firewall; direct container outbound HTTP (`curl`, client-side `WebFetch`) stays restricted to the allowlist unless routed through `[[proxy_service]]`.
 - **Cache-aware LiteLLM pricing.** The proxy extracts exact token counts (fresh input, cache read, 5-minute and 1-hour cache writes, output, reasoning, and long-context tiers) from JSON and SSE streams and prices them from LiteLLM's pricing table (fetched asynchronously, cached 24 hours locally, with an offline fallback). Unknown models record `usd: null` and `unpriced: true` instead of guessing.
 - **Two-phase budget enforcement.** Before forwarding a call upstream, the proxy reserves a 300-second cost hold on the server across `run`, `team/<t>`, and `agent/<a>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` right away. Waiting agents sleep and wake when you raise the cap with `swarmory budget`.
 - **Subscriptions (`--subscription`).** Uses `CLAUDE_CODE_OAUTH_TOKEN` and local `~/.codex/auth.json` (or `CODEX_AUTH_JSON`) with single-flight token refresh for up to 10 agents.
@@ -43,11 +43,11 @@ A single `--sandbox` flag selects between local OS subprocesses and any of the 3
 | Secrets in agents | None (agent and proxy tokens only) | None (agent and proxy tokens only) | None (zero cloud secrets, zero Volume mounts) |
 | Server and proxy | Local processes writing to `runs/<run-id>/` | Local processes reachable via `host.docker.internal` | Disjoint Modal `server` and `proxy` ASGI apps, or external `--server-url` and `--proxy-url` |
 
-### Harbor container image caching and fast code sync
+### Harbor container lifecycle and image caching
 
-`HarborSandbox` (`swarmory/sandboxes/harbor.py`) builds one content-addressed overlay Dockerfile per `(base_env_hash, needed_agent_CLIs)`. It installs `git`, `python3` when missing, `ca-certificates`, `curl`, and only the agent CLIs used in the run (`claude-code`, `codex`, `agy`). At container startup, it uploads the stdlib `swarmory` package to `/opt/swarmory` and `/usr/local/bin/swarmory` in under 50 ms so edits to Swarmory never bust the container image cache.
-
-Inside each container, `worker.py` initializes git in place in `SWARMORY_WORKDIR` (such as `/app` or `/testbed`) without deleting pre-installed files. It writes fetched `instruction.md` to `$SWARMORY_DIR/instruction.md` outside the repository and records pre-existing untracked directories (`.venv`, `node_modules`, datasets) in `.git/info/exclude` so `git status` stays clean and `fork_flush` resets preserve them.
+1. **Content-addressed overlay.** `HarborSandbox` (`swarmory/sandboxes/harbor.py`) builds one cached overlay Dockerfile per `(base_env_hash, needed_agent_CLIs, [sandbox])`, installing `git`, `python3` when missing, `ca-certificates`, `curl`, and only the headless CLIs used in the run (`claude -p`, `codex exec`, `agy -p`), while preserving the image's `WORKDIR` and `USER` (or `task.toml` `[agent] user`). At startup, it uploads the stdlib `swarmory` package to `/opt/swarmory` and `/usr/local/bin/swarmory` in under 50 ms so edits to Swarmory never bust the image cache.
+2. **One-time seed bootstrap.** When starter files exist only inside a Dockerfile image (no host `environment/workspace/`), `bootstrap_task_seed()` boots one temporary `NO_NETWORK` container to snapshot `WORKDIR` into `store.git` before agents launch.
+3. **In-place checkout & clean teardown.** Inside each agent container, `worker.py` checks out the team branch in place inside `SWARMORY_WORKDIR` (such as `/app` or `/testbed`) while adding pre-existing untracked directories (`.venv`, `node_modules`, datasets) to `.git/info/exclude` so `git status` stays clean and `fork_flush` resets preserve them. On exit, restart (`op.restart` / `compute.resize`), or shutdown, `_cleanup_session()` cancels the worker and runs `env.stop(delete=True)` inside `asyncio.shield(...)` so containers never leak.
 
 ### Local Docker and Podman networking
 

@@ -15,7 +15,7 @@ class WinddownExtension(BaseExtension):
 
     def __init__(
         self,
-        warn_seconds_left: float = 60.0,
+        warn_seconds_left: float = 180.0,
         ticks_left: int = 2,
         budget_threshold: float = 0.9,
     ) -> None:
