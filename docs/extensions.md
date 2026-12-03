@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `review`, `jobs`, `judge`, `isolate`, `wake`, `stagger`, `winddown`, `stall`, `pages`, `compute`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
 
 ## Hooks
 
@@ -14,7 +14,7 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | `emit(ev, view)` | Right after `on_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
 | `route(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
 | `wake(agent, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
-| `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates an automatic panel in the web viewer. |
+| `snapshot(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
 
 When `snapshot()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
 
@@ -90,51 +90,61 @@ When you launch a run, Swarmory wires up five things automatically:
 
 1. Adds `decisions.log` and its fields to every agent's `/guide`.
 2. Validates `swarmory act decisions.log` payloads and records them in `events.sqlite`.
-3. Uploads `./decisions_ext.py` into the Modal Volume when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
+3. Uploads `./decisions_ext.py` into the remote Modal server when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
 4. Hashes the file's Python AST into `config_hash` for reproducibility.
 5. Renders a `decisions` tab in `swarmory view` backed by `snapshot()`.
 
 ## Built-in Extensions
+
+Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
 
 | Name | Role |
 | --- | --- |
 | `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads, and `@mention` wakeups. |
 | `issues` | Shared issue board with 300-second leases, atomic `claim_next`, and `needs` dependencies. |
 | `git` | Bare `store.git`, static `seed.bundle`, per-agent push refs (`refs/agents/<agent>/head`), and bare `git.land` merges. |
+| `ui` | Grounded facts (`ui.fact`) and versioned HTML or Markdown Review Interfaces (`ui.publish`) with a read-only `window.swarmory` bridge and human-confirmed actions. |
+| `verify` | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
+| `fork_flush` | Scheduled parallel branch fan-out, deterministic `verify` or blind comparative `llm` selection, monotonic trunk promotion, and workspace fork plus context flush. |
+| `isolate` | Cross-team isolation across events, views, and per-team git repositories (`views/<team>.git`). |
 | `review` | Peer review (`review.ask`, `review.submit`) that can gate `git.land` when `require_review = true`. |
-| `jobs` | Async commit-pinned Harbor and verification job runner with per-agent and swarm concurrency caps. |
-| `judge` | Sandboxed target grading, frozen-file checks, beat-to-land merges, and hidden holdout evaluation. |
-| `isolate` | Cross-team isolation across events, views, and per-team git repositories. |
-| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
-| `stagger` | Releases agents in startup batches (10 every 30s by default) to avoid provider rate-limit spikes. |
-| `winddown` | Posts automatic wrap-up notices when wall time (`warn_seconds_left`), ticks, or budget (`budget_threshold`) run low. |
-| `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
-| `pages` | Agent-owned HTML and Markdown review pages (`pages.publish`) backed by inline text or committed git files. |
+| `jobs` | Async commit-pinned Harbor job runner (`jobs.run`, `jobs.cancel`) with per-agent and swarm concurrency caps. |
 | `compute` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
+| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
+| `stagger` | Releases agents in startup batches (10 every 30 seconds by default) to avoid provider rate-limit spikes. |
+| `winddown` | Posts wrap-up notices when wall time (`warn_seconds_left`), ticks, or budget (`budget_threshold`) run low. |
+| `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
 
-### Enabling `pages` (agent-owned review pages)
+### Using `ui` (Review Interfaces)
 
-`pages` is opt-in. Enable it in `design.toml` to let agents publish HTML or Markdown review pages that render in `swarmory view` (live and offline):
-
-```toml
-kit = "default"
-
-[[extension]]
-use = "pages"
-max_pages = 32
-max_page_bytes = 262144
-```
-
-Agents publish either inline text or a file already committed to `git`:
+`ui` is enabled by default in `default` and `fork-and-flush`. Agents record structured facts and publish versioned HTML or Markdown review pages that render in `swarmory view` live and offline:
 
 ```sh
-swarmory act pages.publish --slug summary --title "Run Summary" --format markdown --body "# Results..." --pin
-swarmory act pages.publish --slug dashboard --title "Benchmarks" --format html --path review/dashboard.html --pin
+swarmory act ui.fact --kind metric --key latency_p95 --value "142ms" --summary "After index change"
+swarmory act ui.publish --slug summary --title "Run summary" --format markdown --status needs_review --body "# Results..."
+swarmory act ui.publish --slug dashboard --title "Benchmarks" --format html --path review/dashboard.html --status final
 ```
 
-### Enabling `compute` (direct hardware pass-through)
+### Configuring `verify`
 
-`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs directly and respawn on the updated container:
+`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task (`task.toml`). Override its options in `design.toml` or via `[metadata.swarmory]` in `task.toml`:
+
+```toml
+[[extension]]
+use = "verify"
+live_feedback = true
+metric = "bytes"
+better = "lower"
+min_improvement = 0.0
+frozen = ["tests"]
+verifier_env = "docker"
+```
+
+When `live_feedback = false` (the default), `verify` exposes zero agent actions, keeps `verify.score` out of `event_topics`, redacts agent `snapshot()` calls to `{"mode": "private"}`, and grades each team's landed tip in `on_stop`. When `live_feedback = true`, agents call `swarmory act verify.submit [--commit <sha>] [--note "..."]` and receive numeric scores only.
+
+### Enabling `compute`
+
+`compute` is opt-in. Enable it in `design.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs and respawn on the updated container:
 
 ```toml
 kit = "default"
@@ -148,7 +158,7 @@ allowed_gpus = ["T4", "L4", "A10G"]
 max_resizes_per_agent = 10
 ```
 
-Omit `allowed_gpus` to accept any valid Modal GPU spec string when `allow_gpu = true`. Agents request changes directly (and pass `--gpu none` to drop a GPU):
+Omit `allowed_gpus` to accept any valid GPU spec string when `allow_gpu = true`. Agents request changes directly, and pass `--gpu none` to drop a GPU:
 
 ```sh
 swarmory act compute.resize --cpu 8 --memory 16384 --gpu L4 --reason "Run GPU benchmark"

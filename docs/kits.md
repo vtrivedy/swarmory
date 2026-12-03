@@ -4,18 +4,29 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so
 
 ## Built-in kits
 
-Swarmory ships with **3 opinionated kits** (all include automatic runtime pacing—wake, stagger, winddown, and stall recovery—customizable under `[pacing]` or disabled with `pacing = false`):
+Swarmory ships with 3 kits. Every kit enables automatic runtime pacing (`wake`, `stagger`, `winddown`, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
 
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |
-| `default` | General-purpose collaborative swarm (works on a repo, folder, or `--goal` alone) | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
-| `eval` | Controlled benchmarks & head-to-head team experiments | `channels`, `issues`, `git`, `judge` (`holdout_runs = 3`), `isolate`, `no_web = true` |
-| `fork-and-flush` | Parallel idea-basin exploration with scheduled workspace fork + context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` (auto-assigns solo branches `b1..bK`, or uses explicit `[[team]]` mini-swarms; auto-enables `judge` on graded missions) |
+| `default` | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
+| `eval` | Controlled benchmarks and head-to-head team experiments | `channels`, `issues`, `git`, `isolate`, `verify`, `no_web = true` |
+| `fork-and-flush` | Parallel idea exploration with scheduled workspace fork and context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` |
 
-**Common tweaks (no extra kits needed):**
-- **Strip provider web search/hosted tools:** Set `no_web = true` in `design.toml` or pass `--no-web` on the CLI (already on by default in `eval`; override with `no_web = false` if needed).
-- **Chat-only without git:** Use `kit = "default"` and disable `git` (`[[extension]]` with `use = "git"` and `enabled = false`).
-- **Opt-in built-in Extensions:** Add `review` (PR approvals / `require_review = true`), `jobs` (server-side Harbor runs), or `compute` (dynamic Modal CPU/RAM/GPU resizing) via `[[extension]]`.
+Common adjustments that work with any kit:
+
+- **Strip provider web search and hosted tools.** Set `no_web = true` in `design.toml` or pass `--no-web` on the CLI. The `eval` kit sets `no_web = true` by default; override it with `no_web = false` if needed.
+- **Chat-only runs without git.** Use `kit = "default"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
+- **Opt-in built-in Extensions.** Add `review` (`require_review = true`), `jobs` (server-side Harbor jobs), or `compute` (live CPU, memory, and GPU resizing) with `[[extension]]`.
+- **Automatic `verify` on Harbor tasks.** Passing a Harbor task directory (`task.toml`) to `swarmory run` auto-enables `verify` even under `default` or `fork-and-flush`. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
+
+## Fork-and-Flush (`--kit fork-and-flush`)
+
+The `fork-and-flush` kit splits agents across isolated branches, selects the strongest candidate at scheduled progress points, promotes the winner monotonically onto `trunk` (`main`), and resets losing branches with fresh agent sessions.
+
+- **Solo branches or mini-swarms.** Pass `--agents codex:gpt-6-astra=4 --kit fork-and-flush` to assign 4 solo branches (`b1` through `b4`), or define explicit `[[team]]` blocks in `design.toml` to run multi-agent mini-swarm branches.
+- **Selector (`selector = "auto" | "verify" | "llm"`).** In `"auto"` mode (the default), `fork_flush` uses `verify` whenever an active `VerifyExtension` has a Harbor task or `verify_cmd`, grading any ungraded landed or pushed branch commits deterministically. On open-ended tasks without a verifier, it uses a blind comparative LLM selector (`"llm"`) with anonymized labels (`A`, `B`, ...) and optional `judge_model` and `rubric`.
+- **Budget and time clocks.** Progress triggers (`triggers = [0.33, 0.67]`, `branch_frac = 0.06`) advance on the highest active fraction across `usd`, `tokens`, and wall-clock `seconds`.
+- **Ablation toggles.** Set `fork = false` or `flush = false` on the `fork_flush` Extension block to test workspace forking and context flushing independently.
 
 ## Configuring runs with `design.toml`
 
@@ -74,16 +85,16 @@ use = "./decisions_ext.py:DecisionsExtension"
 Key `design.toml` rules:
 
 - Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
-- Setting `actions = ["channels.send", "issues.open"]` inside an `[[agent]]` block restricts that agent to only those actions.
-- Pass any CLI flags straight to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`, merge extra harness settings (`settings.json` or `config.toml`) via `[agent.setup]`, or set `resume = false` to start a fresh context every turn.
-- Setting `isolate = true` keeps separate teams isolated in their own chat and git branch. Use `share_every = 20` and `share_only = ["notebook.recorded"]` on the `isolate` Extension to share selected updates between teams on a schedule.
-- Set optional initial hardware per agent with `[agent.resources]` (`cpu`, `memory` in MiB, `gpu`). Modal sandboxes pass these values directly to each agent container.
-- Add `[[proxy_service]]` blocks to expose external HTTP APIs through `$SWARMORY_PROXY_URL/svc/<name>` without placing raw API keys inside agent sandboxes. See [Cloud deployment and model proxy](cloud-and-proxy.md).
+- Setting `actions = ["channels.send", "issues.open"]` inside an `[[agent]]` block restricts that agent to those actions.
+- Pass CLI flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`, merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, or set `resume = false` to start a fresh context every turn.
+- Setting `isolate = true` keeps separate teams isolated in their own chat and git branch. Use `share_every = 20` and `share_only = ["notebook.recorded"]` on the `isolate` Extension to share selected events between teams on a schedule.
+- Set optional initial hardware per agent with `[agent.resources]` (`cpu`, `memory` in MiB, `gpu`). Harbor container backends pass these as `override_cpus`, `override_memory_mb`, and `override_gpus`.
+- Add `[[proxy_service]]` blocks to expose external HTTP APIs through `$SWARMORY_PROXY_URL/svc/<name>` without placing raw API keys inside agent sandboxes. See [Sandboxes and model proxy](cloud-and-proxy.md).
 - Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
-## Customizing the agent image with `[sandbox]`
+## Customizing the agent container with `[sandbox]`
 
-The default Modal agent image includes Python 3.12, git, and the agent CLIs, without `pytest` or project packages. Add a top-level `[sandbox]` table in `design.toml` to install tools, set environment variables, or set default hardware for every agent:
+When running on a Harbor sandbox backend (`--sandbox docker`, `--sandbox modal`, `--sandbox daytona`, `--sandbox e2b`, or any other backend) without a Harbor task Dockerfile, Swarmory builds an overlay container from `python:3.12-slim` with `git`, `python3`, `ca-certificates`, `curl`, and the agent CLIs needed for the run. Add a top-level `[sandbox]` table in `design.toml` to change the base image, install packages, set environment variables, or set default hardware:
 
 ```toml
 [sandbox]
@@ -92,22 +103,23 @@ apt = ["sqlite3"]
 run = ["ln -sf \"$(command -v python3)\" /usr/local/bin/my-python"]
 cpu = 2.0
 memory = 4096
-# Optional: image = "python:3.12-slim" (or a Modal "im-..." ID), gpu = "T4"
+# Optional: image = "python:3.12-slim", gpu = "T4"
 
 [sandbox.env]
 PYTHONUNBUFFERED = "1"
 ```
 
-- On `--sandbox modal`, Swarmory layers `apt`, `pip`, `run`, and `env` onto the agent image (cached by Modal) and applies `cpu`, `memory`, and `gpu` as defaults that `[agent.resources]` or `compute.resize` can override per agent. Packages in `[sandbox].pip` also install into the Modal server container (replacing the default `harbor` pin when you specify your own) so Harbor jobs and custom repo adapters use your benchmark's exact dependencies.
-- On `--sandbox local`, `[sandbox.env]` is passed to each agent process and Modal-only build keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
+- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one content-addressed overlay Dockerfile per run configuration, and applies `cpu`, `memory`, and `gpu` as defaults that `[agent.resources]` or `compute.resize` can override per agent.
+- On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal `server` image so `jobs` and custom Extensions use your benchmark's exact dependencies.
+- On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
 
-## Pairing `design.toml` with a mission
+## Pairing `design.toml` with a folder or Harbor task
 
-When a mission folder contains `design.toml`, `swarmory run ./my-mission` loads it automatically. You can also pass an explicit `--design` file alongside any mission folder:
+When a folder contains `design.toml`, `swarmory run ./my-project` loads it automatically. You can also pass an explicit `--design` file alongside any folder or Harbor task:
 
 ```sh
-uv run swarmory run ./my-mission --design ./design.toml
+uv run swarmory run ./missions/build --design ./design.toml --sandbox docker
 ```
 
-See [Missions](missions.md) for mission folder layouts, `BRIEF.md`, graded `mission.toml` benchmarks, and built-in examples.
+See [Missions and Harbor tasks](missions.md) for open-ended folders, Harbor task layout, `verify` modes, and built-in examples.

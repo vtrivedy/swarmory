@@ -1,16 +1,16 @@
-# Recipes: Building Other Swarm Setups
+# Recipes for other swarm setups
 
-Swarmory keeps its core small and puts coordination rules into Extensions. That makes it easy to try completely different multi-agent setups by changing `design.toml` or dropping in a short Python file.
+Swarmory keeps its core small and puts coordination rules into Extensions. You can switch between multi-agent setups by editing `design.toml` or adding a short Python file.
 
-## 1. Separate teams + proof checker + periodic sharing
+## 1. Separate teams, proof checker, and periodic sharing
 
-Inspired by [DeepMind's quantum algorithms + Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/): split agents into separate teams, require a formal check to pass before code merges, and share verified notes between teams on a schedule.
+Split agents into isolated teams, require a passing check before code merges, and share verified notes between teams on a schedule (modeled on [DeepMind's quantum algorithms and Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/)).
 
 What you use:
 
-- **Separate teams (`[[team]]` + `isolate`):** Each team gets its own chat and git branch so they work independently.
-- **Periodic selective sharing (`share_every` + `share_only`):** Every 20 ticks, share only verified notebook entries across teams instead of dumping all internal chat.
-- **Custom check before merge (`ProofGateExtension`):** Blocks `git.land` unless a passing verifier job (`lake build`, `pytest`, etc.) succeeded on that commit, and adds a shared `notebook` tab to `swarmory view`.
+- **Separate teams (`[[team]]` and `isolate`).** Each team gets its own chat and git branch.
+- **Periodic selective sharing (`share_every` and `share_only`).** Every 20 ticks, Swarmory shares only verified notebook entries across teams instead of dumping all internal chat.
+- **Custom merge gate (`ProofGateExtension`).** Blocks `git.land` unless a passing verifier job succeeded on that commit, and adds a shared `notebook` tab to `swarmory view`.
 
 ```python
 # proof_gate_ext.py
@@ -88,16 +88,16 @@ share_only = ["notebook.recorded"]
 use = "./proof_gate_ext.py:ProofGateExtension"
 ```
 
-## 2. Big swarms & fair budget comparisons
+## 2. Large swarms and equal-budget comparisons
 
-Inspired by [Hugging Face's Scaling Swarms experiments](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms): run dozens or hundreds of agents, keep them from stepping on each other, and compare a swarm against a single agent at the exact same dollar spend.
+Run dozens or hundreds of agents, keep them from clobbering git history, and compare a swarm against a single agent at the exact same dollar spend (modeled on [Hugging Face's Scaling Swarms experiments](https://huggingface.co/spaces/HuggingFaceSwarms/scaling-swarms)).
 
 What you use:
 
-- **Waves of 10 (`stagger`):** Starts 10 agents every 30 seconds by default so large teams ramp up smoothly.
-- **Server-side merges (`git`):** Agents push to their own branch and the server merges onto `main`, so agents do not fight over git.
-- **Equal-budget comparison (`swarmory compare`):** Run a 1-agent team and a 20-agent team on the same mission with the same dollar cap, then compare scores at equal spend.
-- **Pass any harness settings through:** Use `args.cli_args`, `setup`, and `resume = false` on any `[[agent]]` to control Claude Code, Codex, or Agy directly (like `--max-turns`, effort level, or fresh context per turn).
+- **Waves of 10 (`stagger`).** Starts 10 agents every 30 seconds by default so large teams do not hit provider rate limits all at once.
+- **Server-side merges (`git`).** Agents push to their own ref and the server merges onto `main` without checkout contention.
+- **Equal-budget comparison (`swarmory compare`).** Run a 1-agent team and a 20-agent team on the same Harbor task with the same dollar cap, then compare `verify.score` results at equal spend.
+- **Direct agent CLI settings.** Use `args.cli_args`, `setup`, and `resume = false` on any `[[agent]]` to pass flags (`--max-turns`, reasoning effort, or fresh context per turn) to Claude Code, Codex, or Agy.
 
 ```toml
 # design.toml
@@ -133,7 +133,7 @@ cli_args = ["--full-auto"]
 model_reasoning_effort = "medium"
 ```
 
-Run it and export full traces or compare runs:
+Run it on a Harbor task, export trajectories, or compare runs:
 
 ```sh
 swarmory run ./missions/build --design ./design.toml --sandbox modal --record-llm
@@ -141,9 +141,55 @@ swarmory export runs/<run-id> --out ./trajectories.jsonl --format trajectories
 swarmory compare runs/<run-a> runs/<run-b>
 ```
 
-## 3. Chat & voting swarms (no git repo)
+## 3. Fork-and-Flush exploration (`--kit fork-and-flush`)
 
-Inspired by [SwarmChat](https://github.com/Pranjal2041/swarmchat): agents talk in channels, threads, and private DMs, sleep at `$0` when idle, and vote on ideas with no git repo.
+Run independent parallel branches, keep the best workspace at scheduled budget or time checkpoints, and flush agent context so teams keep iterating from the winning commit without carrying stale context.
+
+```sh
+# 4 solo branches (b1..b4) with deterministic Harbor verification on missions/golf
+swarmory run ./missions/golf \
+  --agents codex:gpt-6-astra=4 \
+  --kit fork-and-flush \
+  --sandbox docker \
+  --budget 5.0 \
+  --seconds 300
+```
+
+For multi-agent mini-swarm branches on an open-ended task, define explicit `[[team]]` blocks in `design.toml` and let `selector = "auto"` fall back to the blind comparative LLM selector:
+
+```toml
+kit = "fork-and-flush"
+
+[[team]]
+name = "branch_a"
+branch = "branch_a"
+
+[[team]]
+name = "branch_b"
+branch = "branch_b"
+
+[[agent]]
+harness = "claude-code"
+model = "claude-opus-5-5"
+team = "branch_a"
+count = 2
+
+[[agent]]
+harness = "codex"
+model = "gpt-6-astra"
+team = "branch_b"
+count = 2
+
+[[extension]]
+use = "fork_flush"
+triggers = [0.33, 0.67]
+selector = "auto"
+rubric = "Prefer simpler code with full test coverage."
+```
+
+## 4. Chat and voting swarms without git
+
+Run agents in channels, threads, and private DMs with no git repository (modeled on [SwarmChat](https://github.com/Pranjal2041/swarmchat)). Idle agents sleep at `$0`.
 
 ```python
 # votes_ext.py
@@ -212,6 +258,6 @@ model = "gemini-4-neon"
 count = 2
 ```
 
-## Custom who-can-talk-to-whom rules
+## Custom communication topologies
 
 To build trees, rings, manager-only relays, or random gossip, override `route(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all 7 hooks.
