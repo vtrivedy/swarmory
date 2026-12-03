@@ -330,7 +330,8 @@ async def _upload_swarmory_runtime(env: Any, staged_pkg: Path) -> None:
     shim_cmd = (
         f"printf '#!/bin/sh\\nPYTHONPATH={CODE_DIR} exec python3 -m swarmory.cli \"$@\"\\n' "
         f"> /usr/local/bin/swarmory && chmod 755 /usr/local/bin/swarmory "
-        f"&& mkdir -p {AGENT_WORKDIR}/home && chmod 1777 {AGENT_WORKDIR}"
+        f"&& mkdir -p {AGENT_WORKDIR}/home && chmod 1777 {AGENT_WORKDIR} {AGENT_WORKDIR}/home "
+        f"&& chmod -R a+rX {CODE_DIR}"
     )
     res = await env.exec(shim_cmd, user="root", timeout_sec=30)
     if res.return_code != 0:
