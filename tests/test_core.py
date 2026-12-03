@@ -85,7 +85,7 @@ class ServiceTestExt(BaseExtension):
 def test_core_import_boundary():
     py_files = sorted(CORE_DIR.glob("*.py"))
     assert {p.name for p in py_files} == {"__init__.py", "auth.py", "budgets.py", "event_log.py", "extensions.py", "runtime.py"}
-    forbidden = {"git", "judge", "starlette", "uvicorn", "httpx", "launcher", "pricing"}
+    forbidden = {"git", "verify", "harbor", "starlette", "uvicorn", "httpx", "launcher", "pricing"}
     for p in py_files:
         src = p.read_text(encoding="utf-8")
         for node in ast.walk(ast.parse(src, filename=str(p))):
@@ -263,7 +263,7 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
         {"upstream": "https://example.com", "secret_env": "MODAL_TOKEN_ID"}, {"upstream": "https://example.com", "auth": "none", "allow_paths": ["/../secret"]},
         {"upstream": "https://example.com", "auth": "header:Host", "secret_env": "OK_KEY"}, {"upstream": "https://example.com"},
     )
-    for bad in ({"agent": [{"name": "judge"}]}, {"agent": [{"name": "../escape"}]}, {"agent": [{"name": "a1", "resources": {"cpu": 999}}]}, {"agent": [{"name": "a1", "resources": {"memory": 64}}]}, {"agent": [{"name": "a1", "resources": {"gpu": "bad gpu!"}}]}, *({"proxy_service": [{"name": "s", **spec}]} for spec in bad_ps)):
+    for bad in ({"agent": [{"name": "verify"}]}, {"agent": [{"name": "../escape"}]}, {"agent": [{"name": "a1", "resources": {"cpu": 999}}]}, {"agent": [{"name": "a1", "resources": {"memory": 64}}]}, {"agent": [{"name": "a1", "resources": {"gpu": "bad gpu!"}}]}, *({"proxy_service": [{"name": "s", **spec}]} for spec in bad_ps)):
         with pytest.raises(ConfigError):
             load_design(bad)
 

@@ -85,7 +85,7 @@ async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
-            assert not (rt.folder / "store.git").exists() and not (rt.folder / "mission.toml").exists()
+            assert not (rt.folder / "store.git").exists() and not (rt.folder / "task.toml").exists()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 ah, bh = {"Authorization": f"Bearer {rt.agent_token('alice')}"}, {"Authorization": f"Bearer {rt.agent_token('bob')}"}
                 assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k1", {"text": "FYI"}))).json()["woke_count"] == 0
@@ -95,7 +95,7 @@ async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
                 assert (await client.post("/act", headers=bh, content=act_bytes("issues.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
                 assert (await client.get("/state/issues", headers=bh)).json()["counts"]["claimed"] == 1
                 sections = (await client.get("/state/overview", headers=ah)).json()["sections"]
-                assert {"channels", "issues", "ui"}.issubset(sections) and "git" not in sections and "judge" not in sections
+                assert {"channels", "issues", "ui"}.issubset(sections) and "git" not in sections and "verify" not in sections
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
@@ -345,21 +345,111 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
-    seed_dir = make_seed(tmp_path, {"sol.py": "VALUE = 1\n", "frozen.txt": "keep\n"})
+async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_path: Path):
+    from swarmory.extensions.verify import VerifyExtension
+    from swarmory.verifier import VerifyResult
+
+    assert VerifyExtension().actions == {}
+    seed_dir = make_seed(tmp_path, {"sol.py": "VALUE = 1\n"})
     design = load_design({
-        "kit": "eval", "tick": {"driver": "lockstep", "interval_seconds": 30},
+        "kit": "eval",
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
-        "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
+        "agent": [{"name": "a1", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
     })
     design["seed_path"] = str(seed_dir)
-    design["mission"] = {"frozen": ["frozen.txt"], "target": [{"id": "t1", "better": "higher", "metric": "fraction", "paths": ["sol.py"], "landing": "replace"}]}
     exts = load_extensions(design["extension"])[0]
-    git_ext, judge_ext, iso_ext = (next(e for e in exts if e.name == n) for n in ("git", "judge", "isolate"))
-    judge_ext.grader_fn = lambda _c, store, sha, _t, _sz, _s: {"ok": True, "score": float(int(run_git(store, "show", f"{sha}:sol.py").split("=")[1].strip()))}
-    judge_ext.holdout_runs = 3
+    git_ext, verify_ext = (next(e for e in exts if e.name == n) for n in ("git", "verify"))
+    assert verify_ext.live_feedback is False and verify_ext.actions == {}
 
-    run_dir = tmp_path / "eval-run"
+    def fake_verify(store: Path, commit_sha: str) -> VerifyResult:
+        val = float(int(run_git(store, "show", f"{commit_sha}:sol.py").split("=")[1].strip()))
+        sc = 1.0 if val >= 50 else 0.25
+        return VerifyResult(ok=(sc >= 1.0), reward=sc, rewards={"reward": sc}, stdout="SECRET_TEST_STDOUT")
+
+    verify_ext.verify_fn = fake_verify
+    verify_ext.task_name = "bench-private"
+    run_dir = tmp_path / "verify-priv"
+    with open_rt(run_dir, design, exts) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            # Private mode exposes no verify.submit action
+            with pytest.raises(Refusal):
+                rt.act("a1", act_bytes("verify.submit", "s-bad", {}))
+
+            # team_a lands its commit; team_b only pushes without landing (tests on_stop pushed fallback)
+            sha_a = make_commit(git_ext.store_path, git_ext.branch_tip("team_a"), {"sol.py": b"VALUE = 80\n"}, author="a1")
+            sha_b = make_commit(git_ext.store_path, git_ext.branch_tip("team_b"), {"sol.py": b"VALUE = 10\n"}, author="b1")
+            push_commit(rt, git_ext, "a1", sha_a)
+            push_commit(rt, git_ext, "b1", sha_b)
+            rt.act("a1", act_bytes("git.land", "l-a", {"commit": sha_a}))
+            await git_ext.drain()
+            assert git_ext.branch_tip("team_a") == sha_a
+
+            # Mid-run private verify_commit_now must redact agent snapshot and omit event_topics rows
+            await verify_ext.verify_commit_now(sha_b, team="team_b", branch="team_b", by="verify", private=True, key="mid-b")
+            assert verify_ext.snapshot({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
+            assert verify_ext.snapshot({}, rt.view(viewer_agent="b1")) == {"mode": "private"}
+            assert not any(e["kind"] == "verify.score" for e in rt.deliver("b1", after=0, limit=100)["events"])
+
+        # After lifespan exit, on_stop graded both team_a (landed tip) and team_b (pushed fallback)
+        scores = [e for e in rt.log.iter_events() if e.kind == "verify.score"]
+        finals = {e.team: e.body for e in scores if e.body.get("final")}
+        assert finals["team_a"]["score"] == 1.0 and finals["team_a"]["ok"] is True and finals["team_a"]["commit"] == sha_a
+        assert finals["team_b"]["score"] == 0.25 and finals["team_b"]["ok"] is False and finals["team_b"]["commit"] == sha_b
+        assert all("SECRET_TEST_STDOUT" not in json.dumps(e.body) for e in scores)
+
+        # Every private verify.score has zero event_topics rows
+        seqs = [e.seq for e in scores]
+        topic_count = rt.log.conn.execute(
+            f"SELECT COUNT(*) FROM event_topics WHERE event_seq IN ({','.join('?' for _ in seqs)})",
+            seqs,
+        ).fetchone()[0]
+        assert topic_count == 0
+
+        # Operator snapshot sees scores; agent snapshot remains redacted
+        op_snap = verify_ext.snapshot({}, rt.view())
+        assert op_snap["mode"] == "private" and op_snap["teams"]["team_a"]["best"]["team_a"]["score"] == 1.0
+        assert verify_ext.snapshot({}, rt.view(viewer_agent="a1")) == {"mode": "private"}
+
+    # Replay restores operator view while preserving agent redaction
+    exts2 = load_extensions(design["extension"])[0]
+    v2 = next(e for e in exts2 if e.name == "verify")
+    with open_rt(run_dir, design, exts2) as rt2:
+        assert v2.snapshot({}, rt2.view(viewer_agent="a1")) == {"mode": "private"}
+        assert v2.snapshot({}, rt2.view())["teams"]["team_a"]["best"]["team_a"]["score"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_eval_kit_verify_live_feedback_frozen_better_isolate_and_replay(tmp_path: Path):
+    from swarmory.verifier import VerifyResult
+
+    seed_dir = make_seed(tmp_path, {"sol.py": "x = 1234567890\n", "frozen.txt": "keep\n"})
+    design = load_design({
+        "kit": "eval",
+        "tick": {"driver": "lockstep", "interval_seconds": 30},
+        "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
+        "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
+        "extension": [
+            {"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "frozen": ["frozen.txt"], "task_name": "golf"},
+        ],
+    })
+    design["seed_path"] = str(seed_dir)
+    exts = load_extensions(design["extension"])[0]
+    git_ext, verify_ext, iso_ext = (next(e for e in exts if e.name == n) for n in ("git", "verify", "isolate"))
+    assert "verify.submit" in verify_ext.actions
+
+    def fake_golf(store: Path, commit_sha: str) -> VerifyResult:
+        raw = run_git(store, "show", f"{commit_sha}:sol.py", check=False, text=False) or b""
+        ok = b"PASS" in raw
+        return VerifyResult(
+            ok=ok,
+            reward=float(len(raw)) if ok else None,
+            rewards={"reward": 1.0 if ok else 0.0, **({"bytes": float(len(raw))} if ok else {})},
+            stdout="SECRET_GOLF_STDOUT",
+        )
+
+    verify_ext.verify_fn = fake_golf
+    run_dir = tmp_path / "eval-live"
     with open_rt(run_dir, design, exts) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
@@ -380,36 +470,60 @@ async def test_eval_kit_judge_isolate_holdout_and_replay(tmp_path: Path):
                     with pytest.raises(PermissionError):
                         ext.snapshot({"team": "team_b"}, view_a)
             with pytest.raises(PermissionError):
-                view_a.ext_state("judge", team="team_b")
+                view_a.ext_state("verify", team="team_b")
 
             deliv_a = rt.deliver("a2", after=0, limit=100)
             assert all(e["team"] == "team_a" for e in deliv_a["events"]) and "B secret" not in json.dumps(deliv_a)
 
-            sha_a = make_commit(git_ext.store_path, git_ext.branch_tip("team_a"), {"sol.py": b"VALUE = 42\n"}, author="a1")
-            sha_b = make_commit(git_ext.store_path, git_ext.branch_tip("team_b"), {"sol.py": b"VALUE = 99\n"}, author="b1")
-            push_commit(rt, git_ext, "a1", sha_a)
-            push_commit(rt, git_ext, "b1", sha_b)
-            rt.act("a1", act_bytes("judge.submit", "sa", {"target": "t1", "commit": sha_a}))
-            rt.act("b1", act_bytes("judge.submit", "sb", {"target": "t1", "commit": sha_b}))
-            await judge_ext.drain()
-            assert judge_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_a and git_ext.branch_tip("team_b") == sha_b
-            assert run_git(git_ext.team_view_path("team_a"), "cat-file", "-e", sha_b, check=False) is None
-            assert run_git(git_ext.team_view_path("team_b"), "cat-file", "-e", sha_a, check=False) is None
-            assert judge_ext.snapshot({}, view_a)["best"]["team_a:t1"]["score"] == 42.0
+            # Modifying a frozen file is refused even in lockstep mode
+            seed_a = git_ext.branch_tip("team_a")
+            sha_frozen = make_commit(git_ext.store_path, seed_a, {"sol.py": b"#PASS\n", "frozen.txt": b"tampered\n"}, author="a1")
+            push_commit(rt, git_ext, "a1", sha_frozen)
+            rt.act("a1", act_bytes("verify.submit", "sf", {"commit": sha_frozen}))
+            await verify_ext.drain()
+            assert verify_ext.before_tick(rt) is True
+            assert git_ext.branch_tip("team_a") == seed_a
+            refused_ev = next(e for e in rt.log.iter_events() if e.kind == "verify.score" and e.body.get("commit") == sha_frozen)
+            assert refused_ev.body["state"] == "refused" and "frozen" in (refused_ev.body.get("reason") or "")
+
+            # Valid passing submissions land monotonically on each isolated team branch
+            sha_a1 = make_commit(git_ext.store_path, seed_a, {"sol.py": b"# PASS 1234567890\n"}, author="a1")
+            sha_b1 = make_commit(git_ext.store_path, git_ext.branch_tip("team_b"), {"sol.py": b"# PASS\n"}, author="b1")
+            push_commit(rt, git_ext, "a1", sha_a1)
+            push_commit(rt, git_ext, "b1", sha_b1)
+            rt.act("a1", act_bytes("verify.submit", "sa1", {"commit": sha_a1}))
+            rt.act("b1", act_bytes("verify.submit", "sb1", {"commit": sha_b1}))
+            await verify_ext.drain()
+            assert verify_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_a1 and git_ext.branch_tip("team_b") == sha_b1
+            assert run_git(git_ext.team_view_path("team_a"), "cat-file", "-e", sha_b1, check=False) is None
+            assert run_git(git_ext.team_view_path("team_b"), "cat-file", "-e", sha_a1, check=False) is None
+
+            # Worse (larger byte count) submission does NOT regress team_a; shorter submission DOES beat and land
+            sha_worse = make_commit(git_ext.store_path, sha_a1, {"sol.py": b"# PASS 1234567890_much_longer\n"}, author="a1")
+            push_commit(rt, git_ext, "a1", sha_worse)
+            rt.act("a1", act_bytes("verify.submit", "sa-worse", {"commit": sha_worse}))
+            await verify_ext.drain()
+            assert verify_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_a1
+
+            sha_better = make_commit(git_ext.store_path, sha_a1, {"sol.py": b"# PASS!\n"}, author="a1")
+            push_commit(rt, git_ext, "a1", sha_better)
+            rt.act("a1", act_bytes("verify.submit", "sa-better", {"commit": sha_better}))
+            await verify_ext.drain()
+            assert verify_ext.before_tick(rt) is True and git_ext.branch_tip("team_a") == sha_better
+            assert verify_ext.snapshot({}, view_a)["best"]["team_a"]["score"] == 8.0
+            assert all("SECRET_GOLF_STDOUT" not in json.dumps(e.body) for e in rt.log.iter_events() if e.kind == "verify.score")
 
         cur_a = rt.deliver("a1", after=0)["cursor"]
-        holdout = {e.team: e.body for e in rt.log.iter_events() if e.kind == "judge.holdout"}
-        assert holdout["team_a"]["scores"] == [42.0, 42.0, 42.0] and holdout["team_b"]["scores"] == [99.0, 99.0, 99.0]
         snap_before = {e.name: e.snapshot({}, rt.view()) for e in exts if e.name in ("channels", "issues")}
 
     exts2 = load_extensions(design["extension"])[0]
-    iso2, judge2 = next(e for e in exts2 if e.name == "isolate"), next(e for e in exts2 if e.name == "judge")
+    iso2, verify2 = next(e for e in exts2 if e.name == "isolate"), next(e for e in exts2 if e.name == "verify")
     with open_rt(run_dir, design, exts2) as rt2:
         assert iso2.visible_count("team_a") == cur_a
         assert next(e for e in exts2 if e.name == "channels").snapshot({}, rt2.view()) == snap_before["channels"]
         assert next(e for e in exts2 if e.name == "issues").snapshot({}, rt2.view()) == snap_before["issues"]
-        assert judge2.snapshot({}, rt2.view(viewer_agent="a1"))["best"]["team_a:t1"]["score"] == 42.0
-        assert judge2.snapshot({}, rt2.view(viewer_agent="b1"))["best"]["team_b:t1"]["score"] == 99.0
+        assert verify2.snapshot({}, rt2.view(viewer_agent="a1"))["best"]["team_a"]["score"] == 8.0
+        assert verify2.snapshot({}, rt2.view(viewer_agent="b1"))["best"]["team_b"]["score"] == 7.0
         rt2.act("a1", act_bytes("channels.send", "ca2", {"text": "after replay"}))
         assert any(e["body"].get("text") == "after replay" for e in rt2.deliver("a1", after=cur_a)["events"])
 
@@ -588,7 +702,7 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     m_dir.mkdir()
     (m_dir / "design.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
     (m_dir / "BRIEF.md").write_text("Smoke goal\n", encoding="utf-8")
-    ns = argparse.Namespace(path=str(m_dir), mission=None, design=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
+    ns = argparse.Namespace(path=str(m_dir), design=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:
         assert ns.design == str((m_dir / "design.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"
@@ -661,11 +775,11 @@ def test_cli_act_body_plain_text_and_json_payload():
 
 
 def test_trace_audit_regressions(tmp_path: Path):
-    """Regressions from 5-agent Modal run:
+    """Regressions from multi-agent container runs:
     - ui.fact / ui.publish must not wake the author or peers (with/without Wake & Isolate)
-    - Modal AGENT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
+    - Harbor AGENT_WORKDIR is outside /tmp so Codex PATH-alias setup succeeds cleanly
     """
-    from swarmory.sandboxes.modal import AGENT_WORKDIR
+    from swarmory.sandboxes.harbor import AGENT_WORKDIR
 
     assert not AGENT_WORKDIR.startswith("/tmp")
 
@@ -903,10 +1017,11 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_isolate(tmp_path
         srv.server_close()
 
 
-def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Regressions: ReviewExtension excludes _global from multi-team snapshots; Modal [sandbox] forwarded; JudgeExtension honors target['check'] for tier='eval'."""
-    from swarmory.extensions import JudgeExtension, ReviewExtension
+def test_review_global_exclusion_and_git_verify_sandbox_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regressions: ReviewExtension excludes _global from multi-team snapshots; Git verify_cmd forwards sandbox_kind and [sandbox]."""
+    from swarmory.extensions import ReviewExtension
     from swarmory.extensions.git import _sandbox_verify_tree
+    from swarmory.verifier import VerifyResult
 
     cfg_mt = {"teams": [{"name": "alpha"}, {"name": "beta"}], "agents": [{"name": "a1", "team": "alpha"}, {"name": "b1", "team": "beta"}]}
     rev_mt = ReviewExtension()
@@ -919,40 +1034,20 @@ def test_review_global_exclusion_and_modal_sandbox_forwarding(tmp_path: Path, mo
 
     seen_calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr("swarmory.sandboxes.make_sandbox", lambda kind, **kw: (seen_calls.append((kind, kw)) or object()))
-    monkeypatch.setattr("swarmory.sandboxes.local.verify_tree_cmd", lambda _sb, _r, _t, _c, timeout=60.0: (True, "ok"))
+
+    async def _fake_verify_cmd(_repo: Path, _tree: str, _cmd: list[str], *, sandbox: Any = None, timeout: float = 60.0) -> VerifyResult:
+        return VerifyResult(ok=True, reward=1.0, rewards={"reward": 1.0}, stdout="ok")
+
+    monkeypatch.setattr("swarmory.verifier.verify_cmd_commit", _fake_verify_cmd)
     sb_cfg = {"image": "python:3.12-slim", "pip": ["numpy"]}
-    j_ext = JudgeExtension(sandbox_kind="modal")
-    j_ext._modal_app, j_ext._sandbox_cfg = "test-app", sb_cfg
-    j_ext._get_sandbox()
-    _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="modal", modal_app="test-app", sandbox_cfg=sb_cfg)
-    assert seen_calls == [("modal", {"app_name": "test-app", "sandbox": sb_cfg})] * 2
-
-    # Bug #1 regression: judge._grade_tree honors target["check"] for tier="eval", uses private/{id}.holdout.jsonl for holdout, and rejects traversal/absolute paths
-    from swarmory.config import ConfigError, load_mission
-
-    seen_cases: list[Path] = []
-    monkeypatch.setattr("swarmory.sandboxes.local.grade_tree", lambda _sb, _st, _tr, _rn, _tc, cases_path, *_a: (seen_cases.append(cases_path) or {"ok": True, "score": 1.0}))
-    j_ext.mission_dir = tmp_path
-    j_ext._grade_tree({"id": "t1", "check": "custom/eval_cases.jsonl"}, tmp_path, "deadbeef", "eval", 10, "deadbeef")
-    j_ext._grade_tree({"id": "t1", "check": "custom/eval_cases.jsonl"}, tmp_path, "deadbeef", "holdout", 10, "deadbeef")
-    assert [p.resolve() for p in seen_cases] == [(tmp_path / "custom/eval_cases.jsonl").resolve(), (tmp_path / "private/t1.holdout.jsonl").resolve()]
-    for bad_check in ("../escape.jsonl", "/etc/passwd"):
-        assert "unscored" in j_ext._grade_tree({"id": "t1", "check": bad_check}, tmp_path, "deadbeef", "eval", 10, "deadbeef")
-        with pytest.raises(ConfigError):
-            load_mission({"target": [{"id": "t1", "check": bad_check}]})
+    ok, out = _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="docker", sandbox_cfg=sb_cfg)
+    assert ok is True and out == "ok" and seen_calls == [("docker", {"sandbox_cfg": sb_cfg})]
 
 
 def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path: Path):
-    """Regressions for R01 (atomic batch), R02 (lower-is-better), R03 (missing cases + cyclic needs), R04 (isolated global steer), R08 (duplicate restart), R09 (unpriced compare)."""
-    from swarmory.config import ConfigError, load_mission
-    from swarmory.sandboxes.local import LocalSandbox, grade_tree
+    """Regressions for R01 (atomic batch), R02 (lower-is-better verify.score), R04 (isolated global steer), R08 (duplicate restart), R09 (unpriced compare)."""
     from swarmory.tools.compare import compare_runs
     from swarmory.tools.explain import explain_event
-
-    # R03: cyclic target.needs rejected + missing case file is unscored (never 1.0)
-    with pytest.raises(ConfigError, match="cycle"):
-        load_mission({"target": [{"id": "a", "needs": ["b"]}, {"id": "b", "needs": ["a"]}]})
-    assert "unscored" in grade_tree(LocalSandbox(), tmp_path, "deadbeef", tmp_path / "r.py", {"runner": "python-call"}, tmp_path / "missing.jsonl", 10, 1024, tmp_path, "deadbeef")
 
     # R04 + R08 + R01: isolated global steer uses per-team ordinal; duplicate op.restart is idempotent; batch rolls back on mid-emit failure
     cfg = {"isolate": True, "record_deliveries": True, "teams": [{"name": "red"}, {"name": "blue"}], "agents": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}
@@ -981,13 +1076,13 @@ def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path
                 raise RuntimeError("boom")
         assert rt.log.last_seq() == prev_seq and rt.log.find_key("r1", "a.channels.send", "ab1") is None
 
-    # R02 + R09: lower-is-better offline best_score picks 25 over 54 (landed only); compare surfaces unpriced spend
+    # R02 + R09: lower-is-better offline best_score picks 25 over 54 (landed/final only); compare surfaces unpriced spend
     r_a, r_b = tmp_path / "cmp_a", tmp_path / "cmp_b"
     for rdir, usd, unp in ((r_a, 0.5, False), (r_b, None, True)):
         with open_rt(rdir, {"teams": [{"name": "default"}], "agents": [{"name": "a", "team": "default"}]}, []) as rt:
-            rt.append("judge", "judge.score", {"target": "golf", "score": 54.0, "better": "lower", "landed": True, "by": "a"}, key="s1")
-            rt.append("judge", "judge.score", {"target": "golf", "score": 25.0, "better": "lower", "landed": True, "by": "a"}, key="s2")
-            rt.append("judge", "judge.score", {"target": "golf", "score": 10.0, "better": "lower", "landed": False, "by": "a"}, key="s3")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 54.0, "better": "lower", "landed": True, "by": "a"}, key="s1")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 25.0, "better": "lower", "landed": True, "by": "a"}, key="s2")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 10.0, "better": "lower", "landed": False, "by": "a"}, key="s3")
             rt.internal_charge({"call_id": "c1", "agent": "a", "model": "m", "usd": usd, "unpriced": unp, "tokens": 100})
     assert fold_run_state(r_a)["best_score"]["golf"] == 25.0
     cmp_res = compare_runs([r_a, r_b])

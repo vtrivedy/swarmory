@@ -171,7 +171,7 @@ def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Pat
 
         AgentClient(srv.url, "op-tok", "op").op({"action": "stop", "key": "k-stop", "reason": "done"})
         t.join(timeout=8.0)
-        assert not t.is_alive() and (agent_dir / "work" / "BRIEF.md").is_file() and not (agent_dir / "work" / ".git").exists()
+        assert not t.is_alive() and (agent_dir / "BRIEF.md").is_file() and not (agent_dir / "work" / "BRIEF.md").exists() and not (agent_dir / "work" / ".git").exists()
         rows = [json.loads(ln) for ln in (tmp_path / "server" / "traces" / "alice.jsonl").read_text().splitlines() if ln.strip()]
         assert {"init", "say", "usage"}.issubset({r["kind"] for r in rows})
 
@@ -353,3 +353,51 @@ def test_agent_name_reservation_and_unique_generation():
     for bad in (*sorted(RESERVED_AGENT_NAMES), "ALL", "Channel", "Operator"):
         with pytest.raises(ConfigError):
             load_design({"agent": [{"name": bad}]})
+
+
+def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Path):
+    seed_src = _init_git_seed(tmp_path, {"app.py": "VAL = 1\n"})
+    git_ext = BUILTIN_EXTENSIONS["git"](seed_path=str(seed_src))
+    rt = Runtime(
+        tmp_path / "server",
+        {"run_id": "inplace-run", "agents": [{"name": "dev1", "team": "default", "model": "mock/code", "harness": "mock"}]},
+        SECRETS,
+        extensions=[git_ext],
+    )
+    (tmp_path / "server" / "BRIEF.md").write_text("# Task\nUpdate app.py.\n", encoding="utf-8")
+    with _LiveServer(rt) as srv:
+        seed_sha = git_ext.branch_tip("main")
+        assert seed_sha is not None
+        workdir = tmp_path / "container-app"
+        (workdir / ".venv" / "bin").mkdir(parents=True)
+        (workdir / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        (workdir / "pretrained.bin").write_bytes(b"MODEL_WEIGHTS")
+        agent_dir = tmp_path / "agent-dev1"
+
+        env = {
+            **os.environ,
+            "SWARMORY_SERVER_URL": srv.url,
+            "SWARMORY_TOKEN": rt.agent_token("dev1"),
+            "SWARMORY_AGENT": "dev1",
+            "SWARMORY_TEAM": "default",
+            "SWARMORY_BRANCH": "main",
+            "SWARMORY_HARNESS": "mock",
+            "SWARMORY_HAS_GIT": "1",
+            "SWARMORY_DIR": str(agent_dir),
+            "SWARMORY_WORKDIR": str(workdir),
+        }
+        assert AgentWorker(env=env).setup_workspace() == ""
+        assert (workdir / "app.py").read_text(encoding="utf-8") == "VAL = 1\n"
+        assert (workdir / ".venv" / "bin" / "python").is_file()
+        assert (workdir / "pretrained.bin").read_bytes() == b"MODEL_WEIGHTS"
+        assert (agent_dir / "BRIEF.md").is_file() and not (workdir / "BRIEF.md").exists()
+        assert subprocess.check_output(["git", "status", "--porcelain"], cwd=workdir, text=True).strip() == ""
+
+        # Agent creates a stray untracked file and modifies app.py; reset_to runs git clean -fd
+        (workdir / "scratch.tmp").write_text("temp\n", encoding="utf-8")
+        (workdir / "app.py").write_text("VAL = 999\n", encoding="utf-8")
+        assert AgentWorker(env={**env, "SWARMORY_RESET_TO": seed_sha}).setup_workspace() == ""
+        assert (workdir / "app.py").read_text(encoding="utf-8") == "VAL = 1\n"
+        assert not (workdir / "scratch.tmp").exists()
+        assert (workdir / ".venv" / "bin" / "python").is_file()
+        assert (workdir / "pretrained.bin").read_bytes() == b"MODEL_WEIGHTS"
