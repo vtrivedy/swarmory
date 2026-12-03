@@ -587,8 +587,14 @@ class ForkFlushExtension(BaseExtension):
             },
             key=f"#ff:sel:{self._round}",
         )
-        next_t = self.triggers[self._next_trigger_idx] if self._next_trigger_idx < len(self.triggers) else None
-        next_note = f" until {int(round(next_t * 100))}% budget" if next_t is not None else " for the remainder of the run"
+        raw_next_t = self.triggers[self._next_trigger_idx] if self._next_trigger_idx < len(self.triggers) else None
+        future_t = next((t for t in self.triggers[self._next_trigger_idx:] if t > prog + 1e-6), None)
+        if future_t is not None and raw_next_t == future_t:
+            next_t, next_note = future_t, f" until {int(round(future_t * 100))}% budget"
+        elif raw_next_t is not None:
+            next_t, next_note = future_t, " until the next checkpoint"
+        else:
+            next_t, next_note = None, " for the remainder of the run"
         pub_score = self._best_score if (vext is None or bool(getattr(vext, "live_feedback", False))) else None
         rt.append(
             "ext:fork_flush",
@@ -680,10 +686,26 @@ class ForkFlushExtension(BaseExtension):
         # Park all teams briefly and apply restarts FIRST so old workers get 403 stale_token before fork_flush.round is appended.
         self._parked_teams = set(self._branch_teams)
         if restart_ops and (self.fork or self.flush):
-            for op in restart_ops:
-                with contextlib.suppress(Exception):
-                    await srt.apply_op(op)
+            if rt.ended:
+                self._parked_teams.clear()
+                return
+            sem = asyncio.Semaphore(8)
 
+            async def _restart_one(op: dict[str, Any]) -> None:
+                async with sem:
+                    if rt.ended:
+                        return
+                    with contextlib.suppress(Exception):
+                        await srt.apply_op(op)
+
+            await asyncio.gather(*(_restart_one(op) for op in restart_ops))
+
+        if rt.ended:
+            self._parked_teams.clear()
+            return
+
+        post_prog, post_axis, _ = self._clock(rt)
+        self._fanout_soft_end, self._fanout_hard_end = self._compute_fanout_window(post_prog, post_axis)
         self._parked_teams.clear()
         self._phase = "fanout"
 
@@ -717,8 +739,8 @@ class ForkFlushExtension(BaseExtension):
                     "flushed": self.flush,
                     "incumbent_sha": short_sha or None,
                     "incumbent_score": pub_score,
-                    "progress": round(prog, 4),
-                    "axis": axis,
+                    "progress": round(post_prog, 4),
+                    "axis": post_axis,
                     "text": text,
                 },
                 key=f"#ff:round:{self._round}:{tm}",

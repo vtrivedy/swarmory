@@ -133,12 +133,16 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     from swarmory.extensions.fork_flush import ForkFlushExtension
     from swarmory.extensions.issues import IssuesExtension
     from swarmory.extensions.ui import UIExtension
+    from swarmory.extensions.verify import VerifyExtension
 
     run = Path(run_dir).resolve()
     cfg = load_run_config(run)
     events, last_seq = iter_sqlite_events(run)
     ext_cfgs = {e["use"]: e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use")}
-    ch_cfg, iss_cfg, ui_cfg, ff_cfg = ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("ui", {}), ext_cfgs.get("fork_flush")
+    ch_cfg, iss_cfg, ui_cfg, ff_cfg, ver_cfg = (
+        ext_cfgs.get("channels", {}), ext_cfgs.get("issues", {}), ext_cfgs.get("ui", {}),
+        ext_cfgs.get("fork_flush"), ext_cfgs.get("verify"),
+    )
     channels_ext = ChannelsExtension(
         history_limit=int(ch_cfg.get("history_limit", 50)),
         general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
@@ -152,6 +156,9 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         store_path=store_dir if store_dir.is_dir() else None,
     )
     fold_exts: dict[str, Any] = {"channels": channels_ext, "issues": issues_ext, "ui": ui_ext}
+    ver_kw = {k: v for k, v in (ver_cfg or {}).items() if k in ("live_feedback", "metric", "better", "min_improvement", "task_name")}
+    verify_ext = VerifyExtension(**ver_kw)
+    fold_exts["verify"] = verify_ext
     ff_ext: ForkFlushExtension | None = None
     if ff_cfg is not None:
         ff_kw = {k: v for k, v in ff_cfg.items() if k in ("triggers", "branch_frac", "fanout_frac", "fork", "flush", "selector", "judge_model", "rubric", "trunk")}
@@ -166,7 +173,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
     ext_activity: dict[str, dict[str, Any]] = {}
-    _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "ui", "git"})
+    _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "ui", "git", "verify"})
 
     def _add_agent(a: dict[str, Any], ts: float) -> None:
         tm = a.get("team", "default")
@@ -247,7 +254,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
             better = b.get("better")
             landed = bool(b.get("landed", True))
             is_final = bool(b.get("final", False))
-            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "landed": landed, "final": is_final})
+            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "team": ev.team, "branch": b.get("branch"), "landed": landed, "final": is_final})
             if landed or is_final:
                 best_score[tid] = float(val) if tid not in best_score else (min if better == "lower" else max)(best_score[tid], float(val))
         # Track custom / extra extension namespaces for offline viewer auto-rendering
@@ -282,6 +289,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     ui_snap = ui_ext.read_state({}, view)
     if ui_snap.get("count", 0) > 0 or ui_snap.get("facts_count", 0) > 0:
         sections["ui"] = ui_snap
+    if ver_cfg is not None or verify_ext._teams:
+        sections["verify"] = verify_ext.read_state({}, view)
     if ff_ext is not None:
         sections["fork_flush"] = ff_ext.read_state({}, view)
     return {

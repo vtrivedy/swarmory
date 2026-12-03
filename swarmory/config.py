@@ -43,7 +43,7 @@ KITS_DIR = _PKG_KITS_DIR if _PKG_KITS_DIR.is_dir() else _REPO_KITS_DIR
 NO_HOSTED_TOOLS_DEFAULTS: dict[str, Any] = {
     "strip_fields": ["mcp_servers", "container", "context_management"],
     "force_store_false": True,
-    "strip_tool_prefixes": ["web_search", "web_fetch", "mcp", "computer", "bash", "code_execution"],
+    "strip_tool_prefixes": ["web_search", "websearch", "web_fetch", "webfetch", "mcp", "computer_", "bash_", "code_execution"],
     "strip_gemini_tool_keys": ["googleSearch", "google_search", "googleSearchRetrieval", "urlContext", "url_context", "codeExecution", "code_execution"],
     "allowed_anthropic_betas": ["prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14"],
 }

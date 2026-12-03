@@ -704,3 +704,47 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
     finally:
         await launcher_l.stop_all()
         rt_l.close()
+
+    # Concurrent reconcile_op restarts across distinct agents + race-free stop_all draining in-flight starts
+    class _SlowStartSandbox(_RecordingSandbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_starts = 0
+            self.max_concurrent_starts = 0
+
+        async def start(self, spec: dict[str, Any]) -> str:
+            self.active_starts += 1
+            self.max_concurrent_starts = max(self.max_concurrent_starts, self.active_starts)
+            try:
+                await asyncio.sleep(0.05)
+                return await super().start(spec)
+            finally:
+                self.active_starts -= 1
+
+    slow_sb = _SlowStartSandbox()
+    rt_par = Runtime(
+        tmp_path / "par-restart",
+        {
+            "run_id": "run-par",
+            "teams": [{"name": "default", "branch": "main"}],
+            "agents": [{"name": f"p{i}", "team": "default", "harness": "mock"} for i in range(4)],
+        },
+        SECRETS,
+    )
+    launcher_par = AsyncLauncher(rt_par, slow_sb, server_url="http://127.0.0.1:8080", proxy_url="http://127.0.0.1:8081")
+    try:
+        await launcher_par.start_waves()
+        slow_sb.max_concurrent_starts = 0
+        await asyncio.gather(*(launcher_par.apply_op({"action": "restart", "key": f"par-{i}", "agent": f"p{i}", "fresh_session": True}) for i in range(4)))
+        assert slow_sb.max_concurrent_starts >= 2
+
+        # Mid-restart stop_all must drain in-flight starts and leave zero live sandboxes
+        t_rst = asyncio.create_task(launcher_par.apply_op({"action": "restart", "key": "race-0", "agent": "p0"}))
+        await asyncio.sleep(0.01)
+        rt_par.end("timeout")
+        await launcher_par.stop_all()
+        await asyncio.gather(t_rst, return_exceptions=True)
+        assert await slow_sb.list_live({"run": "run-par"}) == []
+    finally:
+        await launcher_par.stop_all()
+        rt_par.close()

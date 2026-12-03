@@ -148,7 +148,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             assert "hi @bob" in json.loads(await _run(["inbox", "--hook"], env=env_b))["hookSpecificOutput"]["additionalContext"]
             assert (await _run(["inbox", "--hook"], env=env_b)).strip() == ""
 
-            # /api/state/{ext} awaits async_snapshot, AgentClient.fetch_text reads /instruction.md, and live.json-only CLI/MCP/Viewer fallback works
+            # /api/state/{ext} awaits async_read_state, AgentClient.fetch_text reads /instruction.md, and live.json-only CLI/MCP/Viewer fallback works
             async with httpx.AsyncClient(base_url=url) as hc:
                 assert (await hc.get("/api/state/async_ext?item=42", headers=_hdr(rt.view_token))).json() == {"async": True, "item": "42", "agents": ["alice", "bob"]}
             assert "Live Brief" in await asyncio.to_thread(AgentClient(url, rt.agent_token("alice"), "alice").fetch_text, "/instruction.md")

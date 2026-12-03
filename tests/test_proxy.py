@@ -205,7 +205,22 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
             return httpx.Response(200, json={"model": "gpt-5.4", "status": "completed", "usage": {"input_tokens": 50, "output_tokens": 10}})
         return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 50}})
 
-    req_ant = {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "tools": [{"type": "web_search_20250305", "name": "web_search"}, {"name": "edit_file", "input_schema": {"type": "object"}}], "mcp_servers": [{"name": "docs", "url": "https://example.invalid/mcp"}], "custom_flag": {"nested": True}}
+    req_ant = {
+        "model": "claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 64,
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "bash_20250124", "name": "bash"},
+            {"type": "computer_20250124", "name": "computer"},
+            {"name": "WebSearch", "input_schema": {"type": "object"}},
+            {"name": "WebFetch", "input_schema": {"type": "object"}},
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"name": "edit_file", "input_schema": {"type": "object"}},
+        ],
+        "mcp_servers": [{"name": "docs", "url": "https://example.invalid/mcp"}],
+        "custom_flag": {"nested": True},
+    }
     p1, app1 = _make_proxy(FakeInternal(proxy_policy={}), upstream, env={"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "google-fallback-key"})
     async with _client(app1) as c:
         assert (await c.get("/healthz")).json() == {"ok": True}
@@ -227,7 +242,7 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
     p2, app2 = _make_proxy(FakeInternal(proxy_policy=policy), upstream)
     async with _client(app2) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14,web-search-2025-03-05", "x-debug-leak": "s"}, json=req_ant)).status_code == 200
-        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["edit_file"] and "mcp_servers" not in captured[-1]["body"] and "x-debug-leak" not in captured[-1]["headers"] and captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
+        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["Bash", "edit_file"] and "mcp_servers" not in captured[-1]["body"] and "x-debug-leak" not in captured[-1]["headers"] and captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
         assert (await c.post("/openai/v1/responses", headers={"authorization": "Bearer a2.s1.sig"}, json={"model": "gpt-5.4", "input": "hi", "store": True})).status_code == 200 and captured[-1]["body"]["store"] is False
         assert (await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": "a4.s1.sig"}, json={"contents": [{"parts": [{"text": "hi"}]}], "tools": [{"googleSearch": {}, "urlContext": {}}, {"functionDeclarations": [{"name": "edit_file"}]}]})).status_code == 200
         assert captured[-1]["body"]["tools"] == [{"functionDeclarations": [{"name": "edit_file"}]}] and captured[-1]["headers"]["x-goog-api-key"] == "gem-real"

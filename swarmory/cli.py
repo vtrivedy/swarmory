@@ -615,7 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("run", help="Launch a swarm run")
     pr.add_argument("path", nargs="?", help="Optional project folder, instruction.md folder, or Harbor task directory")
     for f, kw in (
-        ("--goal", {"help": "Inline mission goal text or path to a instruction.md file"}),
+        ("--goal", {"help": "Inline mission goal text or path to an instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "message-board", "help": "Kit preset when using --agents: 'message-board' (default), 'eval', or 'fork-and-flush'"}),

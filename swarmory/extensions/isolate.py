@@ -62,6 +62,8 @@ class IsolateExtension(BaseExtension):
             return
         if ev.kind == "verify.score" and ev.body.get("private"):
             return
+        if ev.kind in ("fork_flush.selected", "fork_flush.promoted"):
+            return
         if ev.team is None:
             for t in sorted(self._known_teams):
                 self._seq_to_team_pair_seq[(ev.seq, t)] = self.next_team_seq(t)
@@ -107,6 +109,8 @@ class IsolateExtension(BaseExtension):
         if ev.kind in self.always_shared:
             return None
         if ev.kind == "verify.score" and (ev.body.get("private") or ((vext := view.ext("verify")) is not None and not getattr(vext, "live_feedback", False))):
+            return None
+        if ev.kind in ("fork_flush.selected", "fork_flush.promoted"):
             return None
         if ev.team is None:
             if ev.to is not None and ev.to in view.agents:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import contextlib
 import json
 import logging
@@ -177,12 +178,14 @@ async def reconcile_exits(
     exited_clean: set[str],
     restart_fn: Any,
     can_restart: Any,
+    snapshot_ids: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Shared exit reconciliation for local and Modal agent supervisors: mark clean exits or restart up to max_restarts."""
     restarted: list[str] = []
     exited: list[str] = []
-    for name, sid in list(sandbox_ids.items()):
-        if sid in live_ids:
+    items = list(snapshot_ids.items()) if snapshot_ids is not None else list(sandbox_ids.items())
+    for name, sid in items:
+        if sid in live_ids or sandbox_ids.get(name) != sid:
             continue
         del sandbox_ids[name]
         rc = await asyncio.to_thread(sandbox.poll_exit, sid) if hasattr(sandbox, "poll_exit") else 0
@@ -365,6 +368,8 @@ class AsyncLauncher:
         self.stale_agents: set[str] = set()
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
+        self._agent_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._op_sem = asyncio.Semaphore(self.wave_concurrency)
 
     def _write_local_agent_files(self, agent: dict[str, Any]) -> tuple[Path, Path]:
         name = agent["name"]
@@ -470,8 +475,9 @@ class AsyncLauncher:
         sem = asyncio.Semaphore(self.wave_concurrency)
 
         async def _launch(n: str) -> str | None:
-            async with sem:
-                return await self.start_agent(n)
+            async with self._agent_locks[n]:
+                async with sem:
+                    return await self.start_agent(n)
 
         for off in range(0, len(runnable), self.wave_size):
             if self.rt.ended or self._stop_event.is_set():
@@ -482,17 +488,28 @@ class AsyncLauncher:
 
     async def reconcile_op(self, ev: Any) -> None:
         """Reconcile a committed `op.*` event (callback hook for `server.py:handle_op`)."""
-        async with self._op_lock:
-            kind, body = ev.kind, ev.body
-            if kind == "op.add":
-                await self.start_agent(body["agent"]["name"])
-            elif kind == "op.remove":
-                await self.stop_agent(body["agent"])
-            elif kind == "op.restart":
-                await self.restart_agent(body["agent"], reset_to=body.get("reset_to"), fresh_session=bool(body.get("fresh_session")))
-            elif kind == "op.stop":
-                self._stop_event.set()
-                await self._stop_all_locked()
+        kind, body = ev.kind, ev.body
+        if kind == "op.stop":
+            await self.stop_all()
+            return
+        if kind == "op.add":
+            name = body["agent"]["name"]
+            if self._stop_event.is_set() or self.rt.ended:
+                return
+            async with self._agent_locks[name]:
+                async with self._op_sem:
+                    await self.start_agent(name)
+        elif kind == "op.remove":
+            name = body["agent"]
+            async with self._agent_locks[name]:
+                await self.stop_agent(name)
+        elif kind == "op.restart":
+            name = body["agent"]
+            if self._stop_event.is_set() or self.rt.ended:
+                return
+            async with self._agent_locks[name]:
+                async with self._op_sem:
+                    await self.restart_agent(name, reset_to=body.get("reset_to"), fresh_session=bool(body.get("fresh_session")))
 
     async def apply_op(self, req: dict[str, Any]) -> Any:
         """Apply an operator command (`add`, `remove`, `restart`, `budget`, `steer`, `stop`) and reconcile sandboxes."""
@@ -507,31 +524,43 @@ class AsyncLauncher:
 
     async def _check_liveness_locked(self, now: float | None = None) -> dict[str, Any]:
         cur = time.time() if now is None else float(now)
+        snap_ids = {n: s for n, s in self.sandbox_ids.items() if not self._agent_locks[n].locked()}
         live_ids = {item["id"] for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent"})}
         restarted: list[str] = []
         exited: list[str] = []
         newly_stale: list[str] = []
 
         for name, agent in list(self.rt.agents.items()):
-            if not self._is_runnable(agent) or self.rt.ended:
+            if not self._is_runnable(agent) or self.rt.ended or self._stop_event.is_set() or self._agent_locks[name].locked():
                 continue
-            if self.rt.agent_states.get(name, "waiting") == "removed":
-                if name in self.sandbox_ids:
-                    await self.stop_agent(name)
-                continue
-            cur_gen = int(self.rt.sessions.get(name, 1))
-            if name in self.sandbox_ids and cur_gen > self.agent_gens.get(name, 0):
-                await self.restart_agent(name)
-                restarted.append(name)
-            elif name not in self.sandbox_ids and name not in self.exited_clean and self.restart_counts.get(name, 0) <= self.max_restarts:
-                if name not in self.agent_gens or cur_gen > self.agent_gens.get(name, 0):
-                    await self.start_agent(name)
+            async with self._agent_locks[name]:
+                if self.rt.ended or self._stop_event.is_set():
+                    break
+                if self.rt.agent_states.get(name, "waiting") == "removed":
+                    if name in self.sandbox_ids:
+                        await self.stop_agent(name)
+                    continue
+                cur_gen = int(self.rt.sessions.get(name, 1))
+                if name in self.sandbox_ids and cur_gen > self.agent_gens.get(name, 0):
+                    await self.restart_agent(name)
                     restarted.append(name)
+                elif name not in self.sandbox_ids and name not in self.exited_clean and self.restart_counts.get(name, 0) <= self.max_restarts:
+                    if name not in self.agent_gens or cur_gen > self.agent_gens.get(name, 0):
+                        await self.start_agent(name)
+                        restarted.append(name)
+
+        check_ids = {n: s for n, s in snap_ids.items() if not self._agent_locks[n].locked() and self.sandbox_ids.get(n) == s}
+
+        async def _locked_restart(n: str) -> str | None:
+            async with self._agent_locks[n]:
+                return await self.start_agent(n)
 
         exit_restarted, exited = await reconcile_exits(
             self.sandbox, self.sandbox_ids, live_ids,
             max_restarts=self.max_restarts, restart_counts=self.restart_counts, exited_clean=self.exited_clean,
-            restart_fn=self.start_agent, can_restart=lambda _n: not self.rt.ended,
+            restart_fn=_locked_restart,
+            can_restart=lambda n: not self.rt.ended and not self._stop_event.is_set() and not self._agent_locks[n].locked(),
+            snapshot_ids=check_ids,
         )
         restarted.extend(exit_restarted)
         if self.heartbeat_timeout > 0:
@@ -565,6 +594,9 @@ class AsyncLauncher:
     async def stop_all(self) -> None:
         self._stop_event.set()
         async with self._op_lock:
+            for lock in list(self._agent_locks.values()):
+                async with lock:
+                    pass
             await self._stop_all_locked()
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:

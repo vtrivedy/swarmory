@@ -449,3 +449,74 @@ def test_verdict_parser_and_model_tier_helpers() -> None:
     assert _parse_verdict_json('Notes {braces} then {"winner": "Candidate B", "rationale": "Faster"}', {"A", "B"}) == ("B", "Faster")
     assert _model_tier("claude-sonnet-4-6") > _model_tier("gpt-5.4-mini")
     assert _model_tier("gpt-5") > _model_tier("gpt-6-luna")
+
+
+def test_fork_flush_isolate_ordering_no_leak_no_gaps_and_stale_next_trigger(tmp_path: Path) -> None:
+    """Regressions for #339/#340: monotonic topics=() across [fork_flush, isolate] order, contiguous team_seq, non-stale next_trigger text, and no op.restart after sys.end."""
+    from swarmory.reader import read_event_topics
+
+    async def _run() -> None:
+        seed = tmp_path / "seed_iso"
+        seed.mkdir()
+        (seed / "app.py").write_text("def solve(): return 0\n", encoding="utf-8")
+        for order in ("iso_first", "ff_first"):
+            git_ext = GitExtension(seed_path=seed)
+            iso = IsolateExtension()
+            clock_state = {"prog": 0.0}
+            ff = ForkFlushExtension(
+                triggers=(0.35, 0.70),
+                branch_frac=0.05,
+                selector="llm",
+                llm_select_fn=lambda cands, _b, _r: {"winner": cands[0]["label"], "rationale": "clean"},
+                check_interval=60.0,
+                clock_fn=lambda _rt: (clock_state["prog"], "seconds", {"axis": "seconds", "used": clock_state["prog"], "total": 1.0, "progress": clock_state["prog"]}),
+            )
+            exts = [git_ext, iso, ff] if order == "iso_first" else [git_ext, ff, iso]
+            run_dir = tmp_path / f"run_{order}"
+            rt = Runtime(
+                run_dir,
+                {
+                    "run_id": f"ff-{order}", "seconds": 100, "isolate": True,
+                    "teams": [{"name": "b1", "branch": "b1"}, {"name": "b2", "branch": "b2"}],
+                    "agents": [{"name": "a1", "team": "b1", "branch": "b1"}, {"name": "a2", "team": "b2", "branch": "b2"}],
+                },
+                SECRETS,
+                extensions=exts,
+            )
+            ops: list[dict[str, Any]] = []
+            srt = ServerRuntime(rt, op_callback=lambda ev: ops.append(dict(ev.body)) if ev.kind == "op.restart" else None)
+            await git_ext.on_start(srt)
+            await ff.on_start(srt)
+            try:
+                seed_sha = git_ext.seed_sha()
+                assert seed_sha is not None
+                c1 = _make_commit(git_ext, seed_sha, "app.py", "def solve(): return 1\n", "a1")
+                c2 = _make_commit(git_ext, seed_sha, "app.py", "def solve(): return 2\n", "a2")
+                git_ext.record_push(rt, "a1", c1, "refs/agents/a1/head")
+                git_ext.record_push(rt, "a2", c2, "refs/agents/a2/head")
+                # At prog=0.52 > triggers[0]=0.35, closing fanout must NOT say "until 35% budget"
+                clock_state["prog"] = 0.52
+                assert await ff.step_once() == "selected"
+                topics_map = read_event_topics(run_dir)
+                evs = list(rt.log.iter_events())
+                for ev in evs:
+                    if ev.kind in ("fork_flush.selected", "fork_flush.promoted"):
+                        assert topics_map.get(ev.seq, []) == [], f"{order}: {ev.kind} leaked topics {topics_map.get(ev.seq)}"
+                # team_seq for team:b1 must be strictly contiguous (no gaps from fork_flush.selected/promoted)
+                b1_seqs = sorted(tseq for rows in topics_map.values() for topic, tseq in rows if topic == "team:b1")
+                assert b1_seqs == list(range(1, len(b1_seqs) + 1))
+                trunk_ev = next(e for e in evs if e.kind == "fork_flush.trunk")
+                assert "35% budget" not in trunk_ev.body["text"] and "until the next checkpoint" in trunk_ev.body["text"]
+
+                # Ending the run BEFORE/DURING restart must prevent emitting op.restart or fork_flush.round after sys.end
+                rt.end("timeout")
+                ops.clear()
+                await ff._trigger_fork_and_flush(0.55, "seconds")
+                assert ops == []
+                assert not any(e.kind == "fork_flush.round" for e in rt.log.iter_events())
+            finally:
+                await ff.on_stop(srt, "test")
+                await git_ext.on_stop(srt, "test")
+                rt.close()
+
+    asyncio.run(_run())

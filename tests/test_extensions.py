@@ -1042,6 +1042,8 @@ def test_review_global_exclusion_and_git_verify_sandbox_forwarding(tmp_path: Pat
     sb_cfg = {"image": "python:3.12-slim", "pip": ["numpy"]}
     ok, out = _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="docker", sandbox_cfg=sb_cfg)
     assert ok is True and out == "ok" and seen_calls == [("docker", {"sandbox_cfg": sb_cfg})]
+    ok2, _ = _sandbox_verify_tree(tmp_path, "deadbeef", ["true"], 10.0, sandbox_kind="docker", sandbox_cfg=sb_cfg, task_dir=tmp_path)
+    assert ok2 is True and seen_calls[-1] == ("docker", {"sandbox_cfg": sb_cfg, "task_dir": tmp_path})
 
 
 def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path: Path):
@@ -1088,3 +1090,107 @@ def test_truthful_core_scoreboards_cursors_transactions_and_idempotency(tmp_path
     cmp_res = compare_runs([r_a, r_b])
     assert cmp_res["unpriced_warning"] is True and cmp_res["budget_indeterminate"] is True
     assert {r["run"]: r["unpriced"] for r in cmp_res["runs"]} == {"cmp_a": 0, "cmp_b": 1}
+
+
+@pytest.mark.asyncio
+async def test_verify_probe_singleflight_lockstep_trunk_and_isolated_bundle(tmp_path: Path):
+    """Regressions for #339/#340/#341: isolated seed.bundle, non-landing probe best poisoning, singleflight + merge tip caching, lockstep wakeup, trunk/offline verify read_state."""
+    from swarmory.extensions.verify import VerifyExtension
+    from swarmory.verifier import VerifyResult
+
+    # 1. Isolated seed.bundle exposes only HEAD + refs/heads/main (never peer team branch names)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git_iso = GitExtension(seed_path=seed)
+    git_iso.init_store(
+        tmp_path / "run_iso_bundle",
+        teams=[{"name": "alpha", "branch": "alpha"}, {"name": "beta", "branch": "beta"}],
+        isolated=True,
+    )
+    bundle_heads = run_git(tmp_path / "run_iso_bundle" / "store.git", "bundle", "list-heads", str(tmp_path / "run_iso_bundle" / "seed.bundle"))
+    refs = {ln.split()[1] for ln in bundle_heads.splitlines() if len(ln.split()) == 2}
+    assert refs == {"HEAD", "refs/heads/main"} and "refs/heads/alpha" not in refs and "refs/heads/beta" not in refs
+
+    # 2. Non-landing probe must not poison st.best[br], concurrent _run_verify singleflights, merge tip is cached, and lockstep advances after async verify
+    calls: list[str] = []
+    gate = asyncio.Event()
+
+    async def fake_verify(_store: Path, sha: str) -> VerifyResult:
+        calls.append(sha)
+        await gate.wait()
+        return VerifyResult(ok=True, reward=453.0, rewards={"bytes": 453.0, "reward": 1.0})
+
+    git_v = GitExtension(seed_path=seed)
+    ver = VerifyExtension(live_feedback=True, metric="bytes", better="lower", lockstep=True, verify_fn=fake_verify, task_name="swarmory/golf")
+    cfg = {
+        "run_id": "run-ver-reg",
+        "tick": {"driver": "lockstep"},
+        "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
+        "agents": [{"name": "a1", "team": "t1"}],
+        "extension": [{"use": "git"}, {"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "task_name": "swarmory/golf"}],
+    }
+    run_dir = tmp_path / "run_ver_reg"
+    with open_rt(run_dir, cfg, [git_v, ver]) as rt:
+        await git_v.on_start(rt)
+        await ver.on_start(rt)
+        try:
+            # Create two divergent commits from seed so landing c2 after c1 creates a merge commit tip
+            seed_sha = git_v.seed_sha()
+            assert seed_sha is not None
+            b1 = run_git(git_v.store_path, "hash-object", "-w", "--stdin", input="x = 2\n")
+            t1 = run_git(git_v.store_path, "mktree", input=f"100644 blob {b1}\tapp.py\n")
+            c1 = commit_tree(git_v.store_path, t1, [seed_sha], "c1", author="a1")
+            b2 = run_git(git_v.store_path, "hash-object", "-w", "--stdin", input="x = 3\n")
+            t2 = run_git(git_v.store_path, "mktree", input=f"100644 blob {b2}\tapp.py\n")
+            c2 = commit_tree(git_v.store_path, t2, [seed_sha], "c2", author="a1")
+            git_v.record_push(rt, "a1", c1, "refs/agents/a1/head")
+
+            # Singleflight: two concurrent _run_verify calls for c1 only invoke fake_verify once
+            t_a = asyncio.create_task(ver._run_verify(git_v.store_path, c1))
+            t_b = asyncio.create_task(ver._run_verify(git_v.store_path, c1))
+            await asyncio.sleep(0.02)
+            assert calls == [c1]
+            gate.set()
+            r_a, r_b = await asyncio.gather(t_a, t_b)
+            assert r_a.reward == 453.0 and r_b.reward == 453.0 and len(calls) == 1
+
+            # Non-landing fork_flush probe must NOT poison st.best["t1"]
+            probe = await ver.verify_commit_now(c1, team="t1", branch="t1", by="fork_flush", land_on_beat=False)
+            assert probe["landed"] is False and "t1" not in ver._team("t1").best
+
+            # Lockstep: submit c1 and end turn BEFORE async verify completes -> completing verify wakes maybe_advance() and lands c1!
+            gate.clear()
+            ver._sha_results.pop(c1, None)
+            rt.act("a1", act_bytes("verify.submit", "sub-1", {"commit": c1}))
+            assert rt.turn_end("a1", {"turn": 1})["tick"] == 0  # blocked while verify in flight
+            await asyncio.sleep(0.02)
+            gate.set()
+            for _ in range(50):
+                if rt.tick >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            assert rt.tick == 1
+            assert git_v.branch_tip("t1") == c1
+            assert ver._team("t1").best["t1"]["score"] == 453.0
+
+            # Divergent better commit c2 creates a merge commit tip != c2, and caches tip in both _sha_results and verified_shas
+            git_v.record_push(rt, "a1", c2, "refs/agents/a1/head")
+            ver.verify_fn = lambda _s, _sha: VerifyResult(ok=True, reward=300.0, rewards={"bytes": 300.0, "reward": 1.0})
+            res2 = await ver.verify_commit_now(c2, team="t1", branch="t1", by="a1", land_on_beat=True)
+            assert res2["landed"] is True and res2["tip"] is not None and res2["tip"] != c2
+            assert res2["tip"] in ver._sha_results
+            assert ("t1", res2["tip"]) in ver._team("t1").verified_shas
+
+            # Final trunk score with team=None appears under operator read_state()["trunk"] and offline fold_run_state()
+            await ver.verify_commit_now(res2["tip"], team=None, branch="main", by="verify", land_on_beat=False, final=True)
+            op_snap = ver.read_state({}, rt.view())
+            assert "trunk" in op_snap and op_snap["trunk"]["best"]["main"]["score"] == 300.0
+        finally:
+            await ver.on_stop(rt, "done")
+            await git_v.on_stop(rt, "done")
+
+    folded = fold_run_state(run_dir)
+    assert "verify" in folded["sections"] and "trunk" in folded["sections"]["verify"]
+    assert any(s.get("team") == "t1" and s.get("branch") == "t1" for s in folded["scores"])
+    assert any(s.get("team") is None and s.get("branch") == "main" and s.get("final") is True for s in folded["scores"])

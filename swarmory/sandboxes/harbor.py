@@ -248,8 +248,10 @@ def prepare_agent_env_dir(
 
 
 async def _upload_swarmory_runtime(env: Any, staged_pkg: Path) -> None:
+    prep = await env.exec(f"mkdir -p {CODE_DIR} {AGENT_WORKDIR}/home", user="root", timeout_sec=15)
+    if prep.return_code != 0: raise SandboxError(f"failed to prepare {CODE_DIR}: {prep.stderr or prep.stdout or prep.return_code}")
     await env.upload_dir(staged_pkg, f"{CODE_DIR}/swarmory")
-    shim = f"{CLI_SHIM_CMD} && mkdir -p {AGENT_WORKDIR}/home && chmod 1777 {AGENT_WORKDIR} {AGENT_WORKDIR}/home && chmod -R a+rX {CODE_DIR}"
+    shim = f"{CLI_SHIM_CMD} && chmod 1777 {AGENT_WORKDIR} {AGENT_WORKDIR}/home && chmod -R a+rX {CODE_DIR}"
     res = await env.exec(shim, user="root", timeout_sec=30)
     if res.return_code != 0: raise SandboxError(f"failed to install swarmory CLI shim: {res.stderr or res.stdout or res.return_code}")
 

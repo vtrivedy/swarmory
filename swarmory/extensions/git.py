@@ -237,13 +237,18 @@ def _sandbox_verify_tree(
     *,
     sandbox_kind: str = "local",
     sandbox_cfg: dict[str, Any] | None = None,
+    task_dir: Path | None = None,
 ) -> tuple[bool, str]:
     from swarmory.sandboxes import make_sandbox
     from swarmory.verifier import verify_cmd_commit
 
-    sb = make_sandbox(sandbox_kind, sandbox_cfg=sandbox_cfg) if sandbox_kind != "local" else make_sandbox("local")
-    res = asyncio.run(verify_cmd_commit(repo, tree_sha, cmd, sandbox=sb, timeout=timeout))
-    return res.ok, (res.stdout or res.error or "")[-1000:]
+    sb = make_sandbox(sandbox_kind, sandbox_cfg=sandbox_cfg, **({"task_dir": task_dir} if task_dir is not None else {})) if sandbox_kind != "local" else make_sandbox("local")
+    try:
+        res = asyncio.run(verify_cmd_commit(repo, tree_sha, cmd, sandbox=sb, timeout=timeout))
+        return res.ok, (res.stdout or res.error or "")[-1000:]
+    finally:
+        if callable(getattr(sb, "close", None)):
+            sb.close()
 
 
 class _TeamGitState:
@@ -311,6 +316,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._pinned_land_commits: dict[int, str] = {}
         self._sandbox_kind: str = "local"
         self._sandbox_cfg: dict[str, Any] | None = None
+        self._task_dir: Path | None = None
 
     @property
     def store_path(self) -> Path:
@@ -458,7 +464,8 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 run_git(self._store_path, "update-ref", f"refs/heads/{br}", seed_commit)
         run_git(self._store_path, "symbolic-ref", "HEAD", f"refs/heads/{self.default_branch}")
         if not self._seed_bundle.exists():
-            run_git(self._store_path, "bundle", "create", str(self._seed_bundle), "HEAD", *(f"refs/heads/{br}" for br in branches))
+            bundle_refs = [f"refs/heads/{self.default_branch}"] if self._isolated else [f"refs/heads/{br}" for br in branches]
+            run_git(self._store_path, "bundle", "create", str(self._seed_bundle), "HEAD", *bundle_refs)
         for tname, br in self._team_branches.items():
             if tip := self.branch_tip(br):
                 self._team(tname).branch_tips[br] = tip
@@ -581,7 +588,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 if self.verify_fn is _sandbox_verify_tree:
                     ok, verify_out = _sandbox_verify_tree(
                         self.store_path, tree_sha, self.verify_cmd, self.verify_timeout,
-                        sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg,
+                        sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg, task_dir=self._task_dir,
                     )
                 else:
                     ok, verify_out = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
@@ -655,6 +662,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         teams_cfg = config.get("teams") or [{"name": t} for t in sorted(sync_rt.teams)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
+        self._task_dir = Path(config["task_dir"]).resolve() if config.get("task_dir") else None
         await asyncio.to_thread(self.init_store, folder, seed_path=seed, bundle_path=bundle, teams=teams_cfg, isolated=isolated)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)

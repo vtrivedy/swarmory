@@ -83,6 +83,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         self._pending_aids: list[tuple[str, str]] = []
         self._sandbox_kind: str = "local"
         self._sha_results: dict[str, VerifyResult] = {}
+        self._sha_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.actions: dict[str, dict[str, Any]] = (
             {"verify.submit": {"commit": ("opt", ("str", 40)), "note": ("opt", ("str", 1024))}}
             if self.live_feedback else {}
@@ -121,7 +122,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             return None
         try:
             _, seed_map = await asyncio.to_thread(self._seed_tree, store_path)
-            cand_tree = str(run_git(store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
+            cand_tree = str(await asyncio.to_thread(run_git, store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
             cand_map, _ = await asyncio.to_thread(validate_tree_entries, store_path, cand_tree, self.max_tree_files, self.max_tree_bytes, self.frozen)
         except Refusal as ref:
             return ref.text
@@ -133,21 +134,24 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
     async def _run_verify(self, store_path: Path, commit_sha: str) -> VerifyResult:
         if cached := self._sha_results.get(commit_sha):
             return cached
-        if self.verify_fn is not None:
-            res = self.verify_fn(store_path, commit_sha)
-            if inspect.isawaitable(res):
-                res = await res
-        elif has_harbor_verifier(self.task_dir):
-            assert self.task_dir is not None
-            res = await verify_commit(self.task_dir, store_path, commit_sha, env_kind=self._effective_verifier_env(), metric=self.metric, timeout=self.timeout)
-        elif self.verify_cmd:
-            tree_sha = str(run_git(store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
-            res = await verify_cmd_commit(store_path, tree_sha, self.verify_cmd, timeout=self.timeout or 60.0)
-        else:
-            return VerifyResult(ok=False, reward=None, rewards={}, error="no verifier configured")
-        if res.error is None:
-            self._sha_results[commit_sha] = res
-        return res
+        async with self._sha_locks[commit_sha]:
+            if cached := self._sha_results.get(commit_sha):
+                return cached
+            if self.verify_fn is not None:
+                res = self.verify_fn(store_path, commit_sha)
+                if inspect.isawaitable(res):
+                    res = await res
+            elif has_harbor_verifier(self.task_dir):
+                assert self.task_dir is not None
+                res = await verify_commit(self.task_dir, store_path, commit_sha, env_kind=self._effective_verifier_env(), metric=self.metric, timeout=self.timeout)
+            elif self.verify_cmd:
+                tree_sha = str(await asyncio.to_thread(run_git, store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
+                res = await verify_cmd_commit(store_path, tree_sha, self.verify_cmd, timeout=self.timeout or 60.0)
+            else:
+                return VerifyResult(ok=False, reward=None, rewards={}, error="no verifier configured")
+            if res.error is None:
+                self._sha_results[commit_sha] = res
+            return res
 
     def _passes(self, ok: bool, score: float | None, rewards: dict[str, float]) -> bool:
         if score is None:
@@ -225,6 +229,8 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         res, body = await self._eval_commit(self._git_ext.store_path, commit_sha, attempt_id=attempt_id, branch=eff_branch, by=by, private=is_private, final=final)
         if res is not None and res.error is None and land_on_beat:
             landed, tip, state, reason = self._try_land(team, eff_branch, commit_sha, res.reward, res.ok, res.rewards, attempt_id or commit_sha[:8])
+            if landed and tip and tip != commit_sha:
+                self._sha_results[tip] = res
             body = {**body, "landed": landed, "tip": tip, "state": state, "reason": reason}
         return self._emit_event(body, team=team, on_seq=on_seq, key=key)
 
@@ -240,6 +246,8 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             )
             with self._buf_lock:
                 self._buffered[(team_key, att["by"], att["n"])] = (att, body)
+            if self._sync_rt is not None:
+                self._sync_rt.maybe_advance()
             return
         await self.verify_commit_now(
             att["commit"], team=att["team"], branch=att["branch"], by=att["by"], attempt_id=aid,
@@ -261,6 +269,8 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                 landed, tip, state, reason = self._try_land(
                     att["team"], att["branch"], att["commit"], body.get("score"), bool(body.get("ok")), body.get("rewards") or {}, att["id"],
                 )
+                if landed and tip and tip != att["commit"] and (cached := self._sha_results.get(att["commit"])):
+                    self._sha_results[tip] = cached
                 body = {**body, "landed": landed, "tip": tip, "state": state, "reason": reason}
             self._emit_event(body, team=att["team"], on_seq=att["seq"], key=f"#verify:{att['team']}:{att['seq']}")
         return True
@@ -287,7 +297,9 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             st.verdicts[aid] = dict(body)
             if csha := body.get("commit"):
                 st.verified_shas[(br, str(csha))] = dict(body)
-            if body.get("landed") or (body.get("ok") and body.get("score") is not None and br not in st.best):
+            if body.get("landed") and (tsha := body.get("tip")):
+                st.verified_shas[(br, str(tsha))] = dict(body)
+            if body.get("landed") or (body.get("ok") and body.get("score") is not None and (body.get("final") or not self.live_feedback)):
                 prev, sc = st.best.get(br), body.get("score")
                 if prev is None or prev.get("score") is None or (sc is not None and beats(float(sc), float(prev["score"]), self.better, 0.0)):
                     st.best[br] = {"attempt": aid, "tip": body.get("tip") or body.get("commit"), "score": sc, "rewards": dict(body.get("rewards") or {}), "by": body.get("by"), "tick": ev.tick}
@@ -400,8 +412,20 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:
-            return self._snapshot_team(target_team, compact)
-        return {"mode": "live_feedback" if self.live_feedback else "private", "target": self._target_name(), "metric": self.metric, "better": self.better, "teams": {t: self._snapshot_team(t, compact) for t in teams}}
+            out = self._snapshot_team(target_team, compact)
+            if view.viewer_agent is None and "_global" in self._teams and not params.get("team"):
+                out["trunk"] = self._snapshot_team("_global", compact)
+            return out
+        out = {
+            "mode": "live_feedback" if self.live_feedback else "private",
+            "target": self._target_name(),
+            "metric": self.metric,
+            "better": self.better,
+            "teams": {t: self._snapshot_team(t, compact) for t in teams},
+        }
+        if view.viewer_agent is None and "_global" in self._teams and not params.get("team"):
+            out["trunk"] = self._snapshot_team("_global", compact)
+        return out
 
     def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
         st = self._team(team)

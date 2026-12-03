@@ -1,4 +1,4 @@
-"""Review extension: O(1)-folded peer commit/branch review gating `a.git.land` via standard `validate()`."""
+"""Review extension: O(1)-folded peer commit/branch review gating `a.git.land` via standard `check_action()`."""
 from __future__ import annotations
 
 import re
@@ -22,7 +22,7 @@ class _TeamReviews:
 
 
 class ReviewExtension(TeamScopedExtension[_TeamReviews]):
-    """Peer commit/branch review that gates `a.git.land` via `validate()` when `require_review=True`."""
+    """Peer commit/branch review that gates `a.git.land` via `check_action()` when `require_review=True`."""
 
     name = "review"
     needs: tuple[str, ...] = ()

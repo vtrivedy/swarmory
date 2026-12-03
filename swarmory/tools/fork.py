@@ -75,8 +75,8 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
     dest = Path(out_dir).resolve() / (name or f"{src.name}-fork-{at_seq}-{rid}")
     dest.mkdir(parents=True, exist_ok=True)
 
-    # Copy config/task/seed assets (not traces/locks/wal)
-    for sub in ("task", "design"):
+    # Copy config/task/ext assets (not traces/locks/wal)
+    for sub in ("task", "ext"):
         if (src / sub).is_dir():
             shutil.copytree(src / sub, dest / sub, ignore=shutil.ignore_patterns("__pycache__"))
     for fname in ("config.json", "swarmory.toml", "instruction.md", "seed.bundle"):

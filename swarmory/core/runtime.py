@@ -429,36 +429,39 @@ class Runtime:
             return _reply("ok", cursor, [e.to_dict(include_meta=False) for e in events], has_more, wake=should_wake)
 
     def heartbeat(self, agent: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        self.heartbeats[agent] = time.time()
-        return {
-            "ok": True,
-            "tick": self.tick,
-            "ended": self.ended,
-            "wait_s": round(self.budgets.paused_wait(agent), 3),
-        }
+        with self.lock:
+            self.heartbeats[agent] = time.time()
+            return {
+                "ok": True,
+                "tick": self.tick,
+                "ended": self.ended,
+                "wait_s": round(self.budgets.paused_wait(agent), 3),
+            }
 
     def turn_end(self, agent: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         req = body or {}
-        team = self.agents[agent]["team"]
-        if req.get("status") == "paused" or self.budgets.paused_wait(agent) > 0:
-            return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(agent)), 3)}
-        if req.get("check_model") and self.budgets.answered_seq.get(agent, 0) <= self._turn_ans.get(agent, 0):
-            status = "budget_spent" if self.budgets.is_over(agent, team) else "no_model_answer"
-            return {"status": status, "wait_s": 0}
-        turn_num = int(req.get("turn", self.turns[agent] + 1))
-        meta = dict(req.get("meta") or {})
-        for extra_key in ("seen_cursor", "call_id"):
-            if extra_key in req:
-                meta[extra_key] = req[extra_key]
-        self.append(
-            "core",
-            "sys.turn.end",
-            {"agent": agent, "turn": turn_num, "status": req.get("status", "ok")},
-            team=team,
-            meta=meta,
-        )
+        with self.lock:
+            team = self.agents[agent]["team"]
+            if req.get("status") == "paused" or self.budgets.paused_wait(agent) > 0:
+                return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(agent)), 3)}
+            if req.get("check_model") and self.budgets.answered_seq.get(agent, 0) <= self._turn_ans.get(agent, 0):
+                status = "budget_spent" if self.budgets.is_over(agent, team) else "no_model_answer"
+                return {"status": status, "wait_s": 0}
+            turn_num = int(req.get("turn", self.turns[agent] + 1))
+            meta = dict(req.get("meta") or {})
+            for extra_key in ("seen_cursor", "call_id"):
+                if extra_key in req:
+                    meta[extra_key] = req[extra_key]
+            self.append(
+                "core",
+                "sys.turn.end",
+                {"agent": agent, "turn": turn_num, "status": req.get("status", "ok")},
+                team=team,
+                meta=meta,
+            )
         self.maybe_advance()
-        return {"status": "ok", "tick": self.tick, "turn": turn_num}
+        with self.lock:
+            return {"status": "ok", "tick": self.tick, "turn": turn_num}
 
     def op(self, req: dict[str, Any]) -> Event:
         action = req.get("action")
@@ -468,6 +471,8 @@ class Runtime:
             raise Refusal("bad_schema", "invalid op action or key")
 
         with self.lock:
+            if self.ended and action in ("add", "restart"):
+                raise Refusal("run_ended", f"cannot {action} agent after run has ended", 409)
             if action == "steer":
                 to = req.get("to")
                 if to in self.agents:
@@ -534,16 +539,17 @@ class Runtime:
             )
 
     def internal_boot(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
-        return {
-            "run_id": self.config.get("run_id") or self.folder.name,
-            "config_hash": self.config.get("config_hash", ""),
-            "agents": list(self.agents.values()),
-            "teams": sorted(self.teams),
-            "prices": self.config.get("prices") or {},
-            "proxy_policy": self.config.get("proxy_policy") or {},
-            "proxy_services": self.config.get("proxy_service") or [],
-            "limits": self.config.get("limits") or {},
-        }
+        with self.lock:
+            return {
+                "run_id": self.config.get("run_id") or self.folder.name,
+                "config_hash": self.config.get("config_hash", ""),
+                "agents": list(self.agents.values()),
+                "teams": sorted(self.teams),
+                "prices": self.config.get("prices") or {},
+                "proxy_policy": self.config.get("proxy_policy") or {},
+                "proxy_services": self.config.get("proxy_service") or [],
+                "limits": self.config.get("limits") or {},
+            }
 
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
         info, is_job = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
@@ -666,7 +672,8 @@ class Runtime:
             return self.append("core", "budget.charge", body, key=key, team=team)
 
     def step_tick(self) -> Event:
-        return self.append("core", "sys.tick", {"n": self.tick + 1, "wall": round(time.time(), 3)}, key=f"#tick:{self.tick + 1}")
+        with self.lock:
+            return self.append("core", "sys.tick", {"n": self.tick + 1, "wall": round(time.time(), 3)}, key=f"#tick:{self.tick + 1}")
 
     def maybe_advance(self) -> bool:
         if self.tick_driver != "lockstep" or self.ended:
@@ -698,20 +705,21 @@ class Runtime:
         self.log.close()
 
     def status(self) -> dict[str, Any]:
-        return {
-            "run_id": self.config.get("run_id") or self.folder.name,
-            "tick": self.tick,
-            "ended": self.ended,
-            "last_seq": self.log.last_seq(),
-            "spent": self.budgets.totals(),
-            "unpriced": self.budgets.unpriced["run"],
-            "agents": {
-                name: {
-                    "team": info["team"],
-                    "state": self.agent_states.get(name, "waiting"),
-                    "turn": self.turns[name],
-                    "heartbeat": self.heartbeats.get(name),
-                }
-                for name, info in self.agents.items()
-            },
-        }
+        with self.lock:
+            return {
+                "run_id": self.config.get("run_id") or self.folder.name,
+                "tick": self.tick,
+                "ended": self.ended,
+                "last_seq": self.log.last_seq(),
+                "spent": self.budgets.totals(),
+                "unpriced": self.budgets.unpriced["run"],
+                "agents": {
+                    name: {
+                        "team": info["team"],
+                        "state": self.agent_states.get(name, "waiting"),
+                        "turn": self.turns[name],
+                        "heartbeat": self.heartbeats.get(name),
+                    }
+                    for name, info in self.agents.items()
+                },
+            }

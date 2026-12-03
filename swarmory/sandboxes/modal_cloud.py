@@ -148,8 +148,10 @@ def server_asgi_app() -> Any:
 
         @contextlib.asynccontextmanager
         async def _launch_lifespan(app: Any):
+            seed_boot_dir: Path | None = None
             if rt.config.get("task_dir") and not rt.config.get("seed_path") and not rt.config.get("seed_bundle_path") and not (work_run / "store.git").exists() and "git" in rt.exts.by_name:
-                boot = await bootstrap_task_seed(Path(rt.config["task_dir"]), work_run / ".seed-boot", sandbox_kind="modal")
+                seed_boot_dir = work_run / ".seed-boot"
+                boot = await bootstrap_task_seed(Path(rt.config["task_dir"]), seed_boot_dir, sandbox_kind="modal")
                 if boot.get("bundle_path"): rt.config["seed_bundle_path"] = str(boot["bundle_path"])
                 elif boot.get("seed_path"): rt.config["seed_path"] = str(boot["seed_path"])
 
@@ -159,6 +161,8 @@ def server_asgi_app() -> Any:
                 await app.state.server_runtime.stop_extensions("completed" if rt.ended else "shutdown")
 
             async with orig_lifespan(app):
+                if seed_boot_dir is not None:
+                    shutil.rmtree(seed_boot_dir, ignore_errors=True)
                 ltask = asyncio.create_task(_run_and_stop())
                 try: yield
                 finally:

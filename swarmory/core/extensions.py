@@ -336,6 +336,7 @@ class ExtensionHost:
         wake_topics: set[str] | None = None
         wake_agents: set[str] = set()
         suppress_wake = False
+        topics_suppressed = False
 
         for ext in self.list:
             fn = getattr(ext, "route_event", None)
@@ -345,7 +346,11 @@ class ExtensionHost:
             if directive is None:
                 continue
             if directive.topics is not None:
-                topics = list(directive.topics)
+                if len(directive.topics) == 0:
+                    topics = []
+                    topics_suppressed = True
+                elif not topics_suppressed:
+                    topics = list(directive.topics)
             if directive.team_seq is not None:
                 team_seq = int(directive.team_seq)
             if directive.topic_seqs is not None:
