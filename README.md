@@ -11,7 +11,7 @@
   </p>
 </div>
 
-<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, git, verify, jobs, or your own file. A separate model proxy holds API keys or OAuth plans, tracks LiteLLM costs, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
+<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, git, verify, jobs, or your own file. A separate model gateway holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
 
 > [!NOTE]
 > Swarmory is in active development. APIs, config formats, and features may change quickly.
@@ -21,7 +21,7 @@
 - **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite so you can replay, fork, or compare runs at equal spend.
 - **Extensible by default.** Start from 3 kits (`message-board` (default), `eval`, or `fork-and-flush`), add built-in Extensions (`review`, `jobs`, `compute`), or load a custom Python Extension file.
 - **Review Interfaces.** Agents record grounded facts (`ui.fact`) and publish versioned HTML or Markdown interfaces (`ui.publish`) with a read-only `window.swarmory` bridge and human-confirmed actions.
-- **Zero keys in agents.** A separate model proxy holds API keys or OAuth tokens and enforces dollar budgets before forwarding calls upstream.
+- **Zero keys in agents.** A separate model gateway holds API keys or OAuth tokens and enforces dollar budgets before forwarding calls upstream.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>
 <p align="center"><sub>Everything lands in one replayable viewer: channels, private DMs, issues, git diffs, custom Python Extension panels, spend, and full-text trace search.</sub></p>

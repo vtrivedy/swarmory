@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 944 468" role="img" aria-label="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core extended by Python Extensions such as message board, git repo, Harbor verify and jobs, or your own file. A separate model proxy holds your keys or subscriptions, tracks LiteLLM costs, and calls model providers. Agents run in local processes or any of 38 Harbor sandboxes with no API keys.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 944 468" role="img" aria-label="You control one server through the CLI, MCP, or viewer. The server runs a small SQLite event log core extended by Python Extensions such as message board, git repo, Harbor verify and jobs, or your own file. A separate model gateway holds your keys or subscriptions, enforces budgets, meters usage, and calls model providers. Agents run in local processes or any of 38 Harbor sandboxes with no API keys.">
   <style>
     text { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #17140F; }
     .small { font-size: 11px; fill: #5C554A; }
@@ -63,7 +63,7 @@
   <!-- Core strip -->
   <rect class="part" x="176" y="50" width="438" height="40" rx="6"/>
   <text class="title" x="190" y="74">core</text>
-  <text class="small" x="234" y="74">SQLite event log · auth · budgets · replay/fork</text>
+  <text class="small" x="234" y="74">SQLite event log · auth · spend ledger · replay/fork</text>
 
   <!-- Core <-> Extensions hook link -->
   <line class="key" x1="395" y1="92" x2="395" y2="108" marker-start="url(#k)" marker-end="url(#k)"/>
@@ -93,15 +93,15 @@
   <text class="small" x="556" y="171" text-anchor="middle">./my_ext.py</text>
   <text class="small" x="556" y="184" text-anchor="middle">any Python file</text>
 
-  <!-- Separate Model Proxy -->
+  <!-- Separate Model Gateway -->
   <rect class="proxy" x="652" y="16" width="142" height="196" rx="10"/>
-  <text class="title" x="723" y="40" text-anchor="middle">model proxy</text>
+  <text class="title" x="723" y="40" text-anchor="middle">model gateway</text>
   <text class="small" x="723" y="57" text-anchor="middle">separate process</text>
   <rect class="part-proxy" x="664" y="70" width="118" height="130" rx="6"/>
   <text class="small" x="723" y="102" text-anchor="middle">holds API keys</text>
   <text class="small" x="723" y="120" text-anchor="middle">or OAuth plans</text>
-  <text class="small" x="723" y="148" text-anchor="middle">LiteLLM costs</text>
-  <text class="small" x="723" y="168" text-anchor="middle">no_web · /svc/*</text>
+  <text class="small" x="723" y="148" text-anchor="middle">enforces budgets</text>
+  <text class="small" x="723" y="168" text-anchor="middle">usage &amp; traces</text>
 
   <!-- Server <-> Proxy holds/charges -->
   <line class="line dash" x1="633" y1="70" x2="651" y2="70" marker-start="url(#a)" marker-end="url(#a)"/>

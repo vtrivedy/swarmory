@@ -98,7 +98,7 @@
   <div class="flows">
     <button class="flow-btn active" data-flow="all">All</button>
     <button class="flow-btn" data-flow="board">MessageBoard &amp; Git</button>
-    <button class="flow-btn" data-flow="llm">LLM Proxy</button>
+    <button class="flow-btn" data-flow="llm">Model Gateway</button>
     <button class="flow-btn" data-flow="verify">Harbor Verify</button>
     <button class="flow-btn" data-flow="ff">Fork-and-Flush</button>
     <button class="theme-btn" id="themeBtn" title="Toggle light / dark theme">Dark</button>
@@ -125,7 +125,7 @@
       <text class="zone-title blue" x="276" y="42">Swarmory Server (1 Process · 0 LLM Keys)</text>
 
       <rect class="zone proxy" x="742" y="20" width="218" height="260"/>
-      <text class="zone-title orange" x="756" y="42">Model Proxy (Keys Only)</text>
+      <text class="zone-title orange" x="756" y="42">Model Gateway (Keys &amp; Spend)</text>
 
       <rect class="zone" x="20" y="348" width="648" height="212"/>
       <text class="zone-title" x="34" y="370">Isolated Execution &amp; Grading (0 Keys)</text>
@@ -153,7 +153,7 @@
       <text class="edge-label" data-flows="verify,ff" x="530" y="310" text-anchor="end">verify_commit()</text>
 
       <path class="edge" data-flows="llm,ff" d="M 374 386 L 374 326 L 716 326 L 716 128 L 754 128"/>
-      <text class="edge-label" data-flows="llm,ff" x="618" y="318" text-anchor="middle">LLM &amp; /svc calls</text>
+      <text class="edge-label" data-flows="llm,ff" x="618" y="318" text-anchor="middle">model calls</text>
 
       <path class="edge dashed" data-flows="board,verify,ff" d="M 654 222 L 696 222 L 696 456 L 754 456"/>
       <text class="edge-label" data-flows="board,verify,ff" x="696" y="400" text-anchor="middle">backup</text>
@@ -193,10 +193,10 @@
 
       <g class="node" data-id="proxy" data-flows="llm,ff">
         <rect class="orange-stroke" x="756" y="60" width="190" height="86"/>
-        <text class="title" x="770" y="83">LLM &amp; Service Proxy</text>
+        <text class="title" x="770" y="83">Model Gateway</text>
         <text class="sub" x="770" y="102">API keys / OAuth (&lt;=10)</text>
-        <text class="sub" x="770" y="118">LiteLLM pricing · no_web</text>
-        <text class="sub" x="770" y="134">[[proxy_service]] /svc/*</text>
+        <text class="sub" x="770" y="118">enforces USD budgets</text>
+        <text class="sub" x="770" y="134">usage, traces &amp; policy</text>
       </g>
 
       <g class="node" data-id="providers" data-flows="llm,ff">
@@ -298,13 +298,13 @@ const INFO = {
     ]
   },
   proxy: {
-    title: "LLM & External Service Proxy",
-    tags: [["Volume-FREE", "sec"], ["all API keys here", "sec"], ["no_web policy", "ok"]],
-    desc: "Separate process (or disjoint Modal ASGI function) holding all provider API keys, OAuth plans, and [[proxy_service]] credentials.",
+    title: "Model Gateway (Keys, Budgets & Policy)",
+    tags: [["stateless", "sec"], ["all API keys here", "sec"], ["budget enforcement", "ok"]],
+    desc: "Separate process (or disjoint Modal ASGI function) holding all provider API keys, OAuth plans, and external service credentials.",
     items: [
-      "Calls /internal/hold before forwarding upstream and commits exact cache-aware LiteLLM cost via /internal/charge.",
-      "Provider-side WebSearch works via proxy when no_web=false; --no-web or kit='eval' strips web_search*/web_fetch* tools.",
-      "[[proxy_service]] exposes external APIs at $SWARMORY_PROXY_URL/svc/<name> with host-injected secrets and path allowlists."
+      "Enforces run, team, and agent spend caps by requesting a hold before forwarding and settling exact token/USD usage into the core event log.",
+      "Logs LLM usage/traces and enforces request policies (such as disabling provider web search in eval runs).",
+      "Keeps all secrets out of agent sandboxes and off the core server."
     ]
   },
   providers: {
