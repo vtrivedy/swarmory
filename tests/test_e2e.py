@@ -439,6 +439,38 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
         if staged_eo:
             shutil.rmtree(staged_eo, ignore_errors=True)
 
+    # Open-ended repo + environment/Dockerfile (no task.toml, no environment/workspace/) seeds src/ and excludes environment/
+    open_repo_env = tmp_path / "open_repo_env"
+    (open_repo_env / "environment").mkdir(parents=True)
+    (open_repo_env / "src").mkdir(parents=True)
+    (open_repo_env / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
+    (open_repo_env / "BRIEF.md").write_text("Fix src/app.py.\n", encoding="utf-8")
+    (open_repo_env / "src" / "app.py").write_text("def run(): return 1\n", encoding="utf-8")
+    cfg_ore, rdir_ore, seed_ore, tdir_ore, brief_ore, staged_ore = prepare_run_config(
+        p.parse_args(["run", str(open_repo_env), "--agents", "mock:mock=1", "--kit", "default", "--out", str(tmp_path / "rore")])
+    )
+    try:
+        assert tdir_ore == open_repo_env.resolve() and brief_ore == "Fix src/app.py.\n" and (rdir_ore / "BRIEF.md").is_file()
+        assert seed_ore is not None and (seed_ore / "src" / "app.py").is_file() and not (seed_ore / "environment").exists()
+        assert all(e["use"] != "verify" for e in cfg_ore["extension"])
+    finally:
+        if staged_ore:
+            shutil.rmtree(staged_ore, ignore_errors=True)
+
+    # Container-only mission (environment/Dockerfile + BRIEF.md, no host code) leaves seed_src=None for container bootstrap
+    cont_only = tmp_path / "container_only_env"
+    (cont_only / "environment").mkdir(parents=True)
+    (cont_only / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
+    (cont_only / "BRIEF.md").write_text("Work inside container.\n", encoding="utf-8")
+    _, _, seed_co, tdir_co, _, staged_co = prepare_run_config(
+        p.parse_args(["run", str(cont_only), "--agents", "mock:mock=1", "--kit", "default", "--out", str(tmp_path / "rco")])
+    )
+    try:
+        assert tdir_co == cont_only.resolve() and seed_co is None
+    finally:
+        if staged_co:
+            shutil.rmtree(staged_co, ignore_errors=True)
+
     # task.toml without tests/test.sh or steps/ does not auto-insert verify
     no_test_task = tmp_path / "task_no_verifier"
     (no_test_task / "environment" / "workspace").mkdir(parents=True)
