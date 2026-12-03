@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_agent_token, resolve_op_target
-from swarmory.config import KITS_DIR, load_design, load_mission, load_proxy_policy, parse_agents_spec
+from swarmory.config import KITS_DIR, load_design, load_proxy_policy, parse_agents_spec
 from swarmory.core import Runtime
 from swarmory.reader import connect_sqlite_ro, effective_agent_state, fold_run_state
 from swarmory.registry import compute_config_hash, load_extensions
@@ -28,7 +28,6 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
     "jobs.run": {"path": ("str", 256), "harbor_agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
-    "judge.submit": {"target": ("opt", ("str", 64)), "commit": ("str", 40), "note": ("opt", ("str", 1024))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
     "review.submit": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
     "ui.fact": {"id": ("str", 64), "kind": ("enum", ("metric", "finding", "decision", "risk", "artifact")), "label": ("str", 120), "value": ("str", 400), "detail": ("opt", ("str", 2000)), "source": ("opt", ("str", 256))},
@@ -175,13 +174,11 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path | None, Path | None, str | None, Path | None]:
     if not args.design and not args.agents:
-        for raw_dir in (getattr(args, "mission", None), getattr(args, "path", None)):
-            if raw_dir:
-                cand = Path(raw_dir).resolve()
-                cand_dir = cand if cand.is_dir() else cand.parent
-                if (cand_dir / "design.toml").is_file():
-                    args.design = str(cand_dir / "design.toml")
-                    break
+        if raw_dir := getattr(args, "path", None):
+            cand = Path(raw_dir).resolve()
+            cand_dir = cand if cand.is_dir() else cand.parent
+            if (cand_dir / "design.toml").is_file():
+                args.design = str(cand_dir / "design.toml")
     if args.design: design = load_design(Path(args.design), kits_dir=KITS_DIR)
     elif args.agents: design = load_design(parse_agents_spec(args.agents, kit=args.kit, no_web=(True if getattr(args, "no_web", False) else None)), kits_dir=KITS_DIR)
     else: raise SystemExit("error: specify --design <path> or --agents harness:model[=count]")
@@ -202,18 +199,12 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     run_dir = Path(args.out).resolve() / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    mission_dir = mission_data = seed_src = None
-    if raw_m := getattr(args, "mission", None):
-        mp = Path(raw_m).resolve()
-        mission_dir, mission_data = (mp if mp.is_dir() else mp.parent), load_mission(mp)
-        seed_src = (mission_dir / "seed") if (mission_dir / "seed").is_dir() else mission_dir
-    elif raw_p := getattr(args, "path", None):
+    task_dir = seed_src = None
+    if raw_p := getattr(args, "path", None):
         pp = Path(raw_p).resolve()
-        if not pp.exists(): raise SystemExit(f"error: path not found: {pp}")
-        if (pp / "mission.toml").is_file():
-            mission_dir, mission_data = pp, load_mission(pp)
-            seed_src = (pp / "seed") if (pp / "seed").is_dir() else pp
-        elif pp.is_dir():
+        if not pp.exists():
+            raise SystemExit(f"error: path not found: {pp}")
+        if pp.is_dir():
             seed_src = pp
 
     brief_text: str | None = None
@@ -226,8 +217,6 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         brief_text = Path(gstr).read_text(encoding="utf-8") if is_goal_file else (gstr.rstrip() + "\n")
     elif seed_src and (seed_src / "BRIEF.md").is_file():
         brief_text = (seed_src / "BRIEF.md").read_text(encoding="utf-8")
-    elif mission_dir and (mission_dir / "BRIEF.md").is_file():
-        brief_text = (mission_dir / "BRIEF.md").read_text(encoding="utf-8")
     if brief_text is not None:
         (run_dir / "BRIEF.md").write_text(brief_text, encoding="utf-8")
 
@@ -245,16 +234,9 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds}
     if cli_seconds is not None and isinstance(cfg.get("budget"), dict) and "seconds" in cfg["budget"]:
         cfg["budget"] = {**cfg["budget"], "seconds": eff_seconds}
-    if brief_text is not None: cfg["brief"] = brief_text
-    if mission_data is not None and mission_dir is not None:
-        cfg["mission"], cfg["mission_dir"] = mission_data, str(mission_dir)
-        # Auto-enable judge BEFORE fork_flush for graded missions unless judge is already configured.
-        exts_list = list(cfg.get("extension") or ())
-        ff_idx = next((i for i, e in enumerate(exts_list) if e.get("use") == "fork_flush"), None)
-        if ff_idx is not None and not any(e.get("use") == "judge" for e in exts_list):
-            exts_list.insert(ff_idx, {"use": "judge", "holdout_runs": 3})
-            cfg["extension"] = exts_list
-    return cfg, run_dir, eff_seed, mission_dir, brief_text, staged_seed
+    if brief_text is not None:
+        cfg["brief"] = brief_text
+    return cfg, run_dir, eff_seed, task_dir, brief_text, staged_seed
 
 
 async def _start_local_uvicorn(app: Any) -> tuple[Any, asyncio.Task[Any], str]:
@@ -581,7 +563,6 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("path", nargs="?", help="Optional project folder or mission directory")
     for f, kw in (
         ("--goal", {"help": "Inline mission goal text or path to a BRIEF.md file"}),
-        ("--mission", {"help": "Path to a mission directory or mission.toml"}),
         ("--design", {"help": "Path to a design.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "default", "help": "Kit preset when using --agents: 'default' or 'eval' (default: default)"}),

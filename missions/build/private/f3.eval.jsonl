@@ -1,3 +1,0 @@
-{"id":"f3_0","call":"units.f3:neg","args":[5],"want":-5}
-{"id":"f3_1","call":"units.f3:neg","args":[-7],"want":7}
-{"id":"f3_2","call":"units.f3:neg","args":[0],"want":0}

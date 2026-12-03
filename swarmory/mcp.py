@@ -28,7 +28,6 @@ _RUN_VALUE_FLAGS = (
     ("agents", "--agents"),
     ("kit", "--kit"),
     ("goal", "--goal"),
-    ("mission", "--mission"),
     ("sandbox", "--sandbox"),
     ("upstream_proxy", "--upstream-proxy"),
 )
@@ -51,8 +50,7 @@ TOOLS: list[dict[str, Any]] = [
             "kit": {"type": "string", "default": "default", "description": "Kit preset: 'default' (channels+issues+git+ui), 'eval' (+judge+isolate+no_web), or 'fork-and-flush' (isolated branches + scheduled workspace fork & context flush)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to BRIEF.md."},
-            "mission": {"type": "string", "description": "Optional path to mission directory (mission.toml)."},
-            "sandbox": {"type": "string", "enum": ["local", "modal"], "default": "local"},
+            "sandbox": {"type": "string", "default": "local"},
             "budget": {"type": "number", "description": "Optional USD spend cap."},
             "seconds": {"type": "number", "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},

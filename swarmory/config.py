@@ -1,4 +1,4 @@
-"""Strict TOML loaders for design, kits, limits, proxy_policy, private_prompt, and optional mission."""
+"""Strict TOML loaders for design, kits, limits, proxy_policy, and private_prompt."""
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import random
@@ -7,8 +7,7 @@ import tomllib
 from typing import Any
 from urllib.parse import urlsplit
 
-from swarmory.core.auth import AGENT_NAME_RE, Refusal
-from swarmory.paths import check_path, norm_rel_path
+from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.sandboxes.base import SANDBOX_FORBIDDEN_ENV, check_agent_env, parse_resources
 
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
@@ -56,7 +55,6 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Limits:
-    max_answer_bytes: int = 65536
     max_act_bytes: int = 65536
     max_str_bytes: int = 16384
     max_tree_bytes: int = 0
@@ -254,81 +252,6 @@ def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
             "allow_methods": allow_methods, "allow_paths": allow_paths, "agents": agents_val,
         })
     return out
-
-
-def _paths_overlap(a: list[str], b: list[str]) -> bool:
-    for p in (norm_rel_path(x) for x in a):
-        for q in (norm_rel_path(x) for x in b):
-            if not p or not q or p == q or p.startswith(q + "/") or q.startswith(p + "/"):
-                return True
-    return False
-
-
-def load_mission(src: Path | dict[str, Any]) -> dict[str, Any]:
-    data = tomllib.loads((src / "mission.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
-    _strict(data, {"frozen", "target"}, {"target"}, "mission")
-    targets = data["target"]
-    if not isinstance(targets, list) or not targets:
-        raise ConfigError("mission.target: expected non-empty list")
-    seen_ids: set[str] = set()
-    replace_paths: list[tuple[str, list[str]]] = []
-    for i, t in enumerate(targets):
-        p = f"mission.target[{i}]"
-        _strict(
-            t,
-            {"id", "description", "paths", "frozen", "needs", "landing", "metric", "better", "min_improvement", "runner", "seconds", "check", "cmd"},
-            {"id"},
-            p,
-        )
-        tid = t["id"]
-        if type(tid) is not str or not tid or tid in seen_ids:
-            raise ConfigError(f"{p}.id: duplicate or invalid target id {tid!r}")
-        seen_ids.add(tid)
-        landing = t.get("landing", "replace")
-        if landing not in ("replace", "merge"):
-            raise ConfigError(f"{p}.landing: invalid landing {landing!r}")
-        if "metric" in t and t["metric"] not in ("pass", "fraction", "bytes"):
-            raise ConfigError(f"{p}.metric: invalid metric {t['metric']!r}")
-        if "better" in t and t["better"] not in ("lower", "higher"):
-            raise ConfigError(f"{p}.better: invalid better {t['better']!r}")
-        if "runner" in t and t["runner"] not in ("python-call", "stdio", "command"):
-            raise ConfigError(f"{p}.runner: invalid runner {t['runner']!r}")
-        if "check" in t:
-            chk = t["check"]
-            if type(chk) is not str or not chk:
-                raise ConfigError(f"{p}.check: expected non-empty relative path string")
-            try:
-                check_path(chk)
-            except Refusal as exc:
-                raise ConfigError(f"{p}.check: {exc.text}") from None
-        if landing == "replace" and t.get("paths"):
-            for prev_id, prev_paths in replace_paths:
-                if _paths_overlap(t["paths"], prev_paths):
-                    raise ConfigError(f"{p}.paths: overlaps replace target {prev_id!r}")
-            replace_paths.append((tid, t["paths"]))
-    deps_by_id: dict[str, list[str]] = {}
-    for i, t in enumerate(targets):
-        deps = list(t.get("needs", ()))
-        for dep in deps:
-            if dep not in seen_ids:
-                raise ConfigError(f"mission.target[{i}].needs: unknown target {dep!r}")
-        deps_by_id[t["id"]] = deps
-    visiting, visited = set(), set()
-
-    def _dfs(node: str) -> None:
-        if node in visiting:
-            raise ConfigError(f"mission.target.needs: cycle involving {node!r}")
-        if node in visited:
-            return
-        visiting.add(node)
-        for dep in deps_by_id.get(node, ()):
-            _dfs(dep)
-        visiting.remove(node)
-        visited.add(node)
-
-    for tid in deps_by_id:
-        _dfs(tid)
-    return data
 
 
 _PACING_SPECS: tuple[tuple[str, dict[str, Any], frozenset[str]], ...] = (

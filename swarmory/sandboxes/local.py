@@ -1,9 +1,8 @@
-"""Local subprocess sandbox, pipelined candidate grading, and verify_cmd helper."""
+"""Local subprocess sandbox for development and offline testing."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 from pathlib import Path
@@ -11,14 +10,12 @@ import secrets
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
-from typing import Any, Callable
+from typing import Any
 
 from .base import SandboxError, check_agent_env, validate_net
 
-PIPELINE_CHUNK_BYTES = 16384
 logger = logging.getLogger(__name__)
 
 
@@ -42,216 +39,8 @@ def extract_tree(store_path: Path, tree: str) -> Path:
     return folder
 
 
-def build_runner_spec(
-    sandbox_kind: str,
-    cwd: Path,
-    runner_path: Path,
-    mode: str,
-    max_bytes: int,
-    tests_host: Path | None = None,
-) -> tuple[dict[str, Any], str, str]:
-    remote = sandbox_kind == "modal"
-    ro_mounts = [(str(runner_path), "/judge/runner.py")]
-    tests_dir = "/judge/tests" if remote else str(tests_host or "")
-    if mode == "command" and tests_host and tests_host.exists():
-        ro_mounts.append((str(tests_host), "/judge/tests"))
-    py = "python3" if remote else sys.executable
-    runner = "/judge/runner.py" if remote else str(runner_path)
-    return {"cwd": str(cwd), "net": "none", "ro_mounts": ro_mounts, "cmd": [py, "-I", runner, mode, str(max_bytes)]}, py, tests_dir
-
-
-def json_eq(a: Any, b: Any) -> bool:
-    if type(a) is not type(b):
-        return (
-            isinstance(a, (int, float))
-            and isinstance(b, (int, float))
-            and type(a) is not bool
-            and type(b) is not bool
-            and a == b
-        )
-    if isinstance(a, list):
-        return len(a) == len(b) and all(json_eq(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict):
-        return a.keys() == b.keys() and all(json_eq(a[k], b[k]) for k in a)
-    return a == b
-
-
-def run_sandbox_cases(
-    sandbox: Any,
-    store_path: Path,
-    tree: str,
-    runner_path: Path,
-    target_cfg: dict[str, Any],
-    cases: list[dict[str, Any]],
-    max_b: int,
-    tests_host: Path,
-    eq_fn: Callable[[Any, Any], bool],
-) -> tuple[int | None, Any]:
-    """Execute benchmark cases with pipelined chunked stdin writes (avoids N sequential gRPC round-trips)."""
-    mode = target_cfg.get("runner", "python-call")
-    metric = target_cfg.get("metric", "pass")
-    folder = extract_tree(store_path, tree)
-    try:
-        spec, py, tests_dir = build_runner_spec(sandbox.kind, folder, runner_path, mode, max_b, tests_host)
-
-        def io_handler(stdin: Any, stdout: Any) -> Any:
-            if mode == "command":
-                cmd = [
-                    s.format(tests_dir=tests_dir, python=py)
-                    for s in (target_cfg.get("cmd") or [py, "-I", f"{tests_dir}/run_tests.py"])
-                ]
-                stdin.write((json.dumps({"cmd": cmd, "tests_dir": tests_dir}) + "\n").encode("utf-8"))
-                stdin.flush()
-                stdin.close()
-                raw = stdout.readline(max_b + 1)
-                if not raw or not raw.endswith(b"\n") or len(raw) > max_b or stdout.read(1):
-                    return None
-                ans = json.loads(raw.decode("utf-8"))
-                want_ids = [c["id"] for c in cases]
-                got = ans.get("cases") if isinstance(ans, dict) and isinstance(ans.get("cases"), dict) else {}
-                passed = sum(got.get(w) is True for w in want_ids)
-                return passed, (ans.get("code") == 0 and bool(want_ids) and passed == len(want_ids))
-
-            # Pipeline all requests in chunked writes concurrently with reading responses.
-            # Turns 224 sequential Modal gRPC drain() round-trips (~33s) into 1-2 pipelined writes (<1s).
-            reqs = [
-                (
-                    {"call": c["call"], "args": c.get("args", [])}
-                    if mode == "python-call"
-                    else {"argv": c["argv"], "stdin": c.get("stdin", "")}
-                )
-                for c in cases
-            ]
-            payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in reqs).encode("utf-8")
-            stop_write = threading.Event()
-
-            def _writer() -> None:
-                try:
-                    with contextlib.suppress(Exception):
-                        for off in range(0, len(payload), PIPELINE_CHUNK_BYTES):
-                            if stop_write.is_set():
-                                break
-                            stdin.write(payload[off : off + PIPELINE_CHUNK_BYTES])
-                        if not stop_write.is_set():
-                            stdin.flush()
-                finally:
-                    with contextlib.suppress(Exception):
-                        stdin.close()
-
-            wt = threading.Thread(target=_writer, daemon=True)
-            wt.start()
-            passed = 0
-            try:
-                for c in cases:
-                    raw = stdout.readline(max_b + 1)
-                    if not raw or not raw.endswith(b"\n") or len(raw) > max_b:
-                        stop_write.set()
-                        return None
-                    ans = json.loads(raw.decode("utf-8"))
-                    if not isinstance(ans, dict) or "error" in ans:
-                        stop_write.set()
-                        return passed, False
-                    ok = (
-                        ("answer" in ans and eq_fn(ans["answer"], c["want"]))
-                        if mode == "python-call"
-                        else (ans.get("code") == c.get("want_code", 0) and ans.get("stdout") == c.get("want_stdout", ""))
-                    )
-                    if ok:
-                        passed += 1
-                    elif metric != "fraction":
-                        stop_write.set()
-                        return passed, False
-                wt.join(timeout=5.0)
-                return None if stdout.read(1) else (passed, passed == len(cases))
-            finally:
-                stop_write.set()
-                wt.join(timeout=2.0)
-
-        base_timeout = float(target_cfg.get("seconds", 30))
-        timeout = base_timeout + (30.0 if sandbox.kind == "modal" else 0.0)
-        return sandbox.run(spec, io_handler, timeout=timeout, max_bytes=max_b)
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
-def grade_tree(
-    sandbox: Any,
-    store_path: Path,
-    tree: str,
-    runner_path: Path,
-    target_cfg: dict[str, Any],
-    cases: list[dict[str, Any]] | Path,
-    size_bytes: int,
-    max_b: int,
-    tests_host: Path,
-    seed_tree: str,
-    eq_fn: Callable[[Any, Any], bool] = json_eq,
-) -> dict[str, Any]:
-    """Grade a candidate tree with seed-canary retry on sandbox startup errors."""
-    mode = target_cfg.get("runner", "python-call")
-    if isinstance(cases, Path):
-        if mode != "command" and not cases.exists():
-            return {"unscored": f"missing cases file: {cases.name}"}
-        cases = (
-            [json.loads(ln) for ln in cases.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            if cases.exists()
-            else []
-        )
-    if mode != "command" and not cases:
-        return {"unscored": "no test cases"}
-
-    def _once(tr: str, cs: list[dict[str, Any]]) -> dict[str, Any]:
-        code, res = run_sandbox_cases(sandbox, store_path, tr, runner_path, target_cfg, cs, max_b, tests_host, eq_fn)
-        if code != 0 or res is None:
-            return {"ok": False, "score": None, "reason": "candidate failed or timed out"}
-        passed, all_ok = res[0], res[1]
-        metric = target_cfg.get("metric", "pass")
-        if metric == "bytes":
-            return {"ok": all_ok, "score": float(size_bytes) if all_ok else None, "reason": None if all_ok else "case failed"}
-        if metric == "fraction":
-            return {"ok": passed > 0, "score": round(passed / max(1, len(cs)), 6), "reason": None}
-        return {"ok": all_ok, "score": 1.0 if all_ok else 0.0, "reason": None if all_ok else "case failed"}
-
-    try:
-        return _once(tree, cases)
-    except SandboxError:
-        pass
-    try:
-        return _once(tree, cases)
-    except SandboxError:
-        try:
-            _once(seed_tree, cases[:1])
-            return {"ok": False, "score": None, "reason": "candidate sandbox start failed"}
-        except SandboxError:
-            return {"unscored": "sandbox_failed"}
-
-
-def verify_tree_cmd(
-    sandbox: Any,
-    store_path: Path,
-    tree_sha: str,
-    cmd: list[str],
-    timeout: float = 60.0,
-) -> tuple[bool, str]:
-    """Run an off-lock `git` verification command against an extracted tree inside `sandbox`."""
-    folder = extract_tree(store_path, tree_sha)
-    try:
-        spec = {"cwd": str(folder), "net": "none", "cmd": list(cmd), "merge_stderr": True}
-
-        def _capture(stdin: Any, stdout: Any) -> str:
-            with contextlib.suppress(Exception):
-                stdin.close()
-            raw = stdout.read(16384)
-            return raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-
-        code, out = sandbox.run(spec, _capture, timeout=timeout, max_bytes=16384)
-        return code == 0, (out or "")[-1000:]
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
 class LocalSandbox:
-    """Local subprocess sandbox for development & offline testing (unprivileged UID 65534 when root)."""
+    """Local subprocess sandbox for zero-Docker runs, pytest, and swarmory check."""
 
     kind = "local"
 
@@ -262,7 +51,7 @@ class LocalSandbox:
     async def start(self, spec: dict[str, Any]) -> str:
         validate_net(spec.get("net", "none"))
         env = dict(spec.get("env") or {})
-        check_agent_env(env)
+        check_agent_env(env, extra_forbidden=spec.get("forbidden_env") or ())
         sid = f"proc-{secrets.token_hex(6)}"
         log_handle = None
         stdout_t: Any = subprocess.DEVNULL
@@ -274,8 +63,13 @@ class LocalSandbox:
             stdout_t, stderr_t = log_handle, subprocess.STDOUT
         try:
             proc = subprocess.Popen(
-                spec["cmd"], cwd=str(spec.get("cwd") or "."), env=env,
-                stdout=stdout_t, stderr=stderr_t, stdin=subprocess.DEVNULL, start_new_session=True,
+                spec["cmd"],
+                cwd=str(spec.get("cwd") or "."),
+                env=env,
+                stdout=stdout_t,
+                stderr=stderr_t,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
             )
         except OSError as exc:
             raise SandboxError(str(exc)) from exc
@@ -313,72 +107,65 @@ class LocalSandbox:
                 os.killpg(proc.pid, signal.SIGKILL)
         await asyncio.to_thread(proc.wait)
 
-    def run(
+    def _run_cmd_sync(
         self,
-        spec: dict[str, Any],
-        io_handler: Callable[[Any, Any], Any],
-        timeout: float,
-        max_bytes: int = 65536,
-    ) -> tuple[int | None, Any]:
-        if validate_net(spec.get("net", "none")) != "none":
-            raise ValueError("candidate run requires net='none'")
-        extra_env = dict(spec.get("env") or {})
+        cwd: Path,
+        cmd: list[str],
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+    ) -> tuple[int | None, str]:
+        extra_env = dict(env or {})
         check_agent_env(extra_env)
-        tmp = Path(tempfile.mkdtemp(prefix="sw-cand-tmp-"))
+        tmp = Path(tempfile.mkdtemp(prefix="sw-cmd-tmp-"))
         os.chmod(tmp, 0o777)
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp), "TMPDIR": str(tmp),
-            "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "*",
-            "HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0",
+        proc_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp),
+            "TMPDIR": str(tmp),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "NO_PROXY": "*",
+            "HTTP_PROXY": "http://127.0.0.1:0",
+            "HTTPS_PROXY": "http://127.0.0.1:0",
             **extra_env,
         }
         kw: dict[str, Any] = {
-            "cwd": str(spec["cwd"]), "env": env, "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT if spec.get("merge_stderr") else subprocess.DEVNULL,
+            "cwd": str(cwd),
+            "env": proc_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
             "start_new_session": True,
         }
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             kw["user"] = 65534
             kw["group"] = 65534
         try:
-            proc = subprocess.Popen(spec["cmd"], **kw)
+            proc = subprocess.Popen(list(cmd), **kw)
         except OSError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             raise SandboxError(str(exc)) from exc
-
-        timed_out = threading.Event()
-
-        def _kill_all() -> None:
-            timed_out.set()
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-
-        timer = threading.Timer(timeout, _kill_all)
-        timer.start()
         try:
-            result = io_handler(proc.stdin, proc.stdout)
-            with contextlib.suppress(OSError):
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            code = proc.wait(timeout=max(1.0, timeout))
-            return (None if timed_out.is_set() else code), result
-        except Exception as exc:
-            logger.warning("LocalSandbox.run failed: %s", exc)
-            _kill_all()
-            return None, None
-        finally:
-            timer.cancel()
+            out_b, _ = proc.communicate(timeout=float(timeout))
+            text = (out_b or b"").decode("utf-8", errors="replace")
+            return proc.returncode, text
+        except subprocess.TimeoutExpired as exc:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
+            partial = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else (exc.output or "")
+            return None, partial
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
             shutil.rmtree(tmp, ignore_errors=True)
 
-    async def run_candidate(
+    async def run_cmd(
         self,
-        spec: dict[str, Any],
-        io_handler: Callable[[Any, Any], Any],
-        timeout: float,
-        max_bytes: int = 65536,
-    ) -> tuple[int | None, Any]:
-        return await asyncio.to_thread(self.run, spec, io_handler, timeout, max_bytes)
+        cwd: Path,
+        cmd: list[str],
+        timeout: float = 60.0,
+        env: dict[str, str] | None = None,
+    ) -> tuple[int | None, str]:
+        return await asyncio.to_thread(self._run_cmd_sync, Path(cwd), list(cmd), float(timeout), env)
