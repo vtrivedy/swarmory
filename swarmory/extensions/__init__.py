@@ -12,6 +12,7 @@ from .ui import UIExtension
 from .review import ReviewExtension
 from .stagger import StaggerExtension
 from .stall import StallExtension
+from .verify import VerifyExtension
 from .view import (
     RunView,
     TeamScopedExtension,
@@ -34,6 +35,7 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "wake": WakeExtension,
     "stagger": StaggerExtension,
     "winddown": WinddownExtension,
+    "verify": VerifyExtension,
     "isolate": IsolateExtension,
     "ui": UIExtension,
     "compute": ComputeExtension,
@@ -57,6 +59,7 @@ __all__ = [
     "WakeExtension",
     "StaggerExtension",
     "WinddownExtension",
+    "VerifyExtension",
     "IsolateExtension",
     "RunView",
     "TeamScopedExtension",

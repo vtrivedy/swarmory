@@ -59,6 +59,8 @@ class IsolateExtension(BaseExtension):
             self._shared_keys.add(ev.key)
         if ev.kind in INTERNAL_KINDS or ev.kind in self.always_shared:
             return
+        if ev.kind == "verify.score" and ev.body.get("private"):
+            return
         if ev.team is None:
             for t in sorted(self._known_teams):
                 self._seq_to_team_pair_seq[(ev.seq, t)] = self.next_team_seq(t)
@@ -102,6 +104,8 @@ class IsolateExtension(BaseExtension):
 
     def route(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.team is None or ev.kind in self.always_shared:
+            return None
+        if ev.kind == "verify.score" and (ev.body.get("private") or ((vext := view.ext("verify")) is not None and not getattr(vext, "live_feedback", False))):
             return None
 
         team = ev.team

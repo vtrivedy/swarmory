@@ -13,6 +13,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -105,6 +106,9 @@ def _resolve_harbor_env(job: dict[str, Any], default_env: str | None = None) -> 
 def _resolve_harbor_cmd() -> list[str] | None:
     if hb := os.environ.get("HARBOR"):
         return shlex.split(hb)
+    venv_harbor = Path(sys.executable).resolve().parent / "harbor"
+    if venv_harbor.is_file() and os.access(venv_harbor, os.X_OK):
+        return [str(venv_harbor)]
     if found := shutil.which("harbor"):
         return [found]
     if uvx := shutil.which("uvx"):
@@ -230,12 +234,14 @@ def build_harbor_job_config(
 
     eff_env = str((cfg.get("environment") or {}).get("type") or harbor_env)
     if _agents_need_model(cfg.get("agents")) and proxy_url and proxy_token:
-        parsed = urlsplit(proxy_url.strip().rstrip("/"))
+        from swarmory.sandboxes.harbor import rewrite_loopback_url
+
+        raw_proxy = proxy_url.strip().rstrip("/")
+        parsed = urlsplit(raw_proxy)
         if eff_env == "modal" and parsed.hostname in LOOPBACK_HOSTS:
             return None, "Modal Harbor trials cannot reach loopback SWARMORY_PROXY_URL; use --env docker or deployed proxy"
-        if eff_env == "docker" and parsed.hostname in LOOPBACK_HOSTS:
-            parsed = parsed._replace(netloc="host.docker.internal" + (f":{parsed.port}" if parsed.port else ""))
-        base_url = parsed.geturl().rstrip("/")
+        base_url = rewrite_loopback_url(raw_proxy, sandbox_kind=eff_env).rstrip("/")
+        parsed = urlsplit(base_url)
         env_inject = {
             **{bv: f"{base_url}{route}" for route, bases, _ in HARBOR_PROXY_ROUTES for bv in bases},
             **{kv: proxy_token for _, _, kvs in HARBOR_PROXY_ROUTES for kv in kvs},

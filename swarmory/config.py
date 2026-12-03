@@ -21,7 +21,7 @@ VALID_PROXY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"
 DEFAULT_PROXY_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
 RESERVED_EXTS = frozenset({"core", "sys", "budget", "op"})
 RESERVED_AGENT_NAMES = frozenset({
-    "all", "channel", "here", "general", "me", "operator", "sys", "judge", "core", "proxy",
+    "all", "channel", "here", "general", "me", "operator", "sys", "judge", "verify", "core", "proxy",
 })
 NAMES: tuple[str, ...] = (
     "ada", "grace", "alan", "linus", "maya", "omar", "priya", "soren",
@@ -317,7 +317,18 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
     raw_pacing = design.get("pacing", defaults.get("pacing"))
     pacing_exts = _expand_pacing(raw_pacing, enabled_by_kit=bool(kits))
     if not expanded and not pacing_exts:
-        return exts, defaults
+        disabled = sorted({
+            str(ex["use"]) for ex in exts
+            if isinstance(ex, dict) and ex.get("enabled") is False and isinstance(ex.get("use"), str)
+        })
+        if disabled:
+            defaults["disabled_extensions"] = disabled
+        clean_exts = [
+            ({k: v for k, v in ex.items() if k != "enabled"} if isinstance(ex, dict) and "enabled" in ex else ex)
+            for ex in exts
+            if not (isinstance(ex, dict) and ex.get("enabled") is False)
+        ]
+        return clean_exts, defaults
     merged: list[dict[str, Any]] = []
     idx_by_use: dict[str, int] = {}
     for ex in expanded + pacing_exts + exts:
@@ -331,12 +342,17 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         else:
             merged.append(ex)
     final: list[dict[str, Any]] = []
+    disabled_exts: list[str] = []
     for ex in merged:
         if isinstance(ex, dict) and ex.get("enabled") is False:
+            if isinstance(ex.get("use"), str):
+                disabled_exts.append(ex["use"])
             continue
         if isinstance(ex, dict) and "enabled" in ex:
             ex = {k: v for k, v in ex.items() if k != "enabled"}
         final.append(ex)
+    if disabled_exts:
+        defaults["disabled_extensions"] = sorted(set(disabled_exts))
     return final, defaults
 
 
@@ -465,6 +481,8 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
             teams_out.append({"name": bname, "branch": bname})
     out = dict(data)
     out["extension"] = exts
+    if kit_defaults.get("disabled_extensions"):
+        out["disabled_extensions"] = list(kit_defaults["disabled_extensions"])
     out["agents"] = agents
     out["teams"] = teams_out
     out["limits"] = limits.to_dict()

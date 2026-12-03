@@ -7,7 +7,7 @@ from swarmory.core.extensions import BaseExtension, Event, RouteDirective, RunVi
 from swarmory.extensions.view import agents_in_team, scope_team
 
 _QUIET_KINDS = frozenset({
-    "git.push", "a.git.land", "a.judge.submit", "a.jobs.run", "a.jobs.cancel", "jobs.started",
+    "git.push", "a.git.land", "a.verify.submit", "a.jobs.run", "a.jobs.cancel", "jobs.started",
     "a.ui.fact", "ui.fact_recorded", "a.ui.publish", "ui.published",
     "a.issues.claim", "a.issues.claim_next", "a.issues.close", "a.issues.release", "a.issues.reopen",
 })
@@ -71,7 +71,9 @@ class WakeExtension(BaseExtension):
                     return RouteDirective(wake_topics=(), wake_agents=(author,))
             return _SILENT
 
-        if kind in ("git.landed", "git.conflict", "judge.score"):
+        if kind in ("git.landed", "git.conflict", "verify.score"):
+            if kind == "verify.score" and ev.body.get("private"):
+                return _SILENT
             author = ev.body.get("by")
             return RouteDirective(wake_topics=(), wake_agents=(author,)) if (author and author in team_agents) else _SILENT
 

@@ -124,7 +124,7 @@ def build_agent_env(
     return env
 
 
-def build_modal_agent_spec(
+def build_container_agent_spec(
     agent: dict[str, Any],
     cfg: dict[str, Any],
     *,
@@ -137,23 +137,26 @@ def build_modal_agent_spec(
     deadline: float,
     has_git: bool | None = None,
     compute_overrides: dict[str, Any] | None = None,
+    log_path: Path | None = None,
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, Any]:
-    """Single source of truth for Modal agent sandbox specs (shared by AsyncLauncher and run_modal_swarm)."""
+    """Build a container agent spec for HarborSandbox backends."""
     forbidden_env = forbidden_proxy_env(cfg)
-    modal_env = build_agent_env(
+    container_env = build_agent_env(
         agent, cfg, server_url=server_url, proxy_url=proxy_url, agent_token=agent_token, proxy_token=proxy_token,
         deadline=deadline, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
     )
-    check_agent_env(modal_env, extra_forbidden=forbidden_env)
+    check_agent_env(container_env, extra_forbidden=forbidden_env)
     spec: dict[str, Any] = {
         "cmd": list(agent.get("cmd") or ("python3", "-m", "swarmory.worker")),
-        "env": modal_env,
+        "env": container_env,
         "net": allowlist_hosts(server_url, proxy_url),
         "tags": {"run": run_id, "role": "agent", "agent": agent["name"], "team": agent.get("team", "default"), "gen": str(gen)},
         "timeout": max(60, int(max(0.0, deadline - time.time())) + 300),
     }
+    if log_path is not None:
+        spec["log_path"] = str(log_path)
     if sb_cfg := dict(cfg.get("sandbox") or {}):
         spec["sandbox"] = sb_cfg
     if eff_res := merge_agent_resources(agent, compute_overrides):
@@ -214,8 +217,12 @@ def preflight(
         except ValueError as exc:
             raise PreflightError(str(exc)) from None
 
-    if sandbox_kind not in ("local", "modal"):
-        raise PreflightError(f"unknown sandbox kind {sandbox_kind!r} (expected 'local' or 'modal')")
+    if sandbox_kind != "local":
+        from swarmory.sandboxes.harbor import harbor_env_names
+
+        valid_harbor = harbor_env_names()
+        if sandbox_kind not in valid_harbor:
+            raise PreflightError(f"unknown sandbox kind {sandbox_kind!r} (expected 'local' or a Harbor backend such as 'docker' or 'modal')")
     norm_kind = sandbox_kind
 
     agents = design.get("agents")
@@ -235,9 +242,13 @@ def preflight(
             except ValueError as exc:
                 raise PreflightError(str(exc)) from None
         if norm_kind == "local":
-            modal_only = [k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu") if sandbox_cfg.get(k) not in (None, [], {})]
-            if modal_only:
-                warnings.append(f"local sandbox ignores Modal-only [sandbox] keys: {', '.join(modal_only)}")
+            container_only = [k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu") if sandbox_cfg.get(k) not in (None, [], {})]
+            if container_only:
+                warnings.append(f"local sandbox ignores container-only [sandbox] keys: {', '.join(container_only)}")
+
+    if norm_kind == "docker" and (env is None or verify_keys):
+        if not shutil.which("docker"):
+            raise PreflightError("docker sandbox requires 'docker' on PATH")
 
     if norm_kind == "modal" and (env is None or verify_keys):
         has_modal_env = bool((host_env.get("MODAL_TOKEN_ID") or "").strip() and (host_env.get("MODAL_TOKEN_SECRET") or "").strip())
@@ -383,11 +394,13 @@ class AsyncLauncher:
         has_git = "git" in self.rt.exts.by_name
         deadline = time.time() + float(self.run_timeout_seconds or 3600.0)
         compute_overrides = self._compute_overrides(name)
-        if self.sandbox.kind == "modal":
-            return build_modal_agent_spec(
+        if self.sandbox.kind != "local":
+            adir = self.agents_root / name
+            adir.mkdir(parents=True, exist_ok=True)
+            return build_container_agent_spec(
                 agent, self.rt.config, run_id=self.run_id, gen=gen, server_url=self.server_url, proxy_url=self.proxy_url,
                 agent_token=self.rt.agent_token(name), proxy_token=self.rt.proxy_token(name), deadline=deadline,
-                has_git=has_git, compute_overrides=compute_overrides,
+                has_git=has_git, compute_overrides=compute_overrides, log_path=adir / "worker.log",
                 reset_to=reset_to, fresh_session=fresh_session,
             )
 

@@ -236,20 +236,14 @@ def _sandbox_verify_tree(
     timeout: float,
     *,
     sandbox_kind: str = "local",
-    modal_app: str | None = None,
     sandbox_cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     from swarmory.sandboxes import make_sandbox
-    from swarmory.sandboxes.local import verify_tree_cmd
+    from swarmory.verifier import verify_cmd_commit
 
-    kw: dict[str, Any] = {}
-    if sandbox_kind == "modal":
-        if modal_app:
-            kw["app_name"] = modal_app
-        if sandbox_cfg:
-            kw["sandbox"] = sandbox_cfg
-    sb = make_sandbox("modal" if sandbox_kind == "modal" else "local", **kw)
-    return verify_tree_cmd(sb, repo, tree_sha, cmd, timeout=timeout)
+    sb = make_sandbox(sandbox_kind, sandbox_cfg=sandbox_cfg) if sandbox_kind != "local" else make_sandbox("local")
+    res = asyncio.run(verify_cmd_commit(repo, tree_sha, cmd, sandbox=sb, timeout=timeout))
+    return res.ok, (res.stdout or res.error or "")[-1000:]
 
 
 class _TeamGitState:
@@ -316,7 +310,6 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._settled_land_seqs: set[int] = set()
         self._pinned_land_commits: dict[int, str] = {}
         self._sandbox_kind: str = "local"
-        self._modal_app: str | None = None
         self._sandbox_cfg: dict[str, Any] | None = None
 
     @property
@@ -417,6 +410,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         folder: Path,
         *,
         seed_path: Path | None = None,
+        bundle_path: Path | None = None,
         teams: list[dict[str, Any]] | tuple[str, ...] = (),
         isolated: bool = False,
     ) -> str:
@@ -438,8 +432,11 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
 
         if not self._store_path.exists():
             self._init_bare_repo(self._store_path)
+            bpath = Path(bundle_path) if bundle_path else None
             src = seed_path or self.seed_path
-            if src is not None and Path(src).exists():
+            if bpath is not None and bpath.is_file():
+                run_git(self._store_path, "fetch", "-q", str(bpath.resolve()), "HEAD:refs/seed")
+            elif src is not None and Path(src).exists():
                 idx = self._store_path / "seed.index"
                 env = {"GIT_INDEX_FILE": str(idx), "GIT_WORK_TREE": str(Path(src).resolve())}
                 try:
@@ -447,9 +444,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                     tree = str(run_git(self._store_path, "write-tree", env=env))
                 finally:
                     idx.unlink(missing_ok=True)
+                run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
             else:
                 tree = str(run_git(self._store_path, "hash-object", "-t", "tree", "/dev/null"))
-            run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
+                run_git(self._store_path, "update-ref", "refs/seed", commit_tree(self._store_path, tree, [], "initial seed"))
             run_git(self._store_path, "repack", "-adq")
         else:
             self._configure_bare_repo(self._store_path)
@@ -583,7 +581,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 if self.verify_fn is _sandbox_verify_tree:
                     ok, verify_out = _sandbox_verify_tree(
                         self.store_path, tree_sha, self.verify_cmd, self.verify_timeout,
-                        sandbox_kind=self._sandbox_kind, modal_app=self._modal_app, sandbox_cfg=self._sandbox_cfg,
+                        sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg,
                     )
                 else:
                     ok, verify_out = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
@@ -652,12 +650,12 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         folder = Path(getattr(rt, "folder", sync_rt.folder))
         config = getattr(rt, "config", sync_rt.config) or {}
         seed = self.seed_path or (Path(config["seed_path"]) if config.get("seed_path") else None)
+        bundle = Path(config["seed_bundle_path"]) if config.get("seed_bundle_path") else None
         isolated = bool(getattr(sync_rt, "isolated", False)) or "isolate" in sync_rt.exts.by_name
         teams_cfg = config.get("teams") or [{"name": t} for t in sorted(sync_rt.teams)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
-        self._modal_app = config.get("modal_app") or os.environ.get("SWARMORY_MODAL_APP") or self._modal_app
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
-        await asyncio.to_thread(self.init_store, folder, seed_path=seed, teams=teams_cfg, isolated=isolated)
+        await asyncio.to_thread(self.init_store, folder, seed_path=seed, bundle_path=bundle, teams=teams_cfg, isolated=isolated)
         self._loop = asyncio.get_running_loop()
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         self._land_queue = asyncio.Queue()

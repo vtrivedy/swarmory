@@ -1,4 +1,4 @@
-# Eval Swarm Kit: channels + issues + git + judge + isolate (+ automatic runtime pacing, no_web = true).
+# Eval Swarm Kit: channels + issues + git + isolate + verify (+ automatic runtime pacing, no_web = true).
 # For controlled benchmarks and head-to-head team comparisons.
 no_web = true
 
@@ -14,9 +14,8 @@ use = "git"
 default_branch = "main"
 
 [[extension]]
-use = "judge"
-holdout_runs = 3
-
-[[extension]]
 use = "isolate"
 share_every = 0
+
+[[extension]]
+use = "verify"

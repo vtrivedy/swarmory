@@ -205,7 +205,11 @@ class AgentWorker:
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
         self.has_git = _env_bool(self.env, "SWARMORY_HAS_GIT", False)
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
-        self.work, self.sessions, self.resumable = self.dir / "work", self.dir / "sessions", self.dir / "resumable"
+        raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip()
+        self.in_place_work = bool(raw_workdir)
+        self.work = Path(raw_workdir) if raw_workdir else (self.dir / "work")
+        self.sessions, self.resumable = self.dir / "sessions", self.dir / "resumable"
+        self.brief_file = self.dir / "BRIEF.md"
         self.conversations = (self._agent_home() / self.harness.home / self.harness.conversations) if self.harness.conversations else None
         self.model = self.env.get("SWARMORY_MODEL") or None
         self.args = parse_cli_args(self.env.get("SWARMORY_ARGS", ""))
@@ -313,18 +317,75 @@ class AgentWorker:
         self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
 
     def _fetch_brief_md(self) -> None:
-        """Ensure `work/BRIEF.md` is populated from `GET /brief.md` when missing or in chat mode."""
-        brief_md = self.work / "BRIEF.md"
-        if brief_md.is_file() and brief_md.read_text(encoding="utf-8", errors="replace").strip():
+        """Fetch BRIEF.md into $SWARMORY_DIR/BRIEF.md without contaminating the git workdir."""
+        if self.brief_file.is_file() and self.brief_file.read_text(encoding="utf-8", errors="replace").strip():
             return
         with contextlib.suppress(Exception):
             text = self.client.fetch_text("/brief.md", timeout=15.0)
             if text and text.strip():
-                self.work.mkdir(parents=True, exist_ok=True)
-                brief_md.write_text(text, encoding="utf-8")
+                self.dir.mkdir(parents=True, exist_ok=True)
+                self.brief_file.write_text(text, encoding="utf-8")
+
+    def _append_git_excludes(self, entries: list[str]) -> None:
+        if not entries:
+            return
+        excl = self.work / ".git" / "info" / "exclude"
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        existing = set(excl.read_text(encoding="utf-8", errors="replace").splitlines()) if excl.is_file() else set()
+        add = [e for e in entries if e and e not in existing]
+        if add:
+            with excl.open("a", encoding="utf-8") as fh:
+                if existing:
+                    fh.write("\n")
+                fh.write("\n".join(add) + "\n")
+
+    def _setup_inplace_git(self, branch: str) -> None:
+        """Attach origin and checkout `branch` inside an existing container workdir without rmtree."""
+        self.work.mkdir(parents=True, exist_ok=True)
+        had_git = (self.work / ".git").is_dir()
+        if not had_git:
+            self._git("init", "-q", "-b", branch)
+
+        self._configure_git_credentials()
+        remotes = self._git("remote", check=False).splitlines()
+        if "origin" in remotes:
+            self._git("remote", "set-url", "origin", self.client.git_remote())
+        else:
+            self._git("remote", "add", "origin", self.client.git_remote())
+
+        bundle = self.dir / "seed.bundle"
+        fetched = False
+        with contextlib.suppress(Refused, ConnectionError, RuntimeError):
+            self.client.download_seed_bundle(bundle)
+            self._git("fetch", "-q", str(bundle), "+refs/heads/*:refs/remotes/origin/*")
+            bundle.unlink(missing_ok=True)
+            fetched = True
+        if not fetched:
+            self._git("fetch", "-q", "origin")
+
+        target_ref = next(
+            (r for r in (f"origin/{branch}", "origin/main", "FETCH_HEAD") if self._git("rev-parse", "-q", "--verify", r, check=False)),
+            None,
+        )
+        if target_ref is None:
+            raise RuntimeError(f"no seed ref found for branch {branch!r}")
+        self._git("checkout", "-f", "-q", "-B", branch, target_ref)
+        # Record pre-existing untracked files once (before any agent runs) so git clean -fd preserves .venv/datasets.
+        marker = self.work / ".git" / ".swarmory_excluded_init"
+        if not marker.exists():
+            untracked = [
+                ln.strip()
+                for ln in self._git("ls-files", "--others", "--exclude-standard", "--directory", check=False).splitlines()
+                if ln.strip()
+            ]
+            self._append_git_excludes(["/" + u.lstrip("/") for u in untracked])
+            marker.write_text("1\n", encoding="utf-8")
 
     def _clone_seed(self) -> None:
         bundle, branch = self.dir / "seed.bundle", self.env.get("SWARMORY_BRANCH") or "main"
+        if self.in_place_work:
+            self._setup_inplace_git(branch)
+            return
         try:
             self.client.download_seed_bundle(bundle)
             shutil.rmtree(self.work, ignore_errors=True)
@@ -370,7 +431,7 @@ class AgentWorker:
             link_skills(self.work, home=self._agent_home())
             return ""
 
-        if not (self.work / ".git").is_dir():
+        if not (self.work / ".git").is_dir() or (self.in_place_work and not (self.work / ".git" / ".swarmory_excluded_init").exists()):
             self._clone_seed()
 
         (self.work / ".git" / "index.lock").unlink(missing_ok=True)
@@ -419,9 +480,9 @@ class AgentWorker:
     def _build_first_prompt(self, events_text: str, extra: str) -> str:
         self._fetch_brief_md()
         parts: list[str] = []
-        brief_md = self.work / "BRIEF.md"
-        if brief_md.is_file():
-            parts.append(brief_md.read_text(encoding="utf-8").rstrip("\n"))
+        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "BRIEF.md")
+        if brief_path.is_file():
+            parts.append(brief_path.read_text(encoding="utf-8").rstrip("\n"))
         if self.guide_url and not self.guide_path.is_file():
             with contextlib.suppress(Exception):
                 if text := self.client.fetch_text(self.guide_url.removeprefix(self.client.url), timeout=30.0):

@@ -24,7 +24,7 @@ async def run_checks() -> dict[str, Any]:
             "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
-        # 1. Default kit with git disabled (chat-only mode: NO store.git, NO mission.toml)
+        # 1. Default kit with git disabled (chat-only mode: no store.git, no task.toml)
         chat_design = load_design({
             "kit": "default",
             "extension": [{"use": "git", "enabled": False}],
@@ -48,7 +48,7 @@ async def run_checks() -> dict[str, Any]:
         finally:
             rt_chat.close()
 
-        # 2. Default kit + opt-in review: review.submit + git.land advances main with NO judge
+        # 2. Default kit + opt-in review: review.submit + git.land advances main without verifier
         seed_dir = root / "seed_repo"
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -103,6 +103,7 @@ async def run_checks() -> dict[str, Any]:
             "agent": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}],
         }, kits_dir=KITS_DIR)
         assert eval_cfg["no_web"] is True and eval_cfg["proxy_policy"].get("no_hosted_tools") is True
+        assert any(e.get("use") == "verify" for e in eval_cfg["extension"])
         ext_file = root / "s3_ext.py"
         ext_file.write_text(
             "from swarmory.core import BaseExtension, EmittedEvent\n"

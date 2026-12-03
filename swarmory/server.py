@@ -297,7 +297,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         ai = srt.auth_agent(req)
         v = runtime.view(viewer_agent=ai["name"])
         vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
-        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, mission=runtime.config.get("mission"), design=runtime.config, agents=vis_agents)
+        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_brief_md(req: Request) -> Response:

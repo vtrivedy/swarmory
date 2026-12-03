@@ -1,4 +1,4 @@
-"""Stall extension: O(1) generic heartbeat / commit / land liveness detector (zero judge coupling)."""
+"""Stall extension: O(1) generic heartbeat, commit, and land liveness detector."""
 from __future__ import annotations
 
 from typing import Any
@@ -15,7 +15,7 @@ PROGRESS_KINDS = frozenset({
 
 
 class StallExtension(BaseExtension):
-    """Generic heartbeat, commit, and land liveness detector with zero judge coupling."""
+    """Generic heartbeat, commit, and land liveness detector."""
 
     name = "stall"
     needs: tuple[str, ...] = ()

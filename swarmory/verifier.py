@@ -176,6 +176,47 @@ def _verifier_network_policy(task_cfg: Any) -> Any:
     return NetworkPolicy(network_mode=NetworkMode.PUBLIC)
 
 
+async def _empty_target_dir(env: Any, target: str) -> None:
+    if hasattr(env, "empty_dirs"):
+        await env.empty_dirs([target], chmod=True)
+    else:
+        q = shlex.quote(target)
+        await env.exec(f"rm -rf -- {q} && mkdir -p -- {q}", timeout_sec=30)
+
+
+async def _ensure_parent_dir(env: Any, target: str) -> None:
+    parent = os.path.dirname(target.rstrip("/"))
+    if not parent or parent == target:
+        return
+    if hasattr(env, "ensure_dirs"):
+        await env.ensure_dirs([parent], chmod=True)
+    else:
+        await env.exec(f"mkdir -p -- {shlex.quote(parent)}", timeout_sec=15)
+
+
+async def _apply_delta_sync(
+    env: Any,
+    store_path: Path,
+    commit_sha: str,
+    workdir: str,
+    remove_paths: list[str],
+    upload_paths: list[str],
+    tmp_root: Path,
+) -> None:
+    await env.exec(f"mkdir -p -- {shlex.quote(workdir)}", timeout_sec=15)
+    if remove_paths:
+        for off in range(0, len(remove_paths), 100):
+            chunk = remove_paths[off : off + 100]
+            rm_args = " ".join(shlex.quote(p) for p in chunk)
+            res = await env.exec(f"rm -rf -- {rm_args}", cwd=workdir, timeout_sec=30)
+            if res.return_code != 0:
+                raise RuntimeError(f"failed to remove deleted paths: {res.stderr or res.stdout}")
+    if upload_paths:
+        stage_dir = tmp_root / "delta"
+        await asyncio.to_thread(_stage_delta_files, store_path, commit_sha, upload_paths, stage_dir)
+        await env.upload_dir(stage_dir, workdir)
+
+
 async def _stage_separate_artifacts(
     env: Any,
     task: Any,
@@ -183,43 +224,71 @@ async def _stage_separate_artifacts(
     commit_sha: str,
     workdir: str,
     tmp_root: Path,
+    *,
+    same_base_env: bool = False,
+    has_base: bool = False,
+    remove_paths: list[str] = (),
+    upload_paths: list[str] = (),
 ) -> None:
-    """Copy declared task artifacts from the candidate tree into `/logs/artifacts/` for separate-mode verifiers."""
-    artifacts = list(getattr(task.config, "artifacts", None) or ())
-    if not artifacts:
-        return
-    full_dir = tmp_root / "cand_full"
+    """Re-materialize declared task artifacts at their original container source paths (matching Harbor ArtifactHandler)."""
     from swarmory.extensions.git import extract_tree_to_dir
 
-    extract_tree_to_dir(store_path, commit_sha, full_dir)
     wd_clean = "/" + workdir.strip("/")
-    art_stage = tmp_root / "artifacts_stage"
-    copied_any = False
+    artifacts = list(getattr(task.config, "artifacts", None) or ())
+    if not artifacts:
+        if same_base_env and has_base:
+            await _apply_delta_sync(env, store_path, commit_sha, wd_clean, list(remove_paths), list(upload_paths), tmp_root)
+            return
+        full_dir = tmp_root / "cand_full"
+        await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, full_dir)
+        await _empty_target_dir(env, wd_clean)
+        await env.upload_dir(full_dir, wd_clean)
+        return
+
+    full_dir: Path | None = None
+
+    async def _get_full_dir() -> Path:
+        nonlocal full_dir
+        if full_dir is None:
+            full_dir = tmp_root / "cand_full"
+            await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, full_dir)
+        return full_dir
+
     for entry in artifacts:
         raw_src = entry if isinstance(entry, str) else getattr(entry, "source", "")
         if not raw_src:
             continue
-        src_str = str(raw_src)
-        rel: str | None = None
-        if src_str.startswith(wd_clean + "/"):
-            rel = src_str[len(wd_clean) + 1 :]
-        elif not src_str.startswith("/"):
-            rel = src_str
-        if not rel:
+        src_str = str(raw_src).strip()
+        if not src_str:
             continue
-        cand_path = (full_dir / rel).resolve()
-        if not cand_path.is_relative_to(full_dir.resolve()) or not cand_path.exists():
-            continue
-        dst = art_stage / src_str.lstrip("/")
-        if cand_path.is_dir():
-            shutil.copytree(cand_path, dst, dirs_exist_ok=True)
+        if not src_str.startswith("/"):
+            src_clean = f"{wd_clean}/{src_str.lstrip('/')}"
         else:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cand_path, dst)
-        copied_any = True
-    if copied_any:
-        await env.exec("mkdir -p /logs/artifacts", timeout_sec=15)
-        await env.upload_dir(art_stage, "/logs/artifacts")
+            src_clean = "/" + src_str.strip("/")
+
+        if src_clean == wd_clean:
+            if same_base_env and has_base:
+                await _apply_delta_sync(env, store_path, commit_sha, wd_clean, list(remove_paths), list(upload_paths), tmp_root)
+            else:
+                fdir = await _get_full_dir()
+                await _empty_target_dir(env, src_clean)
+                await env.upload_dir(fdir, src_clean)
+            continue
+
+        if src_clean.startswith(wd_clean + "/"):
+            rel = src_clean[len(wd_clean) + 1 :]
+            fdir = await _get_full_dir()
+            cand_path = (fdir / rel).resolve()
+            if not cand_path.is_relative_to(fdir.resolve()):
+                continue
+            if not cand_path.exists():
+                await env.exec(f"rm -rf -- {shlex.quote(src_clean)}", timeout_sec=15)
+            elif cand_path.is_dir():
+                await _empty_target_dir(env, src_clean)
+                await env.upload_dir(cand_path, src_clean)
+            else:
+                await _ensure_parent_dir(env, src_clean)
+                await env.upload_file(cand_path, src_clean)
 
 
 async def verify_commit(
@@ -306,27 +375,31 @@ async def verify_commit(
             workdir = (pwd_res.stdout or "").strip().splitlines()[-1].strip() if pwd_res.stdout else "/app"
 
         if is_separate:
-            await _stage_separate_artifacts(env, task, Path(store_path), commit_sha, workdir, tmp_root)
+            same_base = (
+                env_dir.resolve() == task.paths.environment_dir.resolve()
+                and env_cfg.docker_image == task.config.environment.docker_image
+            )
+            await _stage_separate_artifacts(
+                env,
+                task,
+                Path(store_path),
+                commit_sha,
+                workdir,
+                tmp_root,
+                same_base_env=same_base,
+                has_base=has_base,
+                remove_paths=remove_paths,
+                upload_paths=upload_paths,
+            )
         elif not has_base:
             full_dir = tmp_root / "cand_full"
             from swarmory.extensions.git import extract_tree_to_dir
 
             await asyncio.to_thread(extract_tree_to_dir, Path(store_path), commit_sha, full_dir)
-            await env.exec(f"mkdir -p {shlex.quote(workdir)}", timeout_sec=15)
+            await env.exec(f"mkdir -p -- {shlex.quote(workdir)}", timeout_sec=15)
             await env.upload_dir(full_dir, workdir)
         else:
-            await env.exec(f"mkdir -p {shlex.quote(workdir)}", timeout_sec=15)
-            if remove_paths:
-                for off in range(0, len(remove_paths), 100):
-                    chunk = remove_paths[off : off + 100]
-                    rm_args = " ".join(shlex.quote(p) for p in chunk)
-                    res = await env.exec(f"rm -rf -- {rm_args}", cwd=workdir, timeout_sec=30)
-                    if res.return_code != 0:
-                        raise RuntimeError(f"failed to remove deleted paths: {res.stderr or res.stdout}")
-            if upload_paths:
-                stage_dir = tmp_root / "delta"
-                await asyncio.to_thread(_stage_delta_files, Path(store_path), commit_sha, upload_paths, stage_dir)
-                await env.upload_dir(stage_dir, workdir)
+            await _apply_delta_sync(env, Path(store_path), commit_sha, workdir, remove_paths, upload_paths, tmp_root)
 
         verifier = Verifier(
             task=task,

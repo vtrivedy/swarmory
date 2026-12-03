@@ -30,8 +30,10 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, team
                 agent_heads[agent] = b["sha"]
         elif kind == "git.landed" and b.get("tip"):
             branch_tips[b.get("branch", "main")] = b["tip"]
-        elif kind == "judge.score" and b.get("landed") and b.get("tip"):
+        elif kind == "verify.score" and b.get("landed") and b.get("tip"):
             branch_tips[b.get("branch") or "main"] = b["tip"]
+        elif kind == "fork_flush.promoted" and b.get("sha"):
+            branch_tips[b.get("trunk") or "main"] = b["sha"]
 
     existing = subprocess.run(
         ["git", "--git-dir", str(repo_dir), "for-each-ref", "--format=%(refname)"],
@@ -73,8 +75,8 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
     dest = Path(out_dir).resolve() / (name or f"{src.name}-fork-{at_seq}-{rid}")
     dest.mkdir(parents=True, exist_ok=True)
 
-    # Copy config/mission/seed assets (not traces/locks/wal)
-    for sub in ("mission", "design"):
+    # Copy config/task/seed assets (not traces/locks/wal)
+    for sub in ("task", "design"):
         if (src / sub).is_dir():
             shutil.copytree(src / sub, dest / sub, ignore=shutil.ignore_patterns("__pycache__"))
     for fname in ("config.json", "design.toml", "BRIEF.md", "seed.bundle"):

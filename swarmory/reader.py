@@ -165,7 +165,6 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     tick, ended, end_reason, run_id, config_hash = 0, False, None, cfg.get("run_id") or run.name, cfg.get("config_hash", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
-    target_better = {t["id"]: t.get("better") for t in ((cfg.get("mission") or {}).get("target") or ()) if isinstance(t, dict) and t.get("id")}
     ext_activity: dict[str, dict[str, Any]] = {}
     _BUILTIN_NS = frozenset({"sys", "op", "budget", "channels", "issues", "ui", "git"})
 
@@ -239,16 +238,17 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         elif kind.startswith("a.") and ev.by in agents:
             speakers.add(ev.by)
             _touch(ev.by, ev.ts)
-        if kind == "judge.score" and b.get("landed"):
+        if kind == "verify.score" and b.get("landed") and not b.get("final"):
             lands += 1
             if b.get("tip"):
                 tips[b.get("branch") or "main"] = b["tip"]
         if kind.endswith(".score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
             tid = str(b.get("target") or kind)
-            better = b.get("better") or target_better.get(tid)
+            better = b.get("better")
             landed = bool(b.get("landed", True))
-            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "landed": landed})
-            if landed:
+            is_final = bool(b.get("final", False))
+            scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "landed": landed, "final": is_final})
+            if landed or is_final:
                 best_score[tid] = float(val) if tid not in best_score else (min if better == "lower" else max)(best_score[tid], float(val))
         # Track custom / extra extension namespaces for offline viewer auto-rendering
         ns = (kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0])
