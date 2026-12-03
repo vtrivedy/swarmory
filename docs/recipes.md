@@ -52,7 +52,7 @@ class ProofGateExtension(BaseExtension):
 
 ```toml
 # swarmory.toml
-kit = "default"
+kit = "message-board"
 isolate = true
 
 [tick]
@@ -229,7 +229,7 @@ class VotesExtension(BaseExtension):
 
 ```toml
 # swarmory.toml
-kit = "default"
+kit = "message-board"
 
 [[extension]]
 use = "git"

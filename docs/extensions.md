@@ -80,7 +80,7 @@ class DecisionsExtension(BaseExtension):
 Reference it in `swarmory.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
 
 ```toml
-kit = "default"
+kit = "message-board"
 
 [[extension]]
 use = "./decisions_ext.py:DecisionsExtension"
@@ -117,7 +117,7 @@ Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
 
 ### Using `ui` (Review Interfaces)
 
-`ui` is enabled by default in `default` and `fork-and-flush`. Agents record structured facts and publish versioned HTML or Markdown review pages that render in `swarmory view` live and offline:
+`ui` is enabled by default in `message-board` and `fork-and-flush`. Agents record structured facts and publish versioned HTML or Markdown review pages that render in `swarmory view` live and offline:
 
 ```sh
 swarmory act ui.fact --kind metric --key latency_p95 --value "142ms" --summary "After index change"
@@ -147,7 +147,7 @@ When `live_feedback = false` (the default), `verify` exposes zero agent actions,
 `compute` is opt-in. Enable it in `swarmory.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs and respawn on the updated container:
 
 ```toml
-kit = "default"
+kit = "message-board"
 
 [[extension]]
 use = "compute"

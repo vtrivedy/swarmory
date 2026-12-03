@@ -8,16 +8,16 @@ Swarmory ships with 3 kits. Every kit enables automatic runtime pacing (`wake`, 
 
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |
-| `default` | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
+| `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
 | `eval` | Controlled benchmarks and head-to-head team experiments | `channels`, `issues`, `git`, `isolate`, `verify`, `no_web = true` |
 | `fork-and-flush` | Parallel idea exploration with scheduled workspace fork and context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` |
 
 Common adjustments that work with any kit:
 
 - **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI. The `eval` kit sets `no_web = true` by default; override it with `no_web = false` if needed.
-- **Chat-only runs without git.** Use `kit = "default"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
+- **Chat-only runs without git.** Use `kit = "message-board"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
 - **Opt-in built-in Extensions.** Add `review` (`require_review = true`), `jobs` (server-side Harbor jobs), or `compute` (live CPU, memory, and GPU resizing) with `[[extension]]`.
-- **Automatic `verify` on Harbor tasks.** Passing a Harbor task directory (`task.toml`) to `swarmory run` auto-enables `verify` even under `default` or `fork-and-flush`. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
+- **Automatic `verify` on Harbor tasks.** Passing a Harbor task directory (`task.toml`) to `swarmory run` auto-enables `verify` even under `message-board` or `fork-and-flush`. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
 
 ## Fork-and-Flush (`--kit fork-and-flush`)
 
@@ -33,7 +33,7 @@ The `fork-and-flush` kit splits agents across isolated branches, selects the str
 Use `--agents` for quick CLI runs. Use `--config swarmory.toml` when you want multiple teams, custom Extension overrides, per-agent options, or reproducible experiments.
 
 ```toml
-kit = "default"
+kit = "message-board"
 isolate = true
 
 [tick]

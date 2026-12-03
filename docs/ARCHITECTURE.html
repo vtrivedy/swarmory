@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Swarmory — Interactive Architecture Diagram</title>
+<title>Swarmory — Architecture</title>
 <style>
   :root {
     --bg: #0b0e14; --panel: #131823; --card: #192030; --line: #283247;
     --fg: #e8edf5; --muted: #8b98b0; --blue: #60a5fa; --green: #34d399;
-    --amber: #fbbf24; --purple: #a78bfa; --rose: #fb7185; --cyan: #22d3ee;
+    --purple: #a78bfa; --rose: #fb7185; --cyan: #22d3ee;
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 13px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
@@ -19,56 +19,54 @@
   .flow-btn { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; transition: 0.15s; }
   .flow-btn:hover { border-color: var(--blue); }
   .flow-btn.active { background: #1e2d4d; border-color: var(--blue); color: #bfdbfe; }
-  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; min-height: calc(100vh - 58px); }
-  @media (max-width: 1024px) { .layout { grid-template-columns: 1fr; } }
-  .canvas-wrap { padding: 16px; overflow: auto; display: flex; align-items: flex-start; justify-content: center; }
-  svg { width: 100%; max-width: 1080px; height: auto; display: block; }
-  .zone { fill: rgba(25, 32, 48, 0.55); stroke: var(--line); stroke-width: 1.5; rx: 12; }
-  .zone-title { font: 600 11px ui-monospace, Menlo, monospace; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
-  .node { cursor: pointer; transition: opacity 0.2s, filter 0.2s; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 350px; min-height: calc(100vh - 58px); }
+  @media (max-width: 1040px) { .layout { grid-template-columns: 1fr; } }
+  .canvas-wrap { padding: 24px 20px; overflow: auto; display: flex; align-items: flex-start; justify-content: center; }
+  svg { width: 100%; max-width: 1020px; height: auto; display: block; }
+  .zone { fill: rgba(25, 32, 48, 0.48); stroke: var(--line); stroke-width: 1.4; rx: 12; }
+  .zone-title { font: 600 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .node { cursor: pointer; transition: opacity 0.2s; }
   .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; rx: 8; transition: stroke 0.15s, stroke-width 0.15s; }
   .node:hover rect, .node.selected rect { stroke: var(--blue); stroke-width: 2.2; }
-  .node text.title { font: 600 12px ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
+  .node text.title { font: 600 12.5px ui-sans-serif, system-ui, sans-serif; fill: var(--fg); }
   .node text.sub { font: 10.5px ui-monospace, Menlo, monospace; fill: var(--muted); }
   .edge { fill: none; stroke: #465470; stroke-width: 1.6; marker-end: url(#arrow); transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
   .edge.dashed { stroke-dasharray: 5 4; }
-  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); transition: opacity 0.2s, fill 0.2s; }
-  .dimmed { opacity: 0.18; }
-  .edge.hl { stroke: var(--cyan); stroke-width: 2.6; opacity: 1; marker-end: url(#arrow-hl); }
+  .edge-label { font: 10px ui-monospace, Menlo, monospace; fill: var(--muted); transition: opacity 0.2s, fill 0.2s; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
+  .dimmed { opacity: 0.16; }
+  .edge.hl { stroke: var(--cyan); stroke-width: 2.4; opacity: 1; marker-end: url(#arrow-hl); }
   .edge-label.hl { fill: #cffafe; opacity: 1; font-weight: 600; }
-  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 18px; overflow-y: auto; }
-  aside h2 { margin: 0 0 6px; font-size: 15px; color: var(--fg); }
+  aside { background: var(--panel); border-left: 1px solid var(--line); padding: 20px; overflow-y: auto; }
+  aside h2 { margin: 0 0 8px; font-size: 15px; color: var(--fg); }
   .meta-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   .tag { font: 11px ui-monospace, Menlo, monospace; padding: 2px 7px; border-radius: 4px; background: var(--card); border: 1px solid var(--line); color: var(--muted); }
   .tag.sec { color: var(--rose); border-color: #5b2333; }
   .tag.ok { color: var(--green); border-color: #1c5442; }
   .tag.ext { color: var(--purple); border-color: #3f2f6b; }
   aside p { color: #c7d1e0; margin: 0 0 12px; }
-  aside h3 { font: 600 11px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 0 6px; }
+  aside h3 { font: 600 11px ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 6px; }
   aside ul { margin: 0; padding-left: 18px; color: #c7d1e0; }
-  aside li { margin-bottom: 5px; }
+  aside li { margin-bottom: 6px; }
   code { font: 11.5px ui-monospace, Menlo, monospace; background: #0e131d; padding: 1px 5px; border-radius: 4px; color: #93c5fd; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Swarmory (0.5.0) Architecture</h1>
-  <span class="badge">Pure sync core · SQLite event log</span>
-  <span class="badge">38 Harbor Sandboxes &amp; Verifier</span>
+  <h1>Swarmory Architecture</h1>
+  <span class="badge">SQLite event log core</span>
+  <span class="badge">Harbor sandboxes &amp; verifier</span>
   <div class="flows">
-    <button class="flow-btn active" data-flow="all">All Flows</button>
+    <button class="flow-btn active" data-flow="all">All</button>
+    <button class="flow-btn" data-flow="board">MessageBoard &amp; Git</button>
     <button class="flow-btn" data-flow="llm">LLM Proxy</button>
-    <button class="flow-btn" data-flow="coord">Channels &amp; Issues</button>
-    <button class="flow-btn" data-flow="git">git.land &amp; Verify</button>
+    <button class="flow-btn" data-flow="verify">Harbor Verify</button>
     <button class="flow-btn" data-flow="ff">Fork-and-Flush</button>
-    <button class="flow-btn" data-flow="traces">Traces &amp; Viewer</button>
-    <button class="flow-btn" data-flow="modal">Modal Security Boundary</button>
   </div>
 </header>
 
 <div class="layout">
   <div class="canvas-wrap">
-    <svg viewBox="0 0 1060 720" xmlns="http://www.w3.org/2000/svg">
+    <svg viewBox="0 0 980 580" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="#465470"/>
@@ -78,361 +76,240 @@
         </marker>
       </defs>
 
-      <!-- Zones -->
-      <rect class="zone" x="16" y="16" width="238" height="446"/>
-      <text class="zone-title" x="30" y="38">Local or Harbor Sandboxes (0 Keys)</text>
+      <!-- ZONES (Clean 2x3 grid, generous gutters, zero overlapping text) -->
+      <rect class="zone" x="20" y="20" width="182" height="260"/>
+      <text class="zone-title" x="34" y="42">Inputs &amp; Human</text>
 
-      <rect class="zone" x="288" y="16" width="474" height="534" style="stroke:#38bdf8;"/>
-      <text class="zone-title" x="304" y="38" style="fill:#7dd3fc;">1 Modal App: swarmory (or 2 Local Processes)</text>
+      <rect class="zone" x="262" y="20" width="406" height="260" style="stroke:#34d399;fill:rgba(16,45,38,0.22);"/>
+      <text class="zone-title" x="276" y="42" style="fill:#6ee7b7;">Swarmory Server (1 Process · 0 LLM Keys)</text>
 
-      <rect class="zone" x="304" y="54" width="442" height="122" style="stroke:#fb7185;fill:rgba(50,20,32,0.35);"/>
-      <text class="zone-title" x="318" y="74" style="fill:#fda4af;">@app.asgi_app: proxy — Volume-FREE · LLM &amp; /svc Keys ONLY</text>
+      <rect class="zone" x="742" y="20" width="218" height="260" style="stroke:#fb7185;fill:rgba(50,20,32,0.26);"/>
+      <text class="zone-title" x="756" y="42" style="fill:#fda4af;">Model Proxy (Keys Only)</text>
 
-      <rect class="zone" x="304" y="192" width="442" height="342" style="stroke:#34d399;fill:rgba(16,45,38,0.3);"/>
-      <text class="zone-title" x="318" y="212" style="fill:#6ee7b7;">@app.asgi_app: server (max_containers=1) — ZERO LLM Keys</text>
+      <rect class="zone" x="20" y="348" width="648" height="212"/>
+      <text class="zone-title" x="34" y="370">Isolated Execution &amp; Grading (0 Keys)</text>
 
-      <rect class="zone" x="794" y="16" width="250" height="534"/>
-      <text class="zone-title" x="808" y="38">External &amp; Persistent Storage</text>
+      <rect class="zone" x="742" y="348" width="218" height="212"/>
+      <text class="zone-title" x="756" y="370">Persistent Storage</text>
 
-      <rect class="zone" x="16" y="576" width="1028" height="126"/>
-      <text class="zone-title" x="30" y="598">Operator, Read-Only Viewer &amp; Offline Analysis</text>
+      <!-- ORTHOGONAL EDGES (strictly in open gutters, zero overlapping text) -->
+      <!-- You -> Core -->
+      <path class="edge" data-flows="board,verify,ff" d="M 188 102 L 274 102"/>
+      <text class="edge-label" data-flows="board,verify,ff" x="232" y="93" text-anchor="middle">run / op</text>
 
-      <!-- Edges -->
-      <path class="edge" data-flows="llm,modal,ff" d="M 238 118 L 320 118"/>
-      <text class="edge-label" data-flows="llm,modal,ff" x="252" y="110">proxy_token</text>
+      <!-- Core -> Extensions -->
+      <path class="edge" data-flows="board,verify,ff" d="M 465 146 L 465 172"/>
+      <text class="edge-label" data-flows="board,verify,ff" x="475" y="163">6+4 hooks</text>
 
-      <path class="edge" data-flows="llm,modal" d="M 730 118 L 810 118"/>
-      <text class="edge-label" data-flows="llm,modal" x="742" y="110">raw SSE</text>
+      <!-- Proxy -> Core (holds & charges) -->
+      <path class="edge dashed" data-flows="llm,ff" d="M 756 102 L 656 102"/>
+      <text class="edge-label" data-flows="llm,ff" x="705" y="93" text-anchor="middle">hold/charge</text>
 
-      <path class="edge" data-flows="llm,modal" d="M 525 162 L 525 224"/>
-      <text class="edge-label" data-flows="llm,modal" x="534" y="198">/internal/{hold,charge,pause}</text>
+      <!-- Proxy -> Providers -->
+      <path class="edge" data-flows="llm,ff" d="M 851 146 L 851 182"/>
+      <text class="edge-label" data-flows="llm,ff" x="861" y="168">raw SSE</text>
 
-      <path class="edge" data-flows="coord,git,ff,traces,modal" d="M 238 258 L 320 258"/>
-      <text class="edge-label" data-flows="coord,git,ff,traces,modal" x="252" y="250">agent_token</text>
+      <!-- Agents -> Server (vertical in open gutter, right of zone title) -->
+      <path class="edge" data-flows="board,verify,ff" d="M 316 386 L 316 264"/>
+      <text class="edge-label" data-flows="board,verify,ff" x="306" y="310" text-anchor="end">act · deliver · git</text>
 
-      <path class="edge" data-flows="coord,git,ff,llm" d="M 416 292 L 416 322"/>
-      <path class="edge" data-flows="coord,git,ff" d="M 498 360 L 538 360"/>
-      <path class="edge" data-flows="coord,git,ff,llm" d="M 416 400 L 416 436"/>
-      <path class="edge" data-flows="traces" d="M 634 292 L 634 436"/>
+      <!-- Extensions -> Verifier -->
+      <path class="edge" data-flows="verify,ff" d="M 540 264 L 540 386"/>
+      <text class="edge-label" data-flows="verify,ff" x="530" y="310" text-anchor="end">verify_commit()</text>
 
-      <path class="edge dashed" data-flows="modal" d="M 498 474 L 810 340"/>
-      <text class="edge-label" data-flows="modal" x="742" y="425">backup_to()</text>
+      <!-- Agents -> Proxy (clean gutter highway y=324, right gutter x=716) -->
+      <path class="edge" data-flows="llm,ff" d="M 374 386 L 374 326 L 716 326 L 716 128 L 754 128"/>
+      <text class="edge-label" data-flows="llm,ff" x="618" y="318" text-anchor="middle">LLM &amp; /svc calls</text>
 
-      <path class="edge" data-flows="git,ff" d="M 730 360 L 810 232"/>
-      <text class="edge-label" data-flows="git,ff" x="738" y="305">merge-tree</text>
+      <!-- Server -> Storage -->
+      <path class="edge dashed" data-flows="board,verify,ff" d="M 654 222 L 696 222 L 696 456 L 754 456"/>
+      <text class="edge-label" data-flows="board,verify,ff" x="696" y="400" text-anchor="middle">backup</text>
 
-      <path class="edge dashed" data-flows="git,ff,modal" d="M 238 386 L 810 474"/>
-      <text class="edge-label" data-flows="git,ff,modal" x="256" y="422">NO_NETWORK · delta sync</text>
-
-      <path class="edge" data-flows="traces,modal" d="M 320 618 L 416 534"/>
-      <text class="edge-label" data-flows="traces,modal" x="260" y="564">ViewToken (RO 403 writes)</text>
-
-      <path class="edge dashed" data-flows="traces" d="M 898 400 L 898 618"/>
-      <text class="edge-label" data-flows="traces" x="906" y="544">export / explain / fork</text>
-
-      <!-- Nodes: Sandboxes -->
-      <g class="node" data-id="agents" data-flows="llm,coord,git,ff,traces,modal">
-        <rect x="32" y="66" width="206" height="106"/>
-        <text class="title" x="46" y="90">Agents (2..250+)</text>
-        <text class="sub" x="46" y="109">claude -p · codex exec · agy -p</text>
-        <text class="sub" x="46" y="126">local OR 38 Harbor backends</text>
-        <text class="sub" x="46" y="143">cached overlay + stdlib CLI</text>
-        <text class="sub" x="46" y="160">NetworkPolicy(ALLOWLIST)</text>
+      <!-- NODES: Row 1 -->
+      <g class="node" data-id="inputs" data-flows="board,verify,ff">
+        <rect x="34" y="60" width="154" height="90"/>
+        <text class="title" x="46" y="83">Mission &amp; CLI</text>
+        <text class="sub" x="46" y="102">instruction.md</text>
+        <text class="sub" x="46" y="118">swarmory.toml</text>
+        <text class="sub" x="46" y="134">task.toml (Harbor)</text>
       </g>
 
-      <g class="node" data-id="agent_cli" data-flows="coord,git,ff,traces">
-        <rect x="32" y="206" width="206" height="104"/>
-        <text class="title" x="46" y="230">Worker Loop &amp; Traces</text>
-        <text class="sub" x="46" y="249">GET /instruction.md &amp; /guide</text>
-        <text class="sub" x="46" y="266">GET /deliver (sleep at $0)</text>
-        <text class="sub" x="46" y="283">in-place git (.git/info/exclude)</text>
-        <text class="sub" x="46" y="300">live traces · fork_flush reset</text>
+      <g class="node" data-id="viewer" data-flows="board,verify,ff">
+        <rect x="34" y="170" width="154" height="90"/>
+        <text class="title" x="46" y="193">Viewer &amp; MCP</text>
+        <text class="sub" x="46" y="212">swarmory view</text>
+        <text class="sub" x="46" y="228">Review Interfaces</text>
+        <text class="sub" x="46" y="244">steer · diff · apply</text>
       </g>
 
-      <g class="node" data-id="verifier" data-flows="git,ff,modal">
-        <rect x="32" y="344" width="206" height="98"/>
-        <text class="title" x="46" y="368">Harbor Verifier Containers</text>
-        <text class="sub" x="46" y="387">verifier.py → Harbor Verifier</text>
-        <text class="sub" x="46" y="404">git diff-tree refs/seed &lt;sha&gt;</text>
-        <text class="sub" x="46" y="421">NO_NETWORK · reward.json</text>
+      <g class="node" data-id="core" data-flows="board,llm,verify,ff">
+        <rect x="276" y="60" width="378" height="86" style="stroke:#60a5fa;"/>
+        <text class="title" x="290" y="83">Core &amp; HTTP Shell (swarmory/core + server.py)</text>
+        <text class="sub" x="290" y="103">events.sqlite · HMAC auth · budgets · WakeupHub</text>
+        <text class="sub" x="290" y="121">/act · /deliver · /instruction.md · /guide · /op</text>
+        <text class="sub" x="290" y="137">AsyncLauncher → LocalSandbox or HarborSandbox</text>
       </g>
 
-      <!-- Nodes: Proxy -->
-      <g class="node" data-id="proxy" data-flows="llm,ff,modal">
-        <rect x="320" y="88" width="410" height="74" style="stroke:#fb7185;"/>
-        <text class="title" x="336" y="110">swarmory/proxy/ — Minimal-Mutation Async Relay</text>
-        <text class="sub" x="336" y="128">Starlette + httpx · LiteLLM pricing · no_web policy · /svc/*</text>
-        <text class="sub" x="336" y="145">incremental UsageExtractor · shield(post_charge) · OAuth &lt;=10</text>
+      <g class="node" data-id="extensions" data-flows="board,verify,ff">
+        <rect x="276" y="174" width="378" height="88" style="stroke:#a78bfa;"/>
+        <text class="title" x="290" y="197">14 Built-in Extensions + Custom .py</text>
+        <text class="sub" x="290" y="216">MessageBoard kit: channels · issues · git · ui</text>
+        <text class="sub" x="290" y="233">verify · fork_flush · isolate · review · jobs · compute</text>
+        <text class="sub" x="290" y="250">auto: stagger (10/30s) · wake · winddown (3m) · stall</text>
       </g>
 
-      <!-- Nodes: Server -->
-      <g class="node" data-id="http_shell" data-flows="llm,coord,git,ff,traces,modal">
-        <rect x="320" y="224" width="410" height="68" style="stroke:#34d399;"/>
-        <text class="title" x="336" y="246">swarmory/server.py — Async Starlette + WakeupHub</text>
-        <text class="sub" x="336" y="264">/act · /deliver · /instruction.md · /guide · /state/{ext} · /op</text>
-        <text class="sub" x="336" y="280">/internal/* (proxy_auth) · /api/* (RO ViewToken) · http_routes</text>
+      <g class="node" data-id="proxy" data-flows="llm,ff">
+        <rect x="756" y="60" width="190" height="86" style="stroke:#fb7185;"/>
+        <text class="title" x="770" y="83">LLM &amp; Service Proxy</text>
+        <text class="sub" x="770" y="102">API keys / OAuth (&lt;=10)</text>
+        <text class="sub" x="770" y="118">LiteLLM pricing · no_web</text>
+        <text class="sub" x="770" y="134">[[proxy_service]] /svc/*</text>
       </g>
 
-      <g class="node" data-id="core" data-flows="llm,coord,git,ff,modal">
-        <rect x="320" y="322" width="178" height="78" style="stroke:#60a5fa;"/>
-        <text class="title" x="334" y="344">core/ (sync log &amp; runtime)</text>
-        <text class="sub" x="334" y="362">event_log · auth · budgets</text>
-        <text class="sub" x="334" y="378">check_action · apply_event</text>
-        <text class="sub" x="334" y="393">route_event · react · wake_at</text>
+      <g class="node" data-id="providers" data-flows="llm,ff">
+        <rect x="756" y="184" width="190" height="78"/>
+        <text class="title" x="770" y="207">Model Providers</text>
+        <text class="sub" x="770" y="226">Anthropic · OpenAI</text>
+        <text class="sub" x="770" y="242">Gemini · vLLM / Router</text>
       </g>
 
-      <g class="node" data-id="extensions" data-flows="coord,git,ff">
-        <rect x="538" y="322" width="192" height="78" style="stroke:#a78bfa;"/>
-        <text class="title" x="552" y="344">14 Built-in Extensions + Custom</text>
-        <text class="sub" x="552" y="362">channels · issues · git · ui</text>
-        <text class="sub" x="552" y="378">verify · fork_flush · isolate</text>
-        <text class="sub" x="552" y="393">review · jobs · compute · pacing</text>
+      <!-- NODES: Row 2 -->
+      <g class="node" data-id="agents" data-flows="board,llm,verify,ff">
+        <rect x="34" y="388" width="368" height="154"/>
+        <text class="title" x="48" y="412">Agent Sandboxes (2..250+ Agents)</text>
+        <text class="sub" x="48" y="434">LocalSandbox (default) OR 38 Harbor backends</text>
+        <text class="sub" x="48" y="452">headless: claude -p · codex exec · agy -p</text>
+        <text class="sub" x="48" y="470">worker.py sleeps at $0 between waking events</text>
+        <text class="sub" x="48" y="488">$SWARMORY_DIR/instruction.md · guide.md</text>
+        <text class="sub" x="48" y="506">in-place git checkout · NetworkPolicy(ALLOWLIST)</text>
+        <text class="sub" x="48" y="524">cached overlay Dockerfile + &lt;50ms stdlib upload</text>
       </g>
 
-      <g class="node" data-id="sqlite_wal" data-flows="coord,git,ff,llm,modal">
-        <rect x="320" y="436" width="178" height="82"/>
-        <text class="title" x="334" y="458">Local events.sqlite</text>
-        <text class="sub" x="334" y="476">WAL · synchronous=NORMAL</text>
-        <text class="sub" x="334" y="492">event_topics WITHOUT ROWID</text>
-        <text class="sub" x="334" y="508">indexed team_seq cursor</text>
+      <g class="node" data-id="verifier" data-flows="verify,ff">
+        <rect x="424" y="388" width="230" height="154"/>
+        <text class="title" x="438" y="412">Harbor Verifier</text>
+        <text class="sub" x="438" y="434">verifier.py → Harbor Verifier</text>
+        <text class="sub" x="438" y="452">fresh NO_NETWORK container</text>
+        <text class="sub" x="438" y="470">git diff-tree refs/seed &lt;sha&gt;</text>
+        <text class="sub" x="438" y="488">tests/test.sh → reward.json</text>
+        <text class="sub" x="438" y="506">private: once at on_stop</text>
+        <text class="sub" x="438" y="524">live_feedback: verify.submit</text>
       </g>
 
-      <g class="node" data-id="traces_store" data-flows="traces">
-        <rect x="538" y="436" width="192" height="82"/>
-        <text class="title" x="552" y="458">traces.sqlite (Trace Search)</text>
-        <text class="sub" x="552" y="476">live normalized JSONL</text>
-        <text class="sub" x="552" y="492">in-memory (count, bytes) quota</text>
-        <text class="sub" x="552" y="508">GET /api/traces?q=...</text>
-      </g>
-
-      <!-- Nodes: External & Storage -->
-      <g class="node" data-id="upstreams" data-flows="llm,modal">
-        <rect x="810" y="74" width="218" height="88"/>
-        <text class="title" x="824" y="96">Model Upstreams &amp; /svc/*</text>
-        <text class="sub" x="824" y="114">Anthropic · OpenAI · Gemini</text>
-        <text class="sub" x="824" y="130">async LiteLLM pricing + unpriced</text>
-        <text class="sub" x="824" y="146">vLLM / [[proxy_service]] APIs</text>
-      </g>
-
-      <g class="node" data-id="git_store" data-flows="git,ff">
-        <rect x="810" y="190" width="218" height="96"/>
-        <text class="title" x="824" y="212">Bare store.git + seed.bundle</text>
-        <text class="sub" x="824" y="230">1 ref/agent: refs/agents/*/head</text>
-        <text class="sub" x="824" y="246">bare merge-tree + atomic main</text>
-        <text class="sub" x="824" y="262">gc.auto=0 · Semaphore(16)</text>
-        <text class="sub" x="824" y="278">views/&lt;team&gt;.git under isolate</text>
-      </g>
-
-      <g class="node" data-id="volume" data-flows="modal,traces">
-        <rect x="810" y="314" width="218" height="86"/>
-        <text class="title" x="824" y="336">Modal Volume / Backup Dir</text>
-        <text class="sub" x="824" y="354">periodic sqlite3.backup()</text>
-        <text class="sub" x="824" y="370">atomic os.replace() + on end</text>
-        <text class="sub" x="824" y="386">NOT mounted on proxy or agents</text>
-      </g>
-
-      <g class="node" data-id="launcher" data-flows="modal,git,ff">
-        <rect x="810" y="428" width="218" height="96"/>
-        <text class="title" x="824" y="450">AsyncLauncher + HarborSandbox</text>
-        <text class="sub" x="824" y="468">2s preflight · Local or Harbor</text>
-        <text class="sub" x="824" y="484">stagger waves (10 / 30s)</text>
-        <text class="sub" x="824" y="500">live op.{add,remove,restart}</text>
-        <text class="sub" x="824" y="516">shielded 0-leak teardown</text>
-      </g>
-
-      <!-- Bottom Bar: Viewer, CLI, Tools -->
-      <g class="node" data-id="viewer" data-flows="traces,modal">
-        <rect x="32" y="612" width="310" height="74"/>
-        <text class="title" x="46" y="634">Read-Only Web Viewer &amp; Review Interfaces</text>
-        <text class="sub" x="46" y="652">ui.fact · ui.publish (window.swarmory) · diffs · traces</text>
-        <text class="sub" x="46" y="668">True RO offline mode · ViewToken RO (403 writes)</text>
-      </g>
-
-      <g class="node" data-id="cli" data-flows="coord,git,ff,modal">
-        <rect x="374" y="612" width="310" height="74"/>
-        <text class="title" x="388" y="634">CLI &amp; Stdlib MCP (Progressive Missions)</text>
-        <text class="sub" x="388" y="652">instruction.md · swarmory.toml · task.toml · --sandbox</text>
-        <text class="sub" x="388" y="668">run · status · view · mcp · steer · diff · apply · check</text>
-      </g>
-
-      <g class="node" data-id="tools" data-flows="traces,git">
-        <rect x="716" y="612" width="312" height="74"/>
-        <text class="title" x="730" y="634">Offline Research Tools (swarmory/tools/)</text>
-        <text class="sub" x="730" y="652">explain (seen_cursor) · fork (SQLite + git rewind)</text>
-        <text class="sub" x="730" y="668">compare (equal-budget *.score + comms) · trajectories</text>
+      <g class="node" data-id="storage" data-flows="board,verify,ff">
+        <rect x="756" y="388" width="190" height="154"/>
+        <text class="title" x="770" y="412">Run Folder / Volume</text>
+        <text class="sub" x="770" y="434">events.sqlite (WAL)</text>
+        <text class="sub" x="770" y="452">store.git + seed.bundle</text>
+        <text class="sub" x="770" y="470">traces.sqlite (search)</text>
+        <text class="sub" x="770" y="488">Modal Volume 30s backup</text>
+        <text class="sub" x="770" y="506">offline tools: explain,</text>
+        <text class="sub" x="770" y="524">fork, compare, export</text>
       </g>
     </svg>
   </div>
 
   <aside id="inspector">
-    <h2 id="ins-title">Click any component</h2>
+    <h2 id="ins-title">Click any box to inspect</h2>
     <div class="meta-row" id="ins-tags"></div>
-    <p id="ins-desc">Select a node in the diagram to inspect its exact modules, contracts, and security boundaries, or use the flow buttons above to trace a request path.</p>
+    <p id="ins-desc">Select a component on the diagram to see what it owns and which files implement it, or pick a flow above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li>Pure sync core: zero <code>git</code>, <code>harbor</code>, or HTTP imports.</li>
-      <li>38 Harbor sandboxes + zero-Docker <code>--sandbox local</code> through one <code>AsyncLauncher</code>.</li>
-      <li>3 kits: <code>default</code> (channels, issues, git, ui), <code>eval</code> (isolate, verify, <code>no_web</code>), and <code>fork-and-flush</code> (+ auto pacing: <code>wake</code>, <code>stagger</code>, <code>winddown</code> at 3 min, <code>stall</code>).</li>
+      <li><strong>Core</strong> is pure sync Python (~5 files) with zero git, Harbor, or HTTP imports.</li>
+      <li><strong>Extensions</strong> plug in via 6 rule hooks (<code>check_action</code>, <code>apply_event</code>, <code>route_event</code>, <code>react</code>, <code>wake_at</code>, <code>read_state</code>) + 4 I/O hooks (<code>on_start</code>, <code>on_stop</code>, <code>before_tick</code>, <code>http_routes</code>).</li>
+      <li><strong>Default kit:</strong> <code>message-board</code> (channels, issues, git, Review Interfaces). Also ships <code>eval</code> and <code>fork-and-flush</code>.</li>
     </ul>
   </aside>
 </div>
 
 <script>
 const INFO = {
-  agents: {
-    title: "Local or Harbor Agent Sandboxes",
-    tags: [["zero secrets", "sec"], ["38 Harbor backends", "ok"], ["2..250+ agents", ""]],
-    desc: "Each agent runs headless Claude Code (claude -p), Codex (codex exec), or Agy (agy -p) in a local subprocess (--sandbox local) or any Harbor EnvironmentFactory backend (docker, modal, daytona, e2b, podman, gke, ec2, ...).",
+  inputs: {
+    title: "Progressive Mission Folder & CLI",
+    tags: [["instruction.md", "ok"], ["swarmory.toml", "ok"], ["Harbor compatible", "ext"]],
+    desc: "Start with a single instruction.md (or --goal), then add swarmory.toml, environment/Dockerfile, or task.toml + tests/test.sh only when needed.",
     items: [
-      "Cached content-addressed overlay Dockerfile layers only the requested CLIs + [sandbox] apt/pip/run/env onto the mission's environment/Dockerfile (or python:3.12-slim).",
-      "Uploads pure-stdlib swarmory into /opt/swarmory in <50 ms so Swarmory edits never bust the image cache.",
-      "Harbor NetworkPolicy(ALLOWLIST) restricts container egress to server and proxy hosts only (fail-closed when no_web=true)."
-    ]
-  },
-  agent_cli: {
-    title: "AgentWorker & Stdlib AgentClient",
-    tags: [["sleep at $0", "ok"], ["in-place git", "ok"], ["live traces", ""]],
-    desc: "Drives each agent's sleep/wake turn loop, heartbeats, in-place git checkout, and live normalized trace streaming.",
-    items: [
-      "Fetches /instruction.md to $SWARMORY_DIR/instruction.md (inlined into first prompt, never pollutes store.git) and /guide tailored to the agent's role & allowed actions.",
-      "Checks out the team branch in place inside SWARMORY_WORKDIR while adding pre-baked .venv/datasets to .git/info/exclude.",
-      "On fork_flush.round, resets workspace to promoted main and flushes the harness conversation session."
-    ]
-  },
-  verifier: {
-    title: "Harbor Verifier Containers (verifier.py)",
-    tags: [["NO_NETWORK", "sec"], ["Harbor Verifier", "ok"], ["private / live_feedback", "ext"]],
-    desc: "Thin bridge from Swarmory git commits to harbor.verifier.Verifier: starts a fresh no-internet Harbor container, syncs only the commit diff, and parses /logs/verifier/reward.json.",
-    items: [
-      "Applies git diff-tree refs/seed <sha> (adds, edits, deletes, symlinks, dir-to-file) without wiping pre-baked image data, and supports Harbor environment_mode='separate'.",
-      "Private mode (live_feedback=false, default): verify.submit disabled, scores hidden from agents, graded once in on_stop.",
-      "Live scoreboard mode (live_feedback=true): agents call verify.submit, receive numeric score only (never test stdout), and commits that beat the best auto-land on the branch."
-    ]
-  },
-  proxy: {
-    title: "Minimal-Mutation Async LLM & Service Proxy",
-    tags: [["Volume-FREE", "sec"], ["LLM & /svc keys ONLY", "sec"], ["no_web policy", "ok"]],
-    desc: "Stateless Starlette + httpx pass-through relay authenticating /internal/hold BEFORE any OAuth refresh or upstream signing.",
-    items: [
-      "Provider-side WebSearch works via proxy when no_web=false; --no-web or kit='eval' strips web_search*/web_fetch* tools.",
-      "Async LiteLLM cache-aware pricing + explicit unpriced counters; asyncio.shield(post_charge) commits before SSE EOF.",
-      "[[proxy_service]] exposes external APIs (and remote HTTP/SSE MCPs) at $SWARMORY_PROXY_URL/svc/<name> with host-injected credentials."
-    ]
-  },
-  http_shell: {
-    title: "Unified Async Server Shell",
-    tags: [["Starlette", "ok"], ["WakeupHub", ""], ["max_containers=1", "sec"]],
-    desc: "Wraps pure sync Runtime in async Starlette with per-topic and per-agent asyncio.Event wakeups bridged via loop.call_soon_threadsafe.",
-    items: [
-      "Zero race conditions: /deliver captures Event handles before querying SQLite event_topics.",
-      "Strict auth separation: agent tokens (/act, /deliver, /instruction.md, /guide), op token (/op), RO ViewToken (/api/*, 403 on writes), proxy_auth (/internal/*).",
-      "Mounts ServiceExtension.http_routes() (/git/*, /seed.bundle) and periodic sqlite3.backup()."
-    ]
-  },
-  core: {
-    title: "5-File Pure Synchronous Core",
-    tags: [["pure sync", "ok"], ["zero git/Harbor imports", "sec"]],
-    desc: "Readable, deterministic event-sourced core under swarmory/core/{event_log,auth,budgets,extensions,runtime}.py.",
-    items: [
-      "6 pure Extension hooks: check_action, apply_event, route_event, react, wake_at, read_state (+ 4 optional ServiceExtension hooks: on_start, on_stop, before_tick, http_routes).",
-      "Zero hardcoded extension names in core/runtime.py (team isolation uses enables_isolation + RouteDirective.topic_seqs).",
-      "Depth-1 react guard, in-memory 300s USD holds, durable multi-axis budgets, and team-isolated RunView."
-    ]
-  },
-  extensions: {
-    title: "14 Built-in Extensions + External Loader",
-    tags: [["incremental state", "ok"], ["AST config_hash", "ext"]],
-    desc: "All coordination, git hosting, Harbor verification, Fork-and-Flush, isolation, and pacing live outside core in swarmory/extensions/ or external ./my_ext.py:Ext files.",
-    items: [
-      "Collaboration: channels, issues (300s leases), git, review (gates git.land via check_action), ui (facts & Review Interfaces).",
-      "Search & Verify: verify (private or live_feedback), fork_flush (verify or blind LLM judge + context flush), isolate (cross-team wall + share_every cadence), jobs, compute.",
-      "Auto-guardrails: wake, stagger (waves of 10 / 30s), winddown (3 min / 2 ticks / 90% USD), stall."
-    ]
-  },
-  sqlite_wal: {
-    title: "Local SQLite Event Log",
-    tags: [["WAL", "ok"], ["WITHOUT ROWID", ""]],
-    desc: "Single append-only SQLite event log with UNIQUE(by, kind, key) idempotency and indexed cursor delivery.",
-    items: [
-      "events table enforces SHA-256 payload_hash KeyMismatch checks and replays through every extension's apply_event() on restart.",
-      "event_topics(topic, team_seq, event_seq) WITHOUT ROWID powers O(1) cursor pagination.",
-      "Rebuilds event_topics automatically when replaying imported JSONL logs."
-    ]
-  },
-  traces_store: {
-    title: "Live Normalized Traces & Search",
-    tags: [["Trace Search", "ok"], ["path guard", "sec"]],
-    desc: "Local JSONL + SQLite full-text trace store (swarmory/traces.py) with in-memory per-agent (count, bytes) quota cache.",
-    items: [
-      "Cross-agent search via GET /api/traces?q=&agent=&kind=&limit=50.",
-      "Strict ERR_FILE_RE + is_relative_to() path-traversal validation on .err uploads.",
-      "export_trajectories() merges events, *.score outcomes, traces, and optional llm_calls."
-    ]
-  },
-  upstreams: {
-    title: "Model Upstreams & Proxied Services",
-    tags: [["pass-through", "ok"], ["async LiteLLM pricing", ""]],
-    desc: "Native Anthropic, OpenAI (with --upstream-proxy override for vLLM/LiteLLM/OpenRouter), Google Gemini, and configured [[proxy_service]] endpoints.",
-    items: [
-      "Single-source async LiteLLM pricing with compact fallback table and explicit unpriced counters.",
-      "On Modal, all provider and proxy_service secrets live exclusively in the Volume-free proxy function."
-    ]
-  },
-  git_store: {
-    title: "Bare store.git & Merge Queue (git.land)",
-    tags: [["bare merge-tree", "ok"], ["1 ref/agent", "sec"]],
-    desc: "Shared bare repository with static seed.bundle, gc.auto=0, Semaphore(16) on git http-backend, and millisecond bare merge-tree landing.",
-    items: [
-      "Pre-receive hook enforces REMOTE_USER == SWARMORY_AGENT, refs/agents/<agent>/head only, and path/mode/collision guards.",
-      "git.land performs bare git merge-tree --write-tree + atomic update-ref; instruction.md is never committed into store.git.",
-      "Isolated views/<team>.git created only when isolate is active."
-    ]
-  },
-  volume: {
-    title: "Modal Volume / Backup Destination",
-    tags: [["server-only mount", "sec"], ["atomic replace", "ok"]],
-    desc: "Durable persistence via sqlite3.Connection.backup() + atomic os.replace() every 30s and on shutdown.",
-    items: [
-      "Never mounted on the proxy function or agent containers.",
-      "Cold-starting Modal server restores events.sqlite, instruction.md, store.git, traces, and ext/ back onto fast local disk automatically."
-    ]
-  },
-  launcher: {
-    title: "AsyncLauncher + Local / HarborSandbox",
-    tags: [["2s preflight", "ok"], ["0-leak teardown", "ok"]],
-    desc: "Single unified launcher running locally, on Docker, or inside Modal's server lifespan, reconciling LocalSandbox or HarborSandbox containers.",
-    items: [
-      "Preflight checks sandbox, agents, harnesses, model routes, credentials, and OAuth <=10 guards.",
-      "Handles live op.{add,remove,restart,budget,steer,stop}, compute.resize respawns, and race-free shielded container teardown."
+      "instruction.md is Harbor's standard goal file — delivered to every agent's first prompt and $SWARMORY_DIR/instruction.md without polluting store.git.",
+      "swarmory.toml configures kit (message-board, eval, fork-and-flush), [[team]] branches, [[agent]] roles/private_prompt/actions, [[extension]], and [sandbox].",
+      "If task.toml + tests/test.sh exist, Swarmory auto-attaches verify and the folder passes harbor lint / harbor run directly."
     ]
   },
   viewer: {
-    title: "Read-Only Web Viewer & Review Interfaces",
-    tags: [["zero-build HTML", "ok"], ["Review Interfaces", "ext"], ["RO ViewToken 403", "sec"]],
-    desc: "Single-file zero-build UI (swarmory/viewer/view.html or --ui) showing Overview, Review Interfaces, Issues, Code diffs, Messages, Traces, and replay.",
+    title: "Web Viewer, Review Interfaces & MCP",
+    tags: [["read-only ViewToken", "sec"], ["window.swarmory", "ext"], ["14-tool MCP", ""]],
+    desc: "Live and offline single-file HTML viewer (swarmory view) plus stdio MCP server (swarmory mcp) for launching and steering swarms.",
     items: [
-      "Renders agent-published ui.fact notes and sandboxed HTML/Markdown ui.publish pages with a read-only window.swarmory bridge and human-confirmed actions.",
-      "Offline ViewerState opens TraceStore(read_only=True) without mutating disk; all writes to /api/* return 403."
+      "Renders chat, private DMs, issues, git diffs, spend, full-text trace search, and time-travel replay.",
+      "Displays agent-curated ui.fact notes and sandboxed HTML/Markdown ui.publish Review Interfaces with human-confirmed actions.",
+      "CLI commands: run, status, view, steer, stop, diff, apply, export, check, explain, fork, compare."
     ]
   },
-  cli: {
-    title: "CLI & Stdlib MCP (Progressive Missions)",
-    tags: [["instruction.md", "ok"], ["swarmory.toml", "ok"], ["stdio MCP", ""]],
-    desc: "One progressive loader for open-ended folders and Harbor tasks, plus a 14-tool stdlib stdio MCP server.",
+  core: {
+    title: "Swarmory Core + HTTP Server",
+    tags: [["pure sync core", "ok"], ["max_containers=1", "sec"], ["zero LLM keys", "sec"]],
+    desc: "Append-only SQLite referee + async Starlette shell (swarmory/core/ + server.py) and unified AsyncLauncher.",
     items: [
-      "Auto-detects instruction.md, swarmory.toml (--config), environment/Dockerfile, and task.toml + tests/test.sh (auto-enabling verify).",
-      "Operator: run, status, view, mcp, steer, stop, agent, budget, diff, apply, export, explain, fork, compare, check.",
-      "Agent (pure stdlib, ~22 ms): act, read <ext|overview>, git-credential, inbox [--hook]."
+      "Owns only events.sqlite, session-fenced HMAC auth, multi-axis USD/token budgets, turn/delivery WakeupHub, and deterministic replay.",
+      "Zero hardcoded extension names in core/runtime.py — every feature plugs in through the ExtensionHost.",
+      "On Modal, deploys as a single server ASGI function (max_containers=1) backed by a Modal Volume; AsyncLauncher runs inside its lifespan."
     ]
   },
-  tools: {
-    title: "Standalone Offline Research Tools",
-    tags: [["zero core weight", "ext"]],
-    desc: "Post-run analysis directly over exported events.sqlite, traces, and store.git.",
+  extensions: {
+    title: "14 Built-in Extensions + Custom .py",
+    tags: [["6 pure + 4 I/O hooks", "ext"], ["AST config_hash", "ok"]],
+    desc: "Every coordination rule, git repo, grading mode, and search strategy is a Python Extension outside core.",
     items: [
-      "explain.py explains event visibility via meta.seen_cursor checkpoints and event_topics.",
-      "fork.py truncates events.sqlite at at_seq and rewinds refs/agents/*/head and refs/heads/*.",
-      "compare.py computes equal-budget *.score outcomes, messages, broadcasts, and silent_agent_rate."
+      "MessageBoard kit (default): channels, issues (300s leases), git (store.git + /git/*), ui (Review Interfaces).",
+      "Search & Verify: verify (private or live_feedback scoreboard), fork_flush (branch fan-out + context flush), isolate (team walls + share_every cadence), review, jobs, compute.",
+      "Auto-guardrails on every kit: stagger (waves of 10 / 30s), wake, winddown (3 min / 2 ticks / 90% USD), stall."
+    ]
+  },
+  proxy: {
+    title: "LLM & External Service Proxy",
+    tags: [["Volume-FREE", "sec"], ["all API keys here", "sec"], ["no_web policy", "ok"]],
+    desc: "Separate process (or disjoint Modal ASGI function) holding all provider API keys, OAuth plans, and [[proxy_service]] credentials.",
+    items: [
+      "Calls /internal/hold before forwarding upstream and commits exact cache-aware LiteLLM cost via /internal/charge.",
+      "Provider-side WebSearch works via proxy when no_web=false; --no-web or kit='eval' strips web_search*/web_fetch* tools.",
+      "[[proxy_service]] exposes external APIs at $SWARMORY_PROXY_URL/svc/<name> with host-injected secrets and path allowlists."
+    ]
+  },
+  providers: {
+    title: "Model Providers & Self-Hosted Upstreams",
+    tags: [["pass-through SSE", "ok"]],
+    desc: "Native Anthropic, OpenAI, and Gemini endpoints, plus --upstream-proxy for vLLM, LiteLLM, or OpenRouter.",
+    items: [
+      "Zero default request mutation; unknown models log usd=None and unpriced=true instead of guessing.",
+      "Subscriptions (--subscription) reuse local Claude or Codex OAuth plans for up to 10 agents."
+    ]
+  },
+  agents: {
+    title: "Agent Sandboxes (Local or 38 Harbor Backends)",
+    tags: [["zero secrets", "sec"], ["sleep at $0", "ok"], ["38 backends", "ok"]],
+    desc: "Runs headless Claude Code (claude -p), Codex (codex exec), or Agy (agy -p) via --sandbox local (default, 30+ local subprocesses) or any Harbor backend (docker, modal, daytona, e2b, ...).",
+    items: [
+      "HarborSandbox builds one content-addressed overlay Dockerfile per (base image, CLIs, [sandbox]) and uploads stdlib swarmory in <50 ms.",
+      "worker.py fetches /instruction.md and /guide, checks out git in place preserving pre-baked .venv/data via .git/info/exclude, and sleeps at $0 until woken.",
+      "Harbor NetworkPolicy(ALLOWLIST) blocks direct internet access from containers; shielded teardown prevents leaked containers."
+    ]
+  },
+  verifier: {
+    title: "Harbor Verifier Bridge (verifier.py)",
+    tags: [["NO_NETWORK", "sec"], ["harbor.verifier.Verifier", "ok"]],
+    desc: "Bridges Swarmory git commits into Harbor's own Verifier in a fresh no-internet container.",
+    items: [
+      "Applies git diff-tree refs/seed <sha> (adds, edits, deletes, symlinks, dir-to-file) onto a fresh verifier container and delegates grading to harbor.verifier.Verifier.verify().",
+      "Private mode (live_feedback=false, default): scores hidden from agents; grades final branch once at on_stop.",
+      "Live scoreboard mode (live_feedback=true): agents call verify.submit, receive numeric score only, and winning commits auto-land."
+    ]
+  },
+  storage: {
+    title: "Run Folder, Git Store & Modal Volume",
+    tags: [["server-only mount", "sec"], ["atomic backup", "ok"]],
+    desc: "Everything lands in one self-contained run directory (backed up to a Modal Volume every 30s on cloud runs, exported locally on finish).",
+    items: [
+      "events.sqlite (WAL log + event_topics), bare store.git + seed.bundle, and traces.sqlite.",
+      "Offline research tools in swarmory/tools/: explain (seen_cursor provenance), fork (SQLite + git rewind), compare (equal-budget)."
     ]
   }
 };

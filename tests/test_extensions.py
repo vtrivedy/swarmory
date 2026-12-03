@@ -81,7 +81,7 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "default", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
@@ -170,7 +170,7 @@ def test_issues_concurrency_dag_and_leases(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
-    design = load_design({"kit": "default", "extension": [{"use": "review", "require_review": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
+    design = load_design({"kit": "message-board", "extension": [{"use": "review", "require_review": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
     git_ext, review_ext = next(e for e in exts if e.name == "git"), next(e for e in exts if e.name == "review")
@@ -700,9 +700,9 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
 
     m_dir = tmp_path / "mission_auto"
     m_dir.mkdir()
-    (m_dir / "swarmory.toml").write_text('kit = "default"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
+    (m_dir / "swarmory.toml").write_text('kit = "message-board"\n[[agent]]\nname = "a"\nharness = "mock"\n', encoding="utf-8")
     (m_dir / "instruction.md").write_text("Smoke goal\n", encoding="utf-8")
-    ns = argparse.Namespace(path=str(m_dir), config=None, agents=None, kit="default", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
+    ns = argparse.Namespace(path=str(m_dir), config=None, agents=None, kit = "message-board", goal=None, budget=None, seconds=None, sandbox="local", out=str(tmp_path / "runs"), strip_agent_docs=False, no_web=False)
     cfg, _rdir, _seed, _mdir, brief, staged = prepare_run_config(ns)
     try:
         assert ns.config == str((m_dir / "swarmory.toml").resolve()) and cfg["limits"]["hold_ttl"] == 300.0 and brief == "Smoke goal\n"

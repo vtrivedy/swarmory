@@ -495,7 +495,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     return out
 
 
-def parse_agents_spec(agents: str, kit: str = "default", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
+def parse_agents_spec(agents: str, kit: str = "message-board", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
     entries: list[tuple[str, str, int]] = []
     for raw in (x.strip() for x in agents.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
@@ -517,7 +517,7 @@ def parse_agents_spec(agents: str, kit: str = "default", *, seed: int | None = N
         for harness, model, count in entries
         for _ in range(count)
     ]
-    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["default"]
+    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["message-board"]
     kit_val: Any = kits[0] if len(kits) == 1 else kits
     spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "kit": kit_val, "agent": agent_list}
     if no_web is not None:

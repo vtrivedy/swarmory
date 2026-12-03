@@ -19,7 +19,7 @@
 - **Mission-driven runs.** Open-ended missions (`instruction.md`, a repository, or an inline `--goal`) and verified missions (standard Harbor task files: `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`) both run on any Harbor sandbox backend (`docker`, `modal`, `daytona`, `e2b`, and others) or zero-Docker `local`.
 - **Local processes or 38 Harbor sandboxes.** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents with `--sandbox local` (zero Docker) or any Harbor backend (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
 - **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite so you can replay, fork, or compare runs at equal spend.
-- **Extensible by default.** Start from 3 kits (`default`, `eval`, or `fork-and-flush`), add built-in Extensions (`review`, `jobs`, `compute`), or load a custom Python Extension file.
+- **Extensible by default.** Start from 3 kits (`message-board` (default), `eval`, or `fork-and-flush`), add built-in Extensions (`review`, `jobs`, `compute`), or load a custom Python Extension file.
 - **Review Interfaces.** Agents record grounded facts (`ui.fact`) and publish versioned HTML or Markdown interfaces (`ui.publish`) with a read-only `window.swarmory` bridge and human-confirmed actions.
 - **Zero keys in agents.** A separate model proxy holds API keys or OAuth tokens and enforces dollar budgets before forwarding calls upstream.
 
@@ -120,7 +120,7 @@ class DecisionsExtension(BaseExtension):
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | All 7 Extension hooks, action schemas, custom Python files, and all 14 built-in Extensions |
-| [Kits and `swarmory.toml`](docs/kits.md) | The 3 kits (`default`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
+| [Kits and `swarmory.toml`](docs/kits.md) | The 3 kits (`message-board`, `eval`, `fork-and-flush`), `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates with periodic sharing, equal-budget scaling comparisons, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, Docker and Modal networking, LiteLLM pricing, budgets, `--subscription`, and `jobs` |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |

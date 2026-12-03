@@ -236,7 +236,7 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
     assert load_object("./scorer.py:Scorer", base_dir=tmp_path)[1] == h1 and len(compute_config_hash({"agent": []}, {"s3": h1})) == 16
 
     kit_cfg = load_design({
-        "kit": "default",
+        "kit": "message-board",
         "pacing": {"warn_seconds_left": 90},
         "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
         "extension": [{"use": "review", "require_review": True}, {"use": "stagger", "enabled": False}],
@@ -374,7 +374,7 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
             load_sandbox(bad)
 
     dt = tmp_path / "swarmory.toml"
-    dt.write_text('kit = "default"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
+    dt.write_text('kit = "message-board"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
     d = load_design(dt)
     assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}
     assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0

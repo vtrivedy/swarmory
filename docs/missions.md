@@ -7,7 +7,7 @@ Pass any mission folder directly to `swarmory run`:
 ```sh
 uv run swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit default \
+  --kit message-board \
   --budget 5.0 \
   --seconds 300
 ```

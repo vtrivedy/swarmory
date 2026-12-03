@@ -15,7 +15,7 @@ from swarmory.server import create_app
 
 
 async def run_checks() -> dict[str, Any]:
-    """Verify default kit (git.land + ui), no-git chat mode, and eval kit (team isolation + no_web + external ext)."""
+    """Verify message-board kit (git.land + ui), no-git chat mode, and eval kit (team isolation + no_web + external ext)."""
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="swarmory-check-") as td:
         root = Path(td)
@@ -26,7 +26,7 @@ async def run_checks() -> dict[str, Any]:
 
         # 1. Default kit with git disabled (chat-only mode: no store.git, no task.toml)
         chat_design = load_design({
-            "kit": "default",
+            "kit": "message-board",
             "extension": [{"use": "git", "enabled": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
@@ -53,7 +53,7 @@ async def run_checks() -> dict[str, Any]:
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         default_design = load_design({
-            "kit": "default",
+            "kit": "message-board",
             "extension": [{"use": "review", "require_review": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}],

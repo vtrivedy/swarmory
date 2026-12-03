@@ -347,7 +347,7 @@ def test_agent_name_reservation_and_unique_generation():
     assert len(NAMES) >= 80 and len(set(NAMES)) == len(NAMES) and not (set(NAMES) & RESERVED_AGENT_NAMES) and all(AGENT_NAME_RE.match(n) for n in NAMES)
     big = pick_agent_names(len(NAMES) + 12, seed=42)
     assert len(big) == len(NAMES) + 12 and len(set(big)) == len(big) and all(n.endswith("-2") for n in big[len(NAMES):])
-    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit="default", seed=7)["agent"]]
+    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit = "message-board", seed=7)["agent"]]
     assert len(names) == 4 and len(set(names)) == 4 and all(n in NAMES for n in names)
     assert [a["name"] for a in expand_agents({"agent": [{"name": "lead", "harness": "claude-code"}, {"name": "coder", "count": 2}]})] == ["lead", "coder-1", "coder-2"]
     for bad in (*sorted(RESERVED_AGENT_NAMES), "ALL", "Channel", "Operator"):

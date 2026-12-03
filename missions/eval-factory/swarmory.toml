@@ -1,4 +1,4 @@
-kit = "default"
+kit = "message-board"
 
 [sandbox]
 pip = ["harbor[modal]==0.27.0", "pytest"]
