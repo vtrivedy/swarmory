@@ -439,6 +439,23 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
         if staged_eo:
             shutil.rmtree(staged_eo, ignore_errors=True)
 
+    # Open-ended mission folder without environment/ or task.toml excludes instruction.md from store.git seed
+    open_plain = tmp_path / "open_plain"
+    open_plain.mkdir(parents=True)
+    (open_plain / "instruction.md").write_text("Build widget.\n", encoding="utf-8")
+    (open_plain / "swarmory.toml").write_text('kit = "message-board"\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
+    (open_plain / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    cfg_op, rdir_op, seed_op, tdir_op, brief_op, staged_op = prepare_run_config(
+        p.parse_args(["run", str(open_plain), "--out", str(tmp_path / "rop")])
+    )
+    try:
+        assert tdir_op is None and brief_op == "Build widget.\n" and (rdir_op / "instruction.md").read_text(encoding="utf-8") == "Build widget.\n"
+        assert seed_op is not None and (seed_op / "app.py").is_file() and not (seed_op / "instruction.md").exists()
+        assert all(e["use"] != "verify" for e in cfg_op["extension"])
+    finally:
+        if staged_op:
+            shutil.rmtree(staged_op, ignore_errors=True)
+
     # Open-ended repo + environment/Dockerfile (no task.toml, no environment/workspace/) seeds src/ and excludes environment/
     open_repo_env = tmp_path / "open_repo_env"
     (open_repo_env / "environment").mkdir(parents=True)

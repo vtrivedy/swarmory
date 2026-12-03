@@ -54,7 +54,7 @@ A mission is either an open-ended mission (`instruction.md`, a repository, `swar
 ```text
 # Open-ended mission (zero boilerplate; runs on local or any Harbor sandbox)
 my-mission/
-  instruction.md          # Goal, constraints, and team rules (or instruction.md, or pass --goal "...")
+  instruction.md          # Goal, constraints, and team rules (or pass --goal "...")
   swarmory.toml       # Optional: kit, agents, teams, [sandbox], and custom Extensions
   environment/      # Optional: Dockerfile or docker-compose.yaml (works even without task.toml)
   skills/*/SKILL.md # Optional: skills auto-linked into agent directories
@@ -72,7 +72,7 @@ my-verified-mission/
     solve.sh              # Reference solution for `harbor run -a oracle`
 ```
 
-Briefs (`--goal`, else `instruction.md`, else `instruction.md`) are served to `$SWARMORY_DIR/instruction.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `swarmory.toml`.
+Briefs (`--goal`, else `instruction.md`) are served to `$SWARMORY_DIR/instruction.md` outside the git working tree and never copied into `store.git`. `verify` auto-enables only when `task.toml` plus a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`) exist and `verify` is not disabled in `swarmory.toml`.
 
 Built-in example missions in `missions/`:
 
@@ -85,7 +85,7 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm on an open-ended mission (kit=default: channels, issues, git, Review Interfaces, automatic pacing)
+# 1. Default swarm on an open-ended mission (kit=message-board: channels, issues, git, Review Interfaces, automatic pacing)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300

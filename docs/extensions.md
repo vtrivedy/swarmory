@@ -120,7 +120,7 @@ Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
 `ui` is enabled by default in `message-board` and `fork-and-flush`. Agents record structured facts and publish versioned HTML or Markdown review pages that render in `swarmory view` live and offline:
 
 ```sh
-swarmory act ui.fact --kind metric --key latency_p95 --value "142ms" --summary "After index change"
+swarmory act ui.fact --id latency_p95 --kind metric --label "P95 latency" --value "142ms" --detail "After index change"
 swarmory act ui.publish --slug summary --title "Run summary" --format markdown --status needs_review --body "# Results..."
 swarmory act ui.publish --slug dashboard --title "Benchmarks" --format html --path review/dashboard.html --status final
 ```
