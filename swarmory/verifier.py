@@ -130,6 +130,14 @@ def compute_commit_delta(
             upload_paths.append(rel_path)
         elif status in ("A", "M"):
             upload_paths.append(rel_path)
+    # When a directory in base_ref is replaced by a regular file `u`, git emits `D u/child` + `A u`.
+    # Remove `u` itself so `rm -rf` clears the old directory before `upload_dir` writes regular file `u`.
+    remove_set = set(remove_paths)
+    for u in upload_paths:
+        prefix = u + "/"
+        if u not in remove_set and any(r.startswith(prefix) for r in remove_paths):
+            remove_paths.append(u)
+            remove_set.add(u)
     return remove_paths, upload_paths
 
 

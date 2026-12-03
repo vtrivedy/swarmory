@@ -170,6 +170,21 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             return bool(res.ok)
         return bool(res.ok or (self.better == "higher" and res.reward > 0.0))
 
+    async def _check_frozen(self, store_path: Path, commit_sha: str) -> str | None:
+        if not self.frozen:
+            return None
+        try:
+            _, seed_map = await asyncio.to_thread(self._seed_tree, store_path)
+            cand_tree = str(run_git(store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
+            cand_map, _ = await asyncio.to_thread(
+                validate_tree_entries, store_path, cand_tree, self.max_tree_files, self.max_tree_bytes, self.frozen
+            )
+        except Refusal as ref:
+            return ref.text
+        if not self._frozen_ok(cand_map, seed_map):
+            return "changes frozen files"
+        return None
+
     async def verify_commit_now(
         self,
         commit_sha: str,
@@ -191,27 +206,13 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         eff_branch = branch or self._resolve_branch(team)
         is_private = (not self.live_feedback) if private is None else bool(private)
 
-        if self.frozen:
-            try:
-                _, seed_map = await asyncio.to_thread(self._seed_tree, store_path)
-                cand_tree = str(run_git(store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
-                cand_map, _ = await asyncio.to_thread(
-                    validate_tree_entries, store_path, cand_tree, self.max_tree_files, self.max_tree_bytes, self.frozen
-                )
-            except Refusal as ref:
-                body = self._score_body(
-                    attempt_id=attempt_id, branch=eff_branch, by=by, commit=commit_sha,
-                    ok=False, score=None, rewards={}, landed=False, tip=None,
-                    state="refused", reason=ref.text, seconds=0.0, private=is_private, final=final,
-                )
-                return self._emit_event(body, team=team, on_seq=on_seq, key=key)
-            if not self._frozen_ok(cand_map, seed_map):
-                body = self._score_body(
-                    attempt_id=attempt_id, branch=eff_branch, by=by, commit=commit_sha,
-                    ok=False, score=None, rewards={}, landed=False, tip=None,
-                    state="refused", reason="changes frozen files", seconds=0.0, private=is_private, final=final,
-                )
-                return self._emit_event(body, team=team, on_seq=on_seq, key=key)
+        if frozen_err := await self._check_frozen(store_path, commit_sha):
+            body = self._score_body(
+                attempt_id=attempt_id, branch=eff_branch, by=by, commit=commit_sha,
+                ok=False, score=None, rewards={}, landed=False, tip=None,
+                state="refused", reason=frozen_err, seconds=0.0, private=is_private, final=final,
+            )
+            return self._emit_event(body, team=team, on_seq=on_seq, key=key)
 
         res = await self._run_verify(store_path, commit_sha)
         landed = False
@@ -308,13 +309,21 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         att = st.attempts[aid]
         if self.lockstep or getattr(self._sync_rt, "tick_driver", "") == "lockstep":
             # Evaluate off-lock and buffer until before_tick commits in deterministic order.
-            res = await self._run_verify(self._git_ext.store_path, att["commit"])
-            body = self._score_body(
-                attempt_id=aid, branch=att["branch"], by=att["by"], commit=att["commit"],
-                ok=res.ok, score=res.reward, rewards=dict(res.rewards), landed=False, tip=None,
-                state=("error" if res.error else "scored"), reason=res.error,
-                seconds=res.seconds, private=(not self.live_feedback), final=False,
-            )
+            store_path = self._git_ext.store_path
+            if frozen_err := await self._check_frozen(store_path, att["commit"]):
+                body = self._score_body(
+                    attempt_id=aid, branch=att["branch"], by=att["by"], commit=att["commit"],
+                    ok=False, score=None, rewards={}, landed=False, tip=None,
+                    state="refused", reason=frozen_err, seconds=0.0, private=(not self.live_feedback), final=False,
+                )
+            else:
+                res = await self._run_verify(store_path, att["commit"])
+                body = self._score_body(
+                    attempt_id=aid, branch=att["branch"], by=att["by"], commit=att["commit"],
+                    ok=res.ok, score=res.reward, rewards=dict(res.rewards), landed=False, tip=None,
+                    state=("error" if res.error else "scored"), reason=res.error,
+                    seconds=res.seconds, private=(not self.live_feedback), final=False,
+                )
             with self._buf_lock:
                 self._buffered[(team_key, att["by"], att["n"])] = (att, body)
             return
@@ -342,14 +351,23 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             st = self._team(att["team"])
             if att["id"] in st.verdicts:
                 continue
-            if body.get("state") != "error" and body.get("score") is not None:
+            if body.get("state") not in ("error", "refused") and body.get("score") is not None:
                 best = st.best.get(att["branch"])
                 passed = bool(body["ok"]) if (self.metric != "reward" and "reward" in (body.get("rewards") or {})) else bool(body["ok"] or (self.better == "higher" and float(body["score"]) > 0.0))
                 if passed and (best is None or best.get("score") is None or beats(float(body["score"]), float(best["score"]), self.better, self.min_improvement)):
                     cur_tip = self._git_ext.branch_tip(att["branch"])
-                    if cur_tip is not None:
-                        self._git_ext.advance_branch(att["branch"], att["commit"], old_sha=cur_tip, team=att["team"])
-                        body = {**body, "landed": True, "tip": att["commit"], "state": "passed"}
+                    if cur_tip == att["commit"]:
+                        body = {**body, "landed": True, "tip": cur_tip, "state": "passed"}
+                    elif cur_tip is not None:
+                        store_path = self._git_ext.store_path
+                        base = run_git(store_path, "merge-base", cur_tip, att["commit"], check=False)
+                        if base == cur_tip:
+                            new_tip = att["commit"]
+                        else:
+                            ctree = str(run_git(store_path, "rev-parse", f"{att['commit']}^{{tree}}"))
+                            new_tip = commit_tree(store_path, ctree, [cur_tip, att["commit"]], f"verify {att['id']} landed", author="verify")
+                        self._git_ext.advance_branch(att["branch"], new_tip, old_sha=cur_tip, team=att["team"])
+                        body = {**body, "landed": True, "tip": new_tip, "state": "passed"}
             self._emit_event(body, team=att["team"], on_seq=att["seq"], key=f"#verify:{att['team']}:{att['seq']}")
         return True
 
