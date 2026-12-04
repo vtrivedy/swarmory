@@ -74,6 +74,7 @@ class _CallCtx:
     signed: SignedRequest
     use_sub: bool
     agent_count: int
+    max_oauth_agents: int | None
     method: str
     subpath: str
     clean_q: str
@@ -482,13 +483,17 @@ class ProxyServer:
         model: str,
         use_sub: bool,
         agent_count: int,
+        max_oauth_agents: int | None = None,
         force_refresh: bool = False,
         failed_token: str | None = None,
         ms: int = 0,
     ) -> tuple[SignedRequest | None, Response | None]:
         try:
             signed = (
-                await self.oauth.get_signed(route.name, agent_count=agent_count, force_refresh=force_refresh, failed_token=failed_token)
+                await self.oauth.get_signed(
+                    route.name, agent_count=agent_count, max_agents=max_oauth_agents,
+                    force_refresh=force_refresh, failed_token=failed_token,
+                )
                 if (use_sub and route.login_var)
                 else route.sign_api_key(self.env, upstream_proxy=self.upstream_proxy)
             )
@@ -646,13 +651,15 @@ class ProxyServer:
                 agent_info = _agent_info(boot, agent)
         agents = boot.get("agents") or ()
         agent_count = len(agents) if isinstance(agents, list) else 1
+        boot_limits = boot.get("limits") if isinstance(boot.get("limits"), dict) else {}
+        max_oauth_agents = boot_limits.get("max_oauth_agents")
         use_sub = self._uses_sub(agent_info)
         hold_model = self._canonical_model(boot, agent, route.name, asked)
         policy = hold.get("proxy_policy") if isinstance(hold.get("proxy_policy"), dict) else (boot.get("proxy_policy") if isinstance(boot.get("proxy_policy"), dict) else {})
 
         signed, sign_err = await self._sign_or_error(
             route, server_url=server_url, auth=auth, run_id=run_id, call_id=call_id,
-            agent=agent, model=hold_model, use_sub=use_sub, agent_count=agent_count,
+            agent=agent, model=hold_model, use_sub=use_sub, agent_count=agent_count, max_oauth_agents=max_oauth_agents,
         )
         if sign_err is not None or signed is None:
             return sign_err or JSONResponse(route.error_body(503, "credentials unavailable"), status_code=503)
@@ -672,7 +679,7 @@ class ProxyServer:
 
         ctx = _CallCtx(
             run_id=run_id, server_url=server_url, auth=auth, route=route, signed=signed, use_sub=use_sub,
-            agent_count=agent_count, method=request.method, subpath=subpath,
+            agent_count=agent_count, max_oauth_agents=max_oauth_agents, method=request.method, subpath=subpath,
             clean_q=_clean_query(request.url.query, strip_key=(route.protocol == "gemini")),
             base_headers=base_headers, out_body=out_body, req_dict=req, call_id=call_id, agent=agent,
             team=hold.get("team") or (agent_info or {}).get("team"), turn=hold.get("turn"),
@@ -803,6 +810,7 @@ class ProxyServer:
             refreshed, sign_err = await self._sign_or_error(
                 ctx.route, server_url=ctx.server_url, auth=ctx.auth, run_id=ctx.run_id, call_id=ctx.call_id,
                 agent=ctx.agent, model=ctx.hold_model, use_sub=ctx.use_sub, agent_count=ctx.agent_count,
+                max_oauth_agents=ctx.max_oauth_agents,
                 force_refresh=True, failed_token=ctx.signed.token_snapshot, ms=int((time.monotonic() - t0) * 1000),
             )
             if sign_err is not None or refreshed is None:

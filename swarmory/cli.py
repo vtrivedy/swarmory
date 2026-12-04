@@ -258,6 +258,12 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     cli_seconds = getattr(args, "seconds", None)
     eff_seconds = cli_seconds if cli_seconds is not None else ((design.get("budget") or {}).get("seconds") or 300)
     cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds}
+    if (raw_mo := getattr(args, "max_oauth_agents", None)) is not None:
+        s_mo = str(raw_mo).strip().lower()
+        mo_val = 0 if s_mo in ("none", "unlimited", "off", "inf") else int(s_mo)
+        if mo_val < 0:
+            raise SystemExit("invalid --max-oauth-agents: expected non-negative int or 'none'")
+        cfg["limits"] = {**(cfg.get("limits") or {}), "max_oauth_agents": mo_val}
     if cli_seconds is not None and isinstance(cfg.get("budget"), dict) and "seconds" in cfg["budget"]:
         cfg["budget"] = {**cfg["budget"], "seconds": eff_seconds}
     if brief_text is not None:
@@ -625,7 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--sandbox", {"default": "local", "help": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)"}),
         ("--server-url", {"default": None, "help": "Optional externally reachable server URL for remote Harbor backends"}),
         ("--proxy-url", {"default": None, "help": "Optional externally reachable proxy URL for remote Harbor backends"}),
-        ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (<= 10 agents)"}),
+        ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (default cap 10; override with --max-oauth-agents or SWARMORY_MAX_OAUTH_AGENTS)"}),
+        ("--max-oauth-agents", {"default": None, "help": "Max agents allowed under --subscription (int, or 0/'none' for unlimited; default 10)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
         ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
         ("--strip-agent-docs", {"action": "store_true", "help": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy"}),

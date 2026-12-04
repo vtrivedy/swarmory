@@ -16,6 +16,27 @@ from typing import Any, Callable
 import httpx
 
 MAX_OAUTH_AGENTS = 10
+
+
+def resolve_max_oauth_agents(env: dict[str, str] | None = None, *, limit: int | None = None) -> int | None:
+    """Resolve effective OAuth agent limit (`None` means unlimited). Env overrides default; explicit non-default config overrides."""
+    raw_env = ((env if env is not None else os.environ).get("SWARMORY_MAX_OAUTH_AGENTS") or "").strip().lower()
+    env_val: int | None = None
+    env_set = False
+    if raw_env:
+        env_set = True
+        if raw_env in ("none", "unlimited", "inf", "off", "0"):
+            env_val = None
+        else:
+            try:
+                parsed = int(raw_env)
+                env_val = None if parsed <= 0 else parsed
+            except ValueError as exc:
+                raise OAuthError(f"invalid SWARMORY_MAX_OAUTH_AGENTS={raw_env!r}: expected int or 'none'") from exc
+    if limit is not None:
+        if int(limit) != MAX_OAUTH_AGENTS or not env_set:
+            return None if int(limit) <= 0 else int(limit)
+    return env_val if env_set else MAX_OAUTH_AGENTS
 DEFAULT_REFRESH_MARGIN_S = 300.0
 _OAUTH_SPECS = {
     "anthropic": {
@@ -227,12 +248,12 @@ class OAuthManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._states: dict[str, _OAuthState] = {}
 
-    @staticmethod
-    def check_agent_limit(agent_count: int) -> None:
-        if agent_count > MAX_OAUTH_AGENTS:
+    def check_agent_limit(self, agent_count: int, *, max_agents: int | None = None) -> None:
+        eff = resolve_max_oauth_agents(self.env, limit=max_agents)
+        if eff is not None and agent_count > eff:
             raise OAuthError(
-                f"OAuth subscription mode is limited to <= {MAX_OAUTH_AGENTS} agents "
-                f"(got {agent_count}); use API keys or open-weight models for larger swarms"
+                f"OAuth subscription mode is limited to <= {eff} agents "
+                f"(got {agent_count}); set [limits] max_oauth_agents, --max-oauth-agents, or SWARMORY_MAX_OAUTH_AGENTS (0 for unlimited)"
             )
 
     def persist_path_for(self, provider: str) -> Path | None:
@@ -303,10 +324,11 @@ class OAuthManager:
         provider: str,
         *,
         agent_count: int = 1,
+        max_agents: int | None = None,
         force_refresh: bool = False,
         failed_token: str | None = None,
     ) -> SignedRequest:
-        self.check_agent_limit(agent_count)
+        self.check_agent_limit(agent_count, max_agents=max_agents)
         state = self._load_state(provider)
         if state is None:
             raise OAuthRefreshError(f"missing OAuth login for {provider}")

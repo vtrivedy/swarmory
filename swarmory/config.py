@@ -63,12 +63,13 @@ class Limits:
     max_emits_per_event: int = 64
     hold_ttl: float = 300.0
     max_inflight: int = 8
+    max_oauth_agents: int = 10
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-_NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes"})
+_NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes", "max_oauth_agents"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:

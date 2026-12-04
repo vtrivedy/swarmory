@@ -2,6 +2,7 @@
 
 from swarmory.proxy.credentials import (
     MAX_OAUTH_AGENTS,
+    resolve_max_oauth_agents,
     OAuthError,
     OAuthManager,
     OAuthNonRefreshableError,
@@ -35,6 +36,7 @@ __all__ = [
     "KNOWN_PROVIDERS",
     "LITELLM_PRICES_URL",
     "MAX_OAUTH_AGENTS",
+    "resolve_max_oauth_agents",
     "OAuthError",
     "OAuthManager",
     "OAuthNonRefreshableError",

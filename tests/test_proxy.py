@@ -632,3 +632,32 @@ def test_resolve_codex_auth_sources_and_validation(tmp_path: Path):
 
     assert resolve_codex_auth({"CODEX_AUTH_JSON": "not-json"}, allow_default_home=False)[0] is None
     assert resolve_codex_auth({}, allow_default_home=False)[0] is None
+
+
+def test_configurable_max_oauth_agents():
+    from swarmory.launcher import PreflightError, preflight
+    from swarmory.proxy.credentials import OAuthError, OAuthManager, resolve_max_oauth_agents
+
+    assert resolve_max_oauth_agents({}) == 10
+    assert resolve_max_oauth_agents({}, limit=25) == 25
+    assert resolve_max_oauth_agents({}, limit=0) is None
+    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "none"}) is None
+    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}) == 20
+    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}, limit=10) == 20
+    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}, limit=0) is None
+
+    mgr = OAuthManager({"SWARMORY_MAX_OAUTH_AGENTS": "0"})
+    mgr.check_agent_limit(50)  # unlimited
+
+    mgr_default = OAuthManager({})
+    mgr_default.check_agent_limit(13, max_agents=0)
+    mgr_default.check_agent_limit(13, max_agents=13)
+    with pytest.raises(OAuthError):
+        mgr_default.check_agent_limit(13, max_agents=12)
+
+    agents = [{"name": f"a{i}", "harness": "claude-code", "model": "claude-haiku-4-5"} for i in range(13)]
+    env = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-live"}
+    with pytest.raises(PreflightError):
+        preflight({"agents": agents}, env=env, subscription=True, check_cli=False, verify_keys=False)
+    assert preflight({"agents": agents, "limits": {"max_oauth_agents": 0}}, env=env, subscription=True, check_cli=False, verify_keys=False)["oauth_agents"] == 13
+    assert preflight({"agents": agents}, env={**env, "SWARMORY_MAX_OAUTH_AGENTS": "20"}, subscription=True, check_cli=False, verify_keys=False)["oauth_agents"] == 13

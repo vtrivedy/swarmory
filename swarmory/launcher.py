@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
-from swarmory.proxy.credentials import MAX_OAUTH_AGENTS, ROUTES, resolve_codex_auth
+from swarmory.proxy.credentials import MAX_OAUTH_AGENTS, ROUTES, resolve_codex_auth, resolve_max_oauth_agents
 from swarmory.proxy.usage import model_provider
 from swarmory.sandboxes.base import check_agent_env, filter_sandbox_env
 
@@ -319,11 +319,17 @@ def preflight(
                 pinged.add(prov)
                 _ping_provider_key(prov, found, env=host_env)
 
-    if subscription and oauth_agents > MAX_OAUTH_AGENTS:
-        raise PreflightError(
-            f"OAuth subscription mode supports at most {MAX_OAUTH_AGENTS} agents (got {oauth_agents}); "
-            "use API keys or open-weight models for larger swarms"
-        )
+    if subscription:
+        raw_lim = (design.get("limits") or {}).get("max_oauth_agents")
+        try:
+            max_oauth = resolve_max_oauth_agents(host_env, limit=raw_lim)
+        except Exception as exc:
+            raise PreflightError(str(exc)) from exc
+        if max_oauth is not None and oauth_agents > max_oauth:
+            raise PreflightError(
+                f"OAuth subscription mode supports at most {max_oauth} agents (got {oauth_agents}); "
+                "set [limits] max_oauth_agents, --max-oauth-agents, or SWARMORY_MAX_OAUTH_AGENTS (0 for unlimited)"
+            )
     if subscription and oauth_agents > 0 and max_containers_proxy is not None and max_containers_proxy != 1:
         raise PreflightError(f"OAuth subscription mode requires proxy max_containers=1 (got {max_containers_proxy})")
 
