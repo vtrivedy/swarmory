@@ -186,13 +186,15 @@ def create_modal_app(
     p_sec = proxy_secret if proxy_secret is not None else m.Secret.from_name("swarmory-proxy-secrets")
     s_sec = server_secret if server_secret is not None else m.Secret.from_name("swarmory-server-secrets")
 
-    @app.function(image=proxy_image(package_dir, modal_mod=m), secrets=[p_sec], cpu=PROXY_SIZE["cpu"], memory=PROXY_SIZE["memory"], max_containers=1 if subscription else 4)
-    @m.asgi_app()
-    def proxy() -> Any: return proxy_asgi_app()
+    proxy = app.function(
+        image=proxy_image(package_dir, modal_mod=m), secrets=[p_sec], cpu=PROXY_SIZE["cpu"],
+        memory=PROXY_SIZE["memory"], max_containers=1 if subscription else 4, name="proxy",
+    )(m.asgi_app()(proxy_asgi_app))
 
-    @app.function(image=server_image(package_dir, modal_mod=m, sandbox=sandbox), secrets=[s_sec], volumes={BACKUP_DIR: vol}, cpu=SERVER_SIZE["cpu"], memory=SERVER_SIZE["memory"], max_containers=1, scaledown_window=300)
-    @m.asgi_app()
-    def server() -> Any: return server_asgi_app()
+    server = app.function(
+        image=server_image(package_dir, modal_mod=m, sandbox=sandbox), secrets=[s_sec], volumes={BACKUP_DIR: vol},
+        cpu=SERVER_SIZE["cpu"], memory=SERVER_SIZE["memory"], max_containers=1, scaledown_window=300, name="server",
+    )(m.asgi_app()(server_asgi_app))
 
     return {"app": app, "volume": vol, "proxy": proxy, "server": server}
 
