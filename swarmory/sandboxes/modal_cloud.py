@@ -11,8 +11,27 @@ from .harbor import CLI_SHIM_CMD, CODE_DIR, PACKAGE_DIR
 logger = logging.getLogger(__name__)
 DEFAULT_APP_NAME, DEFAULT_VOLUME_NAME = "swarmory", "swarmory-data"
 BACKUP_DIR, WORK_DIR = "/data", "/tmp/swarmory-work"
+DEFAULT_MODAL_MAX_INPUTS, MAX_MODAL_INPUTS = 500, 1000
 SERVER_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}
 PROXY_SIZE = {"cpu": (0.5, 2.0), "memory": (512, 1024)}
+
+
+def resolve_modal_max_inputs(env: dict[str, str] | None = None, *, limit: int | None = None) -> int:
+    """Resolve Modal container input concurrency (`@modal.concurrent(max_inputs=...)`), default 500."""
+    raw_env = ((env if env is not None else os.environ).get("SWARMORY_MODAL_MAX_INPUTS") or "").strip()
+    env_val: int | None = None
+    if raw_env:
+        try:
+            env_val = int(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"invalid SWARMORY_MODAL_MAX_INPUTS={raw_env!r}: expected int 1..{MAX_MODAL_INPUTS}") from exc
+    if limit is not None and (int(limit) != DEFAULT_MODAL_MAX_INPUTS or env_val is None):
+        val = int(limit)
+    else:
+        val = env_val if env_val is not None else DEFAULT_MODAL_MAX_INPUTS
+    if val < 1 or val > MAX_MODAL_INPUTS:
+        raise ValueError(f"modal_max_inputs must be between 1 and {MAX_MODAL_INPUTS} (got {val})")
+    return val
 PROXY_EXACT_KEYS = frozenset({
     "HF_TOKEN", "CODEX_AUTH_JSON", "SWARMORY_PROXY_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY",
     "SWARMORY_ANTHROPIC_URL", "SWARMORY_OPENAI_URL", "SWARMORY_GEMINI_URL", "SWARMORY_PRICING_URL",
@@ -177,6 +196,7 @@ def server_asgi_app() -> Any:
 def create_modal_app(
     *, app_name: str = DEFAULT_APP_NAME, volume_name: str = DEFAULT_VOLUME_NAME, proxy_secret: Any = None,
     server_secret: Any = None, subscription: bool = False, sandbox: dict[str, Any] | None = None,
+    max_inputs: int = DEFAULT_MODAL_MAX_INPUTS, proxy_max_inputs: int | None = None, server_max_inputs: int | None = None,
     package_dir: Path | None = None, modal_mod: Any = None,
 ) -> dict[str, Any]:
     """Build the 2-function Modal app (server with Volume + Volume-free proxy)."""
@@ -186,15 +206,25 @@ def create_modal_app(
     p_sec = proxy_secret if proxy_secret is not None else m.Secret.from_name("swarmory-proxy-secrets")
     s_sec = server_secret if server_secret is not None else m.Secret.from_name("swarmory-server-secrets")
 
+    p_conc = resolve_modal_max_inputs(limit=max_inputs if proxy_max_inputs is None else proxy_max_inputs)
+    s_conc = resolve_modal_max_inputs(limit=max_inputs if server_max_inputs is None else server_max_inputs)
+    wrap_conc = getattr(m, "concurrent", None)
+
+    p_target = m.asgi_app()(proxy_asgi_app)
+    s_target = m.asgi_app()(server_asgi_app)
+    if callable(wrap_conc):
+        p_target = wrap_conc(max_inputs=p_conc)(p_target)
+        s_target = wrap_conc(max_inputs=s_conc)(s_target)
+
     proxy = app.function(
         image=proxy_image(package_dir, modal_mod=m), secrets=[p_sec], cpu=PROXY_SIZE["cpu"],
         memory=PROXY_SIZE["memory"], max_containers=1 if subscription else 4, name="proxy",
-    )(m.asgi_app()(proxy_asgi_app))
+    )(p_target)
 
     server = app.function(
         image=server_image(package_dir, modal_mod=m, sandbox=sandbox), secrets=[s_sec], volumes={BACKUP_DIR: vol},
         cpu=SERVER_SIZE["cpu"], memory=SERVER_SIZE["memory"], max_containers=1, scaledown_window=300, name="server",
-    )(m.asgi_app()(server_asgi_app))
+    )(s_target)
 
     return {"app": app, "volume": vol, "proxy": proxy, "server": server}
 
@@ -317,8 +347,14 @@ async def run_modal_swarm(
     if subscription and (codex_json := resolve_codex_auth(host_env, allow_default_home=(env is None))[0]):
         base_proxy_env["CODEX_AUTH_JSON"] = codex_json
 
+    eff_max_inputs = resolve_modal_max_inputs(host_env, limit=(cfg.get("limits") or {}).get("modal_max_inputs"))
+
     async def _deploy(p_env: dict[str, str], s_env: dict[str, str]) -> tuple[str, str]:
-        built = create_modal_app(app_name=app_nm, volume_name=vol_nm, proxy_secret=m.Secret.from_dict(p_env), server_secret=m.Secret.from_dict(s_env), subscription=subscription, sandbox=sandbox_cfg or None, modal_mod=m)
+        built = create_modal_app(
+            app_name=app_nm, volume_name=vol_nm, proxy_secret=m.Secret.from_dict(p_env),
+            server_secret=m.Secret.from_dict(s_env), subscription=subscription, sandbox=sandbox_cfg or None,
+            max_inputs=eff_max_inputs, modal_mod=m,
+        )
         await built["app"].deploy.aio()
         return (await built["server"].get_web_url.aio()).rstrip("/"), (await built["proxy"].get_web_url.aio()).rstrip("/")
 

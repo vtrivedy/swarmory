@@ -748,3 +748,58 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
     finally:
         await launcher_par.stop_all()
         rt_par.close()
+
+
+def test_modal_concurrent_max_inputs_configurable():
+    from swarmory.config import load_limits
+    from swarmory.sandboxes.modal_cloud import DEFAULT_MODAL_MAX_INPUTS, create_modal_app, resolve_modal_max_inputs
+
+    assert load_limits().modal_max_inputs == DEFAULT_MODAL_MAX_INPUTS == 500
+    assert load_limits({"modal_max_inputs": 250}).modal_max_inputs == 250
+    assert resolve_modal_max_inputs({}) == 500
+    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}) == 200
+    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}, limit=500) == 200
+    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}, limit=800) == 800
+    with pytest.raises(ValueError):
+        resolve_modal_max_inputs({}, limit=0)
+    with pytest.raises(ValueError):
+        resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "2000"})
+
+    recorded_conc: list[int] = []
+    recorded_fns: list[dict[str, Any]] = []
+
+    class _FakeImg:
+        def apt_install(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
+        def pip_install(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
+        def add_local_dir(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
+        def run_commands(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
+        def env(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None: self.name = name
+        def function(self, **kw: Any) -> Any:
+            recorded_fns.append(kw)
+            return lambda fn: fn
+
+    class _FakeModal:
+        App = _FakeApp
+        class Image:
+            @staticmethod
+            def debian_slim(**_kw: Any) -> _FakeImg: return _FakeImg()
+        class Volume:
+            @staticmethod
+            def from_name(*_a: Any, **_kw: Any) -> object: return object()
+        class Secret:
+            @staticmethod
+            def from_name(*_a: Any, **_kw: Any) -> object: return object()
+        @staticmethod
+        def asgi_app() -> Any:
+            return lambda fn: fn
+        @staticmethod
+        def concurrent(*, max_inputs: int) -> Any:
+            recorded_conc.append(max_inputs)
+            return lambda fn: fn
+
+    create_modal_app(app_name="t", volume_name="v", subscription=True, max_inputs=333, modal_mod=_FakeModal)
+    assert recorded_conc == [333, 333]
+    assert [f["name"] for f in recorded_fns] == ["proxy", "server"]

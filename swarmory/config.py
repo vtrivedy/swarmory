@@ -64,6 +64,7 @@ class Limits:
     hold_ttl: float = 300.0
     max_inflight: int = 8
     max_oauth_agents: int = 10
+    modal_max_inputs: int = 500
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

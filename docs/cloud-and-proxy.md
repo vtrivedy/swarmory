@@ -59,8 +59,8 @@ Install the Modal extra (`uv sync --extra modal`) and authenticate with `modal t
 
 When you run `swarmory run ... --sandbox modal` without `--server-url`, `swarmory/sandboxes/modal_cloud.py` deploys one temporary Modal App with two separate functions:
 
-1. **`proxy`.** Autoscaling, Volume-free ASGI app holding only LLM credentials, `[[proxy_service]]` secrets, and the internal `proxy_auth` token.
-2. **`server`.** Single-container (`max_containers=1`) ASGI app running `events.sqlite`, `traces/traces.sqlite`, bare `store.git`, and `AsyncLauncher` with `HarborSandbox("modal")`. Only `server` mounts the temporary per-run Modal Volume (`swarmory-vol-<id>`).
+1. **`proxy`.** Autoscaling, Volume-free ASGI app holding only LLM credentials, `[[proxy_service]]` secrets, and the internal `proxy_auth` token (`@modal.concurrent(max_inputs=500)` by default; configure via `[limits] modal_max_inputs` or `SWARMORY_MODAL_MAX_INPUTS`).
+2. **`server`.** Single-container (`max_containers=1`, `@modal.concurrent(max_inputs=500)`) ASGI app running `events.sqlite`, `traces/traces.sqlite`, bare `store.git`, and `AsyncLauncher` with `HarborSandbox("modal")`. Only `server` mounts the temporary per-run Modal Volume (`swarmory-vol-<id>`).
 
 If the `server` container restarts mid-run, it restores the latest atomic snapshot from the Volume, replays `events.sqlite` into memory, and continues. When the run finishes, your CLI downloads the exported run folder to `runs/<run-id>/`, stops the Modal App, and deletes the temporary Volume.
 
