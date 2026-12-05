@@ -96,12 +96,13 @@ Swarmory ships with three ready-to-run missions in `missions/`:
 | [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
 | [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md` and mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
 
-Run a verified mission with `--kit eval` (`no_web = true`, `isolate`, and `verify`):
+Run a verified Harbor mission with any topology kit (`verify` attaches automatically; add `--no-web` for closed-book benchmarks):
 
 ```sh
 uv run swarmory run ./missions/golf \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit eval \
+  --kit message-board \
+  --no-web \
   --sandbox docker \
   --budget 5.0 \
   --seconds 300

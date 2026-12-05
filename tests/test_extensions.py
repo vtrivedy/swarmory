@@ -352,9 +352,12 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
     assert VerifyExtension().actions == {}
     seed_dir = make_seed(tmp_path, {"sol.py": "VALUE = 1\n"})
     design = load_design({
-        "kit": "eval",
+        "kit": "message-board",
+        "isolate": True,
+        "no_web": True,
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
         "agent": [{"name": "a1", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
+        "extension": [{"use": "verify"}],
     })
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
@@ -420,12 +423,14 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_eval_kit_verify_live_feedback_frozen_better_isolate_and_replay(tmp_path: Path):
+async def test_verify_live_feedback_frozen_better_isolate_and_replay(tmp_path: Path):
     from swarmory.verifier import VerifyResult
 
     seed_dir = make_seed(tmp_path, {"sol.py": "x = 1234567890\n", "frozen.txt": "keep\n"})
     design = load_design({
-        "kit": "eval",
+        "kit": "message-board",
+        "isolate": True,
+        "no_web": True,
         "tick": {"driver": "lockstep", "interval_seconds": 30},
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
         "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],

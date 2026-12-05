@@ -250,7 +250,7 @@
     <ul id="ins-list">
       <li><strong>Core</strong> is pure sync Python (5 modules) with zero git, Harbor, or HTTP imports.</li>
       <li><strong>Extensions</strong> plug in via 6 rule hooks (<code>check_action</code>, <code>apply_event</code>, <code>route_event</code>, <code>react</code>, <code>wake_at</code>, <code>read_state</code>) + 4 I/O hooks (<code>on_start</code>, <code>on_stop</code>, <code>before_tick</code>, <code>http_routes</code>).</li>
-      <li><strong>Default kit:</strong> <code>message-board</code> (channels, issues, git, Review Interfaces). Also ships <code>eval</code> and <code>fork-and-flush</code>.</li>
+      <li><strong>Default kit:</strong> <code>message-board</code> (channels, issues, git, Review Interfaces). Also ships <code>fork-and-flush</code>, plus orthogonal modifiers (<code>--no-web</code>, <code>isolate</code>, <code>verify</code>, <code>jobs</code>).</li>
     </ul>
   </aside>
 </div>
@@ -263,7 +263,7 @@ const INFO = {
     desc: "Start with a single instruction.md (or --goal), then add swarmory.toml, environment/Dockerfile, or task.toml + tests/test.sh only when needed.",
     items: [
       "instruction.md is Harbor's standard goal file, delivered to every agent's first prompt and $SWARMORY_DIR/instruction.md without polluting store.git.",
-      "swarmory.toml configures kit (message-board, eval, fork-and-flush), [[team]] branches, [[agent]] roles/private_prompt/actions, [[extension]], and [sandbox].",
+      "swarmory.toml configures kit (message-board, fork-and-flush), isolate, no_web, [[team]] branches, [[agent]] roles/private_prompt/actions, [[extension]], and [sandbox].",
       "If task.toml + tests/test.sh exist, Swarmory auto-attaches verify and the folder passes harbor lint / harbor run directly."
     ]
   },

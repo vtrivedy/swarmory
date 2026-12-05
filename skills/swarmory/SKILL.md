@@ -94,10 +94,10 @@ swarmory run ./my-mission \
 swarmory run --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
   --goal "Debate architecture tradeoffs and publish an interactive decision page" --budget 2.0
 
-# 3. Verified mission in Docker or Modal (kit=eval: verify + isolate + no_web=true)
+# 3. Verified Harbor mission in Docker or Modal (`verify` auto-attaches; add `--no-web` for closed-book benchmarks)
 swarmory run ./missions/golf \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit eval --sandbox docker --budget 5.0 --seconds 300
+  --kit message-board --no-web --sandbox docker --budget 5.0 --seconds 300
 
 # 4. Fork-and-Flush parallel branches (solo branches b1..b4, or explicit [[team]] mini-swarms)
 swarmory run ./missions/build \
@@ -152,13 +152,14 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ## 5. Built-in kits and Extensions
 
-### Preset kits (`swarmory/kits/*.toml`)
+### Preset topology kits (`swarmory/kits/*.toml`)
 
-Swarmory ships with 3 kits. All 3 enable automatic runtime pacing (`wake`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
+Swarmory ships with 2 topology kits. Both enable automatic runtime pacing (`wake`, `stagger`, `winddown`, `stall`), customizable via `[pacing]` or disabled with `pacing = false`:
 
 - `message-board` *(default)*: `channels`, `issues`, `git`, `ui` (Review Interfaces). Works on a repo, plain folder, Harbor task, or `--goal` alone. Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
-- `eval`: `channels`, `issues`, `git`, `isolate`, `verify`, and `no_web = true` (strips provider web search and hosted tools at the proxy; toggle with `no_web = true|false` or `--no-web`).
 - `fork-and-flush`: `channels`, `issues`, `git`, `ui`, `isolate`, and `fork_flush` (`arXiv:2610.07447v1`). Auto-assigns solo branches `b1..bK` from `--agents ...=K`, or runs multi-agent mini-swarm branches from explicit `[[team]]` blocks. Progresses on USD, token, or wall-clock time clocks, and `selector = "auto"` picks `verify` on verifiable tasks or blind comparative `llm` on open-ended goals.
+
+Orthogonal modifiers work with either kit: `no_web = true` / `--no-web` (strip provider web search for closed-book benchmarks), `isolate = true` with `[[team]]` blocks (strict team walls), auto-attached `verify` on Harbor tasks (`task.toml` + `tests/test.sh`), and `[[extension]] use = "jobs"` when agents submit & inspect `harbor serve` trials.
 
 ### Built-in Extensions (`swarmory/extensions/`)
 

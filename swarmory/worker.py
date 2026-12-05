@@ -631,7 +631,7 @@ class AgentWorker:
         def _hb_loop() -> None:
             while not stop_hb.wait(self.heartbeat_interval):
                 try:
-                    self.client.heartbeat({"turn": self._turn_counter})
+                    self.client.heartbeat({"turn": self._turn_counter, "state": "working" if self.running is not None else "waiting"})
                 except Exception as exc:
                     self._log_diag(f"heartbeat error: {exc}")
 
@@ -712,6 +712,8 @@ class AgentWorker:
                     pending_turn = self._turn_counter
                     extra = ""
 
+                with contextlib.suppress(Exception):
+                    self.client.heartbeat({"turn": pending_turn, "state": "working"})
                 code, events, term_err, err_tail = self.run_session(pending_turn, pending_prompt)
                 if self.left() <= 0:
                     break

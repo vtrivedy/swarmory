@@ -741,7 +741,7 @@ button.drow:hover { background: var(--hover); }
         teamsSet.add(a.team || "default");
         agentsMap.set(a.name, {
           name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
-          state: a.state || "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
+          state: a.state || "waiting", turn: Number(a.turn || 0), usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
           pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
           pushes: 0, lands: 0, conflicts: 0, refusals: 0,
           activeSpans: [], markers: [], lastTs: 0,
@@ -922,6 +922,7 @@ button.drow:hover { background: var(--hover); }
             st.outTok += outT;
             st.calls += 1;
             st.totalMs += ms;
+            if (st.turn === 0) st.turn = 1;
             touchActive(agent, ev.ts, Math.max(1.5, ms / 1000));
           }
           spendPoints.push({ ts: ev.ts, totalUsd, agent, agentUsd: agent && agentsMap.has(agent) ? agentsMap.get(agent).usd : 0 });
@@ -1635,7 +1636,8 @@ button.drow:hover { background: var(--hover); }
         <div class="agent-chips">
           ${M.visibleAgents.map(n => {
             const a = M.agentsMap.get(n);
-            return `<button class="achip" data-open-agent="${esc(n)}">${av(n, "s20", M.allAgentNames)}<span>${esc(n)}</span><span class="cap tnum">${fmtUsd(a.usd)} · ${a.lands} landed</span></button>`;
+            const gitStat = a.lands ? `${a.lands} landed` : (a.pushes ? `${a.pushes} pushed` : "0 landed");
+            return `<button class="achip" data-open-agent="${esc(n)}">${av(n, "s20", M.allAgentNames)}<span>${esc(n)}</span><span class="cap tnum">${fmtUsd(a.usd)} · ${gitStat}</span></button>`;
           }).join("")}
         </div>
       </section>` : "";
@@ -1643,7 +1645,7 @@ button.drow:hover { background: var(--hover); }
     $("#pane").innerHTML = `<div class="page">
       <div class="tiles">
         <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
-        <div class="tile"><div class="k">Commits Landed</div><div class="v">${M.lands.length} <span style="font-size:15px;color:var(--text-3)">/ ${M.pushes.length} pushed</span></div><div class="s">${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Git Activity</div><div class="v">${M.lands.length} <span style="font-size:15px;color:var(--text-3)">landed</span></div><div class="s">${M.pushes.length} pushed · ${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"}</div></div>
         <div class="tile"><div class="k">Issues</div><div class="v">${closedIssues} <span style="font-size:15px;color:var(--text-3)">/ ${M.issues.size} done</span></div><div class="s">${openIssues} remaining</div></div>
         <div class="tile"><div class="k">Messages</div><div class="v">${M.totals.pub + M.totals.priv}</div><div class="s">${M.totals.pub} public · ${M.totals.priv} private DM</div></div>
       </div>
@@ -1864,7 +1866,7 @@ button.drow:hover { background: var(--hover); }
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:10px;border-top:1px solid var(--line-2)">
             ${lPub && lPub.pubMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most public msgs</span><button class="lk" data-open-agent="${esc(lPub.name)}">${esc(lPub.name)} (${lPub.pubMsgs})</button></div>` : ""}
             ${lPriv && lPriv.privMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most private DMs</span><button class="lk" data-open-agent="${esc(lPriv.name)}">${esc(lPriv.name)} (${lPriv.privMsgs})</button></div>` : ""}
-            ${lCode && (lCode.lands || lCode.pushes) ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Top code shipper</span><button class="lk" data-open-agent="${esc(lCode.name)}">${esc(lCode.name)} (${lCode.lands} landed / ${lCode.pushes} pushed)</button></div>` : ""}
+            ${lCode && (lCode.lands || lCode.pushes) ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Top code shipper</span><button class="lk" data-open-agent="${esc(lCode.name)}">${esc(lCode.name)} (${lCode.lands} landed · ${lCode.pushes} pushed)</button></div>` : ""}
             ${lSpend ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Highest spend</span><button class="lk" data-open-agent="${esc(lSpend.name)}">${esc(lSpend.name)} (${fmtUsd(lSpend.usd)})</button></div>` : ""}
           </div>
         </section>

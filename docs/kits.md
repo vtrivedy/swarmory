@@ -2,22 +2,22 @@
 
 Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so you do not have to repeat them on every run.
 
-## Built-in kits
+## Built-in topology kits
 
-Swarmory ships with 3 kits. Every kit enables automatic runtime pacing (`wake`, `stagger`, `winddown` at 3 min / 2 ticks / 90% USD, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
+Swarmory ships with 2 topology kits. Every kit enables automatic runtime pacing (`wake`, `stagger`, `winddown` at 3 min / 2 ticks / 90% USD, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
 
 | Kit | Purpose | Included Extensions and defaults |
 | --- | --- | --- |
 | `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
-| `eval` | Controlled benchmarks and head-to-head team experiments | `channels`, `issues`, `git`, `isolate`, `verify`, `no_web = true` |
 | `fork-and-flush` | Parallel idea exploration with scheduled workspace fork and context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` |
 
-Common adjustments that work with any kit:
+Orthogonal modifiers that compose with any kit:
 
-- **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI. The `eval` kit sets `no_web = true` by default; override it with `no_web = false` if needed.
+- **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI (useful for closed-book swarm benchmarks).
+- **Isolate competing teams.** Set `isolate = true` in `swarmory.toml` alongside `[[team]]` blocks (auto-attaches the `isolate` Extension so teams have separate event streams and git branches).
+- **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` auto-attaches `verify` on any kit. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
 - **Chat-only runs without git.** Use `kit = "message-board"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
-- **Opt-in built-in Extensions.** Add `review` (`require_review = true`), `jobs` (server-side Harbor jobs), or `compute` (live CPU, memory, and GPU resizing) with `[[extension]]`.
-- **Automatic `verify` on Harbor tasks.** Passing a Harbor task directory with a verifier (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` auto-enables `verify` even under `message-board` or `fork-and-flush`. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
+- **Opt-in built-in Extensions.** Add `review` (`require_review = true`), `jobs` (agents submit & inspect `harbor serve` trials), or `compute` (live CPU, memory, and GPU resizing) with `[[extension]]`.
 
 ## Fork-and-Flush (`--kit fork-and-flush`)
 

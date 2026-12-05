@@ -230,7 +230,7 @@ async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
         assert (tmp_path / "quota" / "alice.session-001.err").is_file()
 
     ro_dir = tmp_path / "ro_run"
-    iso = load_design({"kit": "eval", "team": [{"name": "red", "branch": "red"}, {"name": "blue", "branch": "blue"}], "agent": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}, kits_dir=KITS_DIR)
+    iso = load_design({"kit": "message-board", "isolate": True, "no_web": True, "team": [{"name": "red", "branch": "red"}, {"name": "blue", "branch": "blue"}], "agent": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}, kits_dir=KITS_DIR)
     with closing(Runtime(ro_dir, {**iso, "run_id": "ro-isolate"}, _secrets())) as rt_ro:
         rt_ro.append("sys", "sys.refusal", {"agent": "r1", "action": "issues.claim_next", "kind": "no_ready_issue", "text": "none"}, key="ref1", to="r1", team="red")
         rt_ro.append("sys", "sys.turn.end", {"agent": "r1", "turn": 1, "status": "ok"}, key="te1", team="red")
@@ -411,7 +411,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
         ("golf", True, "bytes", "lower"),
     ):
         cfg_ship, _, seed_ship, _, brief_ship, staged_ship = prepare_run_config(
-            p.parse_args(["run", str(REPO_ROOT / "missions" / mname), "--agents", "mock:mock=1", "--kit", "eval", "--out", str(tmp_path / f"ship_{mname}")])
+            p.parse_args(["run", str(REPO_ROOT / "missions" / mname), "--agents", "mock:mock=1", "--kit", "message-board", "--no-web", "--out", str(tmp_path / f"ship_{mname}")])
         )
         try:
             v_ship = next(e for e in cfg_ship["extension"] if e["use"] == "verify")

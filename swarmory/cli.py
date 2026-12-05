@@ -624,7 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--goal", {"help": "Inline mission goal text or path to an instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "message-board", "help": "Kit preset when using --agents: 'message-board' (default), 'eval', or 'fork-and-flush'"}),
+        ("--kit", {"default": "message-board", "help": "Topology kit preset when using --agents: 'message-board' (default) or 'fork-and-flush'"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),

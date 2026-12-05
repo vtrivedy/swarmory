@@ -248,10 +248,12 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
     assert kit_cfg["proxy_service"][0]["upstream"] == "https://api.github.com"
 
-    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="eval"))
+    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="message-board", no_web=True))
     assert no_web_cfg["no_web"] is True and no_web_cfg["proxy_policy"]["no_hosted_tools"] is True and no_web_cfg["proxy_policy"]["force_store_false"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
-    eval_web_ok = load_design({"kit": "eval", "no_web": False, "pacing": False, "agent": [{"name": "a1"}]})
-    assert eval_web_ok["no_web"] is False and "wake" not in [e["use"] for e in eval_web_ok["extension"]]
+    iso_cfg = load_design({"kit": "message-board", "isolate": True, "no_web": False, "pacing": False, "agent": [{"name": "a1"}]})
+    assert iso_cfg["no_web"] is False and iso_cfg["isolate"] is True and "isolate" in [e["use"] for e in iso_cfg["extension"]] and "wake" not in [e["use"] for e in iso_cfg["extension"]]
+    with pytest.raises(ConfigError):
+        load_design({"kit": "eval", "agent": [{"name": "a1"}]})
     names = [a["name"] for a in expand_agents({"agent": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
     assert names[0] == "ada" and len(set(names)) == 11 and all(n in NAMES for n in names[1:])
     assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
@@ -378,3 +380,33 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
     d = load_design(dt)
     assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}
     assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0
+
+
+def test_active_turn_working_state_and_topic_channel_guide(tmp_path: Path):
+    from swarmory.extensions.channels import ChannelsExtension
+    from swarmory.guide import generate_guide
+    from swarmory.viewer.server import ViewerState
+
+    rt = Runtime(tmp_path / "live-state", {"run_id": "r-live", "agents": [{"name": "lead", "team": "default"}, {"name": "w1", "team": "default"}]}, _secrets())
+    try:
+        assert rt.status()["agents"]["lead"]["state"] == "waiting" and rt.status()["agents"]["lead"]["turn"] == 0
+        # Heartbeat entering Turn 1 marks agent working + turn 1
+        rt.heartbeat("lead", {"turn": 1, "state": "working"})
+        assert rt.status()["agents"]["lead"]["state"] == "working" and rt.status()["agents"]["lead"]["turn"] == 1
+        vs = ViewerState(runtime=rt)
+        lead_row = next(a for a in vs.summary(force=True)["agents"] if a["name"] == "lead")
+        assert lead_row["state"] == "working" and lead_row["turn"] == 1
+        # internal_hold also marks agent working + active turn >= 1 even without explicit heartbeat state
+        rt.internal_hold({"token": rt.proxy_token("w1"), "call_id": "c1", "est_usd": 0.01})
+        assert rt.status()["agents"]["w1"]["state"] == "working" and rt.status()["agents"]["w1"]["turn"] == 1
+        # turn_end returns state to waiting while preserving completed turn count
+        rt.turn_end("lead", {"turn": 1, "status": "ok"})
+        assert rt.status()["agents"]["lead"]["state"] == "waiting" and rt.status()["agents"]["lead"]["turn"] == 1
+        # sys.end clears working state
+        rt.end("completed")
+        assert rt.status()["agents"]["w1"]["state"] == "waiting"
+    finally:
+        rt.close()
+
+    guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension()])
+    assert "channels.create" in guide and "focused workstream" in guide and "teams of 10 or more" not in guide

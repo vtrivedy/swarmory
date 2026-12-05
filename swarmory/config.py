@@ -482,6 +482,10 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
             ag["branch"] = bname
             teams_out.append({"name": bname, "branch": bname})
     out = dict(data)
+    eff_isolate = bool(data.get("isolate", kit_defaults.get("isolate", False)))
+    disabled_exts = set(kit_defaults.get("disabled_extensions") or ())
+    if eff_isolate and "isolate" not in disabled_exts and not any(isinstance(e, dict) and e.get("use") == "isolate" for e in exts):
+        exts = [*exts, {"use": "isolate"}]
     out["extension"] = exts
     if kit_defaults.get("disabled_extensions"):
         out["disabled_extensions"] = list(kit_defaults["disabled_extensions"])
@@ -492,7 +496,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     out["proxy_service"] = proxy_services
     if sandbox is not None:
         out["sandbox"] = sandbox
-    out["isolate"] = bool(data.get("isolate", kit_defaults.get("isolate", False)))
+    out["isolate"] = eff_isolate
     out["no_web"] = bool(proxy_policy.get("no_hosted_tools", eff_no_web))
     return out
 

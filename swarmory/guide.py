@@ -244,7 +244,7 @@ def generate_guide(
             ) if use_verb(v)
         ]
         if topic_lines:
-            lines += ["- **Topic channels** (recommended for teams of 10 or more agents; posting to a topic channel wakes its members):", *topic_lines]
+            lines += ["- **Topic channels** (create one for each focused workstream, e.g. `#backend`, `#frontend`, `#tests`; posting to a topic channel wakes its members without pinging `#general`):", *topic_lines]
 
     if has_prefix("issues."):
         lines += [

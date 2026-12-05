@@ -144,7 +144,7 @@ class ViewerState:
             state = "paused" if (pw > 0 and rt.agent_states.get(name) != "removed") else rt.agent_states.get(name, "waiting")
             agents_out.append({
                 "name": name, "team": info.get("team", "default"), "model": info.get("model", ""),
-                "harness": info.get("harness", ""), "state": state, "turn": rt.turns.get(name, 0),
+                "harness": info.get("harness", ""), "state": state, "turn": rt.display_turn(name),
                 "usd": rt.budgets.spent_of(f"agent/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{name}", "tokens")),
                 "heartbeat_age_s": round(now_wall - hb, 1) if hb else None, "paused_wait_s": round(pw, 1) if pw > 0 else 0.0,
             })

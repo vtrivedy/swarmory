@@ -96,6 +96,7 @@ class Runtime:
         self._woke: dict[int, int] = {}
         self._wake_targets: dict[int, tuple[set[str], set[str]]] = {}
         self.turns: dict[str, int] = defaultdict(int)
+        self.active_turns: dict[str, int] = {}
         self.last_turn_tick: dict[str, int] = {}
         self._turn_ans: dict[str, int] = defaultdict(int)
 
@@ -222,12 +223,17 @@ class Runtime:
         elif kind == "sys.turn.end":
             agent = body["agent"]
             self.turns[agent] = max(self.turns[agent] + 1, int(body.get("turn", self.turns[agent] + 1)))
+            self.active_turns.pop(agent, None)
             self.last_turn_tick[agent] = ev.tick
             self._turn_ans[agent] = max(self._turn_ans[agent], self.budgets.answered_seq.get(agent, 0))
             if body.get("status") != "paused" and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "waiting"
         elif kind == "sys.end":
             self.ended = True
+            self.active_turns.clear()
+            for a_name, a_st in list(self.agent_states.items()):
+                if a_st == "working":
+                    self.agent_states[a_name] = "waiting"
         elif kind == "op.add":
             self._register_agent(body["agent"])
         elif kind == "op.remove":
@@ -428,9 +434,23 @@ class Runtime:
                 )
             return _reply("ok", cursor, [e.to_dict(include_meta=False) for e in events], has_more, wake=should_wake)
 
+    def display_turn(self, agent: str) -> int:
+        return max(self.turns.get(agent, 0), self.active_turns.get(agent, 0))
+
     def heartbeat(self, agent: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req = body or {}
         with self.lock:
             self.heartbeats[agent] = time.time()
+            if not self.ended and agent in self.agents and self.agent_states.get(agent) != "removed":
+                st = req.get("state")
+                if st in ("working", "waiting"):
+                    self.agent_states[agent] = st
+                if st == "working":
+                    raw_t = req.get("turn")
+                    t_num = int(raw_t) if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0 else (self.turns[agent] + 1)
+                    self.active_turns[agent] = max(self.active_turns.get(agent, 0), t_num)
+                elif st == "waiting":
+                    self.active_turns.pop(agent, None)
             return {
                 "ok": True,
                 "tick": self.tick,
@@ -575,6 +595,9 @@ class Runtime:
 
         with self.lock:
             self.budgets.place_hold(call_id, agent, team, float(est))
+            if not self.ended and self.agent_states.get(agent) != "removed":
+                self.agent_states[agent] = "working"
+                self.active_turns[agent] = max(self.active_turns.get(agent, 0), self.turns[agent] + 1)
         return {
             "ok": True,
             "call_id": call_id,
@@ -717,7 +740,7 @@ class Runtime:
                     name: {
                         "team": info["team"],
                         "state": self.agent_states.get(name, "waiting"),
-                        "turn": self.turns[name],
+                        "turn": self.display_turn(name),
                         "heartbeat": self.heartbeats.get(name),
                     }
                     for name, info in self.agents.items()

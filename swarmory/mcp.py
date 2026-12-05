@@ -41,7 +41,7 @@ def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
 
 
 TOOLS: list[dict[str, Any]] = [
-    {"name": "swarmory_check", "description": "Run zero-spend offline smoke checks across message-board kit (git.land + ui), no-git chat mode, and eval kit (team isolation + no_web + external extension).", "inputSchema": _schema({})},
+    {"name": "swarmory_check", "description": "Run zero-spend offline smoke checks across message-board kit (git.land + ui), no-git chat mode, and isolated multi-team mode (isolate + no_web + external extension).", "inputSchema": _schema({})},
     {
         "name": "swarmory_run",
         "description": "Launch a Swarmory run (local or any Harbor backend such as docker, modal, daytona, e2b) asynchronously and return run_id, run_dir, pid, and log_path.",
@@ -49,7 +49,7 @@ TOOLS: list[dict[str, Any]] = [
             "path": {"type": "string", "description": "Optional seed repository, instruction.md folder, or Harbor task directory."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "config": {"type": "string", "description": "Optional path to swarmory.toml (alternative to agents/kit)."},
-            "kit": {"type": "string", "default": "message-board", "description": "Kit preset: 'message-board' (default: channels+issues+git+ui), 'eval' (+isolate+verify+no_web), or 'fork-and-flush' (isolated branches + scheduled workspace fork and context flush)."},
+            "kit": {"type": "string", "default": "message-board", "description": "Topology kit preset: 'message-board' (default: channels+issues+git+ui) or 'fork-and-flush' (isolated branches + scheduled workspace fork and context flush)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to instruction.md."},
             "sandbox": {"type": "string", "default": "local", "description": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)."},

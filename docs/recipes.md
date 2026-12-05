@@ -116,8 +116,9 @@ What you use:
 
 ```toml
 # swarmory.toml
-kit = "eval"
+kit = "message-board"
 isolate = true
+no_web = true
 
 [[team]]
 name = "solo"

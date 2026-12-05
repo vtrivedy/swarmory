@@ -15,7 +15,7 @@ from swarmory.server import create_app
 
 
 async def run_checks() -> dict[str, Any]:
-    """Verify message-board kit (git.land + ui), no-git chat mode, and eval kit (team isolation + no_web + external ext)."""
+    """Verify message-board kit (git.land + ui), no-git chat mode, and isolated multi-team mode (isolate + no_web + external ext)."""
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="swarmory-check-") as td:
         root = Path(td)
@@ -96,14 +96,16 @@ async def run_checks() -> dict[str, Any]:
         finally:
             rt_code.close()
 
-        # 3. Eval kit: no_web + team isolation + external .py extension
+        # 3. Isolated multi-team benchmark mode: no_web + isolate + external .py extension
         eval_cfg = load_design({
-            "kit": "eval",
+            "kit": "message-board",
+            "isolate": True,
+            "no_web": True,
             "team": [{"name": "red"}, {"name": "blue"}],
             "agent": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}],
         }, kits_dir=KITS_DIR)
         assert eval_cfg["no_web"] is True and eval_cfg["proxy_policy"].get("no_hosted_tools") is True
-        assert any(e.get("use") == "verify" for e in eval_cfg["extension"])
+        assert any(e.get("use") == "isolate" for e in eval_cfg["extension"])
         ext_file = root / "s3_ext.py"
         ext_file.write_text(
             "from swarmory.core import BaseExtension, EmittedEvent\n"
