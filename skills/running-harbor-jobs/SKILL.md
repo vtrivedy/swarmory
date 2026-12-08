@@ -48,6 +48,7 @@ In a Swarmory run with the `jobs` Extension enabled, the server runs Harbor for 
      # Download a scrubbed verifier log or trajectory artifact
      swarmory read jobs --job-id j1 --rollout <rollout-id> --artifact <artifact-key> --tail 8000
      ```
+   - **Test → inspect traces → repair loop:** After `oracle` (`1.0`) and `nop` (`0.0`) pass, run a real model job (`--harbor-agent claude-code ...`), then inspect at least one rollout's verifier output and agent trajectory (`swarmory read jobs --job-id <id> --rollout <rid> --artifact <key>`) to catch leaks, shortcuts, or environment defects, fix the task, re-push, and re-run.
 
 ## What you can check locally inside your sandbox
 
@@ -66,12 +67,13 @@ For task authoring principles, isolation defaults, and verifier patterns, see `e
 
 ```toml
 schema_version = "1.4"
-artifacts = ["/app/output"]
+artifacts = ["/app/src"]
 
 [task]
 name = "team/my-task"
 
 [verifier]
+# Use "separate" ONLY when you also provide `tests/Dockerfile` (e.g. `FROM python:3.11-slim`).
 environment_mode = "separate"
 timeout_sec = 60.0
 
@@ -80,10 +82,23 @@ user = "agent"
 timeout_sec = 180.0
 
 [environment]
-network_mode = "no-network"
+# Use "public" unless `claude-code` / agent CLI is pre-installed in `environment/Dockerfile`;
+# with "no-network" and a bare python image, Harbor's runtime agent installer fails on apt-get.
+network_mode = "public"
 cpus = 1
 memory_mb = 1024
 ```
+
+`tasks/my-task/tests/Dockerfile` (required when `environment_mode = "separate"`):
+
+```dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+# Install EVERY runtime/test package needed to run or import the copied artifacts (e.g. pytest, flask).
+RUN pip install --no-cache-dir pytest
+```
+
+**Important (`environment_mode = "separate"`):** The verifier container runs **alone** with only the copied `artifacts` after the solver container has shut down—there is **no** live `http://app:5000` or solver database container running! Either import/test the copied Python code directly with `pytest`, or spawn the app inside `verifier.py` on `127.0.0.1` (and terminate it in `finally:`). If your task genuinely needs a live backing database (Postgres/Redis) during verification, either use `tests/docker-compose.yaml` or `environment_mode = "shared"`.
 
 `tasks/my-task/tests/test.sh`:
 
@@ -92,7 +107,7 @@ memory_mb = 1024
 set -euo pipefail
 mkdir -p /logs/verifier
 rm -f /logs/verifier/reward.json /logs/verifier/reward.txt /logs/verifier/grade.json
-python3 -I /tests/verifier.py /app/output /logs/verifier
+python3 -I /tests/verifier.py /app /logs/verifier
 ```
 
-Harbor expects `instruction.md`, `environment/Dockerfile` (or `environment/docker-compose.yaml`), `solution/solve.sh` (used by `--harbor-agent oracle`), and `tests/test.sh` writing finite numeric rewards to `/logs/verifier/reward.json` (or `1` or `0` to `/logs/verifier/reward.txt`).
+Harbor expects `instruction.md`, `environment/Dockerfile` (or `environment/docker-compose.yaml`), `solution/solve.sh` (used by `--harbor-agent oracle`), and `tests/test.sh` writing **numeric-only** rewards to `/logs/verifier/reward.json` (e.g. `{"reward": 1.0}` — no string fields inside `reward.json`, or `1` / `0` in `/logs/verifier/reward.txt`). Make sure `environment/Dockerfile` runs `useradd -m agent && chown -R agent:agent /app` when `[agent] user = "agent"`.

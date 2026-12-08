@@ -164,6 +164,20 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         ff_kw = {k: v for k, v in ff_cfg.items() if k in ("triggers", "branch_frac", "fanout_frac", "fork", "flush", "selector", "judge_model", "rubric", "trunk")}
         ff_ext = ForkFlushExtension(**ff_kw)
         fold_exts["fork_flush"] = ff_ext
+    extra_replay_exts: list[Any] = []
+    from swarmory.extensions import BUILTIN_EXTENSIONS
+    for ename, ecfg in ext_cfgs.items():
+        if ename in fold_exts:
+            continue
+        cls = BUILTIN_EXTENSIONS.get(ename)
+        if cls is not None and getattr(cls, "offline_replay", False):
+            kw = {k: v for k, v in ecfg.items() if k != "use"}
+            try:
+                inst = cls(**kw)
+            except TypeError:
+                inst = cls()
+            fold_exts[ename] = inst
+            extra_replay_exts.append(inst)
     agents: dict[str, dict[str, Any]] = {}
     teams: set[str] = {t["name"] for t in (cfg.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
     heartbeats: dict[str, float] = {}
@@ -178,7 +192,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     def _add_agent(a: dict[str, Any], ts: float) -> None:
         tm = a.get("team", "default")
         teams.add(tm)
-        agents[a["name"]] = {"name": a["name"], "team": tm, "model": a.get("model", ""), "harness": a.get("harness", ""),
+        agents[a["name"]] = {"name": a["name"], "team": tm, "role": a.get("role"), "model": a.get("model", ""), "harness": a.get("harness", ""),
                              "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
 
     def _touch(an: str, ts: float, *, clear_error: bool = True) -> None:
@@ -293,6 +307,9 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         sections["verify"] = verify_ext.read_state({}, view)
     if ff_ext is not None:
         sections["fork_flush"] = ff_ext.read_state({}, view)
+    for ext in extra_replay_exts:
+        if snap := ext.read_state({}, view):
+            sections[ext.name] = snap
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),

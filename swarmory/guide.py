@@ -72,7 +72,7 @@ def format_skills_section(skills: Iterable[tuple[str, str, str]]) -> str:
     lines = [
         "## Mission Skills",
         "",
-        "These mission skills are installed in your workspace. When a task matches a skill's description, read its `SKILL.md` before starting and follow it:",
+        "These mission skills are installed in your workspace. Before designing, building, or reviewing, **read every relevant `SKILL.md` and any linked `references/*.md` files** and follow them:",
         "",
     ]
     for rel_path, name, desc in items:
@@ -130,6 +130,7 @@ def generate_guide(
     design: dict[str, Any] | None = None,
     agents: Iterable[dict[str, Any] | str] | None = None,
     skills: Iterable[tuple[str, str, str]] | None = None,
+    view: Any = None,
 ) -> str:
     """Render a concise, plain-English Markdown guide for an agent based on active extensions and teammates."""
     ext_list = list(extensions)
@@ -372,6 +373,17 @@ def generate_guide(
             methods = ", ".join(svc.get("allow_methods") or ("GET", "HEAD"))
             paths = ", ".join(svc.get("allow_paths") or ("/*",))
             lines.append(f"- `{svc_name}`: base URL `$SWARMORY_PROXY_URL/svc/{svc_name}`, methods `{methods}`, paths `{paths}`")
+
+    for ext in ext_list:
+        fn = getattr(ext, "guide_section", None)
+        if not callable(fn):
+            continue
+        sec = fn(agent, view)
+        if sec and str(sec).strip():
+            lines += ["", str(sec).strip()]
+            ename = getattr(ext, "name", "")
+            for vname in (getattr(ext, "actions", None) or ()):
+                documented.add(vname if "." in vname else f"{ename}.{vname}")
 
     custom_actions = [(v, sc) for v, sc in sorted(enabled_verbs.items()) if v not in documented]
     if custom_actions:

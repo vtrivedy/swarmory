@@ -374,6 +374,52 @@ def _slice_artifact_text(text: str, params: dict[str, Any]) -> tuple[int, str, b
     return start, chunk, (start > 0) or (start + len(chunk) < total)
 
 
+def summarize_jobs_list(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build deterministic ground-truth summary of verification/Harbor jobs for Live Room Snapshot."""
+    raw = [j for j in jobs if isinstance(j, dict)]
+    passed = sum(1 for j in raw if (j.get("result") or {}).get("ok") is True)
+    failed = sum(
+        1 for j in raw
+        if j.get("status") in ("failed", "canceled", "cancelled")
+        or (j.get("status") in ("finished", "done") and (j.get("result") or {}).get("ok") is False)
+    )
+    active = sum(1 for j in raw if j.get("status") in ("queued", "running"))
+    by_path_map: dict[str, dict[str, Any]] = {}
+    for j in raw:
+        jpath = str(j.get("path") or "(root)")
+        h_agent = str(j.get("harbor_agent") or ("cmd" if j.get("cmd") else "custom")).lower()
+        bucket = h_agent if h_agent in ("oracle", "nop") else "model"
+        res = j.get("result") or {}
+        rec = by_path_map.setdefault(jpath, {"path": jpath, "total": 0, "passed": 0, "latest": {}})
+        rec["total"] += 1
+        rec["passed"] += int(res.get("ok") is True)
+        rec["latest"][bucket] = {
+            "id": j.get("id"), "by": j.get("by"), "harbor_agent": j.get("harbor_agent"),
+            "model": j.get("model"), "status": j.get("status"), "ok": res.get("ok"),
+            "passed": res.get("passed"), "total": res.get("total"), "mean_reward": res.get("mean_reward"),
+            "error": str(res.get("error") or "").replace("\n", " ")[:140] or None,
+        }
+    by_path = list(by_path_map.values())[:20]
+    lines: list[str] = []
+    for rec in by_path[:12]:
+        parts = []
+        for bk in ("oracle", "nop", "model"):
+            if e := rec["latest"].get(bk):
+                st = "PASS" if e.get("ok") is True else (e.get("status") or "FAIL").upper()
+                mr = f" mean={e['mean_reward']}" if e.get("mean_reward") is not None else ""
+                err = f" err={e['error'][:80]}" if e.get("error") and e.get("ok") is not True else ""
+                parts.append(f"{bk}={st}({e['id']} by {e['by']}{mr}{err})")
+            else:
+                parts.append(f"{bk}=not_run")
+        lines.append(f"`{rec['path']}` ({rec['passed']}/{rec['total']} ok): " + " | ".join(parts))
+    summary = f"{passed}/{len(raw)} passed, {failed} failed, {active} running"
+    return {
+        "title": f"Verification / Harbor Jobs (Ground Truth: {summary})" if raw else "Verification / Harbor Jobs",
+        "summary": summary, "lines": lines,
+        "total": len(raw), "passed": passed, "failed": failed, "active": active, "by_path": by_path,
+    }
+
+
 class _TeamJobs:
     def __init__(self) -> None:
         self.counter: int = 0
@@ -1007,3 +1053,11 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             "max_model_jobs": self.max_model_jobs,
             "teams": {t: self._snapshot_team(t, compact) for t in teams},
         }
+
+    def room_summary(self, view: RunView) -> dict[str, Any] | None:
+        if view.viewer_team is not None:
+            st = self._teams.get(view.viewer_team)
+            jobs = list(st.jobs.values()) if st is not None else []
+        else:
+            jobs = [j for st in self._teams.values() for j in st.jobs.values()]
+        return summarize_jobs_list(jobs) if jobs else None

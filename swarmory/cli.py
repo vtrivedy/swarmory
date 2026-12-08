@@ -24,6 +24,8 @@ BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
     "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
     "jobs.run": {"path": ("str", 256), "harbor_agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
     "jobs.cancel": {"job_id": ("str", 64)},
+    "newsroom.fact": {"id": ("str", 64), "kind": ("enum", ("metric", "finding", "decision", "risk", "artifact")), "label": ("str", 120), "value": ("str", 400), "detail": ("opt", ("str", 2000)), "source": ("opt", ("str", 256)), "beat": ("opt", ("str", 64))},
+    "newsroom.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("spec", "markdown", "html")), "scope": ("opt", ("enum", ("global", "local"))), "beat": ("opt", ("str", 64)), "status": ("opt", ("enum", ("live", "needs_review", "decision", "final"))), "summary": ("opt", ("str", 300)), "delta": ("opt", ("str", 300)), "body": ("opt", ("str", 65536)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "pin": ("opt", ("bool",))},
     "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
     "review.submit": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
     "ui.fact": {"id": ("str", 64), "kind": ("enum", ("metric", "finding", "decision", "risk", "artifact")), "label": ("str", 120), "value": ("str", 400), "detail": ("opt", ("str", 2000)), "source": ("opt", ("str", 256))},

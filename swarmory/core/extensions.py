@@ -153,6 +153,18 @@ class BaseExtension:
     def read_state(self, params: dict[str, Any], view: "RunView") -> dict[str, Any]:
         return {}
 
+    def guide_section(self, agent: dict[str, Any], view: "RunView | None") -> str | None:
+        """Optional Markdown section appended to an agent's guide."""
+        return None
+
+    def inbox_context(self, agent: str, view: "RunView") -> str | None:
+        """Optional Markdown context injected into an agent's turn inbox."""
+        return None
+
+    def room_summary(self, view: "RunView") -> dict[str, Any] | None:
+        """Optional compact ground-truth summary exposed to observer extensions."""
+        return None
+
 
 class RunView:
     """Read-only, team-isolation-enforced window into Runtime state."""
@@ -210,6 +222,10 @@ class RunView:
 
     def agent_state(self, agent: str) -> str:
         return self._rt.agent_states.get(self._check_agent(agent)["name"], "waiting")
+
+    def agent_role(self, agent: str) -> str:
+        info = self._rt.agents.get(agent)
+        return str((info or {}).get("role") or "")
 
     def is_parked(self, agent: str) -> bool:
         return self._rt.exts.wake_at(self._check_agent(agent)["name"], 1, self) is None
