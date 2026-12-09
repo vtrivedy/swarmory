@@ -6,6 +6,7 @@ interface InlineProps {
   knownIssues?: Set<string>;
   knownShas?: Set<string>;
   onNav?: (payload: ParentNavPayload) => void;
+  _depth?: number;
 }
 
 const INLINE_TOKEN_RE =
@@ -16,6 +17,7 @@ export function InlineRichText({
   knownIssues,
   knownShas,
   onNav,
+  _depth = 0,
 }: InlineProps): React.ReactElement {
   const src = String(text ?? "");
   const parts: React.ReactNode[] = [];
@@ -23,8 +25,9 @@ export function InlineRichText({
   let match: RegExpExecArray | null;
   let keyIdx = 0;
 
-  INLINE_TOKEN_RE.lastIndex = 0;
-  while ((match = INLINE_TOKEN_RE.exec(src)) !== null) {
+  // Use a fresh RegExp instance so recursive calls never clobber lastIndex
+  const re = new RegExp(INLINE_TOKEN_RE.source, "g");
+  while ((match = re.exec(src)) !== null) {
     if (match.index > lastIdx) {
       parts.push(src.slice(lastIdx, match.index));
     }
@@ -32,18 +35,43 @@ export function InlineRichText({
     keyIdx += 1;
 
     if (tok.startsWith("`") && tok.endsWith("`")) {
-      parts.push(
-        <code
-          key={keyIdx}
-          className="font-mono-code rounded-[4px] border border-[var(--line)] bg-[var(--code-bg)] px-1.5 py-[1px] text-[0.86em] text-[var(--ink)]"
-        >
-          {tok.slice(1, -1)}
-        </code>
-      );
-    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      const inner = tok.slice(1, -1);
+      const isKnownSha =
+        /^[0-9a-f]{7,40}$/.test(inner) &&
+        !/^\d+$/.test(inner) &&
+        ((/\d/.test(inner) && /[a-f]/.test(inner)) ||
+          Boolean(knownShas && knownShas.has(inner.slice(0, 8))));
+      if (isKnownSha && onNav) {
+        parts.push(
+          <button
+            key={keyIdx}
+            type="button"
+            onClick={() => onNav({ commit: inner })}
+            className="font-mono-code cursor-pointer rounded-[4px] border border-[var(--line)] bg-[var(--code-bg)] px-1 text-[0.86em] font-medium text-[var(--accent-ink)] hover:border-[var(--accent)]/40 hover:underline"
+          >
+            {inner.slice(0, 8)}
+          </button>
+        );
+      } else {
+        parts.push(
+          <code
+            key={keyIdx}
+            className="font-mono-code rounded-[4px] border border-[var(--line)] bg-[var(--code-bg)] px-1 text-[0.86em] font-normal text-[var(--ink)]"
+          >
+            {inner}
+          </code>
+        );
+      }
+    } else if (tok.startsWith("**") && tok.endsWith("**") && _depth < 2) {
       parts.push(
         <strong key={keyIdx} className="font-semibold text-[var(--ink)]">
-          {tok.slice(2, -2)}
+          <InlineRichText
+            text={tok.slice(2, -2)}
+            knownIssues={knownIssues}
+            knownShas={knownShas}
+            onNav={onNav}
+            _depth={_depth + 1}
+          />
         </strong>
       );
     } else if (tok.startsWith("@")) {
@@ -103,7 +131,7 @@ export function InlineRichText({
       parts.push(tok);
     }
 
-    lastIdx = INLINE_TOKEN_RE.lastIndex;
+    lastIdx = re.lastIndex;
   }
 
   if (lastIdx < src.length) {
@@ -111,6 +139,59 @@ export function InlineRichText({
   }
 
   return <>{parts}</>;
+}
+
+const TABLE_SEP_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+function splitPipeRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  // Split on unescaped pipes
+  const cells: string[] = [];
+  let cur = "";
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    const ch = trimmed[idx];
+    if (ch === "\\" && idx + 1 < trimmed.length && trimmed[idx + 1] === "|") {
+      cur += "|";
+      idx += 1;
+    } else if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(sepLine: string): Array<"left" | "center" | "right"> {
+  return splitPipeRow(sepLine).map((cell) => {
+    const s = cell.trim();
+    if (s.startsWith(":") && s.endsWith(":")) return "center";
+    if (s.endsWith(":")) return "right";
+    return "left";
+  });
+}
+
+function isTableStart(lines: string[], i: number): boolean {
+  if (i + 1 >= lines.length) return false;
+  const header = lines[i].trim();
+  const sep = lines[i + 1].trim();
+  if (!header.includes("|") || !sep.includes("-")) return false;
+  if (!TABLE_SEP_RE.test(sep)) return false;
+  const headerCells = splitPipeRow(header);
+  const sepCells = splitPipeRow(sep);
+  return headerCells.length >= 2 && sepCells.length >= 2;
+}
+
+function looksNumericCell(cell: string): boolean {
+  const s = cell.replace(/[`*]/g, "").trim();
+  if (!s || s.length > 26) return false;
+  return /^[~<>≤≥±+-]?\d[\d.,/\s–-]*((to|-|–)\s*\d[\d.,]*)?\s*(ms|s|us|µs|ns|MB|KB|GB|B|%|x\d*|×\d*)?$/i.test(
+    s
+  );
 }
 
 interface MarkdownBlockProps {
@@ -159,12 +240,21 @@ export function MarkdownText({
         continue;
       }
 
+      if (/^[-*_]{3,}\s*$/.test(trimmed)) {
+        blockKey += 1;
+        blocks.push(
+          <hr key={blockKey} className="my-4 border-0 border-t border-[var(--line-subtle)]" />
+        );
+        i += 1;
+        continue;
+      }
+
       if (trimmed.startsWith("### ")) {
         blockKey += 1;
         blocks.push(
           <h4
             key={blockKey}
-            className="mt-4 mb-1 text-[14px] font-semibold tracking-[-0.01em] text-[var(--ink)] first:mt-0"
+            className="mt-4 mb-1.5 text-[14px] font-semibold tracking-[-0.01em] text-[var(--ink)] first:mt-0"
           >
             <InlineRichText
               text={trimmed.slice(4)}
@@ -182,7 +272,7 @@ export function MarkdownText({
         blocks.push(
           <h3
             key={blockKey}
-            className="mt-5 mb-1.5 text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--ink)] first:mt-0"
+            className="mt-5 mb-2 text-[15.5px] font-semibold tracking-[-0.015em] text-[var(--ink)] first:mt-0"
           >
             <InlineRichText
               text={trimmed.slice(3)}
@@ -211,6 +301,123 @@ export function MarkdownText({
           </h2>
         );
         i += 1;
+        continue;
+      }
+
+      // GitHub-style Markdown pipe table
+      if (isTableStart(lines, i)) {
+        const headers = splitPipeRow(lines[i]);
+        const aligns = parseTableAlignments(lines[i + 1]);
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length) {
+          const t = lines[i].trim();
+          if (!t || !t.includes("|") || /^#{1,3}\s+/.test(t)) break;
+          rows.push(splitPipeRow(lines[i]));
+          i += 1;
+        }
+        const colCount = headers.length;
+        const colShort = headers.map((_, cIdx) => {
+          const vals = rows.map((r) => (r[cIdx] || "").replace(/[`*]/g, "").trim());
+          return vals.length > 0 && vals.every((v) => v.length <= 20);
+        });
+        blockKey += 1;
+        blocks.push(
+          <div
+            key={blockKey}
+            className="my-3 overflow-x-auto rounded-lg border border-[var(--line-subtle)] bg-[var(--bg)]"
+          >
+            <table className="w-full border-collapse text-left text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--line)] bg-[var(--surface)]">
+                  {headers.map((h, hIdx) => {
+                    const align = aligns[hIdx] || "left";
+                    const alignCls =
+                      align === "right"
+                        ? "text-right"
+                        : align === "center"
+                        ? "text-center"
+                        : "text-left";
+                    return (
+                      <th
+                        key={hIdx}
+                        className={`px-3 py-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-3)] ${alignCls}`}
+                      >
+                        <InlineRichText
+                          text={h}
+                          knownIssues={knownIssues}
+                          knownShas={knownShas}
+                          onNav={onNav}
+                        />
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--line-subtle)]">
+                {rows.map((row, rIdx) => (
+                  <tr key={rIdx} className="hover:bg-[var(--hover)]">
+                    {Array.from({ length: colCount }).map((_, cIdx) => {
+                      const cell = row[cIdx] ?? "";
+                      const align = aligns[cIdx] || "left";
+                      const alignCls =
+                        align === "right"
+                          ? "text-right"
+                          : align === "center"
+                          ? "text-center"
+                          : "text-left";
+                      const isFirst = cIdx === 0;
+                      const isNum = looksNumericCell(cell);
+                      return (
+                        <td
+                          key={cIdx}
+                          className={`px-3 py-2 align-top ${alignCls} ${
+                            isFirst
+                              ? "font-medium text-[var(--ink)]"
+                              : "text-[var(--ink-2)]"
+                          } ${isNum ? "tnum whitespace-nowrap" : ""} ${
+                            isFirst && colShort[cIdx] ? "whitespace-nowrap" : ""
+                          }`}
+                        >
+                          <InlineRichText
+                            text={cell}
+                            knownIssues={knownIssues}
+                            knownShas={knownShas}
+                            onNav={onNav}
+                          />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith("> ")) {
+        const qLines: string[] = [];
+        while (i < lines.length && lines[i].trim().startsWith("> ")) {
+          qLines.push(lines[i].trim().slice(2));
+          i += 1;
+        }
+        blockKey += 1;
+        blocks.push(
+          <blockquote
+            key={blockKey}
+            className="my-2.5 border-l-2 border-[var(--line)] pl-3.5 text-[13.5px] leading-[1.6] text-[var(--ink-2)]"
+          >
+            <InlineRichText
+              text={qLines.join(" ")}
+              knownIssues={knownIssues}
+              knownShas={knownShas}
+              onNav={onNav}
+            />
+          </blockquote>
+        );
         continue;
       }
 
@@ -270,14 +477,17 @@ export function MarkdownText({
         continue;
       }
 
-      // Paragraph (accumulate consecutive non-heading/non-list lines)
+      // Paragraph (accumulate consecutive plain lines)
       const paraLines: string[] = [];
       while (
         i < lines.length &&
         lines[i].trim() !== "" &&
         !/^#{1,3}\s+/.test(lines[i].trim()) &&
         !/^[-*•]\s+/.test(lines[i].trim()) &&
-        !/^\d+\.\s+/.test(lines[i].trim())
+        !/^\d+\.\s+/.test(lines[i].trim()) &&
+        !/^[-*_]{3,}\s*$/.test(lines[i].trim()) &&
+        !lines[i].trim().startsWith("> ") &&
+        !isTableStart(lines, i)
       ) {
         paraLines.push(lines[i]);
         i += 1;

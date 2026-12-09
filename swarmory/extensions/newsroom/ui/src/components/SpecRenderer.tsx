@@ -22,6 +22,7 @@ import {
   Search,
 } from "lucide-react";
 import { newsroomCatalog } from "../catalog";
+import { BarChartView } from "./BarChartView";
 import { DiagramView } from "./DiagramView";
 import { InlineRichText, MarkdownText } from "./RichText";
 import {
@@ -222,8 +223,12 @@ function MetricStripImpl({
   if (items.length === 0) return null;
 
   const rows: Array<typeof items> = [];
-  for (let i = 0; i < items.length; i += 4) {
-    rows.push(items.slice(i, i + 4));
+  if (items.length === 5 || items.length === 6) {
+    rows.push(items.slice(0, 3), items.slice(3));
+  } else {
+    for (let i = 0; i < items.length; i += 4) {
+      rows.push(items.slice(i, i + 4));
+    }
   }
 
   return (
@@ -231,7 +236,7 @@ function MetricStripImpl({
       {props.title && (
         <h3 className="text-[13px] font-semibold text-[var(--ink)]">{props.title}</h3>
       )}
-      <div className="divide-y divide-[var(--line-subtle)] border-y border-[var(--line-subtle)]">
+      <div className="divide-y divide-[var(--line-subtle)] rounded-lg border border-[var(--line-subtle)] bg-[var(--bg)]">
         {rows.map((rowItems, rowIdx) => {
           const colCount = rowItems.length;
           const gridCols =
@@ -252,37 +257,32 @@ function MetricStripImpl({
                   classifyExceptionBadge(it.flag) ||
                   classifyExceptionBadge(it.provenance) ||
                   classifyExceptionBadge(it.status);
-                const quietProv =
-                  !ex && it.provenance
-                    ? it.provenance === "on_main"
-                      ? "on main"
-                      : it.provenance === "verified"
-                      ? "verified"
-                      : null
-                    : null;
                 const sub = it.subtext || it.detail || "";
+                const valStr = String(it.value ?? "—");
+                const valSize =
+                  valStr.length > 22
+                    ? "text-[16px] leading-[1.3]"
+                    : valStr.length > 14
+                    ? "text-[18.5px] leading-[1.25]"
+                    : "text-[22px] leading-[1.2]";
                 return (
                   <div
                     key={`${it.label}-${rowIdx}-${idx}`}
-                    className="flex min-w-0 flex-col gap-1 py-3.5 sm:px-5 sm:first:pl-0 sm:last:pr-0"
+                    className="flex min-w-0 flex-col gap-1 px-4 py-3"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[12px] font-medium text-[var(--ink-3)]">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-[12px] font-medium leading-[1.35] text-[var(--ink-3)]">
                         {it.label}
                       </span>
-                      {ex ? (
-                        <ExceptionPill label={ex.label} tone={ex.tone} />
-                      ) : quietProv ? (
-                        <span className="text-[11px] text-[var(--ink-3)]">
-                          {quietProv}
-                        </span>
-                      ) : null}
+                      {ex && <ExceptionPill label={ex.label} tone={ex.tone} />}
                     </div>
-                    <div className="tnum break-words text-[23px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--ink)]">
-                      {String(it.value ?? "—")}
+                    <div
+                      className={`tnum break-words font-semibold tracking-[-0.02em] text-[var(--ink)] ${valSize}`}
+                    >
+                      {valStr}
                     </div>
                     {(it.delta || sub) && (
-                      <div className="text-[12px] leading-[1.45] text-[var(--ink-3)]">
+                      <div className="text-[12px] leading-[1.4] text-[var(--ink-3)]">
                         {it.delta && (
                           <span className="font-medium text-[var(--ink-2)]">
                             {it.delta}
@@ -523,11 +523,7 @@ function WorkstreamListImpl({
               it.rejected_tries ?? it.rejected ?? it.attempts ?? null;
             let rejectedHint: string | null = null;
             if (Array.isArray(rejectedRaw) && rejectedRaw.length > 0) {
-              const first = String(rejectedRaw[0] || "").trim();
-              rejectedHint =
-                rejectedRaw.length === 1 && first
-                  ? `Rejected: ${first}`
-                  : `${rejectedRaw.length} rejected tries`;
+              rejectedHint = `${rejectedRaw.length} ruled out`;
             } else if (
               rejectedRaw != null &&
               rejectedRaw !== "" &&
@@ -535,7 +531,9 @@ function WorkstreamListImpl({
             ) {
               rejectedHint =
                 typeof rejectedRaw === "number"
-                  ? `${rejectedRaw} rejected ${rejectedRaw === 1 ? "try" : "tries"}`
+                  ? `${rejectedRaw} ruled out`
+                  : String(rejectedRaw).length > 48
+                  ? `${String(rejectedRaw).slice(0, 47)}…`
                   : String(rejectedRaw);
             }
 
@@ -589,9 +587,9 @@ function WorkstreamListImpl({
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-3 self-center pl-2">
+                <div className="flex shrink-0 items-center gap-2.5 self-center pl-2">
                   {it.metric && (
-                    <span className="tnum text-right text-[13px] font-medium text-[var(--ink)]">
+                    <span className="tnum rounded-md border border-[var(--line-subtle)] bg-[var(--surface)] px-2 py-0.5 text-right text-[12px] font-medium text-[var(--ink)]">
                       {it.metric}
                     </span>
                   )}
@@ -724,20 +722,20 @@ function DataTableImpl({
       </div>
 
       {filteredSorted.length === 0 ? (
-        <div className="border-y border-[var(--line-subtle)] py-4 text-[13px] text-[var(--ink-3)]">
+        <div className="rounded-lg border border-[var(--line-subtle)] py-4 text-center text-[13px] text-[var(--ink-3)]">
           No matching rows.
         </div>
       ) : (
-        <div className="overflow-x-auto border-y border-[var(--line-subtle)]">
+        <div className="overflow-x-auto rounded-lg border border-[var(--line-subtle)] bg-[var(--bg)]">
           <table className="w-full border-collapse text-left text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--line)]">
+              <tr className="border-b border-[var(--line)] bg-[var(--surface)]">
                 {cols.map((c) => {
                   const isActive = sortCol === c.key;
                   return (
                     <th
                       key={c.key}
-                      className="py-2 pr-4 pl-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-3)] first:pl-1"
+                      className="px-3 py-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-3)]"
                     >
                       <button
                         type="button"
@@ -760,7 +758,7 @@ function DataTableImpl({
             <tbody className="divide-y divide-[var(--line-subtle)]">
               {filteredSorted.map((row, rIdx) => (
                 <tr key={rIdx} className="hover:bg-[var(--hover)]">
-                  {cols.map((c) => {
+                  {cols.map((c, cIdx) => {
                     const val = row?.[c.key];
                     const isNum = typeof val === "number";
                     const txt =
@@ -769,14 +767,32 @@ function DataTableImpl({
                         : typeof val === "object"
                         ? JSON.stringify(val)
                         : String(val);
+                    const isShortCol =
+                      cIdx === 0 &&
+                      filteredSorted.every(
+                        (r) => String(r?.[c.key] ?? "").length <= 22
+                      );
                     return (
                       <td
                         key={c.key}
-                        className={`py-2.5 pr-4 pl-2 align-top text-[var(--ink-2)] first:pl-1 ${
-                          isNum ? "tnum text-[var(--ink)]" : ""
+                        className={`px-3 py-2.5 align-top ${
+                          cIdx === 0
+                            ? "font-medium text-[var(--ink)]"
+                            : "text-[var(--ink-2)]"
+                        } ${isNum ? "tnum text-[var(--ink)]" : ""} ${
+                          isShortCol ? "whitespace-nowrap" : ""
                         }`}
                       >
-                        {txt}
+                        {isNum ? (
+                          txt
+                        ) : (
+                          <InlineRichText
+                            text={txt}
+                            knownIssues={model.issueIds}
+                            knownShas={model.knownShas}
+                            onNav={callbacks.navParent}
+                          />
+                        )}
                       </td>
                     );
                   })}
@@ -942,7 +958,7 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
     },
 
     Headline: ({ props }) => {
-      const { model, brief, isLocal, callbacks } = useReviewEnv();
+      const { model, room, brief, isLocal, callbacks } = useReviewEnv();
       const goalText =
         props.problem || (!isLocal ? extractGoalFromBrief(brief) : "");
       const statusBadge = classifyExceptionBadge(props.status);
@@ -955,23 +971,55 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
         ? props.where_to_look
         : [];
 
+      // Compact deterministic team summary on front page
+      let teamLine = "";
+      if (!isLocal) {
+        const agents =
+          Array.isArray(room?.agents) && room.agents.length > 0
+            ? room.agents
+            : [...model.agentsMap.values()];
+        let workers = 0;
+        let reporters = 0;
+        let editors = 0;
+        for (const a of agents) {
+          const r = String(a?.role || "").toLowerCase();
+          if (r === "editor") editors += 1;
+          else if (r === "reporter") reporters += 1;
+          else workers += 1;
+        }
+        const parts: string[] = [];
+        if (workers > 0) parts.push(`${workers} worker${workers === 1 ? "" : "s"}`);
+        if (reporters > 0) parts.push(`${reporters} reporter${reporters === 1 ? "" : "s"}`);
+        if (editors > 0) parts.push(`${editors} editor`);
+        teamLine = parts.join(" · ");
+      }
+
       return (
         <header className="flex flex-col gap-3">
           {goalText && (
-            <p className="max-w-[74ch] text-[13px] leading-[1.45] text-[var(--ink-3)]">
-              <span className="font-medium text-[var(--ink-2)]">Goal:</span>{" "}
-              <InlineRichText
-                text={goalText}
-                knownIssues={model.issueIds}
-                knownShas={model.knownShas}
-                onNav={callbacks.navParent}
-              />
-            </p>
+            <div className="flex flex-col gap-1 rounded-lg border border-[var(--line-subtle)] bg-[var(--surface)]/80 px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                <span className="font-semibold uppercase tracking-[0.04em] text-[var(--ink-3)]">
+                  Task
+                </span>
+                {teamLine && (
+                  <span className="tnum text-[var(--ink-3)]">{teamLine}</span>
+                )}
+              </div>
+              <p className="m-0 max-w-[76ch] text-[13px] leading-[1.45] text-[var(--ink-2)]">
+                <InlineRichText
+                  text={goalText}
+                  knownIssues={model.issueIds}
+                  knownShas={model.knownShas}
+                  onNav={callbacks.navParent}
+                />
+              </p>
+            </div>
           )}
 
           <div className="flex flex-wrap items-baseline gap-3">
             {props.title && (
-              <h1 className="text-[23px] font-semibold leading-[1.24] tracking-[-0.024em] text-[var(--ink)]">
+              <h1 className="text-[22px] font-semibold leading-[1.24] tracking-[-0.022em] text-[var(--ink)]">
                 <InlineRichText
                   text={props.title}
                   knownIssues={model.issueIds}
@@ -986,7 +1034,7 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
           </div>
 
           {props.thesis && (
-            <p className="max-w-[68ch] text-[15px] leading-[1.65] text-[var(--ink-2)]">
+            <p className="max-w-[68ch] text-[14.5px] leading-[1.6] text-[var(--ink-2)]">
               <InlineRichText
                 text={props.thesis}
                 knownIssues={model.issueIds}
@@ -997,7 +1045,7 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
           )}
 
           {exceptions.length > 0 && (
-            <ul className="mt-1 space-y-1.5 border-l-2 border-[var(--warn)] pl-3.5 text-[13.5px] leading-[1.5] text-[var(--ink-2)]">
+            <ul className="mt-0.5 space-y-1.5 border-l-2 border-[var(--warn)] pl-3.5 text-[13.5px] leading-[1.5] text-[var(--ink-2)]">
               {exceptions.map((ex, idx) => (
                 <li key={idx} className="flex items-start gap-2">
                   <AlertCircle className="mt-[3px] h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
@@ -1015,63 +1063,48 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
           )}
 
           {guideItems.length > 0 && (
-            <div className="mt-1.5 flex flex-col gap-1.5 border-t border-[var(--line-subtle)] pt-3">
-              <span className="text-[12px] font-medium text-[var(--ink-3)]">
-                Where to look next
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[12.5px]">
+              <span className="mr-1 text-[11.5px] font-medium text-[var(--ink-3)]">
+                Beats:
               </span>
-              <ul className="space-y-1.5 text-[13.5px] leading-[1.5] text-[var(--ink-2)]">
-                {guideItems.map((it, idx) => {
-                  const resolvedSlug = resolveBeatSlug(
-                    it.slug,
-                    model.newsroom.ifaces
+              {guideItems.map((it, idx) => {
+                const resolvedSlug = resolveBeatSlug(
+                  it.slug,
+                  model.newsroom.ifaces
+                );
+                const targetSlug = resolvedSlug || it.slug;
+                const openTarget = () => {
+                  if (!targetSlug) return;
+                  const existing = callbacks.lookupWorkstream(targetSlug);
+                  callbacks.openWorkstream(
+                    existing || {
+                      slug: targetSlug,
+                      title: it.label,
+                      summary: it.why || "",
+                    }
                   );
-                  const targetSlug = resolvedSlug || it.slug;
-                  const openTarget = () => {
-                    if (!targetSlug) return;
-                    const existing = callbacks.lookupWorkstream(targetSlug);
-                    callbacks.openWorkstream(
-                      existing || {
-                        slug: targetSlug,
-                        title: it.label,
-                        summary: it.why || "",
-                      }
-                    );
-                  };
-                  return (
-                    <li key={idx} className="flex items-baseline gap-2">
-                      <span className="text-[var(--ink-3)]" aria-hidden="true">
-                        ·
-                      </span>
-                      <span>
-                        {targetSlug ? (
-                          <button
-                            type="button"
-                            onClick={openTarget}
-                            className="cursor-pointer font-medium text-[var(--accent-ink)] hover:underline"
-                          >
-                            {it.label}
-                          </button>
-                        ) : (
-                          <span className="font-medium text-[var(--ink)]">
-                            {it.label}
-                          </span>
-                        )}
-                        {it.why && (
-                          <span className="text-[var(--ink-2)]">
-                            {" — "}
-                            <InlineRichText
-                              text={it.why}
-                              knownIssues={model.issueIds}
-                              knownShas={model.knownShas}
-                              onNav={callbacks.navParent}
-                            />
-                          </span>
-                        )}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
+                };
+                return targetSlug ? (
+                  <button
+                    key={idx}
+                    type="button"
+                    title={it.why || it.label}
+                    onClick={openTarget}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]"
+                  >
+                    <span>{it.label}</span>
+                    <ChevronRight className="h-3 w-3 opacity-70" />
+                  </button>
+                ) : (
+                  <span
+                    key={idx}
+                    title={it.why || it.label}
+                    className="rounded-md border border-[var(--line-subtle)] bg-[var(--surface)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--ink-2)]"
+                  >
+                    {it.label}
+                  </span>
+                );
+              })}
             </div>
           )}
         </header>
@@ -1080,6 +1113,23 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
 
     MetricStrip: ({ props }) => <MetricStripImpl props={props} />,
     KPIStrip: ({ props }) => <MetricStripImpl props={props} />,
+
+    BarChart: ({ props }) => {
+      const { model, callbacks } = useReviewEnv();
+      return (
+        <BarChartView
+          title={props.title}
+          takeaway={props.takeaway}
+          unit={props.unit}
+          lower_is_better={props.lower_is_better}
+          items={props.items}
+          panels={props.panels}
+          knownIssues={model.issueIds}
+          knownShas={model.knownShas}
+          onNav={callbacks.navParent}
+        />
+      );
+    },
 
     Diagram: ({ props }) => {
       const { model, callbacks } = useReviewEnv();
@@ -1122,15 +1172,15 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
               )}
             </div>
           )}
-          <div className="overflow-x-auto border-y border-[var(--line-subtle)]">
+          <div className="overflow-x-auto rounded-lg border border-[var(--line-subtle)] bg-[var(--bg)]">
             <table className="w-full border-collapse text-left text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--line)]">
-                  <th className="py-2 pr-4 pl-1 text-[11.5px] font-medium text-[var(--ink-3)]" />
+                <tr className="border-b border-[var(--line)] bg-[var(--surface)]">
+                  <th className="px-3 py-2 text-[11.5px] font-medium text-[var(--ink-3)]" />
                   {cols.map((c, idx) => (
                     <th
                       key={idx}
-                      className="py-2 pr-4 pl-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-3)]"
+                      className="px-3 py-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--ink-3)]"
                     >
                       {c}
                     </th>
@@ -1138,31 +1188,63 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--line-subtle)]">
-                {rows.map((r, rIdx) => (
-                  <tr key={rIdx} className="hover:bg-[var(--hover)]">
-                    <td className="py-2.5 pr-4 pl-1 align-top font-medium text-[var(--ink)]">
-                      {r.label}
-                    </td>
-                    {(r.values || []).map((v, cIdx) => {
-                      const isHi = r.highlight === cIdx;
-                      return (
-                        <td
-                          key={cIdx}
-                          className={`tnum py-2.5 pr-4 pl-2 align-top ${
-                            isHi
-                              ? "font-semibold text-[var(--ok)]"
-                              : "text-[var(--ink-3)]"
-                          }`}
-                          style={
-                            isHi ? { background: "var(--ok-soft)" } : undefined
-                          }
-                        >
-                          {v === null || v === undefined ? "—" : String(v)}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
+                {rows.map((r, rIdx) => {
+                  const hiSet = new Set<number>(
+                    Array.isArray(r.highlight)
+                      ? r.highlight
+                      : typeof r.highlight === "number"
+                      ? [r.highlight]
+                      : []
+                  );
+                  return (
+                    <tr key={rIdx} className="hover:bg-[var(--hover)]">
+                      <td className="whitespace-nowrap px-3 py-2.5 align-top font-medium text-[var(--ink)]">
+                        {r.label}
+                      </td>
+                      {(r.values || []).map((v, cIdx) => {
+                        const isHi = hiSet.has(cIdx);
+                        const txt =
+                          v === null || v === undefined ? "—" : String(v);
+                        return (
+                          <td
+                            key={cIdx}
+                            className={`tnum px-3 py-2.5 align-top ${
+                              isHi
+                                ? "font-semibold text-[var(--ok)]"
+                                : "text-[var(--ink-2)]"
+                            }`}
+                            style={
+                              isHi ? { background: "var(--ok-soft)" } : undefined
+                            }
+                          >
+                            {isHi ? (
+                              <span className="inline-flex items-baseline gap-1.5">
+                                <span
+                                  className="inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full"
+                                  style={{ background: "var(--ok)" }}
+                                  aria-hidden="true"
+                                />
+                                <InlineRichText
+                                  text={txt}
+                                  knownIssues={model.issueIds}
+                                  knownShas={model.knownShas}
+                                  onNav={callbacks.navParent}
+                                />
+                              </span>
+                            ) : (
+                              <InlineRichText
+                                text={txt}
+                                knownIssues={model.issueIds}
+                                knownShas={model.knownShas}
+                                onNav={callbacks.navParent}
+                              />
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1200,22 +1282,41 @@ const { registry: newsroomRegistry } = defineRegistry(newsroomCatalog, {
         bad: { border: "var(--bad)", bg: "var(--bad-soft)" },
       };
       const st = styleMap[tone] || styleMap.info;
+      const items = Array.isArray(props.items)
+        ? props.items.filter((x) => typeof x === "string" && x.trim())
+        : [];
       return (
         <aside
           className="rounded-r-md border-l-2 px-4 py-3"
           style={{ borderLeftColor: st.border, background: st.bg }}
         >
           {props.title && (
-            <div className="mb-1 text-[13.5px] font-semibold text-[var(--ink)]">
+            <div className="mb-1.5 text-[13.5px] font-semibold text-[var(--ink)]">
               {props.title}
             </div>
           )}
-          <MarkdownText
-            text={String(props.text || "")}
-            knownIssues={model.issueIds}
-            knownShas={model.knownShas}
-            onNav={callbacks.navParent}
-          />
+          {props.text && (
+            <MarkdownText
+              text={String(props.text)}
+              knownIssues={model.issueIds}
+              knownShas={model.knownShas}
+              onNav={callbacks.navParent}
+            />
+          )}
+          {items.length > 0 && (
+            <ul className="mt-1 space-y-1.5 pl-4 text-[13.5px] leading-[1.55] text-[var(--ink-2)] list-disc marker:text-[var(--ink-3)]">
+              {items.map((item, idx) => (
+                <li key={idx} className="max-w-[68ch]">
+                  <InlineRichText
+                    text={item}
+                    knownIssues={model.issueIds}
+                    knownShas={model.knownShas}
+                    onNav={callbacks.navParent}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
         </aside>
       );
     },

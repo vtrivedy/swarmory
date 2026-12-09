@@ -182,7 +182,7 @@ export function computeDagLayout(
 
   // Compute node text wrapping & dimensions
   const isLR = direction === "LR";
-  const maxChars = isLR ? 22 : 24;
+  const maxChars = isLR ? 26 : 28;
   const measured = new Map<
     string,
     { w: number; h: number; labelLines: string[]; sublabelLines: string[] }
@@ -190,13 +190,13 @@ export function computeDagLayout(
 
   for (const n of nodes) {
     const labelLines = wrapText(n.label || n.id, maxChars, 2);
-    const sublabelLines = n.sublabel ? wrapText(n.sublabel, maxChars + 4, 2) : [];
+    const sublabelLines = n.sublabel ? wrapText(n.sublabel, maxChars + 4, 3) : [];
     const maxLabelLen = Math.max(
       ...labelLines.map((l) => l.length),
       ...sublabelLines.map((l) => Math.ceil(l.length * 0.86)),
       8
     );
-    const w = Math.max(132, Math.min(220, Math.round(maxLabelLen * 7.4 + 34)));
+    const w = Math.max(136, Math.min(248, Math.round(maxLabelLen * 7.4 + 34)));
     const h =
       22 +
       labelLines.length * 17 +

@@ -15,6 +15,7 @@ SPEC_CATALOG = frozenset({
     "Headline",
     "MetricStrip",
     "KPIStrip",
+    "BarChart",
     "Diagram",
     "Comparison",
     "Evidence",
@@ -28,7 +29,30 @@ SPEC_CATALOG = frozenset({
 })
 _PROVENANCE = frozenset({"verified", "on_main", "branch_only", "claimed", "attention"})
 _TONES = frozenset({"info", "ok", "warn", "bad"})
-_DIAGRAM_TONES = frozenset({"info", "ok", "warn", "bad", "neutral"})
+_DIAGRAM_TONES = frozenset({"info", "ok", "warn", "bad", "neutral", "accent"})
+_SHA_RE = re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b")
+
+
+def _is_num(v: Any) -> bool:
+    return type(v) in (int, float)
+
+
+def _check_bar_items(items: Any, max_len: int, pfx: str) -> str | None:
+    if not isinstance(items, list) or not items or len(items) > max_len:
+        return f"{pfx}: items must be a non-empty list of at most {max_len} bars"
+    for i, it in enumerate(items):
+        ipfx = f"{pfx}.items[{i}]"
+        if not isinstance(it, dict) or not _is_str(it.get("label")) or not it["label"].strip():
+            return f"{ipfx}: requires non-empty string label"
+        if not _is_num(it.get("value")):
+            return f"{ipfx}: requires numeric value"
+        if err := _opt_strs(it, ("display", "note"), ipfx):
+            return err
+        if "highlight" in it and it["highlight"] is not None and type(it["highlight"]) is not bool:
+            return f"{ipfx}: highlight must be a boolean"
+        if (tone := it.get("tone")) is not None and tone not in _DIAGRAM_TONES:
+            return f"{ipfx}: tone must be info|ok|warn|bad|neutral|accent"
+    return None
 
 
 def _is_str(v: Any) -> bool:
@@ -101,6 +125,33 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
         if err := _opt_str_list(props.get("fact_kinds"), "fact_kinds", 16, pfx):
             return err
 
+    elif el_type == "BarChart":
+        if err := _opt_strs(props, ("unit",), pfx):
+            return err
+        if "lower_is_better" in props and props["lower_is_better"] is not None and type(props["lower_is_better"]) is not bool:
+            return f"{pfx}: lower_is_better must be a boolean"
+        has_items = props.get("items") is not None
+        has_panels = props.get("panels") is not None
+        if not has_items and not has_panels:
+            return f"{pfx}: requires non-empty items or panels"
+        if has_items:
+            if err := _check_bar_items(props["items"], 12, pfx):
+                return err
+        if has_panels:
+            panels = props["panels"]
+            if not isinstance(panels, list) or not panels or len(panels) > 4:
+                return f"{pfx}: panels must be a non-empty list of at most 4 panels"
+            for i, p in enumerate(panels):
+                ppfx = f"{pfx}.panels[{i}]"
+                if not isinstance(p, dict) or not _is_str(p.get("title")):
+                    return f"{ppfx}: requires string title"
+                if err := _opt_strs(p, ("unit",), ppfx):
+                    return err
+                if "lower_is_better" in p and p["lower_is_better"] is not None and type(p["lower_is_better"]) is not bool:
+                    return f"{ppfx}: lower_is_better must be a boolean"
+                if err := _check_bar_items(p.get("items"), 10, ppfx):
+                    return err
+
     elif el_type == "Diagram":
         direction = props.get("direction", "LR")
         if direction not in ("LR", "TD"):
@@ -147,6 +198,16 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
             return f"{pfx}: requires non-empty string list columns"
         if not isinstance(rows, list) or len(rows) > 200 or not all(isinstance(r, dict) and _is_str(r.get("label")) and isinstance(r.get("values"), list) for r in rows):
             return f"{pfx}: rows must be objects with label and values list (max 200)"
+        for i, r in enumerate(rows):
+            hi = r.get("highlight")
+            if hi is not None:
+                if type(hi) is int:
+                    if not (0 <= hi < len(cols)):
+                        return f"{pfx}: rows[{i}].highlight must be 0..{len(cols) - 1}"
+                elif isinstance(hi, list) and all(type(x) is int and 0 <= x < len(cols) for x in hi):
+                    pass
+                else:
+                    return f"{pfx}: rows[{i}].highlight must be column index int or list of ints"
 
     elif el_type in ("WorkstreamList", "WorkstreamGrid"):
         items = props.get("items")
@@ -197,8 +258,16 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
     elif el_type == "Callout":
         if "kind" in props and "tone" not in props:
             return f"{pfx}: use 'tone' (info|ok|warn|bad), not 'kind'"
-        if not _is_str(props.get("text")):
-            return f"{pfx}: requires string text"
+        has_text = _is_str(props.get("text")) and bool(props["text"].strip())
+        items = props.get("items")
+        if items is not None:
+            if err := _opt_str_list(items, "items", 8, pfx):
+                return err
+        has_items = isinstance(items, list) and len(items) > 0
+        if not has_text and not has_items:
+            return f"{pfx}: requires string text or non-empty items list"
+        if "text" in props and props["text"] is not None and not _is_str(props["text"]):
+            return f"{pfx}: text must be a string"
         if "tone" in props and props["tone"] not in _TONES:
             return f"{pfx}: tone must be info|ok|warn|bad"
 
@@ -266,3 +335,59 @@ def validate_ui_spec(
         return None
 
     return walk(root, 0)
+
+
+def audit_front_page_spec(spec: dict[str, Any]) -> list[str]:
+    """Return short editorial warnings for common front-page clutter (non-blocking)."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("elements"), dict):
+        return []
+    elements = spec["elements"]
+    warnings: list[str] = []
+    has_visual = False
+    has_evidence = False
+
+    for el in elements.values():
+        if not isinstance(el, dict):
+            continue
+        etype = el.get("type")
+        props = el.get("props") if isinstance(el.get("props"), dict) else {}
+
+        if etype in ("BarChart", "Diagram", "HtmlWidget"):
+            has_visual = True
+        elif etype in ("Evidence", "FileCard"):
+            has_evidence = True
+        elif etype == "Headline":
+            title = str(props.get("title") or "").strip()
+            thesis = str(props.get("thesis") or "").strip()
+            if len(title.split()) > 16:
+                warnings.append(f"Headline title is {len(title.split())} words; tighten to <= 12 words.")
+            if len(thesis.split()) > 55:
+                warnings.append(f"Headline thesis is {len(thesis.split())} words; tighten to 1-2 short sentences (<= 45 words).")
+            if _SHA_RE.search(thesis):
+                warnings.append("Remove commit hashes from Headline thesis; keep them in local beats.")
+        elif etype in ("MetricStrip", "KPIStrip"):
+            items = props.get("items")
+            if isinstance(items, list):
+                if len(items) > 4:
+                    warnings.append(f"MetricStrip has {len(items)} cards; trim to 3-4 key numbers.")
+                long_vals = [str(it.get("value") or "") for it in items if isinstance(it, dict) and len(str(it.get("value") or "")) > 20]
+                if long_vals:
+                    warnings.append("Shorten long MetricStrip values to <= 16 chars (e.g. '0.4 ms', not multi-range text).")
+        elif etype == "Comparison":
+            cols = props.get("columns") or []
+            rows = props.get("rows") or []
+            if len(cols) >= 2 and len(rows) >= 2:
+                if not any(isinstance(r, dict) and r.get("highlight") is not None for r in rows):
+                    warnings.append("Set row `highlight` (0-based column index or list for ties) on Comparison winners.")
+        elif etype == "Callout":
+            txt = str(props.get("text") or "").strip()
+            items = props.get("items")
+            if not items and len(txt.split()) > 60 and "\n-" not in txt and not txt.startswith("-"):
+                warnings.append("Split long Callout paragraph into 2-4 short bullets using `items: [...]`.")
+
+    if not has_visual:
+        warnings.append("Add a visual (`BarChart` for numbers or `Diagram` for flow) right below MetricStrip.")
+    if has_evidence:
+        warnings.append("Move raw code/file `Evidence` blocks off Page 1 into `--scope local` beats.")
+    return warnings
+

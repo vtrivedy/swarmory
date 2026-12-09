@@ -53,6 +53,22 @@ const workstreamListProps = z.object({
   items: z.array(workstreamItemSchema),
 });
 
+const barItemSchema = z.object({
+  label: z.string(),
+  value: z.number(),
+  display: z.string().optional(),
+  highlight: z.boolean().optional(),
+  tone: z.string().optional(),
+  note: z.string().optional(),
+});
+
+const barPanelSchema = z.object({
+  title: z.string(),
+  unit: z.string().optional(),
+  lower_is_better: z.boolean().optional(),
+  items: z.array(barItemSchema),
+});
+
 export const newsroomCatalog = defineCatalog(schema, {
   components: {
     Stack: {
@@ -115,6 +131,17 @@ export const newsroomCatalog = defineCatalog(schema, {
           .optional(),
       }),
     },
+    BarChart: {
+      description: "Horizontal bar chart or small-multiples panels with direct value labels and winner highlight.",
+      props: z.object({
+        title: z.string().optional(),
+        takeaway: z.string().optional(),
+        unit: z.string().optional(),
+        lower_is_better: z.boolean().optional(),
+        items: z.array(barItemSchema).optional(),
+        panels: z.array(barPanelSchema).optional(),
+      }),
+    },
     Comparison: {
       description: "Restrained editorial comparison table with subtle highlighted cells.",
       props: z.object({
@@ -125,7 +152,7 @@ export const newsroomCatalog = defineCatalog(schema, {
           z.object({
             label: z.string(),
             values: z.array(z.union([z.string(), z.number(), z.null()])),
-            highlight: z.number().optional(),
+            highlight: z.union([z.number(), z.array(z.number())]).optional(),
           })
         ),
       }),
@@ -176,10 +203,11 @@ export const newsroomCatalog = defineCatalog(schema, {
       }),
     },
     Callout: {
-      description: "Restrained left-border editorial note.",
+      description: "Restrained left-border editorial note or short bulleted caveats.",
       props: z.object({
         title: z.string().optional(),
-        text: z.string(),
+        text: z.string().optional(),
+        items: z.array(z.string()).optional(),
         tone: z.enum(["info", "ok", "warn", "bad"]).optional(),
       }),
     },

@@ -35,8 +35,13 @@ export function AuditTrail({ model, onNav }: AuditTrailProps): React.ReactElemen
           Audit trail &amp; raw data
         </span>
         <span className="tnum">
-          {facts.length} note{facts.length === 1 ? "" : "s"} · {events.length}{" "}
-          update{events.length === 1 ? "" : "s"}
+          {model.roomNotes.length > 0
+            ? `${model.roomNotes.length} receipt${model.roomNotes.length === 1 ? "" : "s"} · `
+            : ""}
+          {facts.length > 0
+            ? `${facts.length} fact${facts.length === 1 ? "" : "s"} · `
+            : ""}
+          {events.length} update{events.length === 1 ? "" : "s"}
         </span>
       </button>
 

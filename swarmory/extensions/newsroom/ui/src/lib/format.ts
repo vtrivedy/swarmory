@@ -340,16 +340,49 @@ export function buildModel(params: {
   };
 }
 
+const WS_STOPWORDS = new Set([
+  "track",
+  "beat",
+  "task",
+  "part",
+  "phase",
+  "workstream",
+  "step",
+  "stage",
+  "group",
+  "team",
+  "option",
+  "final",
+  "benchmark",
+  "benchmarks",
+  "audit",
+  "engine",
+  "engines",
+  "the",
+  "and",
+  "for",
+  "with",
+]);
+
 export function inferWsKeywords(ws: WorkstreamItem): string[] {
+  const titleWords = String(ws.title || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !WS_STOPWORDS.has(w))
+    .slice(0, 2);
+  const slugBare = String(ws.slug || "")
+    .toLowerCase()
+    .replace(/^beat[-_]/i, "")
+    .trim();
   const raw = [
     ws.channel ? ws.channel.replace(/^#/, "") : "",
     ...(Array.isArray(ws.tags) ? ws.tags : []),
     ...(Array.isArray(ws.paths) ? ws.paths : []),
-    String(ws.slug || "").replace(/^beat[-_]/i, ""),
-    String(ws.title || "").split(/[^a-zA-Z0-9]+/)[0] || "",
+    slugBare,
+    ...titleWords,
   ]
     .map((x) => String(x).toLowerCase().trim())
-    .filter((x) => x.length >= 2);
+    .filter((x) => x.length >= 2 && !WS_STOPWORDS.has(x));
   return [...new Set(raw)];
 }
 
@@ -424,6 +457,10 @@ export function matchWorkstreamLive(
   const notes = model.roomNotes.filter((n) => {
     const nb = String(n.beat || "").toLowerCase().replace(/^beat[-_]/i, "");
     if (nb && (nb === slugLower || nb === slugBare)) return true;
+    // If note is explicitly filed under another specific beat, don't leak it via fuzzy match
+    if (nb && nb !== "general" && nb !== "benchmarks" && slugBare && !nb.includes(slugBare) && !slugBare.includes(nb)) {
+      return false;
+    }
     if (n.channel && chName && n.channel.replace(/^#/, "").toLowerCase() === chName.toLowerCase()) {
       return true;
     }

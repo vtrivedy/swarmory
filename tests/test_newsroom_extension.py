@@ -201,6 +201,7 @@ def test_newsroom_spec_validator_catalog_and_limits():
     assert set(SPEC_CATALOG) == {
         "Stack", "Headline",
         "MetricStrip", "KPIStrip",
+        "BarChart",
         "Diagram",
         "Comparison",
         "Evidence", "FileCard",
@@ -686,3 +687,121 @@ def test_jobs_extension_room_summary_flows_into_newsroom_room(tmp_path: Path):
         assert summary is not None and summary["passed"] == 1 and summary["total"] == 1
         md = nr.inbox_context("editor", rt.view(viewer_agent="editor")) or ""
         assert "Verification / Harbor Jobs" in md and "tasks/t1" in md and "oracle=PASS(j1" in md
+
+
+def test_barchart_callout_comparison_and_readability_audit(tmp_path: Path):
+    from swarmory.extensions.newsroom.spec import audit_front_page_spec
+
+    clean_spec = {
+        "version": 1,
+        "root": "page",
+        "elements": {
+            "page": {"type": "Stack", "props": {"gap": 20}, "children": ["hero", "metrics", "chart", "cmp", "risks"]},
+            "hero": {
+                "type": "Headline",
+                "props": {
+                    "problem": "Compare three trace engines on speed and disk.",
+                    "title": "Trigram wins speed; Columnar wins disk",
+                    "thesis": "All three passed 16 of 16 checks. Trigram is 3x faster at p99, while Columnar is 9x smaller on disk.",
+                },
+            },
+            "metrics": {
+                "type": "MetricStrip",
+                "props": {
+                    "items": [
+                        {"label": "Exactness", "value": "3 / 3"},
+                        {"label": "Fastest p99", "value": "10.7 ms"},
+                        {"label": "Smallest disk", "value": "3.8 MB"},
+                    ]
+                },
+            },
+            "chart": {
+                "type": "BarChart",
+                "props": {
+                    "title": "Latency and disk size",
+                    "takeaway": "Trigram leads latency; Columnar leads disk.",
+                    "panels": [
+                        {
+                            "title": "Warm p99",
+                            "unit": "ms",
+                            "lower_is_better": True,
+                            "items": [
+                                {"label": "Trigram", "value": 10.7, "highlight": True},
+                                {"label": "SQLite", "value": 25.0},
+                            ],
+                        },
+                        {
+                            "title": "Disk size",
+                            "unit": "MB",
+                            "lower_is_better": True,
+                            "items": [
+                                {"label": "Columnar", "value": 3.8, "highlight": True, "note": "drops tokens"},
+                                {"label": "Trigram", "value": 35.7},
+                            ],
+                        },
+                    ],
+                },
+            },
+            "cmp": {
+                "type": "Comparison",
+                "props": {
+                    "title": "Head-to-head",
+                    "columns": ["Trigram", "Columnar", "SQLite"],
+                    "rows": [
+                        {"label": "Warm p99", "values": ["10.7 ms", "34 ms", "25 ms"], "highlight": 0},
+                        {"label": "Build time", "values": ["3.0 s", "1.8 s", "3.0 s"], "highlight": [0, 2]},
+                    ],
+                },
+            },
+            "risks": {
+                "type": "Callout",
+                "props": {
+                    "tone": "warn",
+                    "title": "Key caveats",
+                    "items": ["Memory is unranked due to runner overhead.", "Columnar omits token counts."],
+                },
+            },
+        },
+    }
+    assert validate_ui_spec(clean_spec) is None
+    assert audit_front_page_spec(clean_spec) == []
+
+    # Invalid BarChart & Comparison highlight bounds
+    bad_bar = {"root": "b", "elements": {"b": {"type": "BarChart", "props": {"items": [{"label": "A", "value": "fast"}]}}}}
+    assert "numeric value" in (validate_ui_spec(bad_bar) or "")
+    bad_cmp = {
+        "root": "c",
+        "elements": {
+            "c": {"type": "Comparison", "props": {"columns": ["A", "B"], "rows": [{"label": "x", "values": [1, 2], "highlight": 5}]}}
+        },
+    }
+    assert "highlight" in (validate_ui_spec(bad_cmp) or "")
+
+    # Dense front page triggers actionable editorial warnings in Editor's inbox
+    dense_spec = {
+        "root": "p",
+        "elements": {
+            "p": {"type": "Stack", "children": ["h", "m", "e"]},
+            "h": {"type": "Headline", "props": {"title": "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen", "thesis": " ".join(["word"] * 60) + " at f60094c0."}},
+            "m": {"type": "MetricStrip", "props": {"items": [{"label": f"M{i}", "value": "0.39 to 0.47 / 10.7 to 12.9 ms"} for i in range(5)]}},
+            "e": {"type": "Evidence", "props": {"content": "def foo(): pass"}},
+        },
+    }
+    assert validate_ui_spec(dense_spec) is None
+    warns = audit_front_page_spec(dense_spec)
+    assert any("Headline thesis" in w for w in warns)
+    assert any("commit hashes" in w for w in warns)
+    assert any("MetricStrip" in w for w in warns)
+    assert any("BarChart" in w for w in warns)
+    assert any("Evidence" in w for w in warns)
+
+    nr = NewsroomExtension(editor="editor")
+    cfg = {"agents": [{"name": "ada", "team": "default"}, {"name": "editor", "team": "default", "role": "editor"}]}
+    with _open_rt(tmp_path, cfg, [nr]) as rt:
+        rt.act("editor", _act_bytes("newsroom.publish", "p-dense", {
+            "slug": "overview", "title": "Dense", "format": "spec", "scope": "global",
+            "body": json.dumps(dense_spec), "pin": True,
+        }))
+        md = nr.inbox_context("editor", rt.view(viewer_agent="editor")) or ""
+        assert "Front-Page Readability Check" in md and "Move raw code/file `Evidence`" in md
+

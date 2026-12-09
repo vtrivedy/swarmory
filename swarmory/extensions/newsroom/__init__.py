@@ -16,7 +16,7 @@ from swarmory.extensions.git import commit_error_refusal, run_git
 from swarmory.paths import check_path
 
 from .room import build_room_snapshot, format_room_markdown
-from .spec import SPEC_CATALOG, validate_ui_spec
+from .spec import SPEC_CATALOG, audit_front_page_spec, validate_ui_spec
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FACT_KINDS = ("metric", "finding", "decision", "risk", "artifact")
@@ -670,15 +670,16 @@ class NewsroomExtension(BaseExtension):
             return "\n".join([
                 "## Newsroom Reporter",
                 "",
-                f"You are a **Newsroom Reporter** investigating beats in the hot path and filing verified local beats for `@{self.editor}`.",
+                f"You are a **Newsroom Reporter** investigating beats in the hot path and filing clear, verified local beats for `@{self.editor}`.",
                 "",
-                "### How to Investigate Your Beat",
+                "### How to Investigate and Write Your Beat",
                 f"1. **Read real evidence, not just summaries:** Start from the Live Room Snapshot in your inbox, then inspect {inspect_clause}. Look at active outputs and worker receipts, not only merged files on `main`.",
                 "2. **Ask workers while context is fresh:** DM or `@mention` workers on your beat to ask why they chose an approach, what failed along the way, and what is still shaky.",
                 "3. **Verify every claim:** Check worker claims against real files, logs, or run outputs. Separate what you verified directly from what a teammate claimed.",
                 "4. **Record dead ends alongside working outputs:** Capture `rejected` tries and caveats so readers see what was ruled out and why.",
-                "5. **File crisp Local Beats:** Publish structured updates with `swarmory act newsroom.publish --slug <beat-slug> --beat <beat-slug> --scope local --format spec|markdown --status live|needs_review|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file <file>`, and log verified facts with `swarmory act newsroom.fact`.",
-                "   - In `--format spec`, use `Stack`, `Headline`, `MetricStrip`, `Diagram` (nodes + edges), `Comparison`, `Evidence` (accepts git `path` or inline `content` without git), `WorkstreamList`, `DataTable`, `Markdown`, `Callout`, or `HtmlWidget`.",
+                "5. **File crisp, scannable Local Beats:** Publish structured updates with `swarmory act newsroom.publish --slug <beat-slug> --beat <beat-slug> --scope local --format spec|markdown --status live|needs_review|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file <file>`, and log verified facts with `swarmory act newsroom.fact`.",
+                "   - Keep paragraphs short (2-3 sentences), use Markdown tables or `BarChart`/`Comparison` for numbers, use bullets for caveats and dead ends, and put raw code excerpts (`Evidence`) here so Page 1 stays clean.",
+                "   - In `--format spec`, use `Stack`, `Headline`, `MetricStrip`, `BarChart`, `Diagram`, `Comparison`, `Evidence` (git `path` or inline `content`), `WorkstreamList`, `DataTable`, `Markdown`, `Callout` (`items` bullets or `text`), or `HtmlWidget`.",
             ])
 
         ep_mins = max(1, int(round(self._epilogue_seconds / 60.0)))
@@ -692,36 +693,40 @@ class NewsroomExtension(BaseExtension):
         return "\n".join([
             "## Newsroom Editor",
             "",
-            "You are the **Newsroom Editor**. Your job is to give a human reader opening this cold a clear, honest front-page briefing: what was built or found, how it works, what evidence backs it, what was tried and ruled out, and what is still risky.",
+            "You are the **Newsroom Editor**. Your job is to give a tired human opening this cold an instant, visual, honest front-page briefing: what was asked, the bottom-line answer, the key numbers in a chart or table, the clickable tracks, and the real caveats.",
             "",
             "### Editorial Rules",
             rep_line,
             "2. **Challenge thin claims in the hot path:** Message Reporters or workers directly to verify shaky results, ask why an option was chosen, and surface caveats while context is fresh.",
             "3. **Handle human steers:** When the human operator sends a steer, update the briefing to answer their question directly with evidence.",
-            "4. **Stay honest about provenance:** Never call something complete or verified unless deterministic evidence proves it. Separate verified results from worker claims.",
-            "5. **Use structured components instead of raw SVG:** Always use `Diagram` (`nodes` + `edges`, `direction: LR|TD`) for architecture or workflow maps instead of hand-coding raw SVG. Only use `HtmlWidget` when the structured components cannot express the view.",
+            "4. **Stay honest about provenance:** Never call something complete or verified unless deterministic evidence proves it. Only flag metrics that are unverified, claimed, or branch-only.",
+            "5. **Design for a 5-second first scan (critical):**",
+            "   - **Tight Hero:** `Headline.problem` = 1 short sentence of what was asked. `Headline.title` = plain-English verdict in **<= 12 words**. `Headline.thesis` = **1-2 short sentences (<= 45 words)** with ZERO git commit hashes.",
+            "   - **Short MetricStrip:** **3-4 cards max**, each `value` short and crisp (`0.4 ms`, `3.8 MB`, `16/16`, never multi-range sentences). Leave `provenance` unset when verified; only set `claimed`/`branch_only`/`attention` for real exceptions.",
+            "   - **Visual above the fold:** Put a **`BarChart`** right under `MetricStrip` whenever comparing numbers across options/engines/models (use `panels` for 2-3 metrics side-by-side, set `highlight: true` on each winner, and state the main takeaway in 1 sentence). Use **`Diagram`** (<= 6 short nodes, no raw SVG) when architecture or flow is the main story.",
+            "   - **Scannable tables:** In `Comparison`, keep cells short and set `highlight` (0-based column index, or `[0, 2]` for ties) on every row with a winner so trade-offs pop at a glance.",
+            "   - **Keep Page 1 clean:** Never put raw code dumps (`Evidence`) or commit-hash audit tables on Page 1. Put code excerpts, full dead-end lists, and deep tables inside `--scope local` beats. Keep `WorkstreamList` summaries to 1 short line + a crisp `metric`.",
+            "   - **Short bulleted caveats:** Use `Callout` with `items: [\"...\", \"...\"]` (**2-4 short bullets**, <= 18 words each) instead of a dense paragraph.",
             "",
             "### Publishing (`--scope global --format spec`)",
             "Publish the Global Front Page with `swarmory act newsroom.publish --slug overview --scope global --format spec --pin --status live|needs_review|decision|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file /tmp/overview.json`.",
             "",
             "Allowed `@json-render` catalog (`{root, elements}`):",
             "- `Stack`: `direction` (`column|row`), `gap` (0..64)",
-            "- `Headline`: `title`, `thesis`, `problem`, `status`, `exceptions`, `where_to_look` (`[{label, slug?, why?}]`)",
-            "- `MetricStrip`: `items` (`[{label, value, detail?, delta?, flag?, provenance?, status?}]`, provenance: `verified|on_main|branch_only|claimed|attention`)",
-            "- `Diagram`: `title`, `takeaway`, `direction` (`LR|TD`), `nodes` (max 10: `{id, label, sublabel?, tone?}`), `edges` (max 20: `{from, to, label?}`)",
-            "- `Comparison`: `title`, `takeaway`, `columns`, `rows` (`[{label, values}]`)",
-            "- `Evidence`: `title`, `takeaway`, `note`, `path` (git) OR inline `content` (works without git), `language`, `max_lines`",
-            "- `WorkstreamList`: `title`, `takeaway`, `items` (`[{slug, title, status, summary, metric?, channel?, tags?, paths?, rejected?}]`)",
-            "- `DataTable`: `title`, `takeaway`, `columns`, `rows` (`[{key: val}]`), `sort_by`, `sort_dir`, `max_rows`",
-            "- `Markdown`: `text` (not `content`)",
-            "- `Callout`: `title`, `text`, `tone` (`info|ok|warn|bad`, not `kind`)",
-            "- `HtmlWidget` (optional): `title`, `takeaway`, `html` or `path`, `height`",
+            "- `Headline`: `problem` (1 sentence), `title` (<= 12 words), `thesis` (1-2 short sentences, no hashes), `status`, `exceptions`, `where_to_look` (optional short beat chips: `[{label, slug}]`)",
+            "- `MetricStrip`: `items` (3-4 short cards: `[{label, value, detail?, delta?, flag?, provenance?}]`; only set provenance/flag for exceptions like `claimed|branch_only|attention`)",
+            "- `BarChart`: `title`, `takeaway`, `unit?`, `lower_is_better?`, `items` (`[{label, value, display?, highlight?, note?}]`) OR `panels` (2-3 side-by-side charts: `[{title, unit?, lower_is_better?, items}]`)",
+            "- `Diagram`: `title`, `takeaway`, `direction` (`LR|TD`), `nodes` (max 6-8: `{id, label, sublabel?, tone?}`), `edges` (`{from, to, label?}`)",
+            "- `Comparison`: `title`, `takeaway`, `columns`, `rows` (`[{label, values, highlight?}]` where `highlight` is 0-based col index or list of ints for ties)",
+            "- `WorkstreamList`: `title`, `takeaway`, `items` (`[{slug, title, status, summary, metric?, channel?, paths?, rejected?}]`)",
+            "- `Callout`: `title`, `tone` (`info|ok|warn|bad`), `items` (preferred: 2-4 short bullets) or `text`",
+            "- `DataTable`, `Evidence` (`path` or inline `content`), `Markdown` (`text`), `HtmlWidget`: prefer inside `--scope local` beats.",
             "",
             "Example spec:",
             "```json",
-            '{"version":1,"root":"page","elements":{"page":{"type":"Stack","props":{"gap":20},"children":["hero","metrics","map","cmp","workstreams","risks"]},"hero":{"type":"Headline","props":{"problem":"1-sentence goal.","title":"Honest bottom line right now","thesis":"2-3 plain sentences explaining what exists, what is verified, and what is still open.","status":"live","where_to_look":[{"label":"Track A","slug":"track-a","why":"Core result and proof."}]}},"metrics":{"type":"MetricStrip","props":{"items":[{"label":"Checks passing","value":"4 of 4","provenance":"verified","detail":"Confirmed in latest run"}]}},"map":{"type":"Diagram","props":{"title":"How the Pieces Fit","takeaway":"Data flows from input to verified output.","direction":"LR","nodes":[{"id":"in","label":"Input","tone":"neutral"},{"id":"core","label":"Core Step","sublabel":"verified","tone":"ok"},{"id":"out","label":"Output","tone":"info"}],"edges":[{"from":"in","to":"core","label":"feeds"},{"from":"core","to":"out","label":"produces"}]}},"cmp":{"type":"Comparison","props":{"title":"Options Compared","columns":["Option A","Option B"],"rows":[{"label":"Result","values":["Passed","Rejected: too slow"]}]}},"workstreams":{"type":"WorkstreamList","props":{"title":"Workstreams","items":[{"slug":"track-a","title":"Track A","status":"done","metric":"4/4 passed","summary":"Plain-English summary of what works and why.","rejected":["Option B: timed out"]}]}},"risks":{"type":"Callout","props":{"tone":"warn","title":"Open Caveats","text":"Honest statement of anything unverified or incomplete."}}}}',
+            '{"version":1,"root":"page","elements":{"page":{"type":"Stack","props":{"gap":20},"children":["hero","metrics","chart","cmp","workstreams","risks"]},"hero":{"type":"Headline","props":{"problem":"Pick the best of three options on speed, size, and exactness.","title":"Option A wins speed; Option B wins size","thesis":"All three options passed every exactness check. Option A is 3x faster at p99, while Option B uses 9x less disk by dropping token counts.","status":"live"}},"metrics":{"type":"MetricStrip","props":{"items":[{"label":"Exactness","value":"3 / 3","detail":"16/16 checks each"},{"label":"Fastest p99","value":"10.7 ms","detail":"Option A"},{"label":"Smallest disk","value":"3.8 MB","detail":"Option B"},{"label":"Memory","value":"Unranked","provenance":"attention","detail":"Harness dominates RSS"}]}},"chart":{"type":"BarChart","props":{"title":"Key trade-offs at a glance","takeaway":"Option A leads latency by 3x; Option B is smallest on disk.","panels":[{"title":"Warm p99 latency","unit":"ms","lower_is_better":true,"items":[{"label":"Option A","value":10.7,"highlight":true},{"label":"Option C","value":25},{"label":"Option B","value":34}]},{"title":"Index size on disk","unit":"MB","lower_is_better":true,"items":[{"label":"Option B","value":3.8,"highlight":true,"note":"no token counts"},{"label":"Option A","value":35.7},{"label":"Option C","value":69.7}]}]}},"cmp":{"type":"Comparison","props":{"title":"Head-to-head summary","columns":["Option A","Option B","Option C"],"rows":[{"label":"Warm p99","values":["10.7 ms","34 ms","25 ms"],"highlight":0},{"label":"Disk size","values":["35.7 MB","3.8 MB","69.7 MB"],"highlight":1},{"label":"Build time","values":["3.0 s","1.8 s","3.1 s"],"highlight":1}]}},"workstreams":{"type":"WorkstreamList","props":{"title":"Deep dives by track","items":[{"slug":"track-a","title":"Track A: Option A","status":"done","metric":"10.7 ms p99","summary":"Fastest queries using bit-sliced posting lists.","rejected":["Uncompressed map: 4x slower build"]}]}},"risks":{"type":"Callout","props":{"tone":"warn","title":"Key caveats","items":["Memory is unranked because the test runner dominates peak RSS.","Option B drops original casing and token counts to save space."]}}}}',
             "```",
-            f"- **Cadence:** Publish an opening edition on Turn 1, update as real work or local beats land, and use the {ep_mins}-minute Final Edition epilogue to synthesize the frozen run and publish `--status final`.",
+            f"- **Cadence:** Publish an opening edition on Turn 1, update as real work or local beats land, fix any Front-Page Readability Check warnings shown in your inbox, and use the {ep_mins}-minute Final Edition epilogue to synthesize the frozen run and publish `--status final`.",
             '- **Record verified facts:** `swarmory act newsroom.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--beat <slug>] [--detail "..."] [--source "..."]`',
         ])
 
@@ -778,7 +783,23 @@ class NewsroomExtension(BaseExtension):
         evs = [e.to_dict() for e in rt.log.iter_events(after=0, limit=5000)]
         ext_summaries = self._collect_sibling_room_summaries(rt, ctx_view)
         snap = build_room_snapshot(Path(rt.folder), summary, evs, ext_summaries=ext_summaries or None)
-        return format_room_markdown(snap)
+        md = format_room_markdown(snap)
+        if self._is_editor(agent, view):
+            global_ifaces = [p for p in self._interfaces.values() if (p.get("scope") or "global") == "global"]
+            if global_ifaces:
+                primary = next((p for p in global_ifaces if p["slug"] == self._pinned), global_ifaces[0])
+                if primary.get("format") == "spec":
+                    raw_body = _read_edition_content(primary, self._resolve_store_path(ctx_view), self.max_bytes)
+                    try:
+                        parsed = json.loads(raw_body)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, dict) and (warns := audit_front_page_spec(parsed)):
+                        md += (
+                            f"\n\n### Front-Page Readability Check ({primary['slug']} v{primary['version']})\n"
+                            + "\n".join(f"- {w}" for w in warns)
+                        )
+        return md
 
     def epilogue_agents(self, rt: Any) -> set[str]:
         return {
@@ -820,8 +841,14 @@ class NewsroomExtension(BaseExtension):
                         f"FINAL EDITION ({mins} min epilogue): All workers and reporters have stopped and the run is frozen. "
                         "Build a clear, honest Final Review page for a human opening this cold:\n"
                         f"1. {inspect_line[0].upper() + inspect_line[1:]} so you explain real substance, verified proof, and rejected tries.\n"
-                        "2. Ensure every major workstream has a self-contained Local Beat (`--scope local --format spec`) with a plain-English walkthrough and concrete `Evidence` excerpts.\n"
-                        "3. Publish your final Global Briefing (`swarmory act newsroom.publish --slug overview --scope global --format spec --status final --pin ...`) with: `Headline` (with `where_to_look` pointing to real Local Beat slugs), `MetricStrip` (honest provenance), a `Diagram` (nodes + edges, not raw SVG), a `Comparison` or `DataTable`, `WorkstreamList` (including rejected tries where relevant), and a `Callout` with honest caveats.\n"
+                        "2. Ensure every major workstream has a self-contained Local Beat (`--scope local --format spec|markdown`) with a clear walkthrough, Markdown/structured tables, dead ends, and code `Evidence`.\n"
+                        "3. Publish a crisp, visual Final Front Page (`swarmory act newsroom.publish --slug overview --scope global --format spec --status final --pin ...`) designed for a 5-second first scan:\n"
+                        "   - `Headline`: 1-sentence `problem`, <= 12-word `title`, 1-2 sentence `thesis` (no commit hashes).\n"
+                        "   - `MetricStrip`: 3-4 short crisp numbers (only flag exceptions, never stamp 'verified' on every card).\n"
+                        "   - Lead visual right under metrics: `BarChart` (`panels` for side-by-side numeric comparisons with `highlight: true` on winners) and/or tight `Diagram` (<= 6 short nodes).\n"
+                        "   - `Comparison`: short cells with `highlight` set on every winning column (or list of cols for ties).\n"
+                        "   - `WorkstreamList`: 1-line summary + crisp `metric` per track (no raw `Evidence` code dumps or commit-hash tables on Page 1).\n"
+                        "   - `Callout`: 2-4 short caveat bullets via `items: [...]`.\n"
                         "When you finish your turn after publishing `--status final`, the run will complete immediately."
                     ),
                 },
@@ -1018,6 +1045,7 @@ __all__ = [
     "NewsroomExtension",
     "SPEC_CATALOG",
     "validate_ui_spec",
+    "audit_front_page_spec",
     "build_room_snapshot",
     "format_room_markdown",
 ]

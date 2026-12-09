@@ -159,6 +159,27 @@ export function LocalSheet({
         </header>
       )}
 
+      {/* Ruled-out attempts summarized cleanly inside the Local Sheet */}
+      {Array.isArray(workstream.rejected) && workstream.rejected.length > 0 && (
+        <section className="rounded-lg border border-[var(--line-subtle)] bg-[var(--surface)]/70 px-4 py-3">
+          <h3 className="mb-1.5 text-[12.5px] font-semibold text-[var(--ink)]">
+            Tried and ruled out ({workstream.rejected.length})
+          </h3>
+          <ul className="space-y-1 pl-4 text-[13px] leading-[1.55] text-[var(--ink-2)] list-disc marker:text-[var(--ink-3)]">
+            {workstream.rejected.map((item, idx) => (
+              <li key={idx}>
+                <InlineRichText
+                  text={String(item)}
+                  knownIssues={model.issueIds}
+                  knownShas={model.knownShas}
+                  onNav={callbacks.navParent}
+                />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {/* Below-the-fold single collapsed raw evidence disclosure */}
       <div className="border-t border-[var(--line)] pt-4">
         <button
