@@ -65,7 +65,7 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
 
 def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
     pkg = Path(package_dir) if package_dir else PACKAGE_DIR
-    image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__"])
+    image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__", "**/node_modules"])
     if kits := next((p for p in (pkg.parent / "kits", pkg / "kits") if p.is_dir()), None):
         image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return image.run_commands(CLI_SHIM_CMD).env({"PYTHONPATH": CODE_DIR})

@@ -11,11 +11,24 @@ SPEC_MAX_DEPTH = 12
 SPEC_MAX_BYTES = 65_536
 
 SPEC_CATALOG = frozenset({
-    "Stack", "Headline", "KPIStrip", "HtmlWidget", "Comparison",
-    "WorkstreamGrid", "DataTable", "FileCard", "Markdown", "Callout",
+    "Stack",
+    "Headline",
+    "MetricStrip",
+    "KPIStrip",
+    "Diagram",
+    "Comparison",
+    "Evidence",
+    "FileCard",
+    "WorkstreamList",
+    "WorkstreamGrid",
+    "DataTable",
+    "Markdown",
+    "Callout",
+    "HtmlWidget",
 })
 _PROVENANCE = frozenset({"verified", "on_main", "branch_only", "claimed", "attention"})
 _TONES = frozenset({"info", "ok", "warn", "bad"})
+_DIAGRAM_TONES = frozenset({"info", "ok", "warn", "bad", "neutral"})
 
 
 def _is_str(v: Any) -> bool:
@@ -35,20 +48,34 @@ def _opt_int(props: dict[str, Any], key: str, lo: int, hi: int, pfx: str) -> str
     return None
 
 
+def _opt_str_list(val: Any, name: str, max_len: int, pfx: str) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, list) or len(val) > max_len or not all(_is_str(x) for x in val):
+        return f"{pfx}: {name} must be a list of at most {max_len} strings"
+    return None
+
+
 def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str | None:
     pfx = f"element {el_id!r} ({el_type})"
     if err := _opt_strs(props, ("title", "takeaway"), pfx):
         return err
+
     if el_type == "Stack":
         if props.get("direction", "column") not in ("column", "row"):
             return f"{pfx}: direction must be 'column' or 'row'"
         if "gap" in props and (type(props["gap"]) not in (int, float) or not (0 <= float(props["gap"]) <= 64)):
             return f"{pfx}: gap must be 0..64"
+
     elif el_type == "Headline":
         if not _is_str(props.get("title")) and not _is_str(props.get("thesis")):
             return f"{pfx}: requires string title or thesis"
         if err := _opt_strs(props, ("problem", "status"), pfx):
             return err
+        exc = props.get("exceptions")
+        if exc is not None and not _is_str(exc):
+            if not isinstance(exc, list) or len(exc) > 10 or not all(_is_str(x) for x in exc):
+                return f"{pfx}: exceptions must be a string or list of at most 10 strings"
         wtl = props.get("where_to_look")
         if wtl is not None:
             if not isinstance(wtl, list) or len(wtl) > 6:
@@ -56,35 +83,90 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
             for i, it in enumerate(wtl):
                 if not isinstance(it, dict) or not _is_str(it.get("label")):
                     return f"{pfx}: where_to_look[{i}] requires string label"
-    elif el_type == "KPIStrip":
+
+    elif el_type in ("MetricStrip", "KPIStrip"):
         items = props.get("items")
         if items is not None:
             if not isinstance(items, list) or len(items) > 8:
-                return f"{pfx}: items must be a list of at most 8 KPIs"
+                return f"{pfx}: items must be a list of at most 8 metrics"
             for i, it in enumerate(items):
                 if not isinstance(it, dict) or not _is_str(it.get("label")) or "value" not in it:
                     return f"{pfx}: items[{i}] requires label and value"
+                if err := _opt_strs(it, ("detail", "delta", "flag", "status"), f"{pfx}.items[{i}]"):
+                    return err
                 if (prov := it.get("provenance")) is not None and prov not in _PROVENANCE:
                     return f"{pfx}: items[{i}].provenance must be verified|on_main|branch_only|claimed|attention"
         elif not props.get("from_facts"):
             return f"{pfx}: set from_facts: true or provide items"
-        if (fk := props.get("fact_kinds")) is not None and (not isinstance(fk, list) or not all(_is_str(x) for x in fk)):
-            return f"{pfx}: fact_kinds must be a list of strings"
+        if err := _opt_str_list(props.get("fact_kinds"), "fact_kinds", 16, pfx):
+            return err
+
+    elif el_type == "Diagram":
+        direction = props.get("direction", "LR")
+        if direction not in ("LR", "TD"):
+            return f"{pfx}: direction must be 'LR' or 'TD'"
+        nodes = props.get("nodes")
+        if not isinstance(nodes, list) or not nodes or len(nodes) > 10:
+            return f"{pfx}: nodes must be a non-empty list of at most 10 items"
+        node_ids: set[str] = set()
+        for i, nd in enumerate(nodes):
+            if not isinstance(nd, dict) or not _is_str(nd.get("id")) or not nd["id"].strip():
+                return f"{pfx}: nodes[{i}] requires non-empty string id"
+            if not _is_str(nd.get("label")) or not nd["label"].strip():
+                return f"{pfx}: nodes[{i}] requires non-empty string label"
+            if nd["id"] in node_ids:
+                return f"{pfx}: duplicate node id {nd['id']!r}"
+            node_ids.add(nd["id"])
+            if err := _opt_strs(nd, ("sublabel",), f"{pfx}.nodes[{i}]"):
+                return err
+            if (tone := nd.get("tone")) is not None and tone not in _DIAGRAM_TONES:
+                return f"{pfx}: nodes[{i}].tone must be info|ok|warn|bad|neutral"
+        edges = props.get("edges")
+        if edges is not None:
+            if not isinstance(edges, list) or len(edges) > 20:
+                return f"{pfx}: edges must be a list of at most 20 items"
+            for i, ed in enumerate(edges):
+                if not isinstance(ed, dict) or not _is_str(ed.get("from")) or not _is_str(ed.get("to")):
+                    return f"{pfx}: edges[{i}] requires string 'from' and 'to'"
+                if ed["from"] not in node_ids:
+                    return f"{pfx}: edges[{i}].from {ed['from']!r} is not a declared node id"
+                if ed["to"] not in node_ids:
+                    return f"{pfx}: edges[{i}].to {ed['to']!r} is not a declared node id"
+                if err := _opt_strs(ed, ("label",), f"{pfx}.edges[{i}]"):
+                    return err
+
     elif el_type == "HtmlWidget":
         if not (_is_str(props.get("html")) and props["html"].strip()) and not (_is_str(props.get("path")) and props["path"].strip()):
             return f"{pfx}: requires inline html or git path"
         if err := _opt_strs(props, ("commit",), pfx) or _opt_int(props, "height", 100, 1400, pfx):
             return err
+
     elif el_type == "Comparison":
         cols, rows = props.get("columns"), props.get("rows")
         if not isinstance(cols, list) or not cols or not all(_is_str(c) for c in cols):
             return f"{pfx}: requires non-empty string list columns"
         if not isinstance(rows, list) or len(rows) > 200 or not all(isinstance(r, dict) and _is_str(r.get("label")) and isinstance(r.get("values"), list) for r in rows):
             return f"{pfx}: rows must be objects with label and values list (max 200)"
-    elif el_type == "WorkstreamGrid":
+
+    elif el_type in ("WorkstreamList", "WorkstreamGrid"):
         items = props.get("items")
-        if not isinstance(items, list) or len(items) > 24 or not all(isinstance(it, dict) and _is_str(it.get("title")) for it in items):
-            return f"{pfx}: requires items list (max 24) with string title"
+        if not isinstance(items, list) or len(items) > 24:
+            return f"{pfx}: requires items list (max 24)"
+        for i, it in enumerate(items):
+            if not isinstance(it, dict) or not _is_str(it.get("title")):
+                return f"{pfx}: items[{i}] requires string title"
+            ipfx = f"{pfx}.items[{i}]"
+            if err := _opt_strs(it, ("slug", "status", "summary", "metric", "channel"), ipfx):
+                return err
+            if err := _opt_str_list(it.get("tags"), "tags", 16, ipfx):
+                return err
+            if err := _opt_str_list(it.get("paths"), "paths", 32, ipfx):
+                return err
+            rej = it.get("rejected")
+            if rej is not None and not _is_str(rej):
+                if not isinstance(rej, list) or len(rej) > 16 or not all(_is_str(x) for x in rej):
+                    return f"{ipfx}: rejected must be a string or list of at most 16 strings"
+
     elif el_type == "DataTable":
         if props.get("schema") is not None or props.get("beat") is not None:
             return f"{pfx}: schema/beat binding is not supported; pass inline rows"
@@ -97,16 +179,21 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
             return err
         if props.get("sort_dir") is not None and props["sort_dir"] not in ("asc", "desc"):
             return f"{pfx}: sort_dir must be 'asc' or 'desc'"
-    elif el_type == "FileCard":
-        if not _is_str(props.get("path")) or not props["path"].strip():
-            return f"{pfx}: requires non-empty string path"
-        if err := _opt_strs(props, ("commit", "note"), pfx) or _opt_int(props, "max_lines", 1, 500, pfx):
+
+    elif el_type in ("Evidence", "FileCard"):
+        has_path = _is_str(props.get("path")) and bool(props["path"].strip())
+        has_content = _is_str(props.get("content")) and bool(props["content"].strip())
+        if not has_path and not has_content:
+            return f"{pfx}: requires non-empty string path or content"
+        if err := _opt_strs(props, ("path", "commit", "note", "content", "language"), pfx) or _opt_int(props, "max_lines", 1, 500, pfx):
             return err
+
     elif el_type == "Markdown":
         if "content" in props and "text" not in props:
             return f"{pfx}: use 'text', not 'content'"
         if not _is_str(props.get("text")):
             return f"{pfx}: requires string text"
+
     elif el_type == "Callout":
         if "kind" in props and "tone" not in props:
             return f"{pfx}: use 'tone' (info|ok|warn|bad), not 'kind'"
@@ -114,6 +201,7 @@ def _check_element_props(el_id: str, el_type: str, props: dict[str, Any]) -> str
             return f"{pfx}: requires string text"
         if "tone" in props and props["tone"] not in _TONES:
             return f"{pfx}: tone must be info|ok|warn|bad"
+
     return None
 
 

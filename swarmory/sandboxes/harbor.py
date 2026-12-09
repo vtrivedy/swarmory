@@ -272,7 +272,7 @@ class HarborSandbox:
     def _get_staged_pkg(self) -> Path:
         if self._pkg_stage_dir is None or not (self._pkg_stage_dir / "swarmory").is_dir():
             self._pkg_stage_dir = Path(tempfile.mkdtemp(prefix="sw-pkg-stage-"))
-            shutil.copytree(PACKAGE_DIR, self._pkg_stage_dir / "swarmory", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+            shutil.copytree(PACKAGE_DIR, self._pkg_stage_dir / "swarmory", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "node_modules"))
         return self._pkg_stage_dir / "swarmory"
 
     def close(self) -> None:

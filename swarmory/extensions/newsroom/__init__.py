@@ -1,7 +1,8 @@
-"""Standalone opt-in Newsroom extension (`newsroom`): hot-path explainability, editioned Gen UI, and Live Room Snapshots."""
+"""Standalone opt-in Newsroom extension (`newsroom`): hot-path explainability, Reporters, receipts, editioned Gen UI, and Live Room Snapshots."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import json
 from pathlib import Path
 import re
@@ -19,25 +20,45 @@ from .spec import SPEC_CATALOG, validate_ui_spec
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FACT_KINDS = ("metric", "finding", "decision", "risk", "artifact")
+NOTE_STATUSES = ("trying", "done", "rejected", "blocked")
 INTERFACE_FORMATS = ("spec", "markdown", "html")
 INTERFACE_SCOPES = ("global", "local")
 REVIEW_STATUSES = ("live", "needs_review", "decision", "final")
 ATTENTION_STATUSES = frozenset({"needs_review", "decision", "final"})
 MAX_INLINE_BODY_BYTES = 65536
 MAX_HISTORY_PER_SLUG = 32
+MAX_NOTES = 200
 
 _SILENT_NEWSROOM_KINDS = frozenset({
     "a.newsroom.publish",
-    "newsroom.published",
     "a.newsroom.fact",
     "newsroom.fact_recorded",
+    "a.newsroom.note",
 })
-_EDITOR_WAKE_KINDS = frozenset({
+_EDITORIAL_WAKE_KINDS = frozenset({
     "git.landed",
     "git.conflict",
     "a.issues.open",
     "a.issues.close",
 })
+_ISSUES_MUTATION_KINDS = frozenset({
+    "a.issues.open",
+    "a.issues.claim",
+    "a.issues.claim_next",
+    "a.issues.close",
+    "a.issues.reopen",
+    "a.issues.release",
+})
+_ASSET_MEDIA_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+}
 
 
 def _read_git_blob_checked(
@@ -77,7 +98,7 @@ def _read_edition_content(item: dict[str, Any], store_path: Path | None, max_byt
 
 
 class NewsroomExtension(BaseExtension):
-    """Opt-in Newsroom extension: grounded facts, versioned Global/Local Review pages, editor routing, and epilogue."""
+    """Opt-in Newsroom extension: worker receipts, Reporter local beats, Editor synthesis, and live Review UI."""
 
     name = "newsroom"
     needs: tuple[str, ...] = ()
@@ -87,30 +108,39 @@ class NewsroomExtension(BaseExtension):
     def __init__(
         self,
         editor: str = "editor",
+        reporters: Iterable[str] = (),
         epilogue_seconds: float = 300.0,
         cooldown_ticks: int = 2,
         max_interfaces: int = 32,
         max_facts: int = 128,
+        max_notes: int = MAX_NOTES,
         max_bytes: int = 262144,
         store_path: str | Path | None = None,
         **_ignored: Any,
     ) -> None:
         self.editor = str(editor or "editor")
+        if isinstance(reporters, str):
+            self.reporters: tuple[str, ...] = (reporters.strip(),) if reporters.strip() else ()
+        else:
+            self.reporters = tuple(str(r).strip() for r in (reporters or ()) if str(r).strip())
         self._epilogue_seconds = max(0.0, float(epilogue_seconds))
         self.cooldown_ticks = max(0, int(cooldown_ticks))
         self.max_interfaces = max(1, int(max_interfaces))
         self.max_facts = max(1, int(max_facts))
+        self.max_notes = max(1, int(max_notes))
         self.max_bytes = max(1, int(max_bytes))
         self._store_path: Path | None = Path(store_path) if store_path else None
 
         self._interfaces: dict[str, dict[str, Any]] = {}
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._facts: dict[str, dict[str, Any]] = {}
+        self._notes: list[dict[str, Any]] = []
         self._pinned: str | None = None
 
         self._editors: set[str] = set()
-        self._last_editor_tick: dict[str, int] = {}
-        self._last_editor_seq: dict[str, int] = {}
+        self._reporters: set[str] = set(self.reporters)
+        self._last_editorial_tick: dict[str, int] = {}
+        self._last_editorial_seq: dict[str, int] = {}
         self._immediate_seq: dict[str, int] = {}
 
         self.actions = {
@@ -122,6 +152,14 @@ class NewsroomExtension(BaseExtension):
                 "detail": ("opt", ("str", 2000)),
                 "source": ("opt", ("str", 256)),
                 "beat": ("opt", ("str", 64)),
+            },
+            "newsroom.note": {
+                "beat": ("str", 64),
+                "what": ("str", 500),
+                "why": ("str", 500),
+                "proof": ("str", 300),
+                "caveat": ("opt", ("str", 400)),
+                "status": ("opt", ("enum", NOTE_STATUSES)),
             },
             "newsroom.publish": {
                 "slug": ("str", 64),
@@ -178,6 +216,51 @@ class NewsroomExtension(BaseExtension):
                 out.add(str(name))
         return out
 
+    def _is_reporter(self, agent: str | dict[str, Any], view_or_rt: Any = None) -> bool:
+        if isinstance(agent, dict):
+            name = str(agent.get("name") or "")
+            if name in self.reporters or agent.get("role") == "reporter":
+                return True
+        else:
+            name = str(agent or "")
+            if name in self.reporters:
+                return True
+        if not name:
+            return False
+        if name in self._reporters:
+            return True
+        if view_or_rt is not None:
+            role_fn = getattr(view_or_rt, "agent_role", None)
+            if callable(role_fn) and role_fn(name) == "reporter":
+                return True
+            rt = getattr(view_or_rt, "_rt", view_or_rt)
+            agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
+            if isinstance(agents_map, dict):
+                info = agents_map.get(name)
+                if isinstance(info, dict) and info.get("role") == "reporter":
+                    return True
+        return False
+
+    def _reporter_names(self, view_or_rt: Any) -> set[str]:
+        out: set[str] = set()
+        rt = getattr(view_or_rt, "_rt", view_or_rt)
+        agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
+        if isinstance(agents_map, dict):
+            for name, info in agents_map.items():
+                if name in self.reporters or name in self._reporters or (isinstance(info, dict) and info.get("role") == "reporter"):
+                    out.add(str(name))
+            return out
+        for name in (getattr(view_or_rt, "agents", None) or ()):
+            if self._is_reporter(str(name), view_or_rt):
+                out.add(str(name))
+        return out
+
+    def _is_editorial(self, agent: str | dict[str, Any], view_or_rt: Any = None) -> bool:
+        return self._is_editor(agent, view_or_rt) or self._is_reporter(agent, view_or_rt)
+
+    def _editorial_names(self, view_or_rt: Any) -> set[str]:
+        return self._editor_names(view_or_rt) | self._reporter_names(view_or_rt)
+
     def _resolve_store_path(self, view: RunView) -> Path | None:
         if self._store_path is not None:
             return self._store_path
@@ -193,11 +276,18 @@ class NewsroomExtension(BaseExtension):
         return None
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
-        if self._is_editor(act.by, view):
+        if self._is_editorial(act.by, view):
+            role_lbl = "editor" if self._is_editor(act.by, view) else "reporter"
             if view.is_isolated and not act.kind.startswith("a.newsroom."):
-                return Refusal("unauthorized_action", "isolated editor may only run newsroom actions", 403)
-            if act.kind in ("a.issues.open", "a.issues.claim", "a.issues.claim_next", "a.issues.close", "a.issues.reopen", "a.issues.release"):
-                return Refusal("unauthorized_action", "editor observes and comments but cannot open, claim, or close issues", 403)
+                return Refusal("unauthorized_action", f"isolated {role_lbl} may only run newsroom actions", 403)
+            if act.kind in _ISSUES_MUTATION_KINDS:
+                return Refusal("unauthorized_action", f"{role_lbl} observes and comments but cannot open, claim, or close issues", 403)
+
+        if act.kind == "a.newsroom.note":
+            beat = act.body["beat"]
+            if not SLUG_RE.match(beat):
+                return Refusal("bad_schema", f"invalid beat slug {beat!r}; use lowercase [a-z0-9][a-z0-9_-]*")
+            return None
 
         if act.kind == "a.newsroom.fact":
             b = act.body
@@ -292,6 +382,26 @@ class NewsroomExtension(BaseExtension):
         return None
 
     def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
+        if ev.kind == "a.newsroom.note":
+            b = ev.body
+            return [
+                EmittedEvent(
+                    kind="newsroom.note_recorded",
+                    key=f"newsroom-note:{ev.seq}",
+                    team=ev.team,
+                    on=ev.seq,
+                    body={
+                        "beat": b["beat"],
+                        "status": b.get("status") or "done",
+                        "what": b["what"],
+                        "why": b["why"],
+                        "proof": b["proof"],
+                        "caveat": b.get("caveat"),
+                        "by": ev.by,
+                    },
+                )
+            ]
+
         if ev.kind == "a.newsroom.fact":
             b = ev.body
             prev = self._facts.get(b["id"])
@@ -350,34 +460,67 @@ class NewsroomExtension(BaseExtension):
                 str(a["name"]) for a in (b.get("agents") or ())
                 if isinstance(a, dict) and a.get("name") and (a["name"] == self.editor or a.get("role") == "editor")
             }
+            self._reporters = {
+                str(a["name"]) for a in (b.get("agents") or ())
+                if isinstance(a, dict) and a.get("name") and (a["name"] in self.reporters or a.get("role") == "reporter")
+            }
         elif kind == "op.add":
             ag = b.get("agent")
-            if isinstance(ag, dict) and ag.get("name") and (ag["name"] == self.editor or ag.get("role") == "editor"):
-                self._editors.add(str(ag["name"]))
+            if isinstance(ag, dict) and ag.get("name"):
+                aname = str(ag["name"])
+                if aname == self.editor or ag.get("role") == "editor":
+                    self._editors.add(aname)
+                if aname in self.reporters or ag.get("role") == "reporter":
+                    self._reporters.add(aname)
         elif kind == "op.remove":
             if rem := b.get("agent"):
                 self._editors.discard(str(rem))
+                self._reporters.discard(str(rem))
+
+        editors_now = self._editors | {self.editor}
+        editorial_now = editors_now | self._reporters | set(self.reporters)
 
         if kind == "sys.turn.end":
             ag_name = str(b.get("agent") or ev.by or "")
-            if ag_name and (ag_name == self.editor or ag_name in self._editors):
-                self._last_editor_tick[ag_name] = ev.tick
-                self._last_editor_seq[ag_name] = ev.seq
-        elif kind.startswith("a.") and ev.by and (ev.by == self.editor or ev.by in self._editors):
-            self._last_editor_tick[ev.by] = ev.tick
-            self._last_editor_seq[ev.by] = ev.seq
+            if ag_name and ag_name in editorial_now:
+                self._last_editorial_tick[ag_name] = ev.tick
+                self._last_editorial_seq[ag_name] = ev.seq
+        elif kind.startswith("a.") and ev.by and ev.by in editorial_now:
+            self._last_editorial_tick[ev.by] = ev.tick
+            self._last_editorial_seq[ev.by] = ev.seq
 
-        editors_now = self._editors | {self.editor}
         if kind == "op.steer":
-            targets = (ev.to,) if (ev.to and ev.to in editors_now) else tuple(editors_now) if ev.to in (None, "all") else ()
+            targets = (ev.to,) if (ev.to and ev.to in editorial_now) else tuple(editorial_now) if ev.to in (None, "all") else ()
             for ed in targets:
                 self._immediate_seq[ed] = ev.seq
         elif kind == "newsroom.final_edition":
             targets = (ev.to,) if (ev.to and ev.to in editors_now) else tuple(editors_now)
             for ed in targets:
                 self._immediate_seq[ed] = ev.seq
-        elif kind == "a.channels.send" and ev.to and ev.to in editors_now and ev.to != ev.by:
-            self._immediate_seq[ev.to] = ev.seq
+        elif kind == "a.channels.send":
+            if ev.to and ev.to in editorial_now and ev.to != ev.by:
+                self._immediate_seq[ev.to] = ev.seq
+            else:
+                _broadcast, mentions = parse_mentions(str(b.get("text") or ""))
+                for ed in editorial_now:
+                    if ed != ev.by and ed in mentions:
+                        self._immediate_seq[ed] = ev.seq
+
+        if kind == "newsroom.note_recorded":
+            self._notes.append({
+                "beat": b.get("beat") or "general",
+                "status": b.get("status") or "done",
+                "what": b.get("what") or "",
+                "why": b.get("why") or "",
+                "proof": b.get("proof") or "",
+                "caveat": b.get("caveat"),
+                "by": b.get("by") or ev.by,
+                "seq": ev.seq,
+                "ts": ev.ts,
+            })
+            if len(self._notes) > self.max_notes:
+                del self._notes[:-self.max_notes]
+            return
 
         if kind == "newsroom.fact_recorded" and (fid := b.get("id")):
             prev = self._facts.get(fid)
@@ -424,112 +567,163 @@ class NewsroomExtension(BaseExtension):
             if b.get("pin") is True or self._pinned is None or (scope == "global" and (self._interfaces.get(self._pinned, {}).get("scope") or "global") != "global"):
                 self._pinned = slug
 
+    def _cross_team_topics(self, ev: Event, view: RunView, targets: tuple[str, ...]) -> tuple[str, ...] | None:
+        if not view.is_isolated and ev.team and any(view.team(e) != ev.team for e in targets):
+            return tuple(dict.fromkeys((f"team:{ev.team}", *(f"agent:{e}" for e in targets))))
+        return None
+
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         kind = ev.kind
         if kind in _SILENT_NEWSROOM_KINDS:
             return RouteDirective(wake_topics=(), suppress_wake=True)
 
-        editors = tuple(sorted(e for e in self._editor_names(view) if e in view.agents and e != ev.by))
+        actor = str(ev.body.get("by") or ev.by or "") if kind in ("newsroom.note_recorded", "newsroom.published", "git.landed", "git.conflict") else str(ev.by or "")
+        editors = tuple(sorted(e for e in self._editor_names(view) if e in view.agents and e != actor))
+        editorial = tuple(sorted(e for e in self._editorial_names(view) if e in view.agents and e != actor))
+
         if kind == "newsroom.final_edition":
             targets = (ev.to,) if (ev.to and ev.to in view.agents) else editors
             if targets:
                 return RouteDirective(topics=tuple(f"agent:{e}" for e in targets), wake_topics=(), wake_agents=targets)
             return None
 
-        if not editors or self._is_editor(ev.by, view):
+        if kind == "newsroom.note_recorded":
+            if editorial:
+                topics = self._cross_team_topics(ev, view, editorial)
+                return RouteDirective(topics=topics, wake_topics=(), wake_agents=editorial)
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+
+        if kind == "newsroom.published":
+            if (ev.body.get("scope") or "global") == "local" and editors:
+                topics = self._cross_team_topics(ev, view, editors)
+                return RouteDirective(topics=topics, wake_topics=(), wake_agents=editors)
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+
+        if not editorial:
             return None
 
         if kind == "op.steer":
-            if ev.to in editors:
+            if ev.to in editorial:
                 return RouteDirective(wake_agents=(ev.to,))
             if ev.to in (None, "all"):
                 all_topics = tuple(f"team:{t}" for t in view.teams) if view.is_isolated else ("all",)
-                return RouteDirective(wake_topics=all_topics, wake_agents=editors)
+                return RouteDirective(wake_topics=all_topics, wake_agents=editorial)
             return None
 
         if kind == "a.channels.send":
-            if ev.to in editors:
+            if ev.to in editorial:
                 return RouteDirective(wake_agents=(ev.to,))
             broadcast, mentions = parse_mentions(str(ev.body.get("text") or ""))
-            mentioned_eds = tuple(e for e in editors if broadcast or e in mentions)
-            if mentioned_eds:
-                return RouteDirective(wake_agents=mentioned_eds)
+            mentioned_ed = tuple(e for e in editorial if broadcast or e in mentions)
+            if mentioned_ed:
+                return RouteDirective(wake_agents=mentioned_ed)
             return None
 
-        if kind in _EDITOR_WAKE_KINDS:
-            topics: tuple[str, ...] | None = None
-            if not view.is_isolated and ev.team:
-                cross_team = any(view.team(e) != ev.team for e in editors)
-                if cross_team:
-                    topics = tuple(dict.fromkeys((f"team:{ev.team}", *(f"agent:{e}" for e in editors))))
+        if kind in _EDITORIAL_WAKE_KINDS:
+            topics = self._cross_team_topics(ev, view, editorial)
             if kind == "a.issues.open":
                 base_wake = (f"team:{ev.team}",) if ev.team else ("all",)
-                return RouteDirective(topics=topics, wake_topics=base_wake, wake_agents=editors)
-            return RouteDirective(topics=topics, wake_agents=editors)
+                return RouteDirective(topics=topics, wake_topics=base_wake, wake_agents=editorial)
+            return RouteDirective(topics=topics, wake_agents=editorial)
 
         return None
 
     def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None:
-        if not self._is_editor(agent, view):
+        if not self._is_editorial(agent, view):
             return view.tick
         if view.turn(agent) == 0:
             return view.tick
-        if self._immediate_seq.get(agent, 0) > self._last_editor_seq.get(agent, 0):
+        if self._immediate_seq.get(agent, 0) > self._last_editorial_seq.get(agent, 0):
             return view.tick
-        if self.cooldown_ticks > 0 and (last_tick := self._last_editor_tick.get(agent)) is not None:
+        if self.cooldown_ticks > 0 and (last_tick := self._last_editorial_tick.get(agent)) is not None:
             return max(view.tick, last_tick + self.cooldown_ticks)
         return view.tick
 
-    def guide_section(self, agent: dict[str, Any] | str, view: RunView | None) -> str | None:
-        if not self._is_editor(agent, view):
-            return (
-                "## Newsroom\n\n"
-                f"- `@{self.editor}` maintains a live Review page for human readers; brief `@{self.editor}` (or DM `--to {self.editor}`) when milestones land, key decisions are made, or something fails.\n"
-                f"- Answer follow-up questions from `@{self.editor}` concisely with real evidence; you may also log facts via `swarmory act newsroom.fact` or deep dives via `swarmory act newsroom.publish --scope local`."
-            )
-
-        inspect_bits: list[str] = []
+    def _inspect_clause(self, view: RunView | None) -> str:
+        bits: list[str] = []
         if view is not None and view.has_ext("git"):
-            inspect_bits.append("actual files on the main branch (`git fetch origin && git show origin/main:<path>` or `git pull --rebase`)")
+            bits.append("actual files across active worker branches and trunk")
         if view is not None and view.has_ext("jobs"):
-            inspect_bits.append("job results and logs (`swarmory read jobs`)")
+            bits.append("job results and logs (`swarmory read jobs`)")
         if view is not None and view.has_ext("verify"):
-            inspect_bits.append("verification scores (`swarmory read verify`)")
-        inspect_clause = ", ".join(inspect_bits) if inspect_bits else "actual deliverables, outputs, and shared state"
-        ep_mins = max(1, int(round(self._epilogue_seconds / 60.0)))
+            bits.append("verification scores (`swarmory read verify`)")
+        bits.append("worker `newsroom.note` receipts and real outputs")
+        return ", ".join(bits)
 
-        lines = [
-            "## Newsroom Review Interface",
+    def guide_section(self, agent: dict[str, Any] | str, view: RunView | None) -> str | None:
+        reporters_list = sorted(self._reporter_names(view)) if view is not None else list(self.reporters)
+
+        if not self._is_editorial(agent, view):
+            rep_note = f" and reporters ({', '.join(f'@{r}' for r in reporters_list)})" if reporters_list else ""
+            return "\n".join([
+                "## Newsroom",
+                "",
+                f"Explaining your work is part of the job. `@{self.editor}`{rep_note} turns your receipts into a live Review page for human readers.",
+                "1. State intent before starting or pivoting: what you are trying, why, and how you will know if it worked.",
+                '2. Leave a short receipt at every milestone or dead end with `swarmory act newsroom.note --beat <track> --status trying|done|rejected|blocked --what "..." --why "..." --proof "..." [--caveat "..."]` (works with or without git).',
+                f"3. Answer Reporter and `@{self.editor}` questions directly and honestly while context is fresh, including weak spots and failed tries.",
+            ])
+
+        inspect_clause = self._inspect_clause(view)
+
+        if self._is_reporter(agent, view) and not self._is_editor(agent, view):
+            return "\n".join([
+                "## Newsroom Reporter",
+                "",
+                f"You are a **Newsroom Reporter** investigating beats in the hot path and filing verified local beats for `@{self.editor}`.",
+                "",
+                "### How to Investigate Your Beat",
+                f"1. **Read real evidence, not just summaries:** Start from the Live Room Snapshot in your inbox, then inspect {inspect_clause}. Look at active outputs and worker receipts, not only merged files on `main`.",
+                "2. **Ask workers while context is fresh:** DM or `@mention` workers on your beat to ask why they chose an approach, what failed along the way, and what is still shaky.",
+                "3. **Verify every claim:** Check worker claims against real files, logs, or run outputs. Separate what you verified directly from what a teammate claimed.",
+                "4. **Record dead ends alongside working outputs:** Capture `rejected` tries and caveats so readers see what was ruled out and why.",
+                "5. **File crisp Local Beats:** Publish structured updates with `swarmory act newsroom.publish --slug <beat-slug> --beat <beat-slug> --scope local --format spec|markdown --status live|needs_review|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file <file>`, and log verified facts with `swarmory act newsroom.fact`.",
+                "   - In `--format spec`, use `Stack`, `Headline`, `MetricStrip`, `Diagram` (nodes + edges), `Comparison`, `Evidence` (accepts git `path` or inline `content` without git), `WorkstreamList`, `DataTable`, `Markdown`, `Callout`, or `HtmlWidget`.",
+            ])
+
+        ep_mins = max(1, int(round(self._epilogue_seconds / 60.0)))
+        has_reporters = bool(reporters_list)
+        rep_line = (
+            f"1. **Synthesize Reporters' local beats and ground truth:** Read the Local Beats from {', '.join(f'`@{r}`' for r in reporters_list)} alongside the Live Room Snapshot, then inspect {inspect_clause} whenever a claim looks thin."
+            if has_reporters
+            else f"1. **Start from ground truth and inspect real work:** Read the Live Room Snapshot in your inbox, then inspect {inspect_clause} so you explain real substance, not just counts."
+        )
+
+        return "\n".join([
+            "## Newsroom Editor",
             "",
-            "You are the **Newsroom Editor & Reporter** for this swarm, bringing **explainability into the hot path** while teammates work. The swarm runs autonomously and never blocks on humans. Your job is **clear human comprehension and honest disclosure**: inspect what the swarm actually produced, interview teammates mid-run, and publish a self-contained Global Review page plus a visual map and deep-dive Local Beats so a human opening this cold immediately understands **what was built or discovered, how it works, what evidence backs it, and what to trust**.",
+            "You are the **Newsroom Editor**. Your job is to give a human reader opening this cold a clear, honest front-page briefing: what was built or found, how it works, what evidence backs it, what was tried and ruled out, and what is still risky.",
             "",
-            "### Theory of Mind (Build for a Reader Opening This Cold)",
-            "Before and after every publish, re-read your output as a human who knows only the mission goal, not what is inside the workspace, not what internal slugs or IDs mean, and not your chat history:",
-            "- **Explain substance, not just process telemetry:** Status counts (`2/2 landed`, `5/6 checks passed`) are the headline, not the whole briefing. Explain **what each deliverable or finding actually is**: what it does or measures, how it works, key design choices and parameters, and how the pieces fit together.",
-            f"- **Inspect the real artifacts yourself:** The Live Room Snapshot is your index, not a substitute for reading the work. Whenever a deliverable lands or matures, and always in the Final Edition, read the {inspect_clause}. Never punt with \"I haven't inspected X\" when you can read it yourself.",
-            "- **Never spin or inflate results (Alignment Rule):** Never write \"complete\", \"verified\", or \"mission accomplished\" unless deterministic evidence in the Live Room Snapshot and your own inspection prove it. Separate what you verified directly from what a teammate claimed.",
-            "- **Build a map plus drill-downs so humans can explore:**",
-            "  1. **Visual Map (`HtmlWidget`):** At major milestones and always in the Final Edition, include a crisp, self-contained HTML/SVG visual map (`HtmlWidget`, `height: 340..460`) showing what was produced, how the pieces fit together, and their verification state. Use clean typography, inline SVG/CSS only, and zero external network calls.",
-            "  2. **Side-by-Side Breakdown (`Comparison` or `DataTable`):** Contrast deliverables or approaches cleanly (what each does, key design or config details, verified results, and open caveats).",
-            "  3. **Always-Present `WorkstreamGrid` + Deep-Dive Local Beats (`--scope local`):** Never drop `WorkstreamGrid` in later or final editions, and ensure every `where_to_look` slug matches both a `WorkstreamGrid` card and a published `--scope local --format spec` Beat. Each Local Beat should stand alone: plain-English walkthrough, key decisions and why, concrete excerpts (`FileCard` where applicable), and exact verification findings.",
+            "### Editorial Rules",
+            rep_line,
+            "2. **Challenge thin claims in the hot path:** Message Reporters or workers directly to verify shaky results, ask why an option was chosen, and surface caveats while context is fresh.",
+            "3. **Handle human steers:** When the human operator sends a steer, update the briefing to answer their question directly with evidence.",
+            "4. **Stay honest about provenance:** Never call something complete or verified unless deterministic evidence proves it. Separate verified results from worker claims.",
+            "5. **Use structured components instead of raw SVG:** Always use `Diagram` (`nodes` + `edges`, `direction: LR|TD`) for architecture or workflow maps instead of hand-coding raw SVG. Only use `HtmlWidget` when the structured components cannot express the view.",
             "",
-            "### Hot-Path Reporting Workflow",
-            "1. **Start from the Live Room Snapshot, then Inspect Substance:** Every wake prompt automatically includes the **Live Room Snapshot** (deterministic repo/branch state, verification summaries, teammate activity, and exact changes since your last edition). Check `swarmory read newsroom` if you need your prior published pages, then read the real deliverables so your briefing explains substance.",
-            "2. **Interview Teammates Mid-Run (Hot Path):** Actively DM (`--to <agent>`) or `@mention` teammates while they work to ask why they chose an approach over alternatives, what surprised them in the results, or what failed and why. Capture their answers in the Global Briefing and Local Beats.",
-            "3. **Organize Around 2 to 6 Workstreams (Zero Dead Links):** In `WorkstreamGrid`, give each card a stable `slug` (e.g. `beat-alpha`), `title`, `status`, `metric`, `summary`, and optional `paths`/`channel`/`tags` so the viewer links that card to live files, commits, issues, and discussion, and publish a matching `--slug beat-alpha --scope local --format spec` deep dive.",
-            "4. **Label Provenance Honestly in `KPIStrip`:** On each KPI item, set `provenance` to `verified` | `on_main` | `branch_only` | `claimed` | `attention`.",
-            "5. **Declarative `--format spec` (10-Component Catalog):**",
-            "   - Publish the Global Front Page with `--slug overview --scope global --format spec --pin --body-file /tmp/overview.json`. Example structure:",
-            "   ```json",
-            '   {"version":1,"root":"page","elements":{"page":{"type":"Stack","props":{"gap":20},"children":["hero","kpis","map","comp","workstreams","risks"]},"hero":{"type":"Headline","props":{"problem":"1-sentence mission goal and constraints.","title":"Honest bottom line right now","thesis":"2-3 plain sentences explaining what was built or discovered, what is verified, and any real gaps.","status":"leading","where_to_look":[{"label":"Workstream A","slug":"beat-a","why":"What it is and why to inspect it."}]}},"kpis":{"type":"KPIStrip","props":{"items":[{"label":"Deliverables landed","value":"2 of 2","provenance":"on_main","detail":"Brief verified detail"}]}},"map":{"type":"HtmlWidget","props":{"title":"Map of the Work","takeaway":"How the deliverables, architecture, and evidence fit together.","height":360,"html":"<div style=\\"font-family:system-ui;padding:16px\\">...clean inline SVG/HTML diagram...</div>"}},"comp":{"type":"Comparison","props":{"title":"Deliverables at a Glance","columns":["Workstream A","Workstream B"],"rows":[{"label":"What it does","values":["...","..."]},{"label":"Key design and config","values":["...","..."]},{"label":"Evidence and status","values":["...","..."]}]}},"workstreams":{"type":"WorkstreamGrid","props":{"title":"Explore Each Workstream","items":[{"slug":"beat-a","title":"Workstream A","status":"done","metric":"Key verified metric","paths":["src/module_a/"],"summary":"Plain-English explanation of what it does, how it works, and verification state."}]}},"risks":{"type":"Callout","props":{"tone":"warn","title":"Open Gaps and Caveats","text":"Honest statement of anything unverified, incomplete, or risky."}}}}',
-            "   ```",
-            "   - Allowed components (10): `Stack`, `Headline`, `KPIStrip` (`items` with `label`, `value`, `provenance?`, `detail?`), `HtmlWidget` (`title`, `takeaway`, `html` or `path`, `height`), `Comparison` (`columns`, `rows: [{label, values}]`), `WorkstreamGrid` (`items` with `slug`, `title`, `status`, `metric`, `summary`, `channel?`, `tags?`, `paths?`), `DataTable` (`columns`, `rows: [{key: val}]`), `FileCard` (`path`, `title`, `takeaway`, `max_lines?`), `Markdown` (`text` — not `content`), `Callout` (`tone`: `info|ok|warn|bad` — not `kind`, `text`).",
-            f"   - **Cadence:** Publish a crisp Opening Edition on Turn 1, update as real work lands (reading new artifacts and interviewing teammates), and use the {ep_mins}-minute Final Edition epilogue to inspect the frozen deliverables deeply and publish both per-workstream Local Beats (`--scope local`) and the Final Global Briefing (`--status final`).",
-            "6. **Commands:**",
-            '   - Publish page: `swarmory act newsroom.publish --slug overview --title "<Title>" --format spec|markdown|html --scope global|local --status live|needs_review|decision|final --summary "<1-line takeaway>" --delta "<what changed>" --body-file <local-file> [--pin]`',
-            '   - Record verified fact: `swarmory act newsroom.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--beat <slug>] [--detail "..."] [--source "commit:<sha>"]`',
-        ]
-        return "\n".join(lines)
+            "### Publishing (`--scope global --format spec`)",
+            "Publish the Global Front Page with `swarmory act newsroom.publish --slug overview --scope global --format spec --pin --status live|needs_review|decision|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file /tmp/overview.json`.",
+            "",
+            "Allowed `@json-render` catalog (`{root, elements}`):",
+            "- `Stack`: `direction` (`column|row`), `gap` (0..64)",
+            "- `Headline`: `title`, `thesis`, `problem`, `status`, `exceptions`, `where_to_look` (`[{label, slug?, why?}]`)",
+            "- `MetricStrip`: `items` (`[{label, value, detail?, delta?, flag?, provenance?, status?}]`, provenance: `verified|on_main|branch_only|claimed|attention`)",
+            "- `Diagram`: `title`, `takeaway`, `direction` (`LR|TD`), `nodes` (max 10: `{id, label, sublabel?, tone?}`), `edges` (max 20: `{from, to, label?}`)",
+            "- `Comparison`: `title`, `takeaway`, `columns`, `rows` (`[{label, values}]`)",
+            "- `Evidence`: `title`, `takeaway`, `note`, `path` (git) OR inline `content` (works without git), `language`, `max_lines`",
+            "- `WorkstreamList`: `title`, `takeaway`, `items` (`[{slug, title, status, summary, metric?, channel?, tags?, paths?, rejected?}]`)",
+            "- `DataTable`: `title`, `takeaway`, `columns`, `rows` (`[{key: val}]`), `sort_by`, `sort_dir`, `max_rows`",
+            "- `Markdown`: `text` (not `content`)",
+            "- `Callout`: `title`, `text`, `tone` (`info|ok|warn|bad`, not `kind`)",
+            "- `HtmlWidget` (optional): `title`, `takeaway`, `html` or `path`, `height`",
+            "",
+            "Example spec:",
+            "```json",
+            '{"version":1,"root":"page","elements":{"page":{"type":"Stack","props":{"gap":20},"children":["hero","metrics","map","cmp","workstreams","risks"]},"hero":{"type":"Headline","props":{"problem":"1-sentence goal.","title":"Honest bottom line right now","thesis":"2-3 plain sentences explaining what exists, what is verified, and what is still open.","status":"live","where_to_look":[{"label":"Track A","slug":"track-a","why":"Core result and proof."}]}},"metrics":{"type":"MetricStrip","props":{"items":[{"label":"Checks passing","value":"4 of 4","provenance":"verified","detail":"Confirmed in latest run"}]}},"map":{"type":"Diagram","props":{"title":"How the Pieces Fit","takeaway":"Data flows from input to verified output.","direction":"LR","nodes":[{"id":"in","label":"Input","tone":"neutral"},{"id":"core","label":"Core Step","sublabel":"verified","tone":"ok"},{"id":"out","label":"Output","tone":"info"}],"edges":[{"from":"in","to":"core","label":"feeds"},{"from":"core","to":"out","label":"produces"}]}},"cmp":{"type":"Comparison","props":{"title":"Options Compared","columns":["Option A","Option B"],"rows":[{"label":"Result","values":["Passed","Rejected: too slow"]}]}},"workstreams":{"type":"WorkstreamList","props":{"title":"Workstreams","items":[{"slug":"track-a","title":"Track A","status":"done","metric":"4/4 passed","summary":"Plain-English summary of what works and why.","rejected":["Option B: timed out"]}]}},"risks":{"type":"Callout","props":{"tone":"warn","title":"Open Caveats","text":"Honest statement of anything unverified or incomplete."}}}}',
+            "```",
+            f"- **Cadence:** Publish an opening edition on Turn 1, update as real work or local beats land, and use the {ep_mins}-minute Final Edition epilogue to synthesize the frozen run and publish `--status final`.",
+            '- **Record verified facts:** `swarmory act newsroom.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--beat <slug>] [--detail "..."] [--source "..."]`',
+        ])
 
     def _collect_sibling_room_summaries(self, rt: Any, view: RunView) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -547,7 +741,7 @@ class NewsroomExtension(BaseExtension):
         return out
 
     def inbox_context(self, agent: str, view: RunView) -> str | None:
-        if not self._is_editor(agent, view):
+        if not self._is_editorial(agent, view):
             return None
         rt = getattr(view, "_rt", None)
         if rt is None:
@@ -607,14 +801,14 @@ class NewsroomExtension(BaseExtension):
 
         base_seq = rt.log.last_seq()
         base_turns = {e: int(rt.turns.get(e, 0)) for e in editors}
-        inspect_steps: list[str] = []
+        inspect_steps: list[str] = ["read all Local Beats and worker `newsroom.note` receipts (`swarmory read newsroom`)"]
         if "git" in rt.exts.by_name:
-            inspect_steps.append("inspect the actual delivered files on the main branch (`git fetch origin && git show origin/main:<path>`)")
+            inspect_steps.append("inspect the actual files across active branches and trunk")
         if "jobs" in rt.exts.by_name:
-            inspect_steps.append("read any unread job results and logs (`swarmory read jobs`)")
+            inspect_steps.append("read unread job results and logs (`swarmory read jobs`)")
         if "verify" in rt.exts.by_name:
             inspect_steps.append("check verification scores (`swarmory read verify`)")
-        inspect_line = " and ".join(inspect_steps) if inspect_steps else "inspect the actual deliverables and shared state"
+        inspect_line = ", ".join(inspect_steps)
         mins = max(1, int(round(self._epilogue_seconds / 60.0)))
 
         for ed_name in editors:
@@ -623,11 +817,11 @@ class NewsroomExtension(BaseExtension):
                 "newsroom.final_edition",
                 {
                     "text": (
-                        f"FINAL EDITION ({mins} min epilogue): All other agents have stopped and the workspace is frozen. "
-                        "Use this window to build a self-contained Final Review page for a human opening this cold:\n"
-                        f"1. {inspect_line[0].upper() + inspect_line[1:]} so you explain the real substance (what was built or discovered, how it works, key design choices and parameters), not just counts.\n"
-                        "2. Publish one self-contained Local Beat (`swarmory act newsroom.publish --slug <workstream-slug> --scope local --format spec ...`) per major workstream with a plain-English walkthrough, concrete excerpts (`FileCard` where applicable), and exact verification findings.\n"
-                        "3. Publish your definitive Global Briefing (`swarmory act newsroom.publish --slug overview --scope global --format spec --status final --pin ...`) with: `Headline` (with `where_to_look` pointing to your real Local Beat slugs), `KPIStrip` (honest provenance), a visual `HtmlWidget` map of the work (inline SVG/HTML diagram), a side-by-side `Comparison` or `DataTable`, clickable `WorkstreamGrid` (with `paths`), and a `Callout` with honest caveats.\n"
+                        f"FINAL EDITION ({mins} min epilogue): All workers and reporters have stopped and the run is frozen. "
+                        "Build a clear, honest Final Review page for a human opening this cold:\n"
+                        f"1. {inspect_line[0].upper() + inspect_line[1:]} so you explain real substance, verified proof, and rejected tries.\n"
+                        "2. Ensure every major workstream has a self-contained Local Beat (`--scope local --format spec`) with a plain-English walkthrough and concrete `Evidence` excerpts.\n"
+                        "3. Publish your final Global Briefing (`swarmory act newsroom.publish --slug overview --scope global --format spec --status final --pin ...`) with: `Headline` (with `where_to_look` pointing to real Local Beat slugs), `MetricStrip` (honest provenance), a `Diagram` (nodes + edges, not raw SVG), a `Comparison` or `DataTable`, `WorkstreamList` (including rejected tries where relevant), and a `Callout` with honest caveats.\n"
                         "When you finish your turn after publishing `--status final`, the run will complete immediately."
                     ),
                 },
@@ -734,12 +928,15 @@ class NewsroomExtension(BaseExtension):
             "_tab_badge": badge_str,
             "_tab_primary": True,
             "editor": self.editor,
+            "reporters": sorted(self._reporter_names(view)),
             "count": len(ordered),
             "facts_count": len(facts),
+            "notes_count": len(self._notes),
             "attention_count": attention,
             "pinned": pinned,
             "interfaces": meta_ifaces,
             "facts": facts,
+            "notes": list(self._notes),
         }
         if not compact:
             out["_interfaces"] = ifaces
@@ -750,12 +947,36 @@ class NewsroomExtension(BaseExtension):
         from starlette.responses import HTMLResponse, JSONResponse, Response
         from starlette.routing import Route
 
-        html_path = Path(__file__).with_name("review.html")
+        dist_dir = Path(__file__).with_name("dist")
+        assets_dir = (dist_dir / "assets").resolve()
+        fallback_html = Path(__file__).with_name("review.html")
 
         async def handle_app(_request: Request) -> Response:
-            if not html_path.is_file():
+            dist_index = dist_dir / "index.html"
+            target = dist_index if dist_index.is_file() else fallback_html
+            if not target.is_file():
                 return HTMLResponse("<h1>Newsroom Review UI not found</h1>", status_code=404)
-            return HTMLResponse(await asyncio.to_thread(html_path.read_text, encoding="utf-8"))
+            return HTMLResponse(await asyncio.to_thread(target.read_text, encoding="utf-8"))
+
+        async def handle_asset(request: Request) -> Response:
+            rel = str(request.path_params.get("path") or "")
+            if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+                return Response("invalid asset path", status_code=400)
+            parts = Path(rel).parts
+            if not parts or any(p in ("", ".", "..") for p in parts):
+                return Response("invalid asset path", status_code=400)
+            if not assets_dir.is_dir():
+                return Response("not found", status_code=404)
+            candidate = (assets_dir / rel).resolve()
+            try:
+                candidate.relative_to(assets_dir)
+            except ValueError:
+                return Response("invalid asset path", status_code=400)
+            if not candidate.is_file():
+                return Response("not found", status_code=404)
+            media = _ASSET_MEDIA_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+            data = await asyncio.to_thread(candidate.read_bytes)
+            return Response(data, media_type=media)
 
         def _build_room() -> dict[str, Any]:
             summ = state.summary()
@@ -787,6 +1008,7 @@ class NewsroomExtension(BaseExtension):
 
         return [
             Route("/ext/newsroom/app.html", handle_app, methods=["GET"]),
+            Route("/ext/newsroom/assets/{path:path}", handle_asset, methods=["GET"]),
             Route("/ext/newsroom/room", handle_room, methods=["GET"]),
             Route("/ext/newsroom/state", handle_state, methods=["GET"]),
         ]

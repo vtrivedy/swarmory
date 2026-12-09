@@ -1,4 +1,4 @@
-"""Live Room Snapshot: deterministic $0 ground truth shared by the Editor and Viewer."""
+"""Live Room Snapshot: deterministic $0 ground truth shared by Editor, Reporters, and Viewer."""
 from __future__ import annotations
 
 import json
@@ -137,6 +137,56 @@ def _find_last_edition(sections: dict[str, Any], events: list[dict[str, Any]]) -
     return latest_global or latest_any or {"seq": 0, "version": 0, "ts": 0.0, "slug": None}
 
 
+def _collect_notes(sections: dict[str, Any], events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    nr_sec = sections.get("newsroom") if isinstance(sections.get("newsroom"), dict) else None
+    if nr_sec is not None and isinstance(nr_sec.get("notes"), list):
+        return [dict(n) for n in nr_sec["notes"] if isinstance(n, dict)]
+    out: list[dict[str, Any]] = []
+    for ev in events:
+        if ev.get("kind") != "newsroom.note_recorded":
+            continue
+        b = ev.get("body") or {}
+        out.append({
+            "beat": b.get("beat") or "general",
+            "status": b.get("status") or "done",
+            "what": b.get("what") or "",
+            "why": b.get("why") or "",
+            "proof": b.get("proof") or "",
+            "caveat": b.get("caveat"),
+            "by": b.get("by") or ev.get("by"),
+            "seq": int(ev.get("seq") or 0),
+            "ts": ev.get("ts"),
+        })
+    return out
+
+
+def _collect_local_beats(sections: dict[str, Any], events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    keys = ("slug", "title", "beat", "status", "version", "by", "seq", "ts", "summary", "delta", "format")
+    nr_sec = sections.get("newsroom") if isinstance(sections.get("newsroom"), dict) else None
+    if nr_sec is not None and isinstance(nr_sec.get("interfaces"), list):
+        return [
+            {k: p.get(k) for k in keys}
+            for p in nr_sec["interfaces"]
+            if isinstance(p, dict) and (p.get("scope") or "global") == "local"
+        ]
+    by_slug: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        if ev.get("kind") != "newsroom.published":
+            continue
+        b = ev.get("body") or {}
+        if (b.get("scope") or "global") != "local" or not (slug := b.get("slug")):
+            continue
+        prev = by_slug.get(slug)
+        ver = int(b.get("version") or (int(prev["version"]) + 1 if prev else 1))
+        by_slug[slug] = {
+            "slug": slug, "title": b.get("title") or slug, "beat": b.get("beat"),
+            "status": b.get("status") or "live", "version": ver,
+            "by": b.get("by") or ev.get("by"), "seq": int(ev.get("seq") or 0), "ts": ev.get("ts"),
+            "summary": b.get("summary"), "delta": b.get("delta"), "format": b.get("format") or "markdown",
+        }
+    return sorted(by_slug.values(), key=lambda p: (-int(p.get("seq") or 0), str(p.get("slug") or "")))
+
+
 def build_room_snapshot(
     run_dir: Path,
     summary: dict[str, Any],
@@ -145,15 +195,17 @@ def build_room_snapshot(
     default_branch: str = "main",
     ext_summaries: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build a compact deterministic Room Snapshot for both the Editor and Viewer."""
+    """Build a compact deterministic Room Snapshot for Editor, Reporters, and Viewer."""
     sections = summary.get("sections") or {}
     git_state = _git_room_state(run_dir / "store.git", default_branch=default_branch)
 
     last_edition = _find_last_edition(sections, events)
     last_edition_seq = int(last_edition.get("seq") or 0)
+    notes = _collect_notes(sections, events)
+    local_beats = _collect_local_beats(sections, events)
 
     total_conflicts = 0
-    since_lands, since_conflicts, since_issues_closed, since_messages = [], [], [], []
+    since_lands, since_conflicts, since_issues_closed, since_messages, since_notes, since_local_beats = [], [], [], [], [], []
     for ev in events:
         kind, seq, b = ev.get("kind") or "", int(ev.get("seq") or 0), ev.get("body") or {}
         if kind == "git.conflict":
@@ -166,6 +218,10 @@ def build_room_snapshot(
             since_conflicts.append({"seq": seq, "ts": ev.get("ts"), "by": b.get("by") or ev.get("by"), "files": list(b.get("conflicts") or ())[:5], "reason": b.get("reason") or "conflict"})
         elif kind == "a.issues.close":
             since_issues_closed.append({"seq": seq, "ts": ev.get("ts"), "by": ev.get("by"), "id": b.get("id"), "note": str(b.get("note") or "")[:100]})
+        elif kind == "newsroom.note_recorded":
+            since_notes.append({"seq": seq, "ts": ev.get("ts"), "by": b.get("by") or ev.get("by"), "beat": b.get("beat"), "status": b.get("status") or "done", "what": str(b.get("what") or "")[:140]})
+        elif kind == "newsroom.published" and (b.get("scope") or "global") == "local":
+            since_local_beats.append({"seq": seq, "ts": ev.get("ts"), "by": b.get("by") or ev.get("by"), "slug": b.get("slug"), "beat": b.get("beat"), "title": b.get("title")})
         elif kind == "a.channels.send":
             to = ev.get("to")
             is_dm = bool(to and to not in ("all", ev.get("team")))
@@ -199,17 +255,24 @@ def build_room_snapshot(
         "last_edition": last_edition,
         "changes_since_edition": {
             "landed": since_lands[-10:], "conflicts": since_conflicts[-10:],
-            "issues_closed": since_issues_closed[-10:], "messages_count": len(since_messages), "recent_messages": since_messages[-8:],
+            "issues_closed": since_issues_closed[-10:], "notes": since_notes[-10:],
+            "local_beats": since_local_beats[-10:],
+            "messages_count": len(since_messages), "recent_messages": since_messages[-8:],
         },
         "counts": {
             "landed": len((git_state.get("trunk") or {}).get("recent_commits") or ()),
             "unmerged_branches": sum(1 for b in (git_state.get("branches") or ()) if not b.get("merged")),
             "conflicts": total_conflicts, "issues_open": len(raw_issues) - issues_closed,
             "issues_closed": issues_closed, "issues_total": len(raw_issues),
+            "notes": len(notes),
+            "rejected_notes": sum(1 for n in notes if n.get("status") == "rejected"),
+            "local_beats": len(local_beats),
             "jobs_total": int(jobs_summary.get("total") or 0), "jobs_passed": int(jobs_summary.get("passed") or 0),
             "jobs_failed": int(jobs_summary.get("failed") or 0), "jobs_active": int(jobs_summary.get("active") or 0),
         },
         **git_state,
+        "notes": notes[-40:],
+        "local_beats": local_beats,
         "jobs": {k: jobs_summary.get(k) for k in ("total", "active", "passed", "failed", "by_path")},
         "ext_summaries": ext_map, "agents": agents,
         "issues": [
@@ -220,41 +283,91 @@ def build_room_snapshot(
 
 
 def format_room_markdown(snap: dict[str, Any]) -> str:
-    """Render a concise, scannable Room Snapshot for the Editor's wake prompt."""
-    c, trunk, ed = snap.get("counts") or {}, snap.get("trunk") or {}, snap.get("last_edition") or {}
+    """Render a concise, scannable Room Snapshot for Editor and Reporter wake prompts."""
+    c = snap.get("counts") or {}
+    ed = snap.get("last_edition") or {}
+    has_git = bool(snap.get("has_git"))
+    trunk = snap.get("trunk") or {}
     branch = trunk.get("branch", "main")
+
+    header_bits = [f"**Tick:** {snap.get('tick', 0)}", f"**Ended:** {snap.get('ended', False)}"]
+    if has_git:
+        header_bits.append(f"**Trunk (`{branch}`):** `{trunk.get('head') or 'seed'}`")
+        header_bits.append(f"**Active branches:** {c.get('unmerged_branches', 0)}")
+        if c.get("conflicts", 0):
+            header_bits.append(f"**Conflicts:** {c['conflicts']}")
+    if c.get("notes", 0):
+        rej = f" ({c['rejected_notes']} rejected)" if c.get("rejected_notes") else ""
+        header_bits.append(f"**Notes:** {c['notes']}{rej}")
+    if c.get("local_beats", 0):
+        header_bits.append(f"**Local beats:** {c['local_beats']}")
+    if c.get("issues_total", 0):
+        header_bits.append(f"**Issues:** {c.get('issues_closed', 0)}/{c.get('issues_total', 0)} closed")
+
     lines = [
-        "## Live Room Snapshot (Ground Truth — Already Fetched)",
-        f"- **Tick:** {snap.get('tick', 0)} | **Ended:** {snap.get('ended', False)} | "
-        f"**Trunk (`{branch}`):** `{trunk.get('head') or 'seed'}` | "
-        f"**Issues:** {c.get('issues_closed', 0)}/{c.get('issues_total', 0)} closed | "
-        f"**Unmerged branches:** {c.get('unmerged_branches', 0)} | **Conflicts:** {c.get('conflicts', 0)}",
+        "## Live Room Snapshot (Ground Truth)",
+        "- " + " | ".join(header_bits),
     ]
 
     if ed.get("version"):
         ch = snap.get("changes_since_edition") or {}
-        lines.append(
-            f"- **Since your last edition (v{ed['version']} at seq #{ed['seq']}):** "
-            f"+{len(ch.get('landed') or ())} landed, +{len(ch.get('conflicts') or ())} conflicts, "
-            f"+{len(ch.get('issues_closed') or ())} issues closed, +{ch.get('messages_count', 0)} messages"
-        )
-        lines.extend(f"  - Landed `{ld['sha']}` by `{ld['by']}` on `{ld['branch']}`" for ld in (ch.get("landed") or ())[-5:])
+        delta_bits: list[str] = []
+        if has_git:
+            delta_bits.append(f"+{len(ch.get('landed') or ())} landed")
+            if ch.get("conflicts"):
+                delta_bits.append(f"+{len(ch['conflicts'])} conflicts")
+        if ch.get("notes"):
+            delta_bits.append(f"+{len(ch['notes'])} notes")
+        if ch.get("local_beats"):
+            delta_bits.append(f"+{len(ch['local_beats'])} local beats")
+        if ch.get("issues_closed"):
+            delta_bits.append(f"+{len(ch['issues_closed'])} issues closed")
+        delta_bits.append(f"+{ch.get('messages_count', 0)} messages")
+        lines.append(f"- **Since last edition (v{ed['version']} at seq #{ed['seq']}):** {', '.join(delta_bits)}")
+        if has_git:
+            lines.extend(f"  - Landed `{ld['sha']}` by `{ld['by']}` on `{ld['branch']}`" for ld in (ch.get("landed") or ())[-5:])
 
-    if files := (trunk.get("files") or ()):
-        lines.append(f"\n### Files Actually on `{branch}` (Exact Line Counts)")
-        lines.extend(f"- `{f['path']}` ({f['lines']} LOC)" if f.get("lines") is not None else f"- `{f['path']}` ({f['bytes']} B)" for f in files[:35])
+    if local_beats := (snap.get("local_beats") or ()):
+        lines.append("\n### Local Beats")
+        for lb in local_beats[:16]:
+            beat_tag = f" [beat:{lb['beat']}]" if lb.get("beat") and lb["beat"] != lb.get("slug") else ""
+            summ = f": {lb['summary']}" if lb.get("summary") else ""
+            dlt = f" (delta: {lb['delta']})" if lb.get("delta") else ""
+            lines.append(f"- `{lb['slug']}`{beat_tag} (v{lb.get('version', 1)}, {lb.get('status', 'live')}, by `{lb.get('by')}`) — **{lb.get('title')}**{summ}{dlt}")
 
-    if commits := (trunk.get("recent_commits") or ()):
-        lines.append(f"\n### Recent Landed Commits on `{branch}`")
-        for cm in commits[:10]:
-            fstr = f" [{', '.join(cm['files'][:4])}]" if cm.get("files") else ""
-            lines.append(f"- `{cm['short']}` by `{cm['author']}` (+{cm['add']}/-{cm['del']}){fstr}: {cm['subject']}")
+    if notes := (snap.get("notes") or ()):
+        lines.append("\n### Worker Notes & Receipts")
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for n in notes[-30:]:
+            grouped.setdefault(str(n.get("beat") or "general"), []).append(n)
+        for beat, items in grouped.items():
+            lines.append(f"#### Beat: `{beat}`")
+            for n in items:
+                parts = [f"({n.get('status') or 'done'}, by `{n.get('by')}`): {n.get('what')}"]
+                if n.get("why"):
+                    parts.append(f"why: {n['why']}")
+                if n.get("proof"):
+                    parts.append(f"proof: {n['proof']}")
+                if n.get("caveat"):
+                    parts.append(f"caveat: {n['caveat']}")
+                lines.append("- " + " | ".join(parts))
 
-    if unmerged := [b for b in (snap.get("branches") or ()) if not b.get("merged")]:
-        lines.append("\n### Unmerged Worker Branches (Not on Main Yet)")
-        for b in unmerged:
-            fstr = ", ".join(b["changed_files"][:6]) or "(no diff)"
-            lines.append(f"- `{b['agent']}` (`{b['short']}`, +{b['ahead']} ahead / -{b['behind']} behind): {b['subject']} — files: {fstr}")
+    if has_git:
+        if active_branches := [b for b in (snap.get("branches") or ()) if not b.get("merged")]:
+            lines.append("\n### Active Worker Branches")
+            for b in active_branches:
+                fstr = ", ".join(b["changed_files"][:6]) or "(no diff)"
+                lines.append(f"- `{b['agent']}` (`{b['short']}`, +{b['ahead']} ahead / -{b['behind']} behind `{branch}`): {b['subject']} | files: {fstr}")
+
+        if files := (trunk.get("files") or ()):
+            lines.append(f"\n### Trunk Files (`{branch}`)")
+            lines.extend(f"- `{f['path']}` ({f['lines']} LOC)" if f.get("lines") is not None else f"- `{f['path']}` ({f['bytes']} B)" for f in files[:35])
+
+        if commits := (trunk.get("recent_commits") or ()):
+            lines.append(f"\n### Recent Trunk Commits (`{branch}`)")
+            for cm in commits[:10]:
+                fstr = f" [{', '.join(cm['files'][:4])}]" if cm.get("files") else ""
+                lines.append(f"- `{cm['short']}` by `{cm['author']}` (+{cm['add']}/-{cm['del']}){fstr}: {cm['subject']}")
 
     for ename, edata in sorted((snap.get("ext_summaries") or {}).items()):
         if not isinstance(edata, dict) or not edata:
@@ -265,9 +378,11 @@ def format_room_markdown(snap: dict[str, Any]) -> str:
             lines.append(str(edata["summary"]))
         lines.extend(f"- {item}" for item in list(edata.get("lines") or edata.get("items") or ())[:12])
 
-    if workers := [a for a in (snap.get("agents") or ()) if a.get("role") != "editor"]:
-        lines.append("\n### Workers")
-        lines.extend(f"- `{w['name']}` ({w['state']}, turn {w['turn']})" for w in workers)
+    if agents := [a for a in (snap.get("agents") or ()) if a.get("role") != "editor"]:
+        lines.append("\n### Team")
+        for w in agents:
+            role_txt = f"{w['role']}, " if w.get("role") and w["role"] != "worker" else ""
+            lines.append(f"- `{w['name']}` ({role_txt}{w['state']}, turn {w['turn']})")
 
     if issues := (snap.get("issues") or ()):
         lines.append("\n### Issues")
