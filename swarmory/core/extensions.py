@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+from pathlib import Path
 import time
 from typing import Any, Protocol, runtime_checkable
 
@@ -184,7 +185,10 @@ class RunView:
         self.now: float = time.time() if now is None else float(now)
         self.started_at: float = rt.started_at
         self.last_seq: int = rt.log.last_seq()
+        self.ended: bool = bool(rt.ended)
+        self.folder: Path = Path(rt.folder)
         self.is_isolated: bool = rt.isolated
+        self.ext_names: tuple[str, ...] = tuple(rt.exts.by_name.keys())
         self.agents: tuple[str, ...] = tuple(
             sorted(a for a, info in rt.agents.items() if viewer_team is None or info["team"] == viewer_team)
         )
@@ -224,8 +228,23 @@ class RunView:
         return self._rt.agent_states.get(self._check_agent(agent)["name"], "waiting")
 
     def agent_role(self, agent: str) -> str:
-        info = self._rt.agents.get(agent)
-        return str((info or {}).get("role") or "")
+        return str(self._check_agent(agent).get("role") or "")
+
+    def display_turn(self, agent: str) -> int:
+        name = self._check_agent(agent)["name"]
+        fn = getattr(self._rt, "display_turn", None)
+        return int(fn(name)) if callable(fn) else int(self._rt.turns.get(name, 0))
+
+    def iter_events(self, *, after: int = 0, limit: int = 5000) -> list[Event]:
+        events = list(self._rt.log.iter_events(after=after, limit=limit))
+        if self.viewer_team is None:
+            return events
+        vis = set(self.agents)
+        return [
+            ev for ev in events
+            if (ev.team in (None, self.viewer_team) or ev.by in vis)
+            and (ev.to in (None, "all", self.viewer_team) or ev.to in vis)
+        ]
 
     def is_parked(self, agent: str) -> bool:
         return self._rt.exts.wake_at(self._check_agent(agent)["name"], 1, self) is None

@@ -320,6 +320,7 @@ async def run_modal_swarm(
     subscription: bool = False, upstream_proxy: str | None = None, seconds: float = 600.0,
     app_name: str | None = None, volume_name: str | None = None, keep_remote: bool = False,
     poll_interval: float = 5.0, on_status: Callable[[dict[str, Any]], None] | None = None,
+    boot_pad_seconds: float | None = None,
     modal_mod: Any = None, http_client: Any = None,
 ) -> dict[str, Any]:
     """Deploy disjoint Modal server and proxy functions, run Harbor agents inside server lifespan, and export results."""
@@ -344,8 +345,7 @@ async def run_modal_swarm(
         with contextlib.suppress(Exception):
             tid, tsec = m.config.config.get("token_id"), m.config.config.get("token_secret")
             if tid and tsec: server_env.update(MODAL_TOKEN_ID=str(tid), MODAL_TOKEN_SECRET=str(tsec))
-    if ibv := host_env.get("MODAL_IMAGE_BUILDER_VERSION"):
-        server_env["MODAL_IMAGE_BUILDER_VERSION"] = str(ibv)
+    server_env["MODAL_IMAGE_BUILDER_VERSION"] = str(host_env.get("MODAL_IMAGE_BUILDER_VERSION") or "2025.06")
     base_proxy_env = {
         **split["proxy"], "SWARMORY_PROXY_AUTH": run_secrets["proxy"], "SWARMORY_RUN_ID": run_id,
         "SWARMORY_SUBSCRIPTION": "1" if subscription else "0", **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}),
@@ -378,7 +378,7 @@ async def run_modal_swarm(
             await _wait_healthz(client, server_url, "server"); await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
             epilogue_pad = max((float(e.get("epilogue_seconds") or 0) for e in (run_cfg.get("extension") or ()) if isinstance(e, dict)), default=0.0)
-            boot_pad = 180.0 if modal_mod is None else 0.0
+            boot_pad = float(boot_pad_seconds) if boot_pad_seconds is not None else (180.0 if modal_mod is None else 0.0)
             deadline, stop_reason = time.monotonic() + float(seconds) + boot_pad + epilogue_pad + 30.0, "timeout"
             while time.monotonic() < deadline:
                 await asyncio.sleep(poll_interval)

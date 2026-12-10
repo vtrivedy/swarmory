@@ -273,7 +273,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                             if v_ctx is None:
                                 v_ctx = runtime.view(viewer_agent=agent)
                             try:
-                                chunk = fn(agent, v_ctx)
+                                chunk = await asyncio.to_thread(fn, agent, v_ctx)
                                 if chunk and str(chunk).strip():
                                     ctx_parts.append(str(chunk).strip())
                             except Exception:

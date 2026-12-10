@@ -480,20 +480,22 @@ class AgentWorker:
     def _build_first_prompt(self, events_text: str, extra: str) -> str:
         self._fetch_brief_md()
         parts: list[str] = []
-        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "instruction.md")
-        if brief_path.is_file():
-            parts.append(brief_path.read_text(encoding="utf-8").rstrip("\n"))
         if self.guide_url and not self.guide_path.is_file():
             with contextlib.suppress(Exception):
                 if text := self.client.fetch_text(self.guide_url.removeprefix(self.client.url), timeout=30.0):
                     self.guide_path.parent.mkdir(parents=True, exist_ok=True)
                     self.guide_path.write_text(text, encoding="utf-8")
         guide_text = self.guide_path.read_text(encoding="utf-8").rstrip("\n") if self.guide_path.is_file() else ""
+        if guide_text:
+            parts.append(guide_text)
+        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "instruction.md")
+        if brief_path.is_file():
+            brief_body = brief_path.read_text(encoding="utf-8").rstrip("\n")
+            if brief_body:
+                parts.append(f"## Task Brief\n\n{brief_body}" if guide_text else brief_body)
         if "## Mission Skills" not in guide_text:
             if skills_md := format_skills_section(discover_skills(self.work)):
                 parts.append(skills_md)
-        if guide_text:
-            parts.append(guide_text)
         with contextlib.suppress(Exception):
             if ov_txt := format_overview(self.client.state_overview()):
                 parts.append(ov_txt)

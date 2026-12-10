@@ -117,11 +117,14 @@ class _OfflineRunView:
     viewer_agent: str | None = None
     viewer_team: str | None = None
 
-    def __init__(self, agents: dict[str, dict[str, Any]], teams: set[str], *, now: float, isolated: bool, heartbeats: dict[str, float], exts: dict[str, Any]) -> None:
+    def __init__(self, agents: dict[str, dict[str, Any]], teams: set[str], *, now: float, isolated: bool, heartbeats: dict[str, float], exts: dict[str, Any], folder: Path | None = None) -> None:
         self._agents, self.agents, self.teams = agents, tuple(sorted(agents)), tuple(sorted(teams))
         self.now, self.is_isolated, self._heartbeats, self._exts = now, isolated, heartbeats, exts
+        self.folder = folder
+        self.ext_names: tuple[str, ...] = tuple(exts.keys())
 
     def team(self, agent: str) -> str: return str(self._agents[agent].get("team", "default"))
+    def agent_role(self, agent: str) -> str: return str((self._agents.get(agent) or {}).get("role") or "")
     def last_heartbeat(self, agent: str) -> float | None: return self._heartbeats.get(agent)
     def has_ext(self, name: str) -> bool: return name in self._exts
     def ext(self, name: str) -> Any: return self._exts.get(name)
@@ -146,6 +149,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     channels_ext = ChannelsExtension(
         history_limit=int(ch_cfg.get("history_limit", 50)),
         general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
+        allow_dms=bool(ch_cfg.get("allow_dms", False)),
     )
     issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
     store_dir = run / "store.git"
@@ -166,16 +170,13 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         fold_exts["fork_flush"] = ff_ext
     extra_replay_exts: list[Any] = []
     from swarmory.extensions import BUILTIN_EXTENSIONS
+    from swarmory.registry import instantiate_builtin_extension
     for ename, ecfg in ext_cfgs.items():
         if ename in fold_exts:
             continue
         cls = BUILTIN_EXTENSIONS.get(ename)
         if cls is not None and getattr(cls, "offline_replay", False):
-            kw = {k: v for k, v in ecfg.items() if k != "use"}
-            try:
-                inst = cls(**kw)
-            except TypeError:
-                inst = cls()
+            inst = instantiate_builtin_extension(cls, ecfg, store_path=store_dir if store_dir.is_dir() else None)
             fold_exts[ename] = inst
             extra_replay_exts.append(inst)
     agents: dict[str, dict[str, Any]] = {}
@@ -293,6 +294,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         isolated=is_isolated(cfg),
         heartbeats=heartbeats,
         exts=fold_exts,
+        folder=run,
     )
     sections: dict[str, Any] = {
         "channels": channels_ext.read_state({}, view),

@@ -10,25 +10,64 @@ from swarmory.extensions.jobs import summarize_jobs_list
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 _BINARY_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".pdf", ".pyc", ".db", ".sqlite", ".bin", ".zip")
+_GIT_ROOM_CACHE: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+_MAX_GIT_CACHE = 16
 
 
 def _git(store: Path, *args: str, timeout: float = 5.0) -> str | None:
     try:
         p = subprocess.run(["git", "--git-dir", str(store), *args], env=GIT_ENV, capture_output=True, text=True, timeout=timeout)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
 
 
-def _count_blob_lines(store: Path, sha: str) -> int:
-    out = _git(store, "cat-file", "-p", sha, timeout=2.0)
-    return 0 if out is None else out.count("\n") + int(bool(out) and not out.endswith("\n"))
+def _batch_blob_line_counts(store: Path, shas: list[str], timeout: float = 5.0) -> dict[str, int]:
+    """Count lines for many git blobs in a single `git cat-file --batch` subprocess."""
+    if not shas:
+        return {}
+    unique = list(dict.fromkeys(shas))
+    payload = ("\n".join(unique) + "\n").encode("ascii")
+    try:
+        p = subprocess.run(
+            ["git", "--git-dir", str(store), "cat-file", "--batch"],
+            input=payload,
+            env=GIT_ENV,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if p.returncode != 0:
+        return {}
+    buf = p.stdout
+    pos, n = 0, len(buf)
+    counts: dict[str, int] = {}
+    for sha in unique:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            break
+        hdr = buf[pos:nl].decode("ascii", errors="replace").split()
+        pos = nl + 1
+        if len(hdr) >= 3 and hdr[1] == "blob" and hdr[2].isdigit():
+            size = int(hdr[2])
+            if pos + size > n:
+                break
+            blob = buf[pos : pos + size]
+            counts[sha] = blob.count(b"\n") + int(bool(blob) and not blob.endswith(b"\n"))
+            pos += size + 1  # trailing newline after object body
+    return counts
 
 
 def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]:
     if not store.is_dir():
         return {"has_git": False, "trunk": {}, "branches": []}
     raw_refs = _git(store, "for-each-ref", "--format=%(refname)\x1f%(objectname)\x1f%(committerdate:unix)\x1f%(authorname)\x1f%(subject)") or ""
+    cache_key = (str(store.resolve()), default_branch)
+    cached = _GIT_ROOM_CACHE.get(cache_key)
+    if cached is not None and cached[0] == raw_refs:
+        return cached[1]
+
     heads, agent_refs, seed_sha = {}, {}, None
     for line in raw_refs.splitlines():
         if len(parts := line.split("\x1f", 4)) < 5:
@@ -46,13 +85,20 @@ def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]
     trunk_sha = (heads.get(trunk_branch) or {}).get("sha") or ""
     trunk_files, recent_commits, branches = [], [], []
     if trunk_sha:
+        raw_entries: list[tuple[str, str, int]] = []
+        shas_to_count: list[str] = []
         for ln in (_git(store, "ls-tree", "-r", "-l", trunk_sha) or "").splitlines()[:60]:
             if "\t" not in ln or len(toks := ln.split("\t", 1)[0].split()) < 4:
                 continue
             fpath = ln.split("\t", 1)[1]
             size = int(toks[3]) if toks[3].isdigit() else 0
-            loc = _count_blob_lines(store, toks[2]) if (size <= 200_000 and not fpath.endswith(_BINARY_EXTS)) else None
-            trunk_files.append({"path": fpath, "bytes": size, "lines": loc})
+            bsha = toks[2]
+            raw_entries.append((fpath, bsha, size))
+            if size <= 200_000 and not fpath.endswith(_BINARY_EXTS):
+                shas_to_count.append(bsha)
+        loc_map = _batch_blob_line_counts(store, shas_to_count)
+        for fpath, bsha, size in raw_entries:
+            trunk_files.append({"path": fpath, "bytes": size, "lines": loc_map.get(bsha)})
 
         rev = f"{seed_sha}..refs/heads/{trunk_branch}" if seed_sha else f"refs/heads/{trunk_branch}"
         log_out = _git(store, "log", "-n15", "--first-parent", "--diff-merges=first-parent", "--format=\x1e%H%x1f%an%x1f%ct%x1f%s", "--numstat", rev) or ""
@@ -78,11 +124,15 @@ def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]
                 changed = [x.strip() for x in (_git(store, "diff", "--name-only", f"{base_ref}..{asha}") or "").splitlines() if x.strip()][:20]
             branches.append({"agent": ag, "sha": asha, "short": asha[:8], "ts": ainfo["ts"], "subject": ainfo["subject"], "ahead": ahead, "behind": behind, "merged": ahead == 0, "changed_files": changed})
 
-    return {
+    result = {
         "has_git": True, "seed": seed_sha[:8] if seed_sha else None,
         "trunk": {"branch": trunk_branch, "head": trunk_sha[:8] if trunk_sha else None, "head_full": trunk_sha or None, "files": trunk_files, "recent_commits": recent_commits},
         "branches": branches,
     }
+    if len(_GIT_ROOM_CACHE) >= _MAX_GIT_CACHE:
+        _GIT_ROOM_CACHE.pop(next(iter(_GIT_ROOM_CACHE)))
+    _GIT_ROOM_CACHE[cache_key] = (raw_refs, result)
+    return result
 
 
 def _collect_section_jobs(jobs_sec: Any) -> list[dict[str, Any]]:
@@ -101,14 +151,12 @@ def _roles_from_config(run_dir: Path) -> dict[str, str]:
     try:
         agents = json.loads(cfg_file.read_text(encoding="utf-8")).get("agents") or ()
         return {str(a["name"]): str(a["role"]) for a in agents if isinstance(a, dict) and a.get("name") and a.get("role")}
-    except Exception:
+    except (OSError, ValueError):
         return {}
 
 
 def _find_last_edition(sections: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
-    ed_sec = sections.get("newsroom") if isinstance(sections.get("newsroom"), dict) else None
-    if ed_sec is None:
-        ed_sec = sections.get("ui") if isinstance(sections.get("ui"), dict) else {}
+    ed_sec = sections.get("newsroom") if isinstance(sections.get("newsroom"), dict) else {}
     ifaces = [p for p in (ed_sec.get("_interfaces") or ed_sec.get("interfaces") or ()) if isinstance(p, dict)]
     primary = next((p for p in ifaces if (p.get("scope") or "global") == "global"), ifaces[0] if ifaces else None)
     if primary is not None:
@@ -122,7 +170,7 @@ def _find_last_edition(sections: dict[str, Any], events: list[dict[str, Any]]) -
     latest_any: dict[str, Any] | None = None
     versions: dict[str, int] = {}
     for ev in events:
-        if ev.get("kind") not in ("newsroom.published", "ui.published"):
+        if ev.get("kind") != "newsroom.published":
             continue
         b = ev.get("body") or {}
         slug = b.get("slug")

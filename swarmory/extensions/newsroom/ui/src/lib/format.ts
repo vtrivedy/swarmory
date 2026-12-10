@@ -106,7 +106,7 @@ export function normalizeRoomNotes(raw: RoomSnapshot["notes"]): RoomNote[] {
 
 export function getNewsroomSnap(summary: SummaryResponse | null): NewsroomSection {
   const secs = summary?.sections || {};
-  return (secs.newsroom || secs.ui || {}) as NewsroomSection;
+  return (secs.newsroom || {}) as NewsroomSection;
 }
 
 export function buildModel(params: {
@@ -187,12 +187,7 @@ export function buildModel(params: {
     const evTeam = ev.team || (ev.by && agentsMap.get(ev.by)?.team) || null;
     const k = ev.kind || "";
 
-    if (
-      k.startsWith("newsroom.") ||
-      k.startsWith("a.newsroom.") ||
-      k.startsWith("ui.") ||
-      k.startsWith("a.ui.")
-    ) {
+    if (k.startsWith("newsroom.") || k.startsWith("a.newsroom.")) {
       newsroomEvents.push(ev);
     }
 

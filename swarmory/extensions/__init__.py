@@ -13,6 +13,7 @@ from .ui import UIExtension
 from .review import ReviewExtension
 from .stagger import StaggerExtension
 from .stall import StallExtension
+from .sync_workdir import SyncWorkdirExtension
 from .verify import VerifyExtension
 from .view import (
     RunView,
@@ -42,6 +43,7 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "newsroom": NewsroomExtension,
     "compute": ComputeExtension,
     "fork_flush": ForkFlushExtension,
+    "sync_workdir": SyncWorkdirExtension,
 }
 
 EXTENSIONS = BUILTIN_EXTENSIONS
@@ -59,6 +61,7 @@ __all__ = [
     "UIExtension",
     "ReviewExtension",
     "StallExtension",
+    "SyncWorkdirExtension",
     "WakeExtension",
     "StaggerExtension",
     "WinddownExtension",

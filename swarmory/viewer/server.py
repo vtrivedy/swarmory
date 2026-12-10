@@ -424,17 +424,14 @@ def viewer_routes(state: ViewerState) -> list[Route]:
                 extra_routes.extend(fn(state) or ())
     else:
         from swarmory.extensions import BUILTIN_EXTENSIONS
+        from swarmory.registry import instantiate_builtin_extension
         cfg = load_run_config(state.run_dir)
         for ecfg in (cfg.get("extension") or ()):
             if not isinstance(ecfg, dict) or not ecfg.get("use"):
                 continue
             cls = BUILTIN_EXTENSIONS.get(str(ecfg["use"]))
             if cls is not None and callable(getattr(cls, "viewer_routes", None)):
-                kw = {k: v for k, v in ecfg.items() if k != "use"}
-                try:
-                    inst = cls(**kw)
-                except TypeError:
-                    inst = cls()
+                inst = instantiate_builtin_extension(cls, ecfg)
                 extra_routes.extend(inst.viewer_routes(state) or ())
 
     return [

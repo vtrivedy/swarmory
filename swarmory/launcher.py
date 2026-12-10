@@ -444,6 +444,8 @@ class AsyncLauncher:
             HOME=str(adir / "home"), SWARMORY_DIR=str(adir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
+        if not has_git and (raw_seed := self.rt.config.get("seed_path")) and Path(str(raw_seed)).is_dir():
+            local_env.setdefault("SWARMORY_WORKDIR", str(Path(str(raw_seed)).resolve()))
         check_agent_env(local_env, extra_forbidden=forbidden_env)
         cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
         spec: dict[str, Any] = {

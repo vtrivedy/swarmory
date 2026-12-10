@@ -27,6 +27,28 @@ _CLI_INSTALL_SNIPPETS: dict[str, tuple[str, ...]] = {
 }
 
 
+def container_bootstrap_cmd(harness: str, *, server_deps: bool = False) -> str:
+    """Build a shell command that installs system packages, one agent CLI, optional server deps, and the swarmory CLI shim."""
+    parts = [
+        "if command -v apt-get >/dev/null 2>&1; then "
+        "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+        "apt-get install -y --no-install-recommends git ca-certificates curl procps && "
+        "(command -v python3 >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3) && "
+        "rm -rf /var/lib/apt/lists/*; "
+        "elif command -v dnf >/dev/null 2>&1; then dnf install -y git ca-certificates curl procps-ng python3 && dnf clean all; "
+        "elif command -v apk >/dev/null 2>&1; then apk add --no-cache git ca-certificates curl procps python3; fi",
+        *_CLI_INSTALL_SNIPPETS.get(harness, ()),
+    ]
+    if server_deps:
+        parts.append(
+            "python3 -c 'import starlette, uvicorn, httpx' >/dev/null 2>&1 || "
+            "(python3 -m pip install --no-cache-dir --break-system-packages 'starlette>=0.40' 'uvicorn>=0.30' 'httpx>=0.27' || "
+            "python3 -m pip install --no-cache-dir 'starlette>=0.40' 'uvicorn>=0.30' 'httpx>=0.27')"
+        )
+    parts.append(CLI_SHIM_CMD)
+    return " && ".join(p for p in parts if p)
+
+
 def harbor_env_names() -> tuple[str, ...]:
     """Return sorted backend names registered in Harbor EnvironmentFactory (lazy import)."""
     from harbor.environments.factory import EnvironmentFactory

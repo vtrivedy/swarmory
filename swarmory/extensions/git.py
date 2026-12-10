@@ -205,11 +205,14 @@ def commit_tree(repo: Path, tree: str, parents: list[str], message: str, author:
     return str(run_git(repo, *args, env=env))
 
 
-def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
+def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path, *, paths: Iterable[str] | None = None) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish]
+    if paths:
+        cmd.extend(["--", *paths])
     with tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen(
-            ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
+            cmd,
             stdout=subprocess.PIPE, stderr=err_f, env={**os.environ, **GIT_ENV},
         )
         assert proc.stdout is not None
@@ -322,6 +325,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
     def store_path(self) -> Path:
         if self._store_path is None:
             raise RuntimeError("git store has not been initialized yet")
+        return self._store_path
+
+    @property
+    def maybe_store_path(self) -> Path | None:
         return self._store_path
 
     @property

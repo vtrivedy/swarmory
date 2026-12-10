@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -17,6 +18,8 @@ from swarmory.paths import check_path
 
 from .room import build_room_snapshot, format_room_markdown
 from .spec import SPEC_CATALOG, audit_front_page_spec, validate_ui_spec
+
+logger = logging.getLogger(__name__)
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FACT_KINDS = ("metric", "finding", "decision", "risk", "artifact")
@@ -116,7 +119,6 @@ class NewsroomExtension(BaseExtension):
         max_notes: int = MAX_NOTES,
         max_bytes: int = 262144,
         store_path: str | Path | None = None,
-        **_ignored: Any,
     ) -> None:
         self.editor = str(editor or "editor")
         if isinstance(reporters, str):
@@ -177,7 +179,15 @@ class NewsroomExtension(BaseExtension):
             },
         }
 
-    def _is_editor(self, agent: str | dict[str, Any], view_or_rt: Any = None) -> bool:
+    def _role_of(self, name: str, view: Any) -> str:
+        if view is None or not name:
+            return ""
+        if name not in getattr(view, "agents", ()):
+            return ""
+        role_fn = getattr(view, "agent_role", None)
+        return str(role_fn(name) or "") if callable(role_fn) else ""
+
+    def _is_editor(self, agent: str | dict[str, Any], view: Any = None) -> bool:
         if isinstance(agent, dict):
             name = str(agent.get("name") or "")
             if name == self.editor or agent.get("role") == "editor":
@@ -186,37 +196,12 @@ class NewsroomExtension(BaseExtension):
             name = str(agent or "")
             if name == self.editor:
                 return True
-        if not name:
-            return False
-        if name in self._editors:
-            return True
-        if view_or_rt is not None:
-            role_fn = getattr(view_or_rt, "agent_role", None)
-            if callable(role_fn) and role_fn(name) == "editor":
-                return True
-            rt = getattr(view_or_rt, "_rt", view_or_rt)
-            agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
-            if isinstance(agents_map, dict):
-                info = agents_map.get(name)
-                if isinstance(info, dict) and info.get("role") == "editor":
-                    return True
-        return False
+        return bool(name and (name in self._editors or self._role_of(name, view) == "editor"))
 
-    def _editor_names(self, view_or_rt: Any) -> set[str]:
-        out: set[str] = set()
-        rt = getattr(view_or_rt, "_rt", view_or_rt)
-        agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
-        if isinstance(agents_map, dict):
-            for name, info in agents_map.items():
-                if name == self.editor or (isinstance(info, dict) and info.get("role") == "editor"):
-                    out.add(str(name))
-            return out
-        for name in (getattr(view_or_rt, "agents", None) or ()):
-            if self._is_editor(str(name), view_or_rt):
-                out.add(str(name))
-        return out
+    def _editor_names(self, view: Any) -> set[str]:
+        return {str(name) for name in (getattr(view, "agents", None) or ()) if self._is_editor(str(name), view)}
 
-    def _is_reporter(self, agent: str | dict[str, Any], view_or_rt: Any = None) -> bool:
+    def _is_reporter(self, agent: str | dict[str, Any], view: Any = None) -> bool:
         if isinstance(agent, dict):
             name = str(agent.get("name") or "")
             if name in self.reporters or agent.get("role") == "reporter":
@@ -225,53 +210,27 @@ class NewsroomExtension(BaseExtension):
             name = str(agent or "")
             if name in self.reporters:
                 return True
-        if not name:
-            return False
-        if name in self._reporters:
-            return True
-        if view_or_rt is not None:
-            role_fn = getattr(view_or_rt, "agent_role", None)
-            if callable(role_fn) and role_fn(name) == "reporter":
-                return True
-            rt = getattr(view_or_rt, "_rt", view_or_rt)
-            agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
-            if isinstance(agents_map, dict):
-                info = agents_map.get(name)
-                if isinstance(info, dict) and info.get("role") == "reporter":
-                    return True
-        return False
+        return bool(name and (name in self._reporters or self._role_of(name, view) == "reporter"))
 
-    def _reporter_names(self, view_or_rt: Any) -> set[str]:
-        out: set[str] = set()
-        rt = getattr(view_or_rt, "_rt", view_or_rt)
-        agents_map = getattr(rt, "agents", None) or getattr(view_or_rt, "_agents", None)
-        if isinstance(agents_map, dict):
-            for name, info in agents_map.items():
-                if name in self.reporters or name in self._reporters or (isinstance(info, dict) and info.get("role") == "reporter"):
-                    out.add(str(name))
-            return out
-        for name in (getattr(view_or_rt, "agents", None) or ()):
-            if self._is_reporter(str(name), view_or_rt):
-                out.add(str(name))
-        return out
+    def _reporter_names(self, view: Any) -> set[str]:
+        return {str(name) for name in (getattr(view, "agents", None) or ()) if self._is_reporter(str(name), view)}
 
-    def _is_editorial(self, agent: str | dict[str, Any], view_or_rt: Any = None) -> bool:
-        return self._is_editor(agent, view_or_rt) or self._is_reporter(agent, view_or_rt)
+    def _is_editorial(self, agent: str | dict[str, Any], view: Any = None) -> bool:
+        return self._is_editor(agent, view) or self._is_reporter(agent, view)
 
-    def _editorial_names(self, view_or_rt: Any) -> set[str]:
-        return self._editor_names(view_or_rt) | self._reporter_names(view_or_rt)
+    def _editorial_names(self, view: Any) -> set[str]:
+        return self._editor_names(view) | self._reporter_names(view)
 
-    def _resolve_store_path(self, view: RunView) -> Path | None:
+    def _resolve_store_path(self, view: Any) -> Path | None:
         if self._store_path is not None:
             return self._store_path
-        if view.has_ext("git"):
-            if sp := getattr(view.ext("git"), "_store_path", None):
+        if view is not None and view.has_ext("git"):
+            git_ext = view.ext("git")
+            sp = getattr(git_ext, "maybe_store_path", None)
+            if sp is not None and Path(sp).is_dir():
                 return Path(sp)
-        if view.has_ext("ui"):
-            if sp := getattr(view.ext("ui"), "_store_path", None):
-                return Path(sp)
-        rt = getattr(view, "_rt", None)
-        if rt is not None and (cand := Path(rt.folder) / "store.git").is_dir():
+        folder = getattr(view, "folder", None)
+        if folder is not None and (cand := Path(folder) / "store.git").is_dir():
             return cand
         return None
 
@@ -347,9 +306,9 @@ class NewsroomExtension(BaseExtension):
             except Refusal as ref:
                 return ref
             git_ext = view.ext("git")
-            if getattr(git_ext, "_store_path", None) is None or not git_ext.store_path.is_dir():
+            if git_ext.maybe_store_path is None or not git_ext.maybe_store_path.is_dir():
                 return Refusal("no_git", "git store is not initialized")
-            store_path = git_ext.store_path
+            store_path = git_ext.maybe_store_path
             sha, err = git_ext.resolve_agent_commit(act.by, body.get("commit"), team=act.team, fallback_to_branch=True)
             if sha is None:
                 return commit_error_refusal(err, body.get("commit"), act.by)
@@ -427,8 +386,8 @@ class NewsroomExtension(BaseExtension):
         commit: str | None = None
         if view.has_ext("git"):
             git_ext = view.ext("git")
-            if getattr(git_ext, "_store_path", None) is not None:
-                self._store_path = git_ext.store_path
+            if git_ext.maybe_store_path is not None:
+                self._store_path = git_ext.maybe_store_path
             if body.get("path"):
                 commit, _ = git_ext.resolve_agent_commit(ev.by, body.get("commit"), team=ev.team, fallback_to_branch=True)
         elif body.get("path"):
@@ -730,11 +689,12 @@ class NewsroomExtension(BaseExtension):
             '- **Record verified facts:** `swarmory act newsroom.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--beat <slug>] [--detail "..."] [--source "..."]`',
         ])
 
-    def _collect_sibling_room_summaries(self, rt: Any, view: RunView) -> dict[str, dict[str, Any]]:
+    def _collect_sibling_room_summaries(self, view: RunView) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        for ename, ext in rt.exts.by_name.items():
+        for ename in view.ext_names:
             if ename == self.name:
                 continue
+            ext = view.ext(ename)
             fn = getattr(ext, "room_summary", None)
             if callable(fn):
                 try:
@@ -742,54 +702,49 @@ class NewsroomExtension(BaseExtension):
                     if isinstance(block, dict) and block:
                         out[ename] = block
                 except Exception:
-                    pass
+                    logger.warning("extension %s room_summary failed", ename, exc_info=True)
         return out
 
     def inbox_context(self, agent: str, view: RunView) -> str | None:
         if not self._is_editorial(agent, view):
             return None
-        rt = getattr(view, "_rt", None)
-        if rt is None:
-            return None
-        ctx_view = view if view.is_isolated else rt.view()
         sections: dict[str, Any] = {}
-        for ename, ext in rt.exts.by_name.items():
+        for ename in view.ext_names:
+            ext = view.ext(ename)
             fn = getattr(ext, "read_state", None)
             if callable(fn):
                 try:
-                    snap = fn({}, ctx_view)
+                    snap = fn({}, view)
                     if isinstance(snap, dict):
                         sections[ename] = snap
                 except Exception:
-                    pass
-        vis_names = set(ctx_view.agents)
+                    logger.warning("extension %s read_state failed in inbox_context", ename, exc_info=True)
         agents_out = [
             {
                 "name": name,
-                "role": info.get("role"),
-                "state": rt.agent_states.get(name, "waiting"),
-                "turn": rt.display_turn(name) if callable(getattr(rt, "display_turn", None)) else int(rt.turns.get(name, 0)),
+                "role": view.agent_role(name) or None,
+                "state": view.agent_state(name),
+                "turn": view.display_turn(name),
             }
-            for name, info in sorted(rt.agents.items())
-            if name in vis_names
+            for name in view.agents
         ]
         summary = {
-            "tick": int(rt.tick),
-            "last_seq": int(rt.log.last_seq()),
-            "ended": bool(rt.ended),
+            "tick": int(view.tick),
+            "last_seq": int(view.last_seq),
+            "ended": bool(view.ended),
             "agents": agents_out,
             "sections": sections,
         }
-        evs = [e.to_dict() for e in rt.log.iter_events(after=0, limit=5000)]
-        ext_summaries = self._collect_sibling_room_summaries(rt, ctx_view)
-        snap = build_room_snapshot(Path(rt.folder), summary, evs, ext_summaries=ext_summaries or None)
+        evs = [e.to_dict() for e in view.iter_events(after=0, limit=5000)]
+        ext_summaries = self._collect_sibling_room_summaries(view)
+        snap = build_room_snapshot(view.folder, summary, evs, ext_summaries=ext_summaries or None)
         md = format_room_markdown(snap)
         if self._is_editor(agent, view):
             global_ifaces = [p for p in self._interfaces.values() if (p.get("scope") or "global") == "global"]
             if global_ifaces:
                 primary = next((p for p in global_ifaces if p["slug"] == self._pinned), global_ifaces[0])
                 if primary.get("format") == "spec":
-                    raw_body = _read_edition_content(primary, self._resolve_store_path(ctx_view), self.max_bytes)
+                    raw_body = _read_edition_content(primary, self._resolve_store_path(view), self.max_bytes)
                     try:
                         parsed = json.loads(raw_body)
                     except ValueError:
@@ -1021,7 +976,7 @@ class NewsroomExtension(BaseExtension):
                 after = nxt
             ext_summaries: dict[str, dict[str, Any]] = {}
             if state.runtime is not None:
-                ext_summaries = self._collect_sibling_room_summaries(state.runtime, state.runtime.view())
+                ext_summaries = self._collect_sibling_room_summaries(state.runtime.view())
             return build_room_snapshot(state.run_dir, summ, evs, ext_summaries=ext_summaries or None)
 
         async def handle_room(request: Request) -> Response:
