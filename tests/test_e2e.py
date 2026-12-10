@@ -177,7 +177,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
 
 @pytest.mark.asyncio
 async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}, {"use": "channels", "allow_dms": True}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(VotesExtension())
     run_dir = tmp_path / "run"

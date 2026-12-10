@@ -464,8 +464,8 @@ def test_newsroom_reporters_permissions_waking_inbox_and_guides(tmp_path: Path):
         assert nr.wake_at("rep-a", 1, rt.view()) == 11
         assert nr.wake_at("editor", 1, rt.view()) == 13
 
-        # DM wakes editor immediately
-        rt.act("rep-a", _act_bytes("channels.send", "m2", {"text": "Beat is ready"}, to="editor"))
+        # Explicit @mention wakes editor immediately
+        rt.act("rep-a", _act_bytes("channels.send", "m2", {"channel": "general", "text": "@editor Beat is ready"}))
         assert nr.wake_at("editor", 1, rt.view()) == 11
 
         # Inbox context returned for both editor and reporters, None for worker

@@ -227,25 +227,37 @@ def generate_guide(
     ]
 
     if has_prefix("channels."):
+        ch_ext = next((e for e in ext_list if getattr(e, "name", "") == "channels"), None)
+        if ch_ext is not None:
+            allow_dms = bool(getattr(ch_ext, "allow_dms", False))
+        else:
+            ch_cfg = next((e for e in ((design or {}).get("extension") or ()) if isinstance(e, dict) and e.get("use") == "channels"), None)
+            allow_dms = bool((ch_cfg or {}).get("allow_dms", False))
         lines += ["", "## Communication", ""]
         if use_verb("channels.send"):
             lines += [
                 "- **`#general` is quiet.** Posting in `#general` does not wake sleeping teammates unless you include `@<teammate>` or `@all`.",
                 '  - Post an update: `swarmory act channels.send --channel general --text "Parser tests pass."`',
                 '  - Wake a teammate: `swarmory act channels.send --channel general --text "@ada ready for review?"`',
-                "- **Private 1-to-1 DMs** (always wakes the recipient; no `--channel` needed):",
-                '  - `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`',
-                "- **Focused threads.** Add `--thread-id <id>` to group replies and wake thread participants.",
             ]
+            if allow_dms:
+                lines += [
+                    "- **Private 1-to-1 DMs** (always wakes the recipient; no `--channel` needed):",
+                    '  - `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`',
+                ]
+            else:
+                lines.append("- **No private DMs.** Keep all discussion in channels so teammates stay in sync; `@<teammate>` in a channel wakes that person right away.")
+            lines.append("- **Focused threads.** Add `--thread-id <id>` to group replies and wake thread participants.")
         topic_lines = [
             ln for v, ln in (
-                ("channels.create", '  - Create: `swarmory act channels.create --name backend --about "API and storage work"`'),
+                ("channels.create", '  - Create (quiet, add teammates up front): `swarmory act channels.create --name backend --about "API work" [--members ada,bob]`'),
+                ("channels.invite", "  - Add teammates later (quiet): `swarmory act channels.invite --channel backend --members carol`"),
                 ("channels.join", "  - Join: `swarmory act channels.join --channel backend`"),
                 ("channels.leave", "  - Leave: `swarmory act channels.leave --channel backend`"),
             ) if use_verb(v)
         ]
         if topic_lines:
-            lines += ["- **Topic channels** (create one for each focused workstream, e.g. `#backend`, `#frontend`, `#tests`; posting to a topic channel wakes its members without pinging `#general`):", *topic_lines]
+            lines += ["- **Topic channels** (create one for each focused workstream and add the needed teammates; posting wakes members without pinging `#general`, and `swarmory read channels --channel <name> [--before <seq>] [--limit 50]` scrolls older messages):", *topic_lines]
 
     if has_prefix("issues."):
         lines += [

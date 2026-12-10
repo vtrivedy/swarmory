@@ -674,7 +674,7 @@ class NewsroomExtension(BaseExtension):
                 "",
                 "### How to Investigate and Write Your Beat",
                 f"1. **Read real evidence, not just summaries:** Start from the Live Room Snapshot in your inbox, then inspect {inspect_clause}. Look at active outputs and worker receipts, not only merged files on `main`.",
-                "2. **Ask workers while context is fresh:** DM or `@mention` workers on your beat to ask why they chose an approach, what failed along the way, and what is still shaky.",
+                "2. **Ask workers while context is fresh:** `@mention` workers in their track channel (or `#general`) to ask why they chose an approach, what failed along the way, and what is still shaky.",
                 "3. **Verify every claim:** Check worker claims against real files, logs, or run outputs. Separate what you verified directly from what a teammate claimed.",
                 "4. **Record dead ends alongside working outputs:** Capture `rejected` tries and caveats so readers see what was ruled out and why.",
                 "5. **File crisp, scannable Local Beats:** Publish structured updates with `swarmory act newsroom.publish --slug <beat-slug> --beat <beat-slug> --scope local --format spec|markdown --status live|needs_review|final --title \"<Title>\" --summary \"<1-line takeaway>\" --delta \"<what changed>\" --body-file <file>`, and log verified facts with `swarmory act newsroom.fact`.",

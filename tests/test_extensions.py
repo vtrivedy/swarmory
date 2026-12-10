@@ -99,7 +99,7 @@ async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
-    ch_ext = ChannelsExtension(history_limit=5)
+    ch_ext = ChannelsExtension(history_limit=5, allow_dms=True)
     with open_rt(tmp_path / "ch-run", base_cfg(["alice", "bob", "carol"]), [ch_ext]) as rt:
         assert rt.woke_count(rt.act("alice", act_bytes("channels.send", "m1", {"channel": "general", "text": "start", "thread_id": "t-1"})).seq) == 0
         assert rt.woke_count(rt.act("bob", act_bytes("channels.send", "m2", {"channel": "general", "text": "reply", "thread_id": "t-1"})).seq) == 1
@@ -113,6 +113,11 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
         rt.act("carol", act_bytes("channels.join", "j1", {"channel": "eng"}))
         snap = ch_ext.read_state({"channel": "eng"}, rt.view(viewer_agent="carol"))
         assert snap["found"] is True and snap["total_messages"] == 8 and [m["text"] for m in snap["messages"]] == [f"msg {i}" for i in range(3, 8)]
+        assert snap["has_more"] is True and snap["next_before"] == snap["messages"][0]["seq"]
+
+        older = ch_ext.read_state({"channel": "eng", "before": snap["next_before"]}, rt.view(viewer_agent="carol"))
+        assert older["has_more"] is False and older["next_before"] is None
+        assert [m["text"] for m in older["messages"]] == ["msg 0", "msg 1", "msg 2"]
 
         e_dm = rt.act("alice", act_bytes("channels.send", "dm-1", {"text": "secret dm", "thread_id": "dm-th"}, to="bob"))
         assert rt.woke_count(e_dm.seq) == 1
@@ -120,6 +125,52 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
         assert not any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("carol", after=0, limit=100)["events"])
         assert ch_ext.read_state({"thread_id": "dm-th"}, rt.view(viewer_agent="carol"))["found"] is False
         assert "secret dm" not in json.dumps(ch_ext.read_state({}, rt.view(viewer_agent="carol")))
+
+
+def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
+    from swarmory.guide import generate_guide
+
+    ch_ext = ChannelsExtension(history_limit=3)
+    assert ch_ext.allow_dms is False
+    cfg = base_cfg(["alice", "bob", "carol"])
+    with open_rt(tmp_path / "ch-nodm", cfg, [ch_ext]) as rt:
+        # Private DMs are banned by default; guide reflects this
+        assert_refusal(rt, "alice", "channels.send", "dm-no", {"text": "psst"}, "dms_disabled", to="bob")
+        guide = generate_guide(cfg["agents"][0], extensions=[ch_ext], view=rt.view(viewer_agent="alice"))
+        assert "No private DMs" in guide and "Private 1-to-1 DMs" not in guide and "channels.invite" in guide
+
+        # Creating a channel with --members is quiet (wokes nobody) and enrolls bob immediately
+        assert_refusal(rt, "alice", "channels.create", "c-bad", {"name": "eng", "members": ["ghost"]}, "not_found")
+        e_create = rt.act("alice", act_bytes("channels.create", "c1", {"name": "eng", "about": "Eng", "members": ["bob"]}))
+        assert rt.woke_count(e_create.seq) == 0
+
+        # First message in #eng wakes only bob (not carol)
+        e_msg = rt.act("alice", act_bytes("channels.send", "m1", {"channel": "eng", "text": "kickoff", "thread_id": "th1"}))
+        assert rt.woke_count(e_msg.seq) == 1
+        assert rt._wake_targets[e_msg.seq][1] == {"bob"}
+
+        # Non-member cannot invite; member invite is quiet and adds carol
+        assert_refusal(rt, "carol", "channels.invite", "inv-bad", {"channel": "eng", "members": ["carol"]}, "not_member")
+        assert_refusal(rt, "alice", "channels.invite", "inv-empty", {"channel": "eng", "members": []}, "bad_schema")
+        assert_refusal(rt, "alice", "channels.invite", "inv-ghost", {"channel": "eng", "members": ["ghost"]}, "not_found")
+        e_inv = rt.act("alice", act_bytes("channels.invite", "inv-1", {"channel": "eng", "members": ["carol"]}))
+        assert rt.woke_count(e_inv.seq) == 0
+
+        # Now carol is a member, wakes on sends, and can post directly; leave/join stay quiet
+        e_msg2 = rt.act("bob", act_bytes("channels.send", "m2", {"channel": "eng", "text": "welcome", "thread_id": "th1"}))
+        assert rt._wake_targets[e_msg2.seq][1] == {"alice", "carol"}
+        assert rt.woke_count(rt.act("carol", act_bytes("channels.leave", "lv1", {"channel": "eng"})).seq) == 0
+        assert rt.woke_count(rt.act("carol", act_bytes("channels.join", "jn1", {"channel": "eng"})).seq) == 0
+
+        # Thread scrolling with --before works cleanly past history_limit=3
+        for i in range(3, 7):
+            rt.act("carol", act_bytes("channels.send", f"m{i}", {"channel": "eng", "text": f"t-{i}", "thread_id": "th1"}))
+        p1 = ch_ext.read_state({"thread_id": "th1"}, rt.view(viewer_agent="alice"))
+        assert p1["found"] is True and p1["count"] == 6 and p1["has_more"] is True
+        assert [m["text"] for m in p1["messages"]] == ["t-4", "t-5", "t-6"]
+        p2 = ch_ext.read_state({"thread_id": "th1", "before": p1["next_before"]}, rt.view(viewer_agent="alice"))
+        assert p2["has_more"] is False and p2["next_before"] is None
+        assert [m["text"] for m in p2["messages"]] == ["kickoff", "welcome", "t-3"]
 
 
 def test_issues_concurrency_dag_and_leases(tmp_path: Path):

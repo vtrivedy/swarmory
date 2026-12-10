@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_agent_token, resolve_op_target
 
 BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
-    "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
+    "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200)), "members": ("opt", ("list", ("str", 64), 32))},
+    "channels.invite": {"channel": ("str", 40), "members": ("list", ("str", 64), 32)},
     "channels.join": {"channel": ("str", 40)},
     "channels.leave": {"channel": ("str", 40)},
     "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
