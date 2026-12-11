@@ -1,4 +1,4 @@
-"""Fork-and-Flush ServiceExtension (arXiv:2610.07447v1): isolated branches, scheduled workspace fork + context flush."""
+"""Fork-and-Flush example ServiceExtension (arXiv:2610.07447v1): isolated branches, scheduled workspace fork + context flush."""
 from __future__ import annotations
 
 import asyncio
@@ -13,9 +13,9 @@ from typing import Any, Callable
 import httpx
 
 from swarmory.core.extensions import BaseExtension, Event, RouteDirective, RunView
-from swarmory.extensions.git import run_git
 from swarmory.extensions.verify import beats
-from swarmory.extensions.view import schedule_on_loop, unwrap_runtime
+from swarmory.extensions.view import unwrap_runtime
+from swarmory.gitutil import run_git
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ async def _call_proxy_llm(rt: Any, model: str, prompt: str, *, round_num: int, t
     )
     if not billing_agent:
         raise RuntimeError("no active agent available for proxy token")
-    tok = rt.job_proxy_token(billing_agent, f"ff-r{round_num}")
+    tok = rt.scoped_proxy_token(billing_agent, f"fork_flush:r{round_num}")
     prov = _provider_for_model(model)
     bare_model = model.split("/", 1)[-1] if "/" in model else model
 
@@ -101,9 +101,7 @@ async def _call_proxy_llm(rt: Any, model: str, prompt: str, *, round_num: int, t
         url = f"{proxy_url}/anthropic/v1/messages"
         headers = {"x-api-key": tok, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         payload: dict[str, Any] = {
-            "model": bare_model,
-            "max_tokens": 1024,
-            "temperature": 0.0,
+            "model": bare_model, "max_tokens": 1024, "temperature": 0.0,
             "messages": [{"role": "user", "content": prompt}],
         }
     elif prov == "google":
@@ -149,7 +147,6 @@ def _parse_verdict_json(raw: str, valid_labels: set[str]) -> tuple[str | None, s
                 last_match = (w, rat)
     if last_match is not None:
         return last_match
-    # Strict fallback: only match explicit "winner: Candidate X" / "winner: X", never bare prose articles like "A ..."
     if m := re.search(r'(?i)\bwinner\b\s*[:=]\s*["\']?(?:candidate\s+)?([A-Z]+)["\']?', text):
         cand = m.group(1).upper()
         if cand in valid_labels:
@@ -158,7 +155,7 @@ def _parse_verdict_json(raw: str, valid_labels: set[str]) -> tuple[str | None, s
 
 
 class ForkFlushExtension(BaseExtension):
-    """Scheduled Fork-and-Flush orchestrator: parallel branch fan-out, blind selection, monotonic trunk, context flush."""
+    """Out-of-tree Fork-and-Flush orchestrator using public `git.landed`, `op.restart`, and `scoped_proxy_token`."""
 
     name = "fork_flush"
     needs: tuple[str, ...] = ("git",)
@@ -218,6 +215,7 @@ class ForkFlushExtension(BaseExtension):
         self._team_agents: dict[str, set[str]] = {}
         self._last_progress: float = 0.0
         self._last_axis: str = "seconds"
+        self._verified_scores: dict[tuple[str, str], dict[str, Any]] = {}
 
         self._server_rt: Any = None
         self._sync_rt: Any = None
@@ -270,25 +268,19 @@ class ForkFlushExtension(BaseExtension):
         return start_prog + soft, start_prog + hard
 
     def _team_candidate_sha(self, tm: str, git_ext: Any, vext: Any) -> tuple[str | None, float | None, bool]:
-        """Return `(sha, score, verified_passed)` for team `tm`."""
         branch = git_ext.team_branch(tm)
         tip = git_ext.branch_tip(branch)
         pushed = self._latest_push_by_team.get(tm)
         sha = tip
         if pushed and (tip is None or tip == self._round_base_sha or tip == git_ext.seed_sha()):
-            if git_ext._rev_parse(pushed[1]):
+            if run_git(git_ext.store_path, "rev-parse", "-q", "--verify", f"{pushed[1]}^{{commit}}", check=False):
                 sha = pushed[1]
-        if vext is not None:
-            st = vext._team(tm)
-            if sha and (rec := st.verified_shas.get((branch, sha))):
-                sc = float(rec["score"]) if rec.get("score") is not None else None
-                passed = bool(rec.get("ok")) or (
-                    vext.metric == "reward" and sc is not None and vext.better == "higher" and sc > 0.0 and rec.get("state") != "error"
-                )
-                return sha, sc, passed
-            if best := st.best.get(branch):
-                if best.get("tip") and (not sha or sha == best.get("tip") or sha == self._round_base_sha or sha == git_ext.seed_sha()):
-                    return str(best["tip"]), (float(best["score"]) if best.get("score") is not None else None), True
+        if vext is not None and sha and (rec := self._verified_scores.get((branch, sha))):
+            sc = float(rec["score"]) if rec.get("score") is not None else None
+            passed = bool(rec.get("ok")) or (
+                vext.metric == "reward" and sc is not None and vext.better == "higher" and sc > 0.0 and rec.get("state") != "error"
+            )
+            return sha, sc, passed
         return sha, None, False
 
     def _any_branch_changed(self, git_ext: Any, vext: Any) -> bool:
@@ -300,7 +292,6 @@ class ForkFlushExtension(BaseExtension):
         return False
 
     def _new_branch_teams(self, git_ext: Any, vext: Any) -> set[str]:
-        """Teams whose candidate commit changed since the last fan-out close (and differs from incumbent)."""
         out: set[str] = set()
         for tm in self._branch_teams:
             sha, _, _ = self._team_candidate_sha(tm, git_ext, vext)
@@ -310,9 +301,10 @@ class ForkFlushExtension(BaseExtension):
 
     def _branch_facts(self, rt: Any, tm: str) -> list[str]:
         ui_ext = rt.exts.by_name.get("ui")
-        if ui_ext is None:
+        if ui_ext is None or not hasattr(ui_ext, "read_state"):
             return []
-        facts = list(ui_ext._team(tm).facts.values())
+        snap = ui_ext.read_state({"team": tm, "compact": True}, rt.view())
+        facts = list(snap.get("facts") or ())
         return [
             f"- [{f.get('kind', 'note')}] {f.get('label', '')}: {f.get('value', '')}" + (f" ({f['detail']})" if f.get("detail") else "")
             for f in facts[-10:]
@@ -327,24 +319,23 @@ class ForkFlushExtension(BaseExtension):
         return f"Diff stat:\n{stat}\n\nDiff:\n{patch}"
 
     async def _promote_to_trunk(
-        self,
-        rt: Any,
-        git_ext: Any,
-        winner: str,
-        sha: str,
-        score: float | None,
-        reason: str,
-        *,
-        key_suffix: str,
+        self, rt: Any, git_ext: Any, winner: str, sha: str, score: float | None, reason: str, *, key_suffix: str,
     ) -> bool:
         if not sha or sha == self._best_sha:
             if score is not None and self._best_score is None:
                 self._best_score = score
             return False
         old_sha = self._best_sha
-        await asyncio.to_thread(git_ext.set_branch_tip, self.trunk, sha)
+        await asyncio.to_thread(
+            git_ext.set_branch_tip, self.trunk, sha, rt=rt, by="fork_flush",
+            key=f"#ff-land:trunk:{self._round}:{key_suffix}:{sha[:12]}",
+        )
         wbr = git_ext.team_branch(winner)
-        await asyncio.to_thread(git_ext.set_branch_tip, wbr, sha, team=winner)
+        if wbr != self.trunk:
+            await asyncio.to_thread(
+                git_ext.set_branch_tip, wbr, sha, team=winner, rt=rt, by="fork_flush",
+                key=f"#ff-land:{winner}:{self._round}:{key_suffix}:{sha[:12]}",
+            )
         self._best_sha = sha
         self._leader = winner
         if score is not None:
@@ -353,28 +344,16 @@ class ForkFlushExtension(BaseExtension):
             "ext:fork_flush",
             "fork_flush.promoted",
             {
-                "round": self._round,
-                "branch": winner,
-                "trunk": self.trunk,
-                "sha": sha,
-                "old_sha": old_sha,
-                "score": self._best_score,
-                "reason": reason,
+                "round": self._round, "branch": winner, "trunk": self.trunk,
+                "sha": sha, "old_sha": old_sha, "score": self._best_score, "reason": reason,
             },
             key=f"#ff:promote:{self._round}:{key_suffix}:{sha[:12]}",
         )
         return True
 
     async def _select_winner(
-        self,
-        rt: Any,
-        git_ext: Any,
-        vext: Any,
-        selector: str,
-        *,
-        only_teams: set[str] | None = None,
+        self, rt: Any, git_ext: Any, vext: Any, selector: str, *, only_teams: set[str] | None = None,
     ) -> tuple[str, str | None, float | None, str, bool, list[dict[str, Any]]]:
-        """Return (winner_team, winner_sha, winner_score, rationale, incumbent_protected, candidate_records)."""
         seed_sha = git_ext.seed_sha() or ""
         eval_teams = [tm for tm in self._branch_teams if only_teams is None or tm in only_teams]
 
@@ -385,16 +364,10 @@ class ForkFlushExtension(BaseExtension):
             for tm in eval_teams:
                 branch = git_ext.team_branch(tm)
                 sha, score, passed = self._team_candidate_sha(tm, git_ext, vext)
-                # Grade ungraded changed commits (for example, commits landed via git.land or pushed directly).
-                if sha and sha != seed_sha and (branch, sha) not in vext._team(tm).verified_shas:
+                if sha and sha != seed_sha and (branch, sha) not in self._verified_scores:
                     rec = await vext.verify_commit_now(
-                        sha,
-                        team=tm,
-                        branch=branch,
-                        by="fork_flush",
-                        land_on_beat=False,
-                        private=(not vext.live_feedback),
-                        key=f"#ff:verify:{self._round}:{tm}:{sha[:12]}",
+                        sha, team=tm, branch=branch, by="fork_flush", land_on_beat=False,
+                        private=(not vext.live_feedback), key=f"#ff:verify:{self._round}:{tm}:{sha[:12]}",
                     )
                     score = float(rec["score"]) if rec.get("score") is not None else None
                     passed = bool(rec.get("ok")) or (
@@ -425,7 +398,6 @@ class ForkFlushExtension(BaseExtension):
             rat = f"incumbent protected (score={self._best_score}); no branch beat incumbent"
             return fallback_team, self._best_sha, self._best_score, rat, True, candidates
 
-        # Blind comparative LLM selection (chat-free, randomized anonymized Candidate A/B/...)
         candidates = []
         for tm in eval_teams:
             sha, score, _ = self._team_candidate_sha(tm, git_ext, None)
@@ -443,19 +415,14 @@ class ForkFlushExtension(BaseExtension):
                 ctree = _tree_of(c["sha"])
                 if ctree and ctree != inc_tree:
                     out_pool.append({
-                        "kind": "branch",
-                        "team": c["team"],
-                        "sha": c["sha"],
+                        "kind": "branch", "team": c["team"], "sha": c["sha"],
                         "diff": self._diff_summary(git_ext, seed_sha, c["sha"]),
                         "facts": self._branch_facts(rt, c["team"]),
                     })
             if out_pool and self._best_sha and self._best_sha != seed_sha:
                 out_pool.append({
-                    "kind": "incumbent",
-                    "team": self._leader or self._branch_teams[0],
-                    "sha": self._best_sha,
-                    "diff": self._diff_summary(git_ext, seed_sha, self._best_sha),
-                    "facts": [],  # Never misattribute Round-N leader facts onto the older incumbent commit
+                    "kind": "incumbent", "team": self._leader or self._branch_teams[0], "sha": self._best_sha,
+                    "diff": self._diff_summary(git_ext, seed_sha, self._best_sha), "facts": [],
                 })
             return out_pool
 
@@ -463,7 +430,6 @@ class ForkFlushExtension(BaseExtension):
         if not pool:
             keep = self._leader or self._branch_teams[0]
             return keep, self._best_sha, self._best_score, "no branch produced changes over incumbent", True, candidates
-
         if len(pool) == 1:
             only = pool[0]
             return only["team"], only["sha"], None, f"single changed branch {only['team']} promoted", False, candidates
@@ -500,8 +466,7 @@ class ForkFlushExtension(BaseExtension):
                 if asyncio.iscoroutine(res):
                     res = await res
                 if isinstance(res, dict):
-                    win_lbl = str(res.get("winner") or "").upper()
-                    rat = str(res.get("rationale") or "").strip()
+                    win_lbl, rat = str(res.get("winner") or "").upper(), str(res.get("rationale") or "").strip()
                 else:
                     win_lbl, rat = _parse_verdict_json(str(res), set(labels))
             else:
@@ -523,7 +488,6 @@ class ForkFlushExtension(BaseExtension):
         return chosen["team"], chosen["sha"], self._best_score if inc_protected else None, rat or f"selected Candidate {chosen['label']}", inc_protected, candidates
 
     async def _sync_best_to_trunk(self, rt: Any, git_ext: Any, vext: Any, selector: str, reason: str) -> bool:
-        """Promote any verified improvement (leader TRUNK work or late-finishing in-flight branches) onto `self.trunk`."""
         if not git_ext or not self._branch_teams:
             return False
         new_teams = self._new_branch_teams(git_ext, vext)
@@ -535,9 +499,7 @@ class ForkFlushExtension(BaseExtension):
             )
             if inc_prot or not win_sha or win_sha == self._best_sha:
                 return False
-            return await self._promote_to_trunk(
-                rt, git_ext, winner, win_sha, win_score, f"{reason}: {rationale[:160]}", key_suffix=reason
-            )
+            return await self._promote_to_trunk(rt, git_ext, winner, win_sha, win_score, f"{reason}: {rationale[:160]}", key_suffix=reason)
         leader = self._leader or self._branch_teams[0]
         if selector == "verify" and vext is not None and getattr(vext, "has_verifier", False):
             winner, win_sha, win_score, rationale, inc_prot, _ = await asyncio.wait_for(
@@ -573,17 +535,9 @@ class ForkFlushExtension(BaseExtension):
             "ext:fork_flush",
             "fork_flush.selected",
             {
-                "round": self._round,
-                "winner": winner,
-                "sha": self._best_sha,
-                "score": self._best_score,
-                "selector": eff_sel,
-                "rationale": rationale,
-                "incumbent_protected": inc_protected,
-                "parked": sorted(self._parked_teams),
-                "progress": round(prog, 4),
-                "axis": axis,
-                "candidates": cand_recs,
+                "round": self._round, "winner": winner, "sha": self._best_sha, "score": self._best_score,
+                "selector": eff_sel, "rationale": rationale, "incumbent_protected": inc_protected,
+                "parked": sorted(self._parked_teams), "progress": round(prog, 4), "axis": axis, "candidates": cand_recs,
             },
             key=f"#ff:sel:{self._round}",
         )
@@ -600,10 +554,7 @@ class ForkFlushExtension(BaseExtension):
             "ext:fork_flush",
             "fork_flush.trunk",
             {
-                "round": self._round,
-                "branch": winner,
-                "sha": self._best_sha,
-                "score": pub_score,
+                "round": self._round, "branch": winner, "sha": self._best_sha, "score": pub_score,
                 "next_trigger": next_t,
                 "text": (
                     f"Your branch `{winner}` won round {self._round} and now holds the trunk (`{self.trunk}` @ "
@@ -615,28 +566,6 @@ class ForkFlushExtension(BaseExtension):
             team=winner,
         )
 
-    def _sync_verify_best_on_fork(self, git_ext: Any, vext: Any, reset_sha: str) -> None:
-        """Align every forked team's verify best baseline to the winning incumbent so branches never regress."""
-        if vext is None:
-            return
-        src_team = self._leader
-        src_branch = git_ext.team_branch(src_team) if src_team else self.trunk
-        src_rec = dict(vext._team(src_team).best.get(src_branch) or {}) if src_team else {}
-        for tm in self._branch_teams:
-            tbr = git_ext.team_branch(tm)
-            st = vext._team(tm)
-            st.best.clear()
-            if src_rec:
-                st.best[tbr] = {**src_rec, "tip": reset_sha}
-            elif self._best_score is not None:
-                st.best[tbr] = {
-                    "attempt": f"fork-r{self._round}",
-                    "tip": reset_sha,
-                    "score": self._best_score,
-                    "by": "fork_flush",
-                    "tick": self._sync_rt.tick if self._sync_rt else 0,
-                }
-
     async def _trigger_fork_and_flush(self, prog: float, axis: str) -> None:
         rt, srt = self._sync_rt, self._server_rt
         if rt is None or srt is None or rt.ended:
@@ -646,7 +575,6 @@ class ForkFlushExtension(BaseExtension):
             return
         eff_sel, vext = self._active_verifier(rt)
 
-        # Capture any serial TRUNK or late-finishing in-flight branch improvements before forking
         with contextlib.suppress(Exception):
             await self._sync_best_to_trunk(rt, git_ext, vext, eff_sel, f"pre_round_{self._round + 1}")
 
@@ -665,7 +593,11 @@ class ForkFlushExtension(BaseExtension):
         for tm in self._branch_teams:
             tbr = git_ext.team_branch(tm)
             if self.fork and self._round_base_sha:
-                await asyncio.to_thread(git_ext.set_branch_tip, tbr, self._round_base_sha, team=tm, reset_agent_heads=True)
+                await asyncio.to_thread(
+                    git_ext.set_branch_tip, tbr, self._round_base_sha,
+                    team=tm, reset_agent_heads=True, rt=rt, by="fork_flush",
+                    key=f"#ff-reset:{self._round}:{tm}:{self._round_base_sha[:12]}",
+                )
                 reset_sha = self._round_base_sha
             else:
                 reset_sha = git_ext.branch_tip(tbr) or self._round_base_sha
@@ -673,17 +605,11 @@ class ForkFlushExtension(BaseExtension):
             for aname, ainfo in sorted(rt.agents.items()):
                 if ainfo.get("team") == tm and rt.agent_states.get(aname) != "removed":
                     restart_ops.append({
-                        "action": "restart",
-                        "agent": aname,
+                        "action": "restart", "agent": aname,
                         "reset_to": reset_sha if self.fork else None,
-                        "fresh_session": self.flush,
-                        "key": f"ff-r{self._round}-{aname}",
+                        "fresh_session": self.flush, "key": f"ff-r{self._round}-{aname}",
                     })
 
-        if self.fork and self._round_base_sha and vext is not None:
-            self._sync_verify_best_on_fork(git_ext, vext, self._round_base_sha)
-
-        # Park all teams briefly and apply restarts FIRST so old workers get 403 stale_token before fork_flush.round is appended.
         self._parked_teams = set(self._branch_teams)
         if restart_ops and (self.fork or self.flush):
             if rt.ended:
@@ -732,16 +658,10 @@ class ForkFlushExtension(BaseExtension):
                 "ext:fork_flush",
                 "fork_flush.round",
                 {
-                    "round": self._round,
-                    "phase": "fanout",
-                    "branch": tm,
-                    "reset_to": reset_sha if self.fork else None,
-                    "flushed": self.flush,
-                    "incumbent_sha": short_sha or None,
-                    "incumbent_score": pub_score,
-                    "progress": round(post_prog, 4),
-                    "axis": post_axis,
-                    "text": text,
+                    "round": self._round, "phase": "fanout", "branch": tm,
+                    "reset_to": reset_sha if self.fork else None, "flushed": self.flush,
+                    "incumbent_sha": short_sha or None, "incumbent_score": pub_score,
+                    "progress": round(post_prog, 4), "axis": post_axis, "text": text,
                 },
                 key=f"#ff:round:{self._round}:{tm}",
                 to=tm,
@@ -749,7 +669,6 @@ class ForkFlushExtension(BaseExtension):
             )
 
     async def step_once(self) -> str | None:
-        """Evaluate the horizon clock once and advance FANOUT <-> TRUNK if due. Returns transition name or None."""
         rt = self._sync_rt
         if rt is None or rt.ended or not self._branch_teams or self._stepping:
             return None
@@ -796,10 +715,6 @@ class ForkFlushExtension(BaseExtension):
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake_ev.wait(), timeout=self.check_interval)
 
-    def _poke_monitor(self) -> None:
-        if self._wake_ev is not None:
-            self._wake_ev.set()
-
     def apply_event(self, ev: Event) -> None:
         kind, b = ev.kind, ev.body
         if kind == "sys.boot":
@@ -821,6 +736,12 @@ class ForkFlushExtension(BaseExtension):
         elif kind == "git.push":
             if ev.team and b.get("sha"):
                 self._latest_push_by_team[ev.team] = (ev.seq, str(b["sha"]))
+        elif kind == "verify.score":
+            br = b.get("branch") or ev.team or self.trunk
+            if csha := b.get("commit"):
+                self._verified_scores[(str(br), str(csha))] = dict(b)
+            if b.get("landed") and (tsha := b.get("tip")):
+                self._verified_scores[(str(br), str(tsha))] = dict(b)
         elif kind == "fork_flush.round":
             rn = int(b.get("round") or 0)
             if rn > self._round:
@@ -852,18 +773,11 @@ class ForkFlushExtension(BaseExtension):
                 self._seen_shas_at_close = {c["team"]: c.get("sha") for c in b["candidates"] if isinstance(c, dict) and c.get("team")}
             self._parked_teams = set(b.get("parked") or ())
             self._rounds_history.append({
-                "seq": ev.seq,
-                "ts": ev.ts,
-                "round": int(b.get("round") or 0),
-                "winner": b.get("winner"),
-                "sha": b.get("sha"),
-                "score": b.get("score"),
-                "selector": b.get("selector"),
-                "rationale": b.get("rationale"),
+                "seq": ev.seq, "ts": ev.ts, "round": int(b.get("round") or 0),
+                "winner": b.get("winner"), "sha": b.get("sha"), "score": b.get("score"),
+                "selector": b.get("selector"), "rationale": b.get("rationale"),
                 "incumbent_protected": bool(b.get("incumbent_protected")),
-                "parked": list(b.get("parked") or ()),
-                "progress": b.get("progress"),
-                "axis": b.get("axis"),
+                "parked": list(b.get("parked") or ()), "progress": b.get("progress"), "axis": b.get("axis"),
             })
         elif kind == "fork_flush.promoted":
             if b.get("sha"):
@@ -872,14 +786,17 @@ class ForkFlushExtension(BaseExtension):
                 self._leader = str(b["branch"])
             if b.get("score") is not None:
                 self._best_score = float(b["score"])
-        if kind in ("budget.charge", "sys.tick", "verify.score", "git.push", "git.landed") and self._loop is not None:
-            schedule_on_loop(self._loop, self._poke_monitor)
+
+    async def on_commit(self, events: list[Event], srt: Any) -> None:
+        if self._wake_ev is None:
+            return
+        if any(ev.kind in ("budget.charge", "sys.tick", "verify.score", "git.push", "git.landed") for ev in events):
+            self._wake_ev.set()
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind in ("fork_flush.round", "fork_flush.trunk") and ev.team:
             return RouteDirective(topics=(f"team:{ev.team}",), wake_topics=(f"team:{ev.team}",))
         if ev.kind in ("fork_flush.selected", "fork_flush.promoted"):
-            # Visible in events.sqlite + Viewer UI only; never delivered into isolated agent inboxes.
             return RouteDirective(topics=(), wake_topics=(), suppress_wake=True)
         return None
 
@@ -888,10 +805,24 @@ class ForkFlushExtension(BaseExtension):
             return None
         return view.tick
 
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        name = str(agent["name"])
+        branch = str(agent.get("branch") or agent.get("team") or "main")
+        return "\n".join([
+            "## Fork-and-Flush Exploration",
+            "",
+            f"- You are working on an isolated exploration branch (`{branch}`). Always commit, `git push origin HEAD:refs/agents/{name}/head`, and land (`swarmory act git.land`) your improvements. Unpushed local files are lost on fork resets.",
+            f"- At scheduled checkpoints, the best workspace across branches is promoted to `{self.trunk}` and all branches fork from it with a fresh conversation. The incumbent is protected on `{self.trunk}`, so pursue distinct approaches.",
+        ])
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        return f"fork_flush: round {state.get('round', 0)} ({state.get('phase', 'fanout')})"
+
     async def on_start(self, rt: Any) -> None:
         self._server_rt = rt
         self._sync_rt = unwrap_runtime(rt)
         self._loop = asyncio.get_running_loop()
+        self._sync_rt.bind_service_loop(self._loop, rt)
         self._wake_ev = asyncio.Event()
         if not self._branch_teams:
             self._branch_teams = sorted({
@@ -945,33 +876,19 @@ class ForkFlushExtension(BaseExtension):
             clock = {"axis": axis, "used": self._last_progress, "total": 1.0, "progress": self._last_progress}
             eff_sel = self.selector
 
-        # Agent-scoped view preserves branch isolation (zero leakage of sibling branches or scores)
         if view.viewer_team is not None or view.viewer_agent is not None:
             tm = view.viewer_team or (view.team(view.viewer_agent) if view.viewer_agent else "default")
             return {
-                "phase": self._phase,
-                "round": self._round,
-                "branch": tm,
-                "active": tm not in self._parked_teams,
-                "is_leader": tm == self._leader,
-                "trunk": self.trunk,
-                "incumbent_sha": self._best_sha[:12] if self._best_sha else None,
+                "phase": self._phase, "round": self._round, "branch": tm,
+                "active": tm not in self._parked_teams, "is_leader": tm == self._leader,
+                "trunk": self.trunk, "incumbent_sha": self._best_sha[:12] if self._best_sha else None,
             }
 
         return {
-            "phase": self._phase,
-            "round": self._round,
-            "selector": eff_sel,
-            "fork": self.fork,
-            "flush": self.flush,
-            "trunk": self.trunk,
-            "leader": self._leader,
-            "best_sha": self._best_sha,
-            "best_score": self._best_score,
-            "branches": list(self._branch_teams),
-            "parked_teams": sorted(self._parked_teams),
-            "triggers": list(self.triggers),
-            "branch_frac": self.branch_frac,
-            "clock": clock,
-            "rounds": list(self._rounds_history),
+            "phase": self._phase, "round": self._round, "selector": eff_sel,
+            "fork": self.fork, "flush": self.flush, "trunk": self.trunk,
+            "leader": self._leader, "best_sha": self._best_sha, "best_score": self._best_score,
+            "branches": list(self._branch_teams), "parked_teams": sorted(self._parked_teams),
+            "triggers": list(self.triggers), "branch_frac": self.branch_frac,
+            "clock": clock, "rounds": list(self._rounds_history),
         }

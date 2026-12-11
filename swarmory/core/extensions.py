@@ -1,4 +1,4 @@
-"""Extension protocol, team-isolation-enforced RunView, depth-1 reactions, and topic routing."""
+"""Extension protocol, team-scoped RunView, topological dependency ordering, depth-1 reactions, and topic routing."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,6 +19,7 @@ FORBIDDEN_EMIT = (
     "sys.deliver",
     "sys.refusal",
     "sys.heartbeat",
+    "sys.winddown",
     "sys.turn.",
     "budget.",
     "op.",
@@ -43,6 +44,12 @@ INTERNAL_KINDS = frozenset({
 })
 
 
+def _serialize_spec(spec: Any) -> Any:
+    if isinstance(spec, (tuple, list)):
+        return [_serialize_spec(x) for x in spec]
+    return spec
+
+
 @dataclass(frozen=True, slots=True)
 class Act:
     """Validated agent action passed to `Extension.check_action` before commit."""
@@ -63,8 +70,6 @@ class RouteDirective:
     """Routing override returned by `Extension.route_event`."""
 
     topics: tuple[str, ...] | None = None
-    team_seq: int | None = None
-    topic_seqs: dict[str, int] | None = None
     wake_agents: tuple[str, ...] | None = None
     wake_topics: tuple[str, ...] | None = None
     suppress_wake: bool = False
@@ -92,7 +97,7 @@ class Extension(Protocol):
     team_scoped: bool
 
     def apply_event(self, ev: Event) -> None:
-        """Fold a committed event into in-memory state (runs live and during replay)."""
+        """Fold a committed event into in-memory state (runs live and during replay; must be pure)."""
         ...
 
     def check_action(self, act: Act, view: "RunView") -> Refusal | None:
@@ -115,14 +120,22 @@ class Extension(Protocol):
         """Return read-only state for `swarmory read <ext>` and the viewer."""
         ...
 
+    def guide_md(self, agent: dict[str, Any], view: "RunView") -> str:
+        """Return optional Markdown instructions appended to the agent guide."""
+        ...
+
+    def format_overview(self, state: dict[str, Any], view: "RunView") -> str | None:
+        """Return an optional one-line overview summary for worker prompts."""
+        ...
+
 
 @runtime_checkable
 class ServiceExtension(Protocol):
-    """Optional lifecycle and HTTP hooks for extensions that perform I/O."""
+    """Optional lifecycle, post-commit async hook, and HTTP routes for extensions that perform I/O."""
 
     async def on_start(self, rt: Any) -> None: ...
     async def on_stop(self, rt: Any, reason: str) -> None: ...
-    def before_tick(self, rt: Any) -> bool: ...
+    async def on_commit(self, events: list[Event], srt: Any) -> None: ...
     def http_routes(self, rt: Any) -> list[Any]: ...
 
 
@@ -133,7 +146,6 @@ class BaseExtension:
     needs: tuple[str, ...] = ()
     actions: dict[str, dict[str, FieldSpec]] = {}
     team_scoped: bool = False
-    enables_isolation: bool = False
 
     def apply_event(self, ev: Event) -> None:
         return None
@@ -153,9 +165,15 @@ class BaseExtension:
     def read_state(self, params: dict[str, Any], view: "RunView") -> dict[str, Any]:
         return {}
 
+    def guide_md(self, agent: dict[str, Any], view: "RunView") -> str:
+        return ""
+
+    def format_overview(self, state: dict[str, Any], view: "RunView") -> str | None:
+        return None
+
 
 class RunView:
-    """Read-only, team-isolation-enforced window into Runtime state."""
+    """Read-only, team-scoped window into Runtime state."""
 
     def __init__(
         self,
@@ -172,7 +190,6 @@ class RunView:
         self.now: float = time.time() if now is None else float(now)
         self.started_at: float = rt.started_at
         self.last_seq: int = rt.log.last_seq()
-        self.is_isolated: bool = rt.isolated
         self.agents: tuple[str, ...] = tuple(
             sorted(a for a, info in rt.agents.items() if viewer_team is None or info["team"] == viewer_team)
         )
@@ -184,7 +201,7 @@ class RunView:
     def _check_agent(self, agent: str) -> dict[str, Any]:
         info = self._rt.agents[agent]
         if self.viewer_team is not None and info["team"] != self.viewer_team:
-            raise PermissionError(f"team isolation: cross-team read denied for agent {agent!r}")
+            raise PermissionError(f"team scope: cross-team read denied for agent {agent!r}")
         return info
 
     def _canon_scope(self, scope: str) -> str:
@@ -192,14 +209,16 @@ class RunView:
             return f"agent/{self._check_agent(scope)['name']}"
         if scope in self._rt.teams:
             if self.viewer_team is not None and scope != self.viewer_team:
-                raise PermissionError(f"team isolation: cross-team read denied for team {scope!r}")
+                raise PermissionError(f"team scope: cross-team read denied for team {scope!r}")
             return f"team/{scope}"
         if self.viewer_team is not None:
             allowed = {f"team/{self.viewer_team}"}
             if self.viewer_agent:
                 allowed.add(f"agent/{self.viewer_agent}")
+            if len(self._rt.teams) <= 1:
+                allowed.add("run")
             if scope not in allowed:
-                raise PermissionError(f"team isolation: cross-team read denied for scope {scope!r}")
+                raise PermissionError(f"team scope: cross-team read denied for scope {scope!r}")
         return scope
 
     def team(self, agent: str) -> str:
@@ -250,41 +269,79 @@ class RunView:
         if getattr(ext, "team_scoped", False):
             target = self.viewer_team if self.viewer_team is not None else team
             if self.viewer_team is not None and team is not None and team != self.viewer_team:
-                raise PermissionError(f"team isolation: cross-team state read denied for {name}:{team}")
+                raise PermissionError(f"team scope: cross-team state read denied for {name}:{team}")
             for attr in ("state_for", "state_for_team"):
                 fn = getattr(ext, attr, None)
                 if callable(fn):
                     return fn(target)
             state_map = getattr(ext, "by_team", None) or getattr(ext, "_state", {})
             return state_map.get(target)
-        if self.viewer_team is not None and self.is_isolated:
-            raise PermissionError(f"team isolation: non-team-scoped extension {name!r} unreadable under isolation")
+        if self.viewer_team is not None and len(self._rt.teams) > 1:
+            raise PermissionError(f"team scope: non-team-scoped extension {name!r} unreadable across teams")
         return ext
 
 
+def _topo_sort(extensions: list[Any], by_name: dict[str, Any]) -> list[Any]:
+    """Stable topological sort of extensions by `needs`, raising ValueError on missing deps or cycles."""
+    for ext in extensions:
+        for dep in getattr(ext, "needs", ()) or ():
+            if dep not in by_name:
+                raise ValueError(f"extension {ext.name!r} requires missing {dep!r}")
+
+    ordered: list[Any] = []
+    state: dict[str, int] = {}  # 1 = visiting, 2 = visited
+    path: list[str] = []
+
+    def visit(name: str) -> None:
+        st = state.get(name, 0)
+        if st == 2:
+            return
+        if st == 1:
+            cycle_start = path.index(name)
+            cycle = " -> ".join([*path[cycle_start:], name])
+            raise ValueError(f"cyclic extension dependency: {cycle}")
+        state[name] = 1
+        path.append(name)
+        ext = by_name[name]
+        for dep in getattr(ext, "needs", ()) or ():
+            visit(dep)
+        path.pop()
+        state[name] = 2
+        ordered.append(ext)
+
+    for ext in extensions:
+        visit(ext.name)
+    return ordered
+
+
 class ExtensionHost:
-    """Registers extensions, validates dependencies/actions, and dispatches core hooks."""
+    """Registers extensions, topologically sorts dependencies, validates actions, and dispatches hooks."""
 
     def __init__(self, extensions: list[Any]):
-        self.list: list[Any] = list(extensions)
+        raw_list = list(extensions)
         self.by_name: dict[str, Any] = {}
         self.actions: dict[str, dict[str, FieldSpec]] = {}
 
-        for ext in self.list:
+        for ext in raw_list:
             name = getattr(ext, "name", "")
             if not name or name in self.by_name:
                 raise ValueError(f"invalid or duplicate extension name: {name!r}")
             self.by_name[name] = ext
+
+        self.list: list[Any] = _topo_sort(raw_list, self.by_name)
+        for ext in self.list:
             for raw_verb, fields in (getattr(ext, "actions", None) or {}).items():
-                verb = raw_verb if "." in raw_verb else f"{name}.{raw_verb}"
+                verb = raw_verb if "." in raw_verb else f"{ext.name}.{raw_verb}"
                 if verb.startswith(RESERVED_NS) or verb in self.actions:
                     raise ValueError(f"reserved or duplicate action: {verb!r}")
                 self.actions[verb] = dict(fields)
 
-        for ext in self.list:
-            for dep in getattr(ext, "needs", ()) or ():
-                if dep not in self.by_name:
-                    raise ValueError(f"extension {ext.name!r} requires missing {dep!r}")
+    def action_schemas(self) -> dict[str, dict[str, Any]]:
+        """Return JSON-serializable action schemas `{verb: {field: [tag, ...]}}`."""
+        return {
+            verb: {k: _serialize_spec(sp) for k, sp in schema.items()}
+            for verb, schema in sorted(self.actions.items())
+        }
 
     def apply_event(self, ev: Event) -> None:
         for ext in self.list:
@@ -311,28 +368,23 @@ class ExtensionHost:
         view: RunView,
         agents: dict[str, dict[str, Any]],
         teams: set[str],
-    ) -> tuple[list[str], int, dict[str, int], set[str], set[str]]:
+    ) -> tuple[list[str], set[str], set[str]]:
         if ev.kind in INTERNAL_KINDS:
-            return [], ev.seq, {}, set(), set()
+            return [], set(), set()
 
-        all_topics = [f"team:{t}" for t in sorted(teams)] if (view.is_isolated and ev.kind == "op.steer") else ["all"]
         if ev.kind == "sys.refusal":
             topics = [f"agent:{ev.to}"] if ev.to else []
-        elif ev.to in (None, "all"):
-            topics = list(all_topics)
-        elif ev.to in teams:
-            topics = [f"team:{ev.to}"]
         elif ev.to in agents:
             topics = [f"agent:{ev.to}"]
             if ev.by in agents and ev.by != ev.to:
                 topics.append(f"agent:{ev.by}")
+        elif ev.to in teams:
+            topics = [f"team:{ev.to}"]
         elif ev.team:
             topics = [f"team:{ev.team}"]
         else:
-            topics = list(all_topics)
+            topics = ["all"]
 
-        team_seq = ev.seq
-        topic_seqs: dict[str, int] = {}
         wake_topics: set[str] | None = None
         wake_agents: set[str] = set()
         suppress_wake = False
@@ -351,10 +403,6 @@ class ExtensionHost:
                     topics_suppressed = True
                 elif not topics_suppressed:
                     topics = list(directive.topics)
-            if directive.team_seq is not None:
-                team_seq = int(directive.team_seq)
-            if directive.topic_seqs is not None:
-                topic_seqs.update({k: int(v) for k, v in directive.topic_seqs.items()})
             if directive.wake_topics is not None:
                 wake_topics = set(directive.wake_topics)
             if directive.wake_agents is not None:
@@ -362,7 +410,7 @@ class ExtensionHost:
             suppress_wake = suppress_wake or directive.suppress_wake
 
         if not topics:
-            return [], team_seq, {}, set(), set()
+            return [], set(), set()
 
         if "all" not in topics:
             allowed_teams = {t[5:] for t in topics if t.startswith("team:")}
@@ -381,7 +429,7 @@ class ExtensionHost:
             final_wake_topics = set()
         else:
             final_wake_topics = set(dedup_topics)
-        return dedup_topics, team_seq, topic_seqs, final_wake_topics, wake_agents
+        return dedup_topics, final_wake_topics, wake_agents
 
     def react(self, ev: Event, view: RunView, max_emit: int) -> list[tuple[str, EmittedEvent]]:
         emitted: list[tuple[str, EmittedEvent]] = []

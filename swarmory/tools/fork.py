@@ -4,25 +4,19 @@ from pathlib import Path
 import secrets
 import shutil
 import sqlite3
-import subprocess
 from typing import Any
 
+from swarmory.gitutil import run_git
 from swarmory.reader import connect_sqlite_ro
 
 
-def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, team_filter: str | None = None) -> None:
+def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]]) -> None:
     if not repo_dir.is_dir():
         return
-    seed_proc = subprocess.run(
-        ["git", "--git-dir", str(repo_dir), "rev-parse", "--verify", "refs/seed"],
-        capture_output=True, text=True, check=False,
-    )
-    seed_sha = seed_proc.stdout.strip() if seed_proc.returncode == 0 else None
+    seed_sha = run_git(repo_dir, "rev-parse", "--verify", "refs/seed", check=False)
     branch_tips: dict[str, str] = {}
     agent_heads: dict[str, str] = {}
     for ev in kept_events:
-        if team_filter is not None and ev.get("team") != team_filter:
-            continue
         kind, b = ev["kind"], ev["body"]
         if kind == "git.push":
             agent = b.get("agent") or ev["by"]
@@ -30,15 +24,8 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, team
                 agent_heads[agent] = b["sha"]
         elif kind == "git.landed" and b.get("tip"):
             branch_tips[b.get("branch", "main")] = b["tip"]
-        elif kind == "verify.score" and b.get("landed") and b.get("tip"):
-            branch_tips[b.get("branch") or "main"] = b["tip"]
-        elif kind == "fork_flush.promoted" and b.get("sha"):
-            branch_tips[b.get("trunk") or "main"] = b["sha"]
 
-    existing = subprocess.run(
-        ["git", "--git-dir", str(repo_dir), "for-each-ref", "--format=%(refname)"],
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
+    existing = (run_git(repo_dir, "for-each-ref", "--format=%(refname)") or "").splitlines()
     cmds: list[str] = []
     for ref in existing:
         if ref.startswith("refs/heads/"):
@@ -59,10 +46,7 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]], *, team
         if ref not in existing:
             cmds.append(f"update {ref} {sha}")
     if cmds:
-        subprocess.run(
-            ["git", "--git-dir", str(repo_dir), "update-ref", "--stdin"],
-            input="\n".join(cmds) + "\n", text=True, check=True,
-        )
+        run_git(repo_dir, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
 
 
 def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None = None) -> Path:
@@ -75,7 +59,6 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
     dest = Path(out_dir).resolve() / (name or f"{src.name}-fork-{at_seq}-{rid}")
     dest.mkdir(parents=True, exist_ok=True)
 
-    # Copy config/task/ext assets (not traces/locks/wal)
     for sub in ("task", "ext"):
         if (src / sub).is_dir():
             shutil.copytree(src / sub, dest / sub, ignore=shutil.ignore_patterns("__pycache__"))
@@ -83,7 +66,6 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
         if (src / fname).is_file():
             shutil.copy2(src / fname, dest / fname)
 
-    # Snapshot SQLite cleanly into dest/events.sqlite and truncate > at_seq + drop sys.end
     src_conn = connect_sqlite_ro(src_db)
     dst_db = dest / "events.sqlite"
     dst_conn = sqlite3.connect(str(dst_db))
@@ -112,13 +94,8 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
         dst_conn.close()
         src_conn.close()
 
-    # Copy and rewind bare store.git + per-team isolated views
     if (src / "store.git").is_dir():
         shutil.copytree(src / "store.git", dest / "store.git")
         _rewind_bare_repo(dest / "store.git", kept)
-    if (src / "views").is_dir():
-        shutil.copytree(src / "views", dest / "views")
-        for tdir in (dest / "views").glob("*.git"):
-            _rewind_bare_repo(tdir, kept, team_filter=tdir.stem)
 
     return dest

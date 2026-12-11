@@ -1,15 +1,16 @@
-"""Review extension: O(1)-folded peer commit/branch review gating `a.git.land` via standard `check_action()`."""
+"""Review extension: O(1)-folded peer commit review gating `a.git.land` via standard `check_action()`."""
 from __future__ import annotations
 
 import re
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RunView
-from swarmory.extensions.view import TeamScopedExtension
+from swarmory.core.extensions import Act, Event, RouteDirective, RunView
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 VERDICTS = ("approve", "request_changes", "comment")
+_SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
 
 class _TeamReviews:
@@ -25,7 +26,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
     """Peer commit/branch review that gates `a.git.land` via `check_action()` when `require_review=True`."""
 
     name = "review"
-    needs: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ("git",)
 
     def __init__(self, require_review: bool = False, min_approvals: int = 1, max_bytes: int = 2048) -> None:
         super().__init__(_TeamReviews)
@@ -97,6 +98,40 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             if len(peer_approvers) < self.min_approvals:
                 return Refusal("review_required", f"commit {commit[:12]} needs {self.min_approvals} peer approval(s) before landing (has {len(peer_approvers)})", 403)
         return None
+
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind == "a.review.ask":
+            peers = tuple(a for a in agents_in_team(view, ev.team) if a != ev.by)
+            return RouteDirective(wake_topics=(), wake_agents=peers) if peers else _SILENT
+        if ev.kind == "a.review.submit":
+            author = self.commit_author(ev.body.get("commit", ""), ev.team)
+            team_agents = set(agents_in_team(view, ev.team))
+            if author and author != ev.by and author in team_agents:
+                return RouteDirective(wake_topics=(), wake_agents=(author,))
+            return _SILENT
+        return None
+
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
+        has = lambda v: allowed is None or v in allowed
+        lines = [
+            "## Peer Review",
+            "",
+            "- Inspect review requests and verdicts: `swarmory read review`.",
+            "- Fetch teammate commits before reviewing: `git fetch origin` (`origin/agents/<name>/head`).",
+        ]
+        if has("review.ask"):
+            lines.append('- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`')
+        if has("review.submit"):
+            lines.append('- Submit verdict: `swarmory act review.submit --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`')
+        return "\n".join(lines)
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        items = state.get("items") or []
+        if not items:
+            return None
+        approved = sum(1 for i in items if i.get("approved"))
+        return f"review: {len(items)} commit(s), {approved} approved"
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)

@@ -1,8 +1,11 @@
 """Pure synchronous Runtime wiring EventLog, auth, Budgets, and ExtensionHost."""
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 import hmac
+import inspect
+import logging
 import math
 from pathlib import Path
 import threading
@@ -14,12 +17,15 @@ from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
 from .extensions import Act, ExtensionHost, RunView
 
+logger = logging.getLogger(__name__)
+
 NO_REACT_KINDS = frozenset({
     "sys.boot",
     "sys.session",
     "sys.end",
     "sys.deliver",
     "sys.heartbeat",
+    "sys.winddown",
     "budget.charge",
     "budget.pause",
 })
@@ -49,6 +55,32 @@ def _model_ok(configured: str, asked: str) -> bool:
     return bool(prov) and prov == _model_provider(asked)
 
 
+class _MemoryEventLog:
+    """Minimal read-only EventLog stand-in when replaying pre-fetched events (e.g. live.json)."""
+
+    def __init__(self, events: list[Event]) -> None:
+        self._events = list(events)
+        self._by_seq = {e.seq: e for e in self._events}
+        self._closed = False
+        self.read_only = True
+
+    def last_seq(self) -> int:
+        return self._events[-1].seq if self._events else 0
+
+    def has_topics(self) -> bool:
+        return False
+
+    def get(self, seq: int) -> Event | None:
+        return self._by_seq.get(seq)
+
+    def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
+        out = [e for e in self._events if e.seq > after]
+        return out[:limit] if limit is not None else out
+
+    def close(self) -> None:
+        self._closed = True
+
+
 class Runtime:
     """Synchronous event-sourced run kernel: log, auth, budgets, and extension dispatch."""
 
@@ -56,30 +88,43 @@ class Runtime:
         self,
         folder: Path,
         config: dict[str, Any],
-        secrets: dict[str, str],
+        secrets: dict[str, str] | None = None,
         extensions: list[Any] | None = None,
         *,
         on_commit: Callable[[list[Event], set[str], set[str]], None] | None = None,
         view_factory: Callable[..., Any] | None = None,
+        read_only: bool = False,
+        max_usd: float | None = None,
+        events: list[Event] | None = None,
     ):
         self.folder = Path(folder)
         self.config = dict(config)
+        self.read_only = bool(read_only)
+        self.cutoff_seq: int | None = None
+        self.last_event_ts: float | None = None
         self.lock = threading.RLock()
-        self.secret = secrets["secret"].encode()
-        self.op_token = secrets["op"]
-        self.view_token = secrets["view"]
-        self.proxy_auth = secrets["proxy"]
+        sec = secrets or {}
+        if not self.read_only:
+            self.secret = sec["secret"].encode()
+            self.op_token = sec["op"]
+            self.view_token = sec["view"]
+            self.proxy_auth = sec["proxy"]
+        else:
+            self.secret = str(sec.get("secret", "")).encode()
+            self.op_token = str(sec.get("op", ""))
+            self.view_token = str(sec.get("view", ""))
+            self.proxy_auth = str(sec.get("proxy", ""))
 
         self._on_commit = on_commit
+        self._service_loop: asyncio.AbstractEventLoop | None = None
+        self._service_rt: Any = None
+        self._commit_tasks: set[asyncio.Task[Any]] = set()
         self._view_factory = view_factory or RunView
         self.exts = ExtensionHost(extensions or [])
-        self.isolated = bool(
-            self.config.get("isolate") or any(getattr(e, "enables_isolation", False) for e in self.exts.list)
-        )
         self.record_deliveries = bool(self.config.get("record_deliveries", False))
 
         self.tick_cfg = dict(self.config.get("tick") or {"driver": "timer", "interval_seconds": 30})
-        self.tick_driver = self.tick_cfg.get("driver", "timer")
+        self.tick_driver = "timer"
         limits = self.config.get("limits") or {}
         self.max_act_bytes = int(limits.get("max_act_bytes", 16384))
         self.max_str_bytes = int(limits.get("max_str_bytes", 4096))
@@ -87,14 +132,16 @@ class Runtime:
 
         self.tick = 0
         self.ended = False
+        self.end_reason: str | None = None
         self.started_at = time.time()
         self.agents: dict[str, dict[str, Any]] = {}
-        self.teams: set[str] = {t["name"] for t in (self.config.get("teams") or ())}
+        self.teams: set[str] = {t["name"] for t in (self.config.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
         self.sessions: dict[str, int] = {}
         self.agent_states: dict[str, str] = {}
         self.heartbeats: dict[str, float] = {}
         self._woke: dict[int, int] = {}
         self._wake_targets: dict[int, tuple[set[str], set[str]]] = {}
+        self._winddown_emitted: set[str] = set()
         self.turns: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
         self.last_turn_tick: dict[str, int] = {}
@@ -102,7 +149,7 @@ class Runtime:
 
         init_limits: dict[str, dict[str, float]] = {"run": dict(self.config.get("budget") or {})}
         for team_cfg in self.config.get("teams") or ():
-            if team_cfg.get("budget"):
+            if isinstance(team_cfg, dict) and team_cfg.get("budget"):
                 init_limits[f"team/{team_cfg['name']}"] = dict(team_cfg["budget"])
         self.budgets = Budgets(
             init_limits,
@@ -110,16 +157,84 @@ class Runtime:
             max_inflight=int(limits.get("max_inflight", 8)),
         )
 
-        self.log = EventLog(self.folder / "events.sqlite")
+        if self.read_only and events is not None:
+            self.log = _MemoryEventLog(events)
+            replay_events = list(events)
+        else:
+            self.log = EventLog(self.folder / "events.sqlite", read_only=self.read_only)
+            replay_events = self.log.iter_events()
         self._replaying = True
-        need_topics = self.log.last_seq() > 0 and not self.log.has_topics()
-        for ev in self.log.iter_events():
+        need_topics = (not self.read_only) and self.log.last_seq() > 0 and not self.log.has_topics()
+        for ev in replay_events:
+            if max_usd is not None and ev.kind == "budget.charge" and not ev.body.get("aborted"):
+                raw_usd = ev.body.get("usd")
+                usd_val = 0.0 if raw_usd is None else float(raw_usd)
+                if self.budgets.spent["run"]["usd"] + usd_val > max_usd:
+                    self.cutoff_seq = ev.seq
+                    break
             self._apply(ev)
+            self.last_event_ts = ev.ts
             if need_topics:
                 self._route_and_record(ev)
         self._replaying = False
-        if self.log.last_seq() == 0:
+        if not self.read_only and self.log.last_seq() == 0:
             self._boot()
+
+    @property
+    def isolated(self) -> bool:
+        """True when multiple teams are active (team-scoped views and status)."""
+        return len(self.teams) > 1
+
+    def action_schemas(self) -> dict[str, dict[str, Any]]:
+        """Return JSON-serializable schemas for all registered extension actions."""
+        return self.exts.action_schemas()
+
+    def bind_service_loop(self, loop: asyncio.AbstractEventLoop | None, srt: Any = None) -> None:
+        """Bind an asyncio loop so `ServiceExtension.on_commit(events, srt)` runs asynchronously after commits."""
+        self._service_loop = loop
+        if srt is not None or self._service_rt is None:
+            self._service_rt = srt if srt is not None else self
+
+    def _dispatch_ext_commits(self, events: list[Event]) -> None:
+        loop = self._service_loop
+        if not events or loop is None or loop.is_closed():
+            return
+        srt = self._service_rt if self._service_rt is not None else self
+        callbacks = [fn for ext in self.exts.list if (fn := getattr(ext, "on_commit", None)) is not None]
+        if not callbacks:
+            return
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._commit_tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                logger.exception("extension on_commit failed", exc_info=t.exception())
+
+        def _invoke() -> None:
+            for fn in callbacks:
+                try:
+                    res = fn(events, srt)
+                    if inspect.isawaitable(res):
+                        task = loop.create_task(res)
+                        self._commit_tasks.add(task)
+                        task.add_done_callback(_done)
+                except Exception:
+                    logger.exception("extension on_commit failed")
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _invoke()
+        else:
+            loop.call_soon_threadsafe(_invoke)
+
+    async def flush_commits(self) -> None:
+        """Await any pending async `ServiceExtension.on_commit` tasks."""
+        await asyncio.sleep(0)
+        while pending := [t for t in self._commit_tasks if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.sleep(0)
 
     def _boot(self) -> None:
         agents = [dict(a) for a in (self.config.get("agents") or [])]
@@ -135,7 +250,7 @@ class Runtime:
                 "teams": all_teams,
                 "limits": self.config.get("limits") or {},
                 "tick": self.tick_cfg,
-                "proxy_policy": self.config.get("proxy_policy") or {},
+                "no_web": bool(self.config.get("no_web", False)),
                 "prices": self.config.get("prices") or {},
             },
             key="#boot",
@@ -155,11 +270,14 @@ class Runtime:
     def proxy_token(self, agent: str) -> str:
         return make_token(self.secret, agent, self.sessions[agent], "proxy")
 
-    def job_proxy_token(self, agent: str, jid: str) -> str:
-        session = self.sessions.get(agent, 1)
-        jid_hex = jid.encode().hex()
-        sig = make_token(self.secret, agent, session, f"job:{jid_hex}").rsplit(".", 1)[-1]
-        return f"{agent}.{session}.job-{jid_hex}-{sig}"
+    def scoped_proxy_token(self, agent: str, scope: str) -> str:
+        """Mint a session-fenced scoped proxy token for extensions (e.g. `job:j1`, `fork_flush:r1`)."""
+        if not scope or type(scope) is not str:
+            raise ValueError("scope must be a non-empty string")
+        session = self.sessions[agent]
+        scope_hex = scope.encode("utf-8").hex()
+        sig = make_token(self.secret, agent, session, f"scope:{scope_hex}").rsplit(".", 1)[-1]
+        return f"{agent}.{session}.sc-{scope_hex}-{sig}"
 
     def verify_agent_token(self, token: str) -> dict[str, Any]:
         agent, _ = verify_token(self.secret, token, "agent", self.sessions)
@@ -169,17 +287,21 @@ class Runtime:
         agent, _ = verify_token(self.secret, token, "proxy", self.sessions)
         return self.agents[agent]
 
-    def _verify_hold_token(self, token: str) -> tuple[dict[str, Any], bool]:
+    def _verify_hold_token(self, token: str) -> tuple[dict[str, Any], str | None]:
         parts = token.rsplit(".", 2)
-        if len(parts) != 3 or not parts[2].startswith("job-"):
-            return self.verify_proxy_token(token), False
+        if len(parts) != 3 or not parts[2].startswith("sc-"):
+            return self.verify_proxy_token(token), None
         agent, session_str, tail = parts
-        job_parts = tail.split("-", 2)
-        if len(job_parts) == 3 and session_str.isdigit() and agent in self.sessions:
+        sc_parts = tail.split("-", 2)
+        if len(sc_parts) == 3 and sc_parts[1] and session_str.isdigit() and agent in self.sessions:
             session = int(session_str)
-            expected_sig = make_token(self.secret, agent, session, f"job:{job_parts[1]}").rsplit(".", 1)[-1]
-            if session > 0 and session == self.sessions[agent] and hmac.compare_digest(job_parts[2], expected_sig):
-                return self.agents[agent], True
+            expected_sig = make_token(self.secret, agent, session, f"scope:{sc_parts[1]}").rsplit(".", 1)[-1]
+            if session > 0 and session == self.sessions[agent] and hmac.compare_digest(sc_parts[2], expected_sig):
+                try:
+                    scope = bytes.fromhex(sc_parts[1]).decode("utf-8")
+                except ValueError:
+                    scope = sc_parts[1]
+                return self.agents[agent], scope
         raise Refusal("stale_token", "invalid or stale token", 403)
 
     def woke_count(self, seq: int) -> int:
@@ -192,7 +314,7 @@ class Runtime:
         now: float | None = None,
     ) -> Any:
         effective_team = viewer_team
-        if effective_team is None and viewer_agent is not None and self.isolated:
+        if effective_team is None and viewer_agent is not None:
             effective_team = self.agents[viewer_agent]["team"]
         return self._view_factory(self, viewer_agent=viewer_agent, viewer_team=effective_team, now=now)
 
@@ -220,6 +342,9 @@ class Runtime:
                 self.agent_states[agent] = "waiting"
         elif kind == "sys.tick":
             self.tick = int(body["n"])
+        elif kind == "sys.winddown":
+            if reason := body.get("reason"):
+                self._winddown_emitted.add(str(reason))
         elif kind == "sys.turn.end":
             agent = body["agent"]
             self.turns[agent] = max(self.turns[agent] + 1, int(body.get("turn", self.turns[agent] + 1)))
@@ -230,6 +355,7 @@ class Runtime:
                 self.agent_states[agent] = "waiting"
         elif kind == "sys.end":
             self.ended = True
+            self.end_reason = str(body.get("reason", "completed"))
             self.active_turns.clear()
             for a_name, a_st in list(self.agent_states.items()):
                 if a_st == "working":
@@ -247,12 +373,11 @@ class Runtime:
         self.exts.apply_event(ev)
 
     def _route_and_record(self, ev: Event) -> tuple[set[str], set[str]]:
-        topics, team_seq, topic_seqs, wake_topics, wake_agents = self.exts.route_event(
+        topics, wake_topics, wake_agents = self.exts.route_event(
             ev, self.view(now=ev.ts), self.agents, self.teams
         )
         if topics:
-            rows = [(topic, topic_seqs.get(topic, team_seq), ev.seq) for topic in topics]
-            self.log.add_topics(rows)
+            self.log.add_topics([(topic, ev.seq) for topic in topics])
 
         self._wake_targets[ev.seq] = (set(wake_topics), set(wake_agents))
         active = {a for a in self.agents if self.agent_states.get(a) != "removed" and a != ev.by}
@@ -287,6 +412,8 @@ class Runtime:
         meta: dict[str, Any] | None = None,
         _depth: int = 0,
     ) -> Event:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         committed: list[Event] = []
         wake_topics: set[str] = set()
         wake_agents: set[str] = set()
@@ -324,18 +451,22 @@ class Runtime:
                         if (em.kind.endswith(".stop") or em.body.get("stop_run")) and not self.ended:
                             stop_reason = str(em.body.get("reason", em.kind))
 
-        if self._on_commit and not self._replaying:
-            self._on_commit(committed, wake_topics, wake_agents)
+        if not self._replaying:
+            if self._on_commit:
+                self._on_commit(committed, wake_topics, wake_agents)
+            self._dispatch_ext_commits(committed)
         if stop_reason and not self.ended:
             self.end(stop_reason)
         return ev
 
     def act(self, agent: str, raw: bytes) -> Event:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         with self.lock:
             info = self.agents[agent]
             team = info["team"]
-            visible_agents = {a for a, i in self.agents.items() if i["team"] == team} if self.isolated else set(self.agents)
-            audiences = visible_agents | ({team, "all"} if self.isolated else (set(self.teams) | {"all"}))
+            visible_agents = {a for a, i in self.agents.items() if i["team"] == team}
+            audiences = visible_agents | {team, "all"}
             parsed = parse_act(
                 raw,
                 agent,
@@ -402,7 +533,7 @@ class Runtime:
             if self.budgets.is_over(agent, team):
                 return _reply("budget_spent")
 
-            topics = (f"team:{team}", f"agent:{agent}") if self.isolated else ("all", f"team:{team}", f"agent:{agent}")
+            topics = ("all", f"team:{team}", f"agent:{agent}")
             events, cursor, has_more = self.log.query_topics(topics, after=after, limit=limit)
 
             wake_tick = self.exts.wake_at(agent, len(events), self.view(viewer_agent=agent))
@@ -424,7 +555,7 @@ class Runtime:
 
             if wake_only and events and not should_wake and not has_more:
                 return _reply("ok", after, (), False, wake=False)
-            if self.record_deliveries and events:
+            if self.record_deliveries and events and not self.read_only:
                 self.append(
                     "core",
                     "sys.deliver",
@@ -459,6 +590,8 @@ class Runtime:
             }
 
     def turn_end(self, agent: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         req = body or {}
         with self.lock:
             team = self.agents[agent]["team"]
@@ -479,11 +612,11 @@ class Runtime:
                 team=team,
                 meta=meta,
             )
-        self.maybe_advance()
-        with self.lock:
             return {"status": "ok", "tick": self.tick, "turn": turn_num}
 
     def op(self, req: dict[str, Any]) -> Event:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         action = req.get("action")
         key = req.get("key")
         valid_ops = ("steer", "stop", "add", "remove", "restart", "budget")
@@ -560,22 +693,26 @@ class Runtime:
 
     def internal_boot(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.lock:
-            return {
+            no_web = bool(self.config.get("no_web", False))
+            out: dict[str, Any] = {
                 "run_id": self.config.get("run_id") or self.folder.name,
                 "config_hash": self.config.get("config_hash", ""),
                 "agents": list(self.agents.values()),
                 "teams": sorted(self.teams),
                 "prices": self.config.get("prices") or {},
-                "proxy_policy": self.config.get("proxy_policy") or {},
-                "proxy_services": self.config.get("proxy_service") or [],
+                "no_web": no_web,
                 "limits": self.config.get("limits") or {},
             }
+            if no_web:
+                out["proxy_policy"] = {"no_hosted_tools": True}
+            return out
 
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
-        info, is_job = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
+        info, scope = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
         agent = info["name"]
         team = info["team"]
-        policy = self.config.get("proxy_policy") or {}
+        no_web = bool(self.config.get("no_web", False))
+        policy_compat = {"proxy_policy": {"no_hosted_tools": True}} if no_web else {}
         if req.get("check_only"):
             return {
                 "ok": True,
@@ -583,14 +720,15 @@ class Runtime:
                 "team": team,
                 "model": info.get("model"),
                 "turn": self.turns[agent],
-                "proxy_policy": policy,
+                "no_web": no_web,
+                **policy_compat,
             }
 
         call_id = req.get("call_id")
         est = req.get("est_usd", 0.0)
         if type(call_id) is not str or not call_id or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0:
             raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
-        if not is_job and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
+        if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
             raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
 
         with self.lock:
@@ -606,7 +744,8 @@ class Runtime:
             "model": info.get("model"),
             "turn": self.turns[agent],
             "est_usd": float(est),
-            "proxy_policy": policy,
+            "no_web": no_web,
+            **policy_compat,
         }
 
     def internal_charge(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -694,28 +833,42 @@ class Runtime:
             }
             return self.append("core", "budget.charge", body, key=key, team=team)
 
-    def step_tick(self) -> Event:
-        with self.lock:
-            return self.append("core", "sys.tick", {"n": self.tick + 1, "wall": round(time.time(), 3)}, key=f"#tick:{self.tick + 1}")
+    def _check_winddown(self, now: float) -> None:
+        budget_cfg = self.config.get("budget") or {}
+        max_secs = float(budget_cfg.get("seconds") or self.config.get("seconds") or 0.0)
+        warn_secs = float(self.config.get("winddown_seconds", 180.0))
+        if max_secs > 0 and warn_secs > 0 and "wall" not in self._winddown_emitted:
+            rem = max_secs - max(0.0, now - self.started_at)
+            if 0 < rem <= warn_secs:
+                self.append(
+                    "core", "sys.winddown",
+                    {"reason": "wall", "seconds_remaining": round(rem, 1), "text": f"Approaching time limit ({rem:.0f}s remaining). Wrap up and share a concise final summary."},
+                    key="#winddown:wall", to="all",
+                )
+        max_usd = float((self.budgets.limits.get("run") or {}).get("usd") or 0.0)
+        if max_usd > 0 and "budget" not in self._winddown_emitted:
+            rem_usd = self.budgets.remaining("run", "usd")
+            spent_frac = 1.0 - (float(rem_usd) / max_usd) if rem_usd is not None else self.budgets.spent_of("run", "usd") / max_usd
+            if spent_frac >= 0.9:
+                self.append(
+                    "core", "sys.winddown",
+                    {"reason": "budget", "spent_fraction": round(spent_frac, 4), "text": f"Run budget is {spent_frac:.0%} spent. Wrap up and share a concise final summary."},
+                    key="#winddown:budget", to="all",
+                )
 
-    def maybe_advance(self) -> bool:
-        if self.tick_driver != "lockstep" or self.ended:
-            return False
-        for ext in self.exts.list:
-            before_tick = getattr(ext, "before_tick", None)
-            if before_tick is not None and not before_tick(self):
-                return False
+    def step_tick(self) -> Event:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         with self.lock:
-            if self.ended:
-                return False
-            max_ticks = self.config.get("budget", {}).get("ticks")
-            if max_ticks is not None and self.tick >= max_ticks:
-                self.end("ticks")
-                return False
-            self.step_tick()
-            return True
+            now = round(time.time(), 3)
+            ev = self.append("core", "sys.tick", {"n": self.tick + 1, "wall": now}, key=f"#tick:{self.tick + 1}")
+            if not self.ended:
+                self._check_winddown(now)
+            return ev
 
     def end(self, reason: str = "completed") -> Event | None:
+        if self.read_only:
+            raise PermissionError("runtime is read-only")
         with self.lock:
             if self.ended:
                 return None
@@ -726,6 +879,12 @@ class Runtime:
 
     def close(self) -> None:
         self.log.close()
+
+    def __enter__(self) -> "Runtime":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def status(self) -> dict[str, Any]:
         with self.lock:

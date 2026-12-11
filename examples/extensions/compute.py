@@ -1,4 +1,4 @@
-"""Compute ServiceExtension: direct hardware pass-through (cpu, memory, gpu) with ceilings and live agent restarts."""
+"""Compute example ServiceExtension: direct hardware pass-through (cpu, memory, gpu) with ceilings and live restarts."""
 from __future__ import annotations
 
 import asyncio
@@ -8,8 +8,8 @@ import math
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team, schedule_on_loop
+from swarmory.core.extensions import Act, Event, RouteDirective, RunView
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
 from swarmory.sandboxes.base import parse_resources
 
 logger = logging.getLogger(__name__)
@@ -109,16 +109,8 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
             return Refusal("too_many_resizes", f"agent {act.by!r} reached max resizes ({self.max_resizes_per_agent})", 429)
         return None
 
-    def _schedule_restart(self, agent: str, seq: int) -> None:
-        if self._server_rt is None or self._loop is None or self._loop.is_closed():
-            return
-        task = self._loop.create_task(self._restart_agent(agent, seq))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    async def _restart_agent(self, agent: str, seq: int) -> None:
-        srt = self._server_rt
-        if srt is None or srt.rt.ended:
+    async def _restart_agent(self, srt: Any, agent: str, seq: int) -> None:
+        if srt is None or unwrap_runtime(srt).ended:
             return
         try:
             await srt.apply_op({"action": "restart", "agent": agent, "key": f"compute:{seq}"})
@@ -147,12 +139,40 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
             "gpu": parsed.get("gpu") if "gpu" in parsed else None, "reason": ev.body.get("reason"),
         })
         self._agent_resources[ev.by] = dict(agent_st.resources)
-        if self._server_rt is not None:
-            schedule_on_loop(self._loop, self._schedule_restart, ev.by, ev.seq)
+
+    async def on_commit(self, events: list[Event], srt: Any) -> None:
+        target_srt = self._server_rt or srt
+        if target_srt is None or not hasattr(target_srt, "apply_op"):
+            return
+        for ev in events:
+            if ev.kind == "a.compute.resize":
+                task = asyncio.create_task(self._restart_agent(target_srt, ev.by, ev.seq))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind == "a.compute.resize":
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+        return None
+
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        return "\n".join([
+            "## Hardware",
+            "",
+            "- Inspect current allocations: `swarmory read compute`.",
+            '- Resize your sandbox resources: `swarmory act compute.resize [--cpu <n>] [--memory <MiB>] [--gpu <spec|none>] [--reason "..."]`',
+            "- Push all git work before resizing. Your container respawns with the requested hardware, and local uncommitted files do not persist.",
+        ])
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        agents = state.get("agents") or {}
+        resizes = sum(int(a.get("resizes", 0)) for a in agents.values())
+        return f"compute: {resizes} resize(s)" if resizes else None
 
     async def on_start(self, rt: Any) -> None:
         self._server_rt = rt
         self._loop = asyncio.get_running_loop()
+        unwrap_runtime(rt).bind_service_loop(self._loop, rt)
 
     async def on_stop(self, rt: Any, reason: str) -> None:
         tasks = list(self._tasks)

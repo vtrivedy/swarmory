@@ -1,4 +1,4 @@
-"""Local SQLite WAL event log with topic cursor index, atomic backup, and JSONL export/import."""
+"""Local SQLite WAL event log with topic cursor index, read-only replay, atomic backup, and JSONL export/import."""
 from __future__ import annotations
 
 import contextlib
@@ -69,13 +69,36 @@ def _row_to_event(row: tuple[Any, ...]) -> Event:
     return Event(*row[:9], json.loads(row[9]), json.loads(row[10]))
 
 
-class EventLog:
-    """Append-only SQLite WAL event store with an indexed topic-delivery table."""
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
 
-    def __init__(self, path: Path, lock_path: Path | None = None):
+
+class EventLog:
+    """Append-only SQLite WAL event store with an indexed `(topic, event_seq)` delivery table."""
+
+    def __init__(self, path: Path, lock_path: Path | None = None, *, read_only: bool = False):
         self.path = Path(path)
+        self.read_only = bool(read_only)
         self.lock = threading.RLock()
         self._closed = False
+        self._lock_file: Any = None
+        self._batch_depth = 0
+
+        if self.read_only:
+            if not self.path.is_file():
+                raise FileNotFoundError(f"missing {self.path}")
+            self.conn = _connect_ro(self.path)
+            try:
+                self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+            except sqlite3.OperationalError:
+                self._last_seq = 0
+            return
 
         lp = Path(lock_path) if lock_path else self.path.parent / "server.lock"
         lp.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +107,7 @@ class EventLog:
             fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self._lock_file.close()
+            self._lock_file = None
             raise AlreadyLocked(f"another runtime owns {self.path.parent}") from None
 
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -113,19 +137,19 @@ class EventLog:
             """
             CREATE TABLE IF NOT EXISTS event_topics (
                 topic TEXT NOT NULL,
-                team_seq INTEGER NOT NULL,
                 event_seq INTEGER NOT NULL,
-                PRIMARY KEY(topic, team_seq, event_seq)
+                PRIMARY KEY(topic, event_seq)
             ) WITHOUT ROWID
             """
         )
         self.conn.commit()
         self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
-        self._batch_depth = 0
 
     @contextlib.contextmanager
     def batch(self) -> Iterator[None]:
         """Group multiple appends and topic writes into a single SQLite transaction."""
+        if self.read_only:
+            raise PermissionError("event log is read-only")
         with self.lock:
             is_outer = self._batch_depth == 0
             prev_seq = self._last_seq
@@ -148,7 +172,10 @@ class EventLog:
 
     def has_topics(self) -> bool:
         with self.lock:
-            return self.conn.execute("SELECT 1 FROM event_topics LIMIT 1").fetchone() is not None
+            try:
+                return self.conn.execute("SELECT 1 FROM event_topics LIMIT 1").fetchone() is not None
+            except sqlite3.OperationalError:
+                return False
 
     def get(self, seq: int) -> Event | None:
         with self.lock:
@@ -178,6 +205,8 @@ class EventLog:
         ts: float | None = None,
     ) -> tuple[Event, bool]:
         """Append an event idempotently. Returns `(event, inserted)`."""
+        if self.read_only:
+            raise PermissionError("event log is read-only")
         with self.lock:
             if self._closed:
                 raise RuntimeError("event log is closed")
@@ -216,12 +245,14 @@ class EventLog:
             self._last_seq = seq
             return Event(seq, now, int(tick), by, kind, event_key, on, to, team, clean_body, clean_meta), True
 
-    def add_topics(self, rows: list[tuple[str, int, int]]) -> None:
-        """Index `(topic, team_seq, event_seq)` rows for cursor-based delivery."""
+    def add_topics(self, rows: list[tuple[str, int]]) -> None:
+        """Index `(topic, event_seq)` rows for global cursor-based delivery."""
+        if self.read_only:
+            raise PermissionError("event log is read-only")
         if not rows:
             return
         with self.lock:
-            sql = "INSERT OR IGNORE INTO event_topics(topic, team_seq, event_seq) VALUES (?,?,?)"
+            sql = "INSERT OR IGNORE INTO event_topics(topic, event_seq) VALUES (?,?)"
             if self._batch_depth:
                 self.conn.executemany(sql, rows)
             else:
@@ -229,22 +260,22 @@ class EventLog:
                     self.conn.executemany(sql, rows)
 
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
-        """Return `(events, next_cursor, has_more)` across the given topics strictly after `after`."""
+        """Return `(events, next_cursor, has_more)` across the given topics strictly after global `after`."""
         if not topics or limit <= 0:
             return [], after, False
         ecols = ",".join(f"e.{col}" for col in _COLS.split(","))
         placeholders = ",".join("?" for _ in topics)
         sql = (
-            f"SELECT MIN(t.team_seq) AS tseq, {ecols} "
+            f"SELECT DISTINCT {ecols} "
             f"FROM event_topics t JOIN events e ON e.seq = t.event_seq "
-            f"WHERE t.topic IN ({placeholders}) AND t.team_seq > ? "
-            f"GROUP BY e.seq ORDER BY tseq ASC, e.seq ASC LIMIT ?"
+            f"WHERE t.topic IN ({placeholders}) AND t.event_seq > ? "
+            f"ORDER BY e.seq ASC LIMIT ?"
         )
         with self.lock:
             rows = self.conn.execute(sql, (*topics, int(after), int(limit) + 1)).fetchall()
-        page = rows[:limit]
-        next_cursor = max(after, int(page[-1][0])) if page else after
-        return [_row_to_event(r[1:]) for r in page], next_cursor, len(rows) > limit
+        page = [_row_to_event(r) for r in rows[:limit]]
+        next_cursor = max(after, page[-1].seq) if page else after
+        return page, next_cursor, len(rows) > limit
 
     def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
         sql = f"SELECT {_COLS} FROM events WHERE seq > ? ORDER BY seq ASC"
@@ -278,6 +309,8 @@ class EventLog:
         return len(events)
 
     def import_jsonl(self, src_path: Path) -> int:
+        if self.read_only:
+            raise PermissionError("event log is read-only")
         inserted = 0
         for line in Path(src_path).read_text(encoding="utf-8").splitlines():
             raw = line.strip()
@@ -306,5 +339,7 @@ class EventLog:
                 return
             self._closed = True
             self.conn.close()
-            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
-            self._lock_file.close()
+            if self._lock_file is not None:
+                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                self._lock_file.close()
+                self._lock_file = None

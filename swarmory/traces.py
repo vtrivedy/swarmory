@@ -1,5 +1,6 @@
 """Live normalized JSONL traces + lightweight stdlib SQLite full-text search index + RL trajectory export."""
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -27,6 +28,25 @@ def _validate_err_file(file: str | None) -> str | None:
 def _safe_fts_query(q: str) -> str:
     tokens = FTS_TOKEN_RE.findall(q or "")
     return " ".join(f'"{t}"*' for t in tokens[:16])
+
+
+def _coerce_turn(raw: Any, fallback: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _coerce_ts(raw: Any, fallback: float) -> float:
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else fallback
+    except (TypeError, ValueError):
+        return fallback
 
 
 def _extract_text(rec: dict[str, Any]) -> str:
@@ -57,7 +77,7 @@ class TraceStore:
         self.max_entries_per_agent = int(max_entries_per_agent)
         self._lock = threading.RLock()
         self._closed = False
-        self._quotas: dict[str, list[int]] = {}  # agent -> [entry_count, total_bytes]
+        self._quotas: dict[str, list[int]] = {}
         self.db_path = self.root / "traces.sqlite"
         self.conn: sqlite3.Connection | None = None
         if self.read_only:
@@ -84,10 +104,8 @@ class TraceStore:
         if self.read_only and self.conn is None and not self._closed and self.db_path.is_file():
             try:
                 self.conn = connect_sqlite_ro(self.db_path, check_same_thread=False)
-                self._load_quotas()
             except sqlite3.OperationalError:
                 self.conn = None
-                self._quotas = {}
         return self.conn
 
     def _load_quotas(self) -> None:
@@ -114,6 +132,7 @@ class TraceStore:
         if not lines:
             return {"ok": True, "entries": 0, "bytes": 0}
         now = round(time.time(), 3)
+        default_turn = _coerce_turn(turn, 0)
         parsed_rows: list[tuple[str, int, float, str, str, str]] = []
         total_bytes = 0
         for ln in lines:
@@ -123,16 +142,17 @@ class TraceStore:
                     obj = {"kind": "raw", "text": str(obj)}
             except ValueError:
                 obj = {"kind": "stderr" if safe_file else "raw", "text": ln}
-            t_val = int(obj.get("turn", turn or 0))
-            ts_val = float(obj.get("ts", now))
+            t_val = _coerce_turn(obj.get("turn"), default_turn)
+            ts_val = _coerce_ts(obj.get("ts"), now)
             kind_val = str(obj.get("kind") or ("stderr" if safe_file else "msg"))
             idx_text = _extract_text(obj)
             canon = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
             total_bytes += len(canon.encode("utf-8")) + 1
             parsed_rows.append((agent, t_val, ts_val, kind_val, idx_text, canon))
 
+        payload = ("".join(r[5] + "\n" for r in parsed_rows)).encode("utf-8")
         with self._lock:
-            if self._closed:
+            if self._closed or self.conn is None:
                 raise RuntimeError("trace store is closed")
             q = self._quotas.setdefault(agent, [0, 0])
             if q[0] + len(parsed_rows) > self.max_entries_per_agent or q[1] + total_bytes > self.max_bytes_per_agent:
@@ -140,8 +160,7 @@ class TraceStore:
             dest = (self.root / (f"{agent}.{safe_file}" if safe_file else f"{agent}.jsonl")).resolve()
             if not dest.is_relative_to(self.root.resolve()):
                 raise Refusal("bad_schema", "trace path escapes root")
-            with dest.open("ab") as f:
-                f.write(("".join(r[5] + "\n" for r in parsed_rows)).encode("utf-8"))
+            # Insert into SQLite inside transaction, then append JSONL before commit so failures stay consistent.
             with self.conn:
                 cur = self.conn.cursor()
                 for row in parsed_rows:
@@ -154,14 +173,24 @@ class TraceStore:
                         "INSERT INTO trace_fts(rowid, text, agent, kind) VALUES (?, ?, ?, ?)",
                         (rid, row[4], row[0], row[3]),
                     )
+                with dest.open("ab") as f:
+                    f.write(payload)
             q[0] += len(parsed_rows)
             q[1] += total_bytes
         return {"ok": True, "entries": len(parsed_rows), "bytes": total_bytes}
 
     def list_agents(self) -> list[str]:
         with self._lock:
-            self._ensure_ro()
-            return sorted(self._quotas)
+            if not self.read_only:
+                return sorted(self._quotas)
+            conn = self._ensure_ro()
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute("SELECT DISTINCT agent FROM trace_entries ORDER BY agent ASC").fetchall()
+                return [str(r[0]) for r in rows]
+            except sqlite3.OperationalError:
+                return []
 
     def search(
         self,
@@ -200,7 +229,6 @@ class TraceStore:
                 total = int(conn.execute("SELECT COUNT(*) FROM trace_entries").fetchone()[0])
                 rows = conn.execute(sql, params).fetchall()
                 if not rows and (q or "").strip():
-                    # Substring fallback when FTS5 token/prefix matching finds nothing (e.g. mid-word or symbol queries).
                     sub_terms = [t.lower() for t in (q or "").strip().split() if t][:8]
                     if sub_terms:
                         sub_where = list(base_where) + ["INSTR(LOWER(e.text), ?) > 0" for _ in sub_terms]

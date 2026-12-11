@@ -1,4 +1,4 @@
-# MessageBoard Kit (default): channels + issues + git + ui (Review Interfaces) (+ automatic runtime pacing).
+# MessageBoard Kit (default): channels + issues + git.
 # Works on an existing repo, a plain folder, or an empty workspace from --goal.
 
 [[extension]]
@@ -11,6 +11,3 @@ lease_seconds = 300
 [[extension]]
 use = "git"
 default_branch = "main"
-
-[[extension]]
-use = "ui"

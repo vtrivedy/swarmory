@@ -1,17 +1,10 @@
-"""Built-in Swarmory O(1)-folded extensions registry."""
+"""Built-in Swarmory O(1)-folded extensions registry (5 core built-ins)."""
 from __future__ import annotations
 
 from .channels import ChannelsExtension
-from .compute import ComputeExtension
-from .fork_flush import ForkFlushExtension
 from .git import GitExtension
-from .isolate import IsolateExtension
 from .issues import IssuesExtension
-from .jobs import JobsExtension
-from .ui import UIExtension
 from .review import ReviewExtension
-from .stagger import StaggerExtension
-from .stall import StallExtension
 from .verify import VerifyExtension
 from .view import (
     RunView,
@@ -22,24 +15,13 @@ from .view import (
     snapshot_teams,
     unwrap_runtime,
 )
-from .wake import WakeExtension
-from .winddown import WinddownExtension
 
 BUILTIN_EXTENSIONS: dict[str, type] = {
     "channels": ChannelsExtension,
     "issues": IssuesExtension,
     "git": GitExtension,
-    "jobs": JobsExtension,
-    "review": ReviewExtension,
-    "stall": StallExtension,
-    "wake": WakeExtension,
-    "stagger": StaggerExtension,
-    "winddown": WinddownExtension,
     "verify": VerifyExtension,
-    "isolate": IsolateExtension,
-    "ui": UIExtension,
-    "compute": ComputeExtension,
-    "fork_flush": ForkFlushExtension,
+    "review": ReviewExtension,
 }
 
 EXTENSIONS = BUILTIN_EXTENSIONS
@@ -48,19 +30,10 @@ __all__ = [
     "BUILTIN_EXTENSIONS",
     "EXTENSIONS",
     "ChannelsExtension",
-    "ComputeExtension",
-    "ForkFlushExtension",
     "IssuesExtension",
     "GitExtension",
-    "JobsExtension",
-    "UIExtension",
-    "ReviewExtension",
-    "StallExtension",
-    "WakeExtension",
-    "StaggerExtension",
-    "WinddownExtension",
     "VerifyExtension",
-    "IsolateExtension",
+    "ReviewExtension",
     "RunView",
     "TeamScopedExtension",
     "scope_team",

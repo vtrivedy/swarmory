@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 EXTENSIONS: dict[str, Any] = {}
@@ -74,7 +75,12 @@ def load_object(spec: str, base_dir: Path | None = None) -> tuple[Any, str]:
         if mod_spec is None or mod_spec.loader is None:
             raise ImportError(f"cannot load module from {path}")
         mod = importlib.util.module_from_spec(mod_spec)
-        mod_spec.loader.exec_module(mod)
+        sys.modules[mod_name] = mod
+        try:
+            mod_spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(mod_name, None)
+            raise
         return getattr(mod, attr), _ast_hash_source(src)
     mod = importlib.import_module(mod_part)
     obj = getattr(mod, attr)
@@ -85,6 +91,8 @@ def load_extension(
     entry: dict[str, Any],
     base_dir: Path | None = None,
     registry: dict[str, Any] | None = None,
+    *,
+    trust_external: bool = True,
 ) -> tuple[Any, str]:
     use = entry["use"]
     params = {k: v for k, v in entry.items() if k != "use"}
@@ -95,6 +103,8 @@ def load_extension(
             target = target.load()
         ast_hash = _ast_hash_obj(target)
     elif ":" in use:
+        if not trust_external:
+            raise PermissionError(f"external extension {use!r} skipped (trust_external=False)")
         target, ast_hash = load_object(use, base_dir=base_dir)
     else:
         raise KeyError(f"unknown extension {use!r}")
@@ -106,10 +116,12 @@ def load_extensions(
     entries: list[dict[str, Any]],
     base_dir: Path | None = None,
     registry: dict[str, Any] | None = None,
+    *,
+    trust_external: bool = True,
 ) -> tuple[list[Any], dict[str, str]]:
     loaded, hashes = [], {}
     for entry in entries:
-        inst, h = load_extension(entry, base_dir=base_dir, registry=registry)
+        inst, h = load_extension(entry, base_dir=base_dir, registry=registry, trust_external=trust_external)
         loaded.append(inst)
         hashes[getattr(inst, "name", entry["use"])] = h
     return loaded, hashes

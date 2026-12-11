@@ -1,24 +1,16 @@
-"""Strict TOML loaders for design, kits, limits, proxy_policy, and private_prompt."""
+"""Strict TOML loaders for design, kits, limits, sandbox, and agent specs."""
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import random
 import re
 import tomllib
 from typing import Any
-from urllib.parse import urlsplit
 
 from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.sandboxes.base import SANDBOX_FORBIDDEN_ENV, check_agent_env, parse_resources
 
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
-ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
-AUTH_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+\Z")
-AUTH_QUERY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
-FORBIDDEN_AUTH_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
-FORBIDDEN_PROXY_SECRETS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_PROXY_AUTH"})
-VALID_PROXY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
-DEFAULT_PROXY_METHODS: tuple[str, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
 RESERVED_EXTS = frozenset({"core", "sys", "budget", "op"})
 RESERVED_AGENT_NAMES = frozenset({
     "all", "channel", "here", "general", "me", "operator", "sys", "judge", "verify", "core", "proxy",
@@ -40,13 +32,6 @@ NAMES: tuple[str, ...] = (
 _PKG_KITS_DIR = Path(__file__).resolve().parent / "kits"
 _REPO_KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
 KITS_DIR = _PKG_KITS_DIR if _PKG_KITS_DIR.is_dir() else _REPO_KITS_DIR
-NO_HOSTED_TOOLS_DEFAULTS: dict[str, Any] = {
-    "strip_fields": ["mcp_servers", "container", "context_management"],
-    "force_store_false": True,
-    "strip_tool_prefixes": ["web_search", "websearch", "web_fetch", "webfetch", "mcp", "computer_", "bash_", "code_execution"],
-    "strip_gemini_tool_keys": ["googleSearch", "google_search", "googleSearchRetrieval", "urlContext", "url_context", "codeExecution", "code_execution"],
-    "allowed_anthropic_betas": ["prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14"],
-}
 
 
 class ConfigError(ValueError):
@@ -64,7 +49,6 @@ class Limits:
     hold_ttl: float = 300.0
     max_inflight: int = 8
     max_oauth_agents: int = 10
-    modal_max_inputs: int = 500
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -148,147 +132,6 @@ def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     return out
 
 
-def load_proxy_policy(raw: dict[str, Any] | None = None) -> dict[str, Any]:
-    data = raw or {}
-    allowed = {
-        "strip_fields", "force_store_false", "strip_tool_prefixes", "strip_gemini_tool_keys",
-        "allowed_anthropic_betas", "strip_betas", "strip_headers", "no_hosted_tools",
-    }
-    _strict(data, allowed, set(), "proxy_policy")
-    for k in ("strip_fields", "strip_tool_prefixes", "strip_gemini_tool_keys", "allowed_anthropic_betas", "strip_betas", "strip_headers"):
-        if k in data and (not isinstance(data[k], list) or not all(isinstance(x, str) for x in data[k])):
-            raise ConfigError(f"proxy_policy.{k}: expected list[str]")
-    for k in ("force_store_false", "no_hosted_tools"):
-        if k in data and type(data[k]) is not bool:
-            raise ConfigError(f"proxy_policy.{k}: expected bool")
-    out = dict(data)
-    if out.get("no_hosted_tools"):
-        for k, v in NO_HOSTED_TOOLS_DEFAULTS.items():
-            out.setdefault(k, list(v) if isinstance(v, list) else v)
-    return out
-
-
-def _validate_upstream(upstream: Any, path: str) -> str:
-    if type(upstream) is not str or not upstream or any(ch in upstream for ch in "?#") or any(ch.isspace() or ord(ch) < 32 for ch in upstream):
-        raise ConfigError(f"{path}.upstream: invalid upstream URL {upstream!r}")
-    parsed = urlsplit(upstream)
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ConfigError(f"{path}.upstream: invalid port in {upstream!r}") from exc
-    if parsed.scheme not in ("http", "https") or not parsed.hostname or "@" in parsed.netloc or parsed.query or parsed.fragment:
-        raise ConfigError(f"{path}.upstream: invalid upstream URL {upstream!r}")
-    return upstream.rstrip("/")
-
-
-def load_proxy_services(raw: Any) -> list[dict[str, Any]]:
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ConfigError("design.proxy_service: expected list of tables")
-    allowed = {"name", "upstream", "secret_env", "auth", "allow_methods", "allow_paths", "agents"}
-    seen: set[str] = set()
-    out: list[dict[str, Any]] = []
-    for i, entry in enumerate(raw):
-        p = f"design.proxy_service[{i}]"
-        _strict(entry, allowed, {"name", "upstream"}, p)
-        name = entry["name"]
-        if type(name) is not str or not KIT_RE.match(name) or name in seen:
-            raise ConfigError(f"{p}.name: duplicate or invalid service name {name!r}")
-        seen.add(name)
-        upstream = _validate_upstream(entry["upstream"], p)
-
-        auth = entry.get("auth", "bearer")
-        if type(auth) is not str:
-            raise ConfigError(f"{p}.auth: expected string")
-        if auth.startswith("header:"):
-            hdr = auth.removeprefix("header:")
-            if not AUTH_HEADER_RE.match(hdr) or hdr.lower() in FORBIDDEN_AUTH_HEADERS:
-                raise ConfigError(f"{p}.auth: invalid or forbidden header {hdr!r}")
-        elif auth.startswith("query:"):
-            param = auth.removeprefix("query:")
-            if not AUTH_QUERY_RE.match(param):
-                raise ConfigError(f"{p}.auth: invalid query param {param!r}")
-        elif auth not in ("bearer", "none"):
-            raise ConfigError(f"{p}.auth: unsupported auth mode {auth!r}")
-
-        secret_env = entry.get("secret_env")
-        if auth != "none" and secret_env is None:
-            raise ConfigError(f"{p}.secret_env: required unless auth == 'none'")
-        if secret_env is not None:
-            if type(secret_env) is not str or not ENV_NAME_RE.match(secret_env):
-                raise ConfigError(f"{p}.secret_env: invalid env var name {secret_env!r}")
-            su = secret_env.upper()
-            if su in FORBIDDEN_PROXY_SECRETS or su.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")):
-                raise ConfigError(f"{p}.secret_env: forbidden internal secret {secret_env!r}")
-
-        raw_m = entry.get("allow_methods")
-        if raw_m is not None:
-            if not isinstance(raw_m, list) or not raw_m or not all(type(m) is str and m in VALID_PROXY_METHODS for m in raw_m):
-                raise ConfigError(f"{p}.allow_methods: expected non-empty list of uppercase HTTP methods")
-            allow_methods = list(dict.fromkeys(raw_m))
-        else:
-            allow_methods = list(DEFAULT_PROXY_METHODS)
-
-        raw_p = entry.get("allow_paths")
-        if raw_p is not None:
-            if not isinstance(raw_p, list) or not raw_p or any(
-                type(pat) is not str or not pat.startswith("/") or ".." in pat or any(b in pat for b in ("\x00", "\r", "\n", "\\"))
-                for pat in raw_p
-            ):
-                raise ConfigError(f"{p}.allow_paths: invalid path patterns {raw_p!r}")
-            allow_paths = list(raw_p)
-        else:
-            allow_paths = ["/*"]
-
-        raw_agents = entry.get("agents")
-        if raw_agents is not None:
-            if not isinstance(raw_agents, list) or not all(type(a) is str and a and AGENT_NAME_RE.match(a) and ".." not in a for a in raw_agents):
-                raise ConfigError(f"{p}.agents: expected list of valid agent names")
-            agents_val: list[str] | None = list(raw_agents)
-        else:
-            agents_val = None
-
-        out.append({
-            "name": name, "upstream": upstream, "secret_env": secret_env, "auth": auth,
-            "allow_methods": allow_methods, "allow_paths": allow_paths, "agents": agents_val,
-        })
-    return out
-
-
-_PACING_SPECS: tuple[tuple[str, dict[str, Any], frozenset[str]], ...] = (
-    ("wake", {"settle_ticks": 0}, frozenset({"settle_ticks", "cooldown_ticks", "max_turns", "wake_channels"})),
-    ("stagger", {"batch_size": 10, "max_wait_seconds": 30}, frozenset({"batch_size", "max_wait_seconds"})),
-    ("winddown", {"warn_seconds_left": 180, "ticks_left": 2, "budget_threshold": 0.9}, frozenset({"warn_seconds_left", "ticks_left", "budget_threshold"})),
-    ("stall", {"heartbeat_timeout": 120, "activity_timeout_ticks": 10}, frozenset({"heartbeat_timeout", "activity_timeout_ticks"})),
-)
-_ALL_PACING_KEYS = frozenset().union(*(keys for _, _, keys in _PACING_SPECS))
-
-
-def _expand_pacing(raw_pacing: Any, *, enabled_by_kit: bool) -> list[dict[str, Any]]:
-    if raw_pacing is False:
-        return []
-    if raw_pacing is None:
-        if not enabled_by_kit:
-            return []
-        overrides: dict[str, Any] = {}
-    elif raw_pacing is True:
-        overrides = {}
-    elif isinstance(raw_pacing, dict):
-        _strict(raw_pacing, set(_ALL_PACING_KEYS), set(), "design.pacing")
-        overrides = raw_pacing
-    else:
-        raise ConfigError("design.pacing: expected bool or table")
-    out: list[dict[str, Any]] = []
-    for ext_name, defaults, keys in _PACING_SPECS:
-        cfg = {"use": ext_name, **defaults}
-        for k in keys:
-            if k in overrides:
-                cfg[k] = overrides[k]
-        out.append(cfg)
-    return out
-
-
 def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     exts = list(design.get("extension") or [])
     kits: list[str] = []
@@ -311,29 +154,14 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
             if not kfile.is_file():
                 raise ConfigError(f"design.kit: unknown kit {kname!r}")
             kdata = tomllib.loads(kfile.read_text())
-            _strict(kdata, {"extension", "proxy_policy", "limits", "isolate", "no_web", "pacing"}, {"extension"}, f"kit.{kname}")
+            _strict(kdata, {"extension", "limits", "no_web"}, {"extension"}, f"kit.{kname}")
             expanded.extend(kdata["extension"])
-            for opt_k in ("proxy_policy", "limits", "isolate", "no_web", "pacing"):
+            for opt_k in ("limits", "no_web"):
                 if opt_k in kdata:
                     defaults[opt_k] = kdata[opt_k]
-    raw_pacing = design.get("pacing", defaults.get("pacing"))
-    pacing_exts = _expand_pacing(raw_pacing, enabled_by_kit=bool(kits))
-    if not expanded and not pacing_exts:
-        disabled = sorted({
-            str(ex["use"]) for ex in exts
-            if isinstance(ex, dict) and ex.get("enabled") is False and isinstance(ex.get("use"), str)
-        })
-        if disabled:
-            defaults["disabled_extensions"] = disabled
-        clean_exts = [
-            ({k: v for k, v in ex.items() if k != "enabled"} if isinstance(ex, dict) and "enabled" in ex else ex)
-            for ex in exts
-            if not (isinstance(ex, dict) and ex.get("enabled") is False)
-        ]
-        return clean_exts, defaults
     merged: list[dict[str, Any]] = []
     idx_by_use: dict[str, int] = {}
-    for ex in expanded + pacing_exts + exts:
+    for ex in expanded + exts:
         if isinstance(ex, dict) and isinstance(ex.get("use"), str):
             use = ex["use"]
             if use in idx_by_use:
@@ -435,8 +263,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     data = tomllib.loads((src / "swarmory.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
-        "proxy_policy", "proxy_service", "isolate", "no_web", "pacing",
-        "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
+        "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
     }
     _strict(data, allowed, set(), "design")
     for bk in ("midturn_inbox", "no_web"):
@@ -447,8 +274,8 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     sandbox = load_sandbox(data["sandbox"]) if "sandbox" in data else None
     if "tick" in data:
         _strict(data["tick"], {"driver", "interval_seconds"}, {"driver"}, "design.tick")
-        if data["tick"]["driver"] not in ("timer", "lockstep"):
-            raise ConfigError(f"design.tick.driver: invalid driver {data['tick']['driver']!r}")
+        if data["tick"]["driver"] != "timer":
+            raise ConfigError(f"design.tick.driver: invalid driver {data['tick']['driver']!r} (only 'timer' is supported)")
         if "interval_seconds" in data["tick"] and (type(data["tick"]["interval_seconds"]) is not int or data["tick"]["interval_seconds"] <= 0):
             raise ConfigError("design.tick.interval_seconds: expected positive int")
     for i, t in enumerate(data.get("team") or []):
@@ -463,41 +290,18 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     merged_limits = {**(kit_defaults.get("limits") or {}), **(data.get("limits") or {})}
     limits = load_limits(merged_limits)
     eff_no_web = bool(data["no_web"]) if "no_web" in data else bool(kit_defaults.get("no_web", False))
-    merged_policy = {**(kit_defaults.get("proxy_policy") or {}), **(data.get("proxy_policy") or {})}
-    if eff_no_web and "no_hosted_tools" not in (data.get("proxy_policy") or {}):
-        merged_policy["no_hosted_tools"] = True
-    elif data.get("no_web") is False and "no_hosted_tools" not in (data.get("proxy_policy") or {}):
-        merged_policy.pop("no_hosted_tools", None)
-    proxy_policy = load_proxy_policy(merged_policy)
-    proxy_services = load_proxy_services(data.get("proxy_service"))
     agents = expand_agents(data)
     teams_out = list(data.get("team") or [{"name": "default", "branch": "main"}])
-    # Auto-assign solo branch teams (b1..bK) when fork_flush is enabled with >1 agents and no explicit [[team]] blocks.
-    has_fork_flush = any(isinstance(e, dict) and e.get("use") == "fork_flush" for e in exts)
-    if has_fork_flush and not data.get("team") and len(agents) > 1 and all(a.get("team") == "default" for a in agents):
-        teams_out = []
-        for idx, ag in enumerate(agents, 1):
-            bname = f"b{idx}"
-            ag["team"] = bname
-            ag["branch"] = bname
-            teams_out.append({"name": bname, "branch": bname})
     out = dict(data)
-    eff_isolate = bool(data.get("isolate", kit_defaults.get("isolate", False)))
-    disabled_exts = set(kit_defaults.get("disabled_extensions") or ())
-    if eff_isolate and "isolate" not in disabled_exts and not any(isinstance(e, dict) and e.get("use") == "isolate" for e in exts):
-        exts = [*exts, {"use": "isolate"}]
     out["extension"] = exts
     if kit_defaults.get("disabled_extensions"):
         out["disabled_extensions"] = list(kit_defaults["disabled_extensions"])
     out["agents"] = agents
     out["teams"] = teams_out
     out["limits"] = limits.to_dict()
-    out["proxy_policy"] = proxy_policy
-    out["proxy_service"] = proxy_services
     if sandbox is not None:
         out["sandbox"] = sandbox
-    out["isolate"] = eff_isolate
-    out["no_web"] = bool(proxy_policy.get("no_hosted_tools", eff_no_web))
+    out["no_web"] = eff_no_web
     return out
 
 

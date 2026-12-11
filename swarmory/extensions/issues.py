@@ -1,4 +1,4 @@
-"""Issues extension: O(1) leased claims (300s TTL auto-expire), atomic claim_next, needs DAG, tags, /state/issues."""
+"""Issues extension: pure event-sourced log-time leased claims, atomic claim_next, needs DAG, and tags."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -6,10 +6,18 @@ import heapq
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, EmittedEvent, Event, RunView
-from swarmory.extensions.view import TeamScopedExtension
+from swarmory.core.extensions import Act, EmittedEvent, Event, RouteDirective, RunView
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team
 
 RESOLUTIONS = ("done", "wontfix", "duplicate")
+_QUIET_ISSUE_KINDS = frozenset({
+    "a.issues.claim",
+    "a.issues.claim_next",
+    "a.issues.close",
+    "a.issues.release",
+    "a.issues.reopen",
+})
+_SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
 
 class _TeamIssues:
@@ -34,7 +42,6 @@ class _TeamIssues:
         heapq.heappush(self.lease_heap, (until, iid, iss["lease_gen"]))
 
     def _iter_expired_heap(self, now: float) -> list[str]:
-        """Traverse binary min-heap branches with until <= now without skipping valid sibling subtrees."""
         heap, n = self.lease_heap, len(self.lease_heap)
         if not n or heap[0][0] > now:
             return []
@@ -116,7 +123,7 @@ class _TeamIssues:
 
 
 class IssuesExtension(TeamScopedExtension[_TeamIssues]):
-    """Leased issue tracker with 300s auto-expiring leases, atomic claim_next, needs DAG, and tags."""
+    """Leased issue tracker with pure event-sourced log-time leases, atomic claim_next, needs DAG, and tags."""
 
     name = "issues"
     needs: tuple[str, ...] = ()
@@ -150,26 +157,12 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         if agent:
             st.renew_agent(agent, ev.ts)
 
-    def _sync_heartbeats(self, st: _TeamIssues, view: RunView) -> None:
-        for agent, iids in list(st.agent_claims.items()):
-            if not iids:
-                continue
-            try:
-                hb = view.last_heartbeat(agent)
-            except (KeyError, PermissionError):
-                continue
-            if hb is None:
-                continue
-            for iid in list(iids):
-                iss = st.issues.get(iid)
-                if iss is not None and iss["assignee"] == agent and iss["status"] == "open":
-                    new_until = hb + iss["lease_ttl"]
-                    if new_until > (iss["lease_until"] or 0.0):
-                        st._push_lease(iid, iss, new_until)
-
     def apply_event(self, ev: Event) -> None:
         kind, now = ev.kind, ev.ts
         if kind == "sys.tick":
+            for st in self._teams.values():
+                if exp := st.expire_leases(now):
+                    st.expired_by_seq[ev.seq] = exp
             return
         if kind == "issues.lease_expired":
             st = self._team(ev.team)
@@ -177,7 +170,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             if iid and (iss := st.issues.get(iid)) and (prev is None or iss["assignee"] == prev):
                 st._clear_assignee(iid)
             return
-        if kind in ("sys.heartbeat", "sys.turn.end"):
+        if kind == "sys.turn.end":
             agent = ev.body.get("agent") or ev.by
             for st in self._team_states(ev.team):
                 self._sweep_and_renew(st, ev, agent if (ev.team is not None or (agent and agent in st.agent_claims)) else None)
@@ -260,7 +253,6 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         if not kind.startswith("a.issues."):
             return None
         st, body = self._team(act.team), act.body
-        self._sync_heartbeats(st, view)
         if kind == "a.issues.open":
             for dep in body.get("needs") or ():
                 if dep not in st.issues:
@@ -292,6 +284,22 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             return Refusal("bad_state", f"issue {iid} is not closed", 409)
         return None
 
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        kind, team = ev.kind, ev.team
+        if kind in _QUIET_ISSUE_KINDS:
+            return _SILENT
+        if kind in ("issues.unblocked", "issues.lease_expired"):
+            return RouteDirective(wake_topics=(f"team:{team}",) if team else ("all",))
+        if kind == "a.issues.comment":
+            st = self._team(team)
+            if iss := st.issues.get(ev.body.get("id", "")):
+                team_agents = set(agents_in_team(view, team))
+                targets = tuple(sorted({a for a in (iss.get("author"), iss.get("assignee")) if a and a != ev.by and a in team_agents}))
+                if targets:
+                    return RouteDirective(wake_topics=(), wake_agents=targets)
+            return _SILENT
+        return None
+
     def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         out: list[EmittedEvent] = []
         if ev.kind == "a.issues.claim_next":
@@ -303,34 +311,47 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             if unblocked := self._team(ev.team).unblocked_by_seq.pop(ev.seq, None):
                 out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.team or "all", team=ev.team, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
 
-        def _append_expired(team_key: str, expired: list[tuple[str, str]]) -> None:
-            tv = None if team_key == "_global" else team_key
-            for iid, prev in expired:
-                out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=tv or "all", team=tv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
-
-        if ev.kind == "sys.tick":
-            for team_key, st in list(self._teams.items()):
-                self._sync_heartbeats(st, view)
-                if exp := st.expire_leases(ev.ts):
-                    _append_expired(team_key, exp)
-            return out
-        teams = [(ev.team or "_global", self._team(ev.team))] if ev.team else list(self._teams.items())
+        teams = [(ev.team or "_global", self._team(ev.team))] if (ev.team and ev.kind != "sys.tick") else list(self._teams.items())
         for team_key, st in teams:
             if expired := st.expired_by_seq.pop(ev.seq, None):
-                _append_expired(team_key, expired)
+                tv = None if team_key == "_global" else team_key
+                for iid, prev in expired:
+                    out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=tv or "all", team=tv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
         return out
+
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
+        has = lambda v: allowed is None or v in allowed
+        lines = [
+            "## Issues",
+            "",
+            "- Inspect open, claimed, blocked, and closed issues: `swarmory read issues`.",
+            "- Claim an issue before editing shared files so teammates do not duplicate work. Leases renew automatically as you act or finish turns.",
+        ]
+        if has("issues.open"):
+            lines.append('- Open: `swarmory act issues.open --title "Short title" --body "Scope and files" [--tags tag1,tag2] [--needs i1] [--priority 10]`')
+        if claim_parts := [p for v, p in (("issues.claim", "`swarmory act issues.claim --id i1`"), ("issues.claim_next", "`swarmory act issues.claim_next [--tags tag1]`")) if has(v)]:
+            lines.append(f"- Claim: {' or '.join(claim_parts)}")
+        if has("issues.comment"):
+            lines.append('- Comment: `swarmory act issues.comment --id i1 --text "Update or commit SHA"`')
+        if has("issues.close"):
+            lines.append('- Close: `swarmory act issues.close --id i1 [--resolution done|wontfix|duplicate] [--note "Summary"]`')
+        if handoff_parts := [p for v, p in (("issues.release", '`swarmory act issues.release --id i1 [--note "Reason"]`'), ("issues.reopen", '`swarmory act issues.reopen --id i1 [--note "Reason"]`')) if has(v)]:
+            lines.append(f"- Handoff or reopen: {', '.join(handoff_parts)}")
+        return "\n".join(lines)
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        c = state.get("counts") or {}
+        if not c.get("total"):
+            return None
+        return f"issues: {c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, {c.get('blocked', 0)} blocked, {c.get('closed', 0)} closed"
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:
-            self._sync_heartbeats(self._team(target_team), view)
             return self._snapshot_team(target_team, view.now, compact, params)
-        out_teams: dict[str, Any] = {}
-        for t in teams:
-            self._sync_heartbeats(self._team(t), view)
-            out_teams[t] = self._snapshot_team(t, view.now, compact, params)
-        return {"teams": out_teams}
+        return {"teams": {t: self._snapshot_team(t, view.now, compact, params) for t in teams}}
 
     def _snapshot_team(self, team: str, now: float, compact: bool, params: dict[str, Any]) -> dict[str, Any]:
         st = self._team(team)

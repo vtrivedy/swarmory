@@ -13,7 +13,7 @@ name = "default"
 branch = "main"
 
 [[extension]]
-use = "jobs"
+use = "./jobs_ext.py:JobsExtension"
 max_concurrent_swarm = 8
 max_concurrent_per_agent = 4
 

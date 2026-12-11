@@ -8,12 +8,12 @@ import httpx, pytest
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from swarmory.config import NAMES, ConfigError, expand_agents, load_design, load_limits, load_proxy_policy, parse_agents_spec
-from swarmory.core import AlreadyLocked, BaseExtension, Budgets, EmittedEvent, Event, EventLog, KeyMismatch, OverBudget, Refusal, RouteDirective, RunView, Runtime
-from swarmory.extensions.isolate import IsolateExtension
+from swarmory.config import NAMES, ConfigError, expand_agents, load_design, load_limits, parse_agents_spec
+from swarmory.core import AlreadyLocked, BaseExtension, Budgets, EmittedEvent, Event, EventLog, ExtensionHost, KeyMismatch, OverBudget, Refusal, RouteDirective, RunView, Runtime
 from swarmory.paths import check_collisions, check_mode, check_path, in_paths, norm_rel_path
 from swarmory.registry import compute_config_hash, load_extension, load_object
 from swarmory.server import create_app
+from swarmory.traces import TraceStore
 
 CORE_DIR = Path(__file__).resolve().parents[1] / "swarmory" / "core"
 _secrets = lambda: {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
@@ -25,8 +25,8 @@ _cfg = lambda agents=None, **extra: {"run_id": "test-run", "config_hash": "abc12
 @pytest.fixture
 def open_rt():
     opened: list[Runtime] = []
-    def _make(folder: Path, cfg: dict, sec: dict | None = None, extensions: list | None = None) -> Runtime:
-        rt = Runtime(folder, cfg, sec or _secrets(), extensions=extensions)
+    def _make(folder: Path, cfg: dict, sec: dict | None = None, extensions: list | None = None, **kw) -> Runtime:
+        rt = Runtime(folder, cfg, sec or _secrets(), extensions=extensions, **kw)
         opened.append(rt)
         return rt
     yield _make
@@ -67,15 +67,17 @@ class PingExt(BaseExtension):
 class ServiceTestExt(BaseExtension):
     name = "svc"
     def __init__(self, *, fail_stop: bool = False):
-        self.started, self.stopped_reason, self.allow_tick, self.fail_stop = False, None, True, fail_stop
+        self.started, self.stopped_reason, self.fail_stop = False, None, fail_stop
+        self.committed_kinds: list[str] = []
     async def on_start(self, rt) -> None:
         self.started = True
+        rt.rt.bind_service_loop(asyncio.get_running_loop(), rt)
+    async def on_commit(self, events: list[Event], srt) -> None:
+        self.committed_kinds.extend(ev.kind for ev in events)
     async def on_stop(self, rt, reason: str) -> None:
         self.stopped_reason = reason
         if self.fail_stop:
             raise RuntimeError("boom on stop")
-    def before_tick(self, rt) -> bool:
-        return self.allow_tick
     def http_routes(self, rt) -> list[Route]:
         async def _ping(request):
             return JSONResponse({"svc": "ok", "agent": rt.auth_agent(request)["name"]})
@@ -94,6 +96,31 @@ def test_core_import_boundary():
                 assert not (set(mod.split(".")) & forbidden)
 
 
+def test_topo_sort_needs_cycle_and_action_schemas():
+    class ExtA(BaseExtension):
+        name = "a"
+        needs = ("b",)
+        actions = {"a.go": {"x": ("int", 1, 10), "tags": ("opt", ("list", ("str", 16), 4))}}
+    class ExtB(BaseExtension):
+        name = "b"
+        needs = ()
+    class ExtC1(BaseExtension):
+        name = "c1"
+        needs = ("c2",)
+    class ExtC2(BaseExtension):
+        name = "c2"
+        needs = ("c1",)
+
+    host = ExtensionHost([ExtA(), ExtB()])
+    assert [e.name for e in host.list] == ["b", "a"]
+    schemas = host.action_schemas()
+    assert json.loads(json.dumps(schemas)) == {"a.go": {"x": ["int", 1, 10], "tags": ["opt", ["list", ["str", 16], 4]]}}
+    with pytest.raises(ValueError, match="cyclic"):
+        ExtensionHost([ExtC1(), ExtC2()])
+    with pytest.raises(ValueError, match="missing"):
+        ExtensionHost([ExtA()])
+
+
 def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
     with closing(EventLog(tmp_path / "events.sqlite")) as log:
         assert log.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -104,7 +131,7 @@ def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
             for i in range(20):
                 ev, ins = log.append(f"a-{tid}", "a.ping.say", {"n": i}, key=f"k-{tid}-{i}", team="default", meta={"seen_cursor": i})
                 assert ins
-                log.add_topics([("team:default", ev.seq, ev.seq)])
+                log.add_topics([("team:default", ev.seq)])
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(_worker, range(8)))
@@ -129,12 +156,18 @@ def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
             assert fresh.get(1).meta == log.get(1).meta and fresh.get(160).body == log.get(160).body
 
 
-def test_auth_schema_meta_and_depth1_emit(tmp_path: Path, open_rt):
-    rt = open_rt(tmp_path, _cfg(), extensions=[PingExt(emit_chain=True)])
+def test_auth_schema_scoped_token_and_depth1_emit(tmp_path: Path, open_rt):
+    rt = open_rt(tmp_path, _cfg(agents=[{"name": "a1", "team": "default", "model": "claude-opus-4-6"}, {"name": "a2", "team": "default"}]), extensions=[PingExt(emit_chain=True)])
     t1 = rt.agent_token("a1")
     assert rt.verify_agent_token(t1)["name"] == "a1"
     with pytest.raises(Refusal):
         rt.verify_proxy_token(t1)
+
+    # Scoped proxy token works across models, stays session-fenced, and revokes on restart
+    sc_tok = rt.scoped_proxy_token("a1", "job:j1")
+    hold = rt.internal_hold({"token": sc_tok, "call_id": "sc-1", "est_usd": 0.01, "model": "gpt-5.4"})
+    assert hold["ok"] is True and hold["agent"] == "a1"
+    assert "ping.say" in rt.action_schemas()
 
     ev = _act(rt, "a1", "ping.say", "k1", {"text": "hello", "score": 98.5, "urgent": True, "tags": [f"t{i}" for i in range(200)]}, meta={"turn": 1, "seen_cursor": 3})
     assert ev.body["score"] == 98.5 and ev.body["urgent"] is True and len(ev.body["tags"]) == 200 and ev.meta == {"turn": 1, "seen_cursor": 3}
@@ -154,6 +187,8 @@ def test_auth_schema_meta_and_depth1_emit(tmp_path: Path, open_rt):
     rt.op({"action": "restart", "key": "op-r1", "agent": "a1"})
     with pytest.raises(Refusal):
         rt.verify_agent_token(t1)
+    with pytest.raises(Refusal):
+        rt.internal_hold({"token": sc_tok, "call_id": "sc-stale", "est_usd": 0.01})
     t2 = rt.agent_token("a1")
     assert rt.verify_agent_token(t2)["name"] == "a1"
     rt.op({"action": "remove", "key": "op-rm", "agent": "a1"})
@@ -161,7 +196,7 @@ def test_auth_schema_meta_and_depth1_emit(tmp_path: Path, open_rt):
         rt.verify_agent_token(t2)
 
 
-def test_budgets_holds_ttl_overbudget_and_custom_axes(tmp_path: Path, open_rt):
+def test_budgets_holds_ttl_overbudget_winddown_and_custom_axes(tmp_path: Path, open_rt):
     b = Budgets({"run": {"usd": 1.0, "checks": 2}, "agent/a1": {"usd": 0.6}}, hold_ttl=60.0, max_inflight=2)
     b.place_hold("c1", "a1", "default", 0.3, now=1000.0)
     b.place_hold("c2", "a1", "default", 0.3, now=1000.0)
@@ -172,13 +207,21 @@ def test_budgets_holds_ttl_overbudget_and_custom_axes(tmp_path: Path, open_rt):
         b.place_hold("c4", "a1", "default", 0.7, now=1062.0)
     assert exc_402.value.status == 402
 
-    rt = open_rt(tmp_path, _cfg(budget={"usd": 0.10, "checks": 2}))
+    rt = open_rt(tmp_path, _cfg(budget={"usd": 1.0, "checks": 2, "seconds": 60}))
     rt.charge_axis("a1", "checks", 1, key="chk-1")
     rt.charge_axis("a1", "checks", 1, key="chk-2")
     with pytest.raises(OverBudget):
         rt.charge_axis("a1", "checks", 1, key="chk-3")
     unp = rt.internal_charge({"call_id": "u1", "agent": "a1", "model": "claude-future", "usd": None, "unpriced": True, "tokens": 500})
     assert unp["usd"] is None and unp["unpriced"] is True and rt.status()["unpriced"] == 1
+    rt.internal_charge({"call_id": "c-92", "agent": "a1", "usd": 0.92, "tokens": 100})
+    rt.step_tick()
+    wind = [e for e in rt.log.iter_events() if e.kind == "sys.winddown"]
+    assert {"wall", "budget"} == {e.body["reason"] for e in wind}
+    # Second tick does not re-emit winddown
+    rt.step_tick()
+    assert len([e for e in rt.log.iter_events() if e.kind == "sys.winddown"]) == 2
+
     rt.internal_charge({"call_id": "c-cap", "agent": "a1", "usd": 0.15, "tokens": 100})
     assert rt.deliver("a1", after=0)["status"] == "budget_spent"
     rt.op({"action": "budget", "key": "bg-raise", "scope": "run", "limits": {"usd": 5.0, "checks": 5}})
@@ -186,9 +229,9 @@ def test_budgets_holds_ttl_overbudget_and_custom_axes(tmp_path: Path, open_rt):
 
 
 @pytest.mark.asyncio
-async def test_team_isolation_and_global_steer(tmp_path: Path, open_rt):
-    cfg = _cfg(agents=[{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}], teams=[{"name": "red"}, {"name": "blue"}], isolate=True)
-    rt = open_rt(tmp_path, cfg, extensions=[PingExt(), IsolateExtension()])
+async def test_team_scoping_and_global_steer(tmp_path: Path, open_rt):
+    cfg = _cfg(agents=[{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}], teams=[{"name": "red"}, {"name": "blue"}])
+    rt = open_rt(tmp_path, cfg, extensions=[PingExt()])
     _act(rt, "r1", "ping.say", "r-1", {"text": "secret-red"})
     _act(rt, "b1", "ping.say", "b-1", {"text": "secret-blue"})
     assert [e["body"]["text"] for e in rt.deliver("r1", after=0)["events"]] == ["secret-red"]
@@ -218,7 +261,7 @@ async def test_team_isolation_and_global_steer(tmp_path: Path, open_rt):
                 assert any(e["kind"] == "op.steer" and e["body"]["text"] == "wrap up" for e in (await c.get("/deliver?after=0&wait=0", headers=_hdr(rt.agent_token(agent)))).json()["events"])
 
 
-def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, open_rt):
+def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
     ext_file = tmp_path / "scorer.py"
     ext_file.write_text(
         "from swarmory.core import BaseExtension, EmittedEvent\nclass Scorer(BaseExtension):\n"
@@ -237,35 +280,36 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
 
     kit_cfg = load_design({
         "kit": "message-board",
-        "pacing": {"warn_seconds_left": 90},
         "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
-        "extension": [{"use": "review", "require_review": True}, {"use": "stagger", "enabled": False}],
-        "proxy_service": [{"name": "gh", "upstream": "https://api.github.com/", "secret_env": "GH_TOKEN", "allow_methods": ["GET"], "allow_paths": ["/repos/*"]}],
+        "extension": [{"use": "review", "require_review": True}, {"use": "git", "enabled": False}],
+        "limits": {"max_oauth_agents": 12},
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses.count("review") == 1 and "ui" in uses and "stagger" not in uses and next(e for e in kit_cfg["extension"] if e["use"] == "review")["require_review"] is True
-    assert next(e for e in kit_cfg["extension"] if e["use"] == "winddown")["warn_seconds_left"] == 90
+    assert uses == ["channels", "issues", "review"] and kit_cfg["limits"]["max_oauth_agents"] == 12
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
-    assert kit_cfg["proxy_service"][0]["upstream"] == "https://api.github.com"
 
     no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="message-board", no_web=True))
-    assert no_web_cfg["no_web"] is True and no_web_cfg["proxy_policy"]["no_hosted_tools"] is True and no_web_cfg["proxy_policy"]["force_store_false"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
-    iso_cfg = load_design({"kit": "message-board", "isolate": True, "no_web": False, "pacing": False, "agent": [{"name": "a1"}]})
-    assert iso_cfg["no_web"] is False and iso_cfg["isolate"] is True and "isolate" in [e["use"] for e in iso_cfg["extension"]] and "wake" not in [e["use"] for e in iso_cfg["extension"]]
-    with pytest.raises(ConfigError):
-        load_design({"kit": "eval", "agent": [{"name": "a1"}]})
+    assert no_web_cfg["no_web"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
     names = [a["name"] for a in expand_agents({"agent": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
     assert names[0] == "ada" and len(set(names)) == 11 and all(n in NAMES for n in names[1:])
-    assert load_limits({"hold_ttl": 30.0}).hold_ttl == 30.0
-    assert load_proxy_policy({"force_store_false": True, "strip_fields": ["mcp_servers"]}) == {"force_store_false": True, "strip_fields": ["mcp_servers"]}
+    assert load_limits({"hold_ttl": 30.0, "max_oauth_agents": 5}).max_oauth_agents == 5
 
-    bad_ps = (
-        {"upstream": "ftp://example.com", "auth": "none"}, {"upstream": "https://user:pw@example.com", "auth": "none"},
-        {"upstream": "https://example.com?a=1", "auth": "none"}, {"upstream": "https://example.com", "secret_env": "SWARMORY_SECRET"},
-        {"upstream": "https://example.com", "secret_env": "MODAL_TOKEN_ID"}, {"upstream": "https://example.com", "auth": "none", "allow_paths": ["/../secret"]},
-        {"upstream": "https://example.com", "auth": "header:Host", "secret_env": "OK_KEY"}, {"upstream": "https://example.com"},
-    )
-    for bad in ({"agent": [{"name": "verify"}]}, {"agent": [{"name": "../escape"}]}, {"agent": [{"name": "a1", "resources": {"cpu": 999}}]}, {"agent": [{"name": "a1", "resources": {"memory": 64}}]}, {"agent": [{"name": "a1", "resources": {"gpu": "bad gpu!"}}]}, *({"proxy_service": [{"name": "s", **spec}]} for spec in bad_ps)):
+    # Deleted legacy keys are rejected cleanly
+    for bad in (
+        {"kit": "eval", "agent": [{"name": "a1"}]},
+        {"kit": "fork-and-flush", "agent": [{"name": "a1"}]},
+        {"tick": {"driver": "lockstep"}},
+        {"isolate": True},
+        {"pacing": True},
+        {"proxy_policy": {"no_hosted_tools": True}},
+        {"proxy_service": [{"name": "s", "upstream": "https://example.com", "auth": "none"}]},
+        {"limits": {"modal_max_inputs": 100}},
+        {"agent": [{"name": "verify"}]},
+        {"agent": [{"name": "../escape"}]},
+        {"agent": [{"name": "a1", "resources": {"cpu": 999}}]},
+        {"agent": [{"name": "a1", "resources": {"memory": 64}}]},
+        {"agent": [{"name": "a1", "resources": {"gpu": "bad gpu!"}}]},
+    ):
         with pytest.raises(ConfigError):
             load_design(bad)
 
@@ -279,9 +323,9 @@ def test_config_kits_external_ext_resources_and_proxy_service(tmp_path: Path, op
 
 
 @pytest.mark.asyncio
-async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt):
+async def test_async_server_endpoints_longpoll_on_commit_and_auth(tmp_path: Path, open_rt):
     svc, bkp = ServiceTestExt(fail_stop=True), tmp_path / "bkp"
-    cfg = _cfg(agents=[{"name": "a1", "team": "default", "model": "claude-opus-4-6"}, {"name": "a2", "team": "default", "model": "gpt-5.4"}, {"name": "a3", "team": "default"}], budget={"usd": 0.50})
+    cfg = _cfg(agents=[{"name": "a1", "team": "default", "model": "claude-opus-4-6"}, {"name": "a2", "team": "default", "model": "gpt-5.4"}, {"name": "a3", "team": "default"}], budget={"usd": 0.50}, no_web=True)
     rt = open_rt(tmp_path / "run", cfg, extensions=[PingExt(), svc])
     app = create_app(rt, backup_dir=bkp, backup_interval=60.0)
     async with app.router.lifespan_context(app):
@@ -296,6 +340,8 @@ async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt)
             act_r = await c.post("/act", headers=h1, json={"action": "ping.say", "key": "lp-1", "body": {"text": "wake!", "wake_only": "a2"}})
             assert act_r.status_code == 200 and act_r.json()["woke_count"] == 1 and (time.monotonic() - t0) < 1.0 and (await poll).json()["wake"] is True
             assert (await c.get("/deliver?after=0&wait=0", headers=h3)).json()["wake"] is False
+            await asyncio.sleep(0.02)
+            assert "a.ping.say" in svc.committed_kinds
 
             cur3 = (await c.get("/deliver?after=0&wait=0", headers=h3)).json()["cursor"]
             await c.post("/act", headers=h1, json={"action": "ping.say", "key": "q1", "body": {"text": "quiet", "quiet": True}})
@@ -304,7 +350,8 @@ async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt)
             assert (await c.post("/heartbeat", headers=h1, json={})).json()["ok"] is True
             assert (await c.get("/state/overview", headers=h2)).json()["sections"]["ping"]["count"] == 2 and (await c.get("/state/ping", headers=h2)).json()["count"] == 2
 
-            assert (await c.post("/internal/boot", headers=h_px, json={})).json()["run_id"] == "test-run"
+            boot_resp = (await c.post("/internal/boot", headers=h_px, json={})).json()
+            assert boot_resp["run_id"] == "test-run" and boot_resp["no_web"] is True and boot_resp["proxy_policy"] == {"no_hosted_tools": True}
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c1", "est_usd": 0.2, "model": "claude-haiku-4-5"})).status_code == 200
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})).status_code == 403
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-big", "est_usd": 5.0, "model": "claude-opus-4-6"})).status_code == 402
@@ -323,21 +370,23 @@ async def test_async_server_endpoints_longpoll_and_auth(tmp_path: Path, open_rt)
     assert svc.stopped_reason == "shutdown" and (bkp / "events.sqlite").is_file()
 
 
-def test_lockstep_ticks_and_replay_determinism(tmp_path: Path, open_rt):
-    sec, svc = _secrets(), ServiceTestExt()
-    svc.allow_tick = False
-    cfg = _cfg(tick={"driver": "lockstep", "interval_seconds": 10}, budget={"usd": 10.0, "ticks": 1}, record_deliveries=True)
-    with closing(Runtime(tmp_path / "run", cfg, sec, extensions=[PingExt(), svc])) as rt:
+def test_read_only_runtime_and_replay_determinism(tmp_path: Path, open_rt):
+    sec = _secrets()
+    cfg = _cfg(budget={"usd": 10.0}, record_deliveries=True)
+    with closing(Runtime(tmp_path / "run", cfg, sec, extensions=[PingExt()])) as rt:
         _act(rt, "a1", "ping.say", "r1", {"text": "persist"})
         assert len(rt.deliver("a2", after=0)["events"]) == 1 and any(e.kind == "sys.deliver" for e in rt.log.iter_events())
-        assert rt.turn_end("a1")["tick"] == 0 and rt.tick == 0
-        svc.allow_tick = True
-        assert rt.turn_end("a2")["tick"] == 1 and rt.tick == 1 and rt.maybe_advance() is False and rt.ended is True
+        rt.step_tick()
+        rt.end("completed")
         rt.log.export_jsonl(tmp_path / "dump.jsonl")
-
-    ping2 = PingExt()
-    rt2 = open_rt(tmp_path / "run", cfg, sec, extensions=[ping2])
-    assert rt2.tick == 1 and rt2.ended is True and len(ping2.by_team["default"]) == 1
+        # Read-only Runtime can open concurrently while live writer holds lock, without mutating lock or writing
+        ping_ro = PingExt()
+        with closing(Runtime(tmp_path / "run", cfg, extensions=[ping_ro], read_only=True)) as ro:
+            assert ro.tick == 1 and ro.ended is True and len(ping_ro.by_team["default"]) == 1
+            with pytest.raises(PermissionError):
+                ro.step_tick()
+            with pytest.raises(PermissionError):
+                ro.append("core", "sys.tick", {"n": 99})
 
     fresh_dir = tmp_path / "rebuilt"
     with closing(EventLog(fresh_dir / "events.sqlite")) as fresh_log:
@@ -382,7 +431,26 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
     assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0
 
 
-def test_active_turn_working_state_and_topic_channel_guide(tmp_path: Path):
+def test_traces_store_ro_live_agents_and_malformed_turn_ts(tmp_path: Path):
+    tr_dir = tmp_path / "traces"
+    w = TraceStore(tr_dir)
+    ro = TraceStore(tr_dir, read_only=True)
+    try:
+        assert ro.list_agents() == []
+        # Malformed turn/ts values (null, string, bool, NaN) must not crash
+        w.append_jsonl("a1", '{"turn":null,"ts":"not-a-float","text":"hi"}\n{"turn":"bad","ts":true,"text":"ok"}\nnot json', turn=2)
+        assert ro.list_agents() == ["a1"]
+        # Newly added agent appears immediately in read-only list_agents (no stale cache)
+        w.append_jsonl("b2", '{"kind":"msg","text":"from b2"}', turn=1)
+        assert ro.list_agents() == ["a1", "b2"]
+        res = ro.agent_trace("a1")
+        assert res["total"] == 3 and all(it["turn"] == 2 for it in res["items"])
+    finally:
+        ro.close()
+        w.close()
+
+
+def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
     from swarmory.extensions.channels import ChannelsExtension
     from swarmory.guide import generate_guide
     from swarmory.viewer.server import ViewerState
@@ -390,23 +458,20 @@ def test_active_turn_working_state_and_topic_channel_guide(tmp_path: Path):
     rt = Runtime(tmp_path / "live-state", {"run_id": "r-live", "agents": [{"name": "lead", "team": "default"}, {"name": "w1", "team": "default"}]}, _secrets())
     try:
         assert rt.status()["agents"]["lead"]["state"] == "waiting" and rt.status()["agents"]["lead"]["turn"] == 0
-        # Heartbeat entering Turn 1 marks agent working + turn 1
         rt.heartbeat("lead", {"turn": 1, "state": "working"})
         assert rt.status()["agents"]["lead"]["state"] == "working" and rt.status()["agents"]["lead"]["turn"] == 1
         vs = ViewerState(runtime=rt)
         lead_row = next(a for a in vs.summary(force=True)["agents"] if a["name"] == "lead")
         assert lead_row["state"] == "working" and lead_row["turn"] == 1
-        # internal_hold also marks agent working + active turn >= 1 even without explicit heartbeat state
         rt.internal_hold({"token": rt.proxy_token("w1"), "call_id": "c1", "est_usd": 0.01})
         assert rt.status()["agents"]["w1"]["state"] == "working" and rt.status()["agents"]["w1"]["turn"] == 1
-        # turn_end returns state to waiting while preserving completed turn count
         rt.turn_end("lead", {"turn": 1, "status": "ok"})
         assert rt.status()["agents"]["lead"]["state"] == "waiting" and rt.status()["agents"]["lead"]["turn"] == 1
-        # sys.end clears working state
         rt.end("completed")
         assert rt.status()["agents"]["w1"]["state"] == "waiting"
     finally:
         rt.close()
 
-    guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension()])
-    assert "channels.create" in guide and "focused workstream" in guide and "teams of 10 or more" not in guide
+    guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension(), PingExt()])
+    assert "channels.create" in guide and "focused workstream" in guide
+    assert "swarmory act ping.say" in guide and "--text" in guide

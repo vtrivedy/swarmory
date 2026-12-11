@@ -39,7 +39,11 @@ class _TeamChannels:
     def __init__(self, history_limit: int) -> None:
         self.history_limit = history_limit
         self.channels: dict[str, _ChannelRecord] = {
-            "general": _ChannelRecord("general", "Team general channel (non-waking unless @mentioned or operator).", messages=deque(maxlen=history_limit))
+            "general": _ChannelRecord(
+                "general",
+                "Team general channel (non-waking unless @mentioned or operator).",
+                messages=deque(maxlen=history_limit),
+            )
         }
         self.threads: dict[str, _ThreadRecord] = {}
         self.dms: deque[dict[str, Any]] = deque(maxlen=history_limit)
@@ -108,7 +112,11 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         elif ev.kind == "a.channels.send":
             cname, text, tid = body.get("channel") or "general", body.get("text", ""), body.get("thread_id")
             broadcast, mentions = parse_mentions(text)
-            msg = {"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "to": ev.to, "channel": cname, "text": text, "thread_id": tid, "mentions": list(mentions), "broadcast": broadcast, "woke_count": 0}
+            msg = {
+                "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "to": ev.to,
+                "channel": cname, "text": text, "thread_id": tid,
+                "mentions": list(mentions), "broadcast": broadcast,
+            }
             if ev.to and ev.to not in ("all", team):
                 st.dms.append(msg)
             elif rec := st.channels.get(cname):
@@ -149,6 +157,8 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         return None
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind in ("a.channels.create", "a.channels.join", "a.channels.leave"):
+            return RouteDirective(wake_topics=(), suppress_wake=True)
         if ev.kind != "a.channels.send":
             return None
         team = ev.team or "default"
@@ -161,9 +171,12 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
 
         if ev.to is not None and ev.to in agents_set:
             wake_agents = (ev.to,) if ev.to != ev.by else ()
-            if st.dms and st.dms[-1]["seq"] == ev.seq:
-                st.dms[-1]["woke_count"] = len(wake_agents)
-            return RouteDirective(topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{ev.to}"))), wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
+            return RouteDirective(
+                topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{ev.to}"))),
+                wake_topics=(),
+                wake_agents=wake_agents,
+                suppress_wake=(not wake_agents),
+            )
 
         members = self._members_of(st, cname, team_agents)
         recipients = set(members) | set(mentioned) | ({ev.by} if ev.by in agents_set else set())
@@ -175,9 +188,37 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         if cname != "general" or self.general_wakes_all or broadcast:
             wake_set.update(a for a in members if a != ev.by)
         wake_agents = tuple(sorted(wake_set))
-        if (rec := st.channels.get(cname)) and rec.messages and rec.messages[-1]["seq"] == ev.seq:
-            rec.messages[-1]["woke_count"] = len(wake_agents)
         return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
+
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
+        has = lambda v: allowed is None or v in allowed
+        lines = ["## Communication", "", "- Inspect channels and recent messages: `swarmory read channels`."]
+        if has("channels.send"):
+            lines += [
+                "- **`#general` is quiet.** Posting in `#general` does not wake sleeping teammates unless you include `@<teammate>` or `@all`.",
+                '  - Post an update: `swarmory act channels.send --channel general --text "Parser tests pass."`',
+                '  - Wake a teammate: `swarmory act channels.send --channel general --text "@ada ready for review?"`',
+                '- **Private 1-to-1 DMs** (wakes recipient): `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`',
+                "- **Focused threads.** Add `--thread-id <id>` to group replies and wake thread participants.",
+            ]
+        topic_lines = [
+            ln for v, ln in (
+                ("channels.create", '  - Create: `swarmory act channels.create --name backend --about "API and storage work"`'),
+                ("channels.join", "  - Join: `swarmory act channels.join --channel backend`"),
+                ("channels.leave", "  - Leave: `swarmory act channels.leave --channel backend`"),
+            ) if has(v)
+        ]
+        if topic_lines:
+            lines += ["- **Topic channels** (create one for each focused workstream; posting to a topic channel wakes its members without pinging `#general`):", *topic_lines]
+        return "\n".join(lines)
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        channels = state.get("channels") or {}
+        if not channels:
+            return None
+        parts = [f"#{k}({v.get('total_messages', 0)})" for k, v in sorted(channels.items())]
+        return f"channels: {', '.join(parts)}"
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)

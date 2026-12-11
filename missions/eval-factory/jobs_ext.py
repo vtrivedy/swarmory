@@ -23,9 +23,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RunView
+from swarmory.core.extensions import Act, Event, RouteDirective, RunView
 from swarmory.extensions.git import commit_error_refusal
-from swarmory.extensions.view import TeamScopedExtension, schedule_on_loop, unwrap_runtime
+from swarmory.extensions.view import TeamScopedExtension, unwrap_runtime
+from swarmory.gitutil import extract_tree_to_dir
 from swarmory.paths import check_path
 
 HARBOR_VERSION = "harbor[modal]==0.27.0"
@@ -45,7 +46,7 @@ _HARBOR_PASSTHROUGH_PREFIXES = ("MODAL_", "DOCKER_", "UV_", "XDG_CACHE_")
 _B64_SCRUB_RE = re.compile(r'((?:data:[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+;base64,|"(?:data|b64_json|image_base64|bytes)"\s*:\s*"))([A-Za-z0-9+/=_-]{512,})')
 _HEADER_SECRET_RE = re.compile(r'(?i)((?:authorization|x-api-key|x-goog-api-key)["\']?\s*[:=]\s*["\']?(?:bearer\s+)?)([^\s"\',;{}]+)')
 _SECRET_SCRUB_RE = re.compile(
-    r"\b(?:swk_[A-Za-z0-9_-]{8,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|(?:ak|as)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.(?:job-[0-9a-f]+-)?[0-9a-f]{32,})\b"
+    r"\b(?:swk_[A-Za-z0-9_-]{8,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|(?:ak|as)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.(?:(?:job|sc)-[0-9a-f]+-)?[0-9a-f]{32,})\b"
 )
 HARBOR_PROXY_ROUTES = (
     ("/anthropic", ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"), ("ANTHROPIC_API_KEY",)),
@@ -424,6 +425,7 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._explicit_attempts: dict[str, bool] = {}
+        self._seq_to_job: dict[int, tuple[str, str]] = {}
         self._pending_jobs: list[tuple[str, str]] = []
         self._harbor_proc: subprocess.Popen[Any] | None = None
         self._managed_harbor_url: str | None = None
@@ -547,12 +549,10 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
                 "status": "queued", "harbor_job_id": None, "result": None,
             }
             self._adjust_active(st, ev.by, is_mj, +1)
-            if not (self._sync_rt is not None and schedule_on_loop(self._loop, self._schedule_job, tkey, jid)):
-                self._pending_jobs.append((tkey, jid))
+            self._seq_to_job[ev.seq] = (tkey, jid)
         elif kind == "a.jobs.cancel" and (job := st.jobs.get(body["job_id"])) and job["status"] in ("queued", "running"):
             job["status"] = "canceled"
             self._adjust_active(st, job["by"], bool(job.get("is_model_job")), -1)
-            schedule_on_loop(self._loop, self._signal_cancel, f"{ev.team or '_global'}:{body['job_id']}")
         elif kind == "jobs.started" and (job := st.jobs.get(body.get("id", ""))) and job["status"] == "queued":
             job["status"] = "running"
             if hid := body.get("harbor_job_id"):
@@ -562,6 +562,48 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             if isinstance(job["result"], dict) and job["result"].get("harbor_job_id"):
                 job["harbor_job_id"] = job["result"]["harbor_job_id"]
             self._adjust_active(st, job["by"], bool(job.get("is_model_job")), -1)
+
+    async def on_commit(self, events: list[Event], srt: Any) -> None:
+        if self._sync_rt is None or self._loop is None:
+            return
+        for ev in events:
+            if ev.kind == "a.jobs.run" and (item := self._seq_to_job.get(ev.seq)):
+                tkey, jid = item
+                st = self._teams.get(tkey)
+                if st is not None and jid in st.jobs and st.jobs[jid]["status"] == "queued":
+                    self._schedule_job(tkey, jid)
+            elif ev.kind == "a.jobs.cancel" and (jid := ev.body.get("job_id")):
+                self._signal_cancel(f"{ev.team or '_global'}:{jid}")
+
+    def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if ev.kind in ("a.jobs.run", "a.jobs.cancel", "jobs.started"):
+            return RouteDirective(wake_topics=(), suppress_wake=True)
+        return None
+
+    def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
+        has = lambda v: allowed is None or v in allowed
+        lines = [
+            "## Verification Jobs",
+            "",
+            "- Commit and push your task before queueing a job (`jobs.run` executes against your pinned commit or landed branch).",
+        ]
+        if has("jobs.run"):
+            lines += [
+                "- Oracle or nop check: `swarmory act jobs.run --path tasks/my-task --harbor-agent oracle --attempts 1` (or `--harbor-agent nop`)",
+                "- Model trial or custom config: `swarmory act jobs.run --path tasks/my-task --harbor-agent claude-code --model claude-haiku-4-5 --attempts 3 [--env modal|docker]` or `--config configs/harbor.yaml`",
+            ]
+        if has("jobs.cancel"):
+            lines.append("- Cancel a queued or running job: `swarmory act jobs.cancel --job-id j1`")
+        lines.append("- Inspect rollouts and artifacts: `swarmory read jobs [--job-id j1] [--rollout <id>] [--artifact <name> --tail 8000]`")
+        return "\n".join(lines)
+
+    def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        jobs = state.get("jobs") or []
+        if not jobs:
+            return None
+        active = sum(1 for j in jobs if j.get("status") in ("queued", "running"))
+        return f"jobs: {len(jobs)} total ({active} active)"
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.jobs."):
@@ -581,11 +623,10 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
                     return commit_error_refusal(err, body.get("commit"), act.by)
             if self._active_per_agent[act.by] >= self.max_concurrent_per_agent:
                 return Refusal("too_many_jobs", f"agent {act.by!r} reached max concurrent jobs ({self.max_concurrent_per_agent})", 429)
-            if (st.active_total if view.is_isolated else self._active_swarm) >= self.max_concurrent_swarm:
+            if st.active_total >= self.max_concurrent_swarm:
                 return Refusal("too_many_jobs", f"swarm reached max concurrent jobs ({self.max_concurrent_swarm})", 429)
             if self.max_model_jobs is not None and _is_model_job(body.get("harbor_agent"), body.get("model"), body.get("config")):
-                cur_mj = st.active_model_jobs if view.is_isolated else self._active_model_swarm
-                if cur_mj >= self.max_model_jobs:
+                if st.active_model_jobs >= self.max_model_jobs:
                     return Refusal("too_many_jobs", f"reached max concurrent model jobs ({self.max_model_jobs})", 429)
             return None
         job = st.jobs.get(body["job_id"])
@@ -620,8 +661,6 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
         dest.mkdir(parents=True, exist_ok=True)
         git_ext = self._sync_rt.exts.by_name.get("git") if self._sync_rt else None
         if git_ext is not None and getattr(git_ext, "_store_path", None) is not None:
-            from swarmory.extensions.git import extract_tree_to_dir
-
             ref_sha = job.get("commit") or self._resolve_commit(job["by"], None, job.get("team"), git_ext=git_ext)[0]
             if ref_sha:
                 extract_tree_to_dir(git_ext.store_path, ref_sha, dest)
@@ -770,7 +809,7 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
         harbor_env = _resolve_harbor_env(job, eff_default_env)
         run_id = str(self._sync_rt.config.get("run_id") or self._sync_rt.folder.name)
         proxy_url = self._sync_rt.config.get("proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or ""
-        proxy_tok = self._sync_rt.job_proxy_token(agent, jid) if agent in self._sync_rt.sessions else ""
+        proxy_tok = self._sync_rt.scoped_proxy_token(agent, f"job:{jid}") if agent in self._sync_rt.sessions else ""
         started_emitted = False
 
         def _emit_started(harbor_job_id: str | None = None) -> None:
@@ -841,18 +880,19 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
     async def on_start(self, rt: Any) -> None:
         self._sync_rt = unwrap_runtime(rt)
         self._loop = asyncio.get_running_loop()
+        self._sync_rt.bind_service_loop(self._loop, rt)
         self._swarm_sem = asyncio.Semaphore(self.max_concurrent_swarm)
         self._harbor_lock = asyncio.Lock()
         if self._http is None:
             self._http = httpx.AsyncClient(timeout=30.0)
-        pending = list(self._pending_jobs)
-        self._pending_jobs.clear()
-        for team_key, jid in pending:
-            st = self._teams.get(team_key)
-            if st is not None and jid in st.jobs and st.jobs[jid]["status"] == "queued":
-                self._schedule_job(team_key, jid)
+        for team_key, st in self._teams.items():
+            for jid, job in st.jobs.items():
+                if job["status"] == "queued":
+                    self._schedule_job(team_key, jid)
 
     async def drain(self) -> None:
+        if self._sync_rt is not None:
+            await self._sync_rt.flush_commits()
         while self._tasks:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
 
