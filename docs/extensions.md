@@ -22,7 +22,7 @@ Two optional hooks customize agent prompts without editing Swarmory core:
 - `guide_md(agent, view) -> str`: returns Markdown appended to each agent's `/guide`.
 - `format_overview(state, view) -> str | None`: returns a one-line status summary included in worker prompts.
 
-When `read_state()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders that content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
+When `read_state()` returns `_markdown` (a Markdown string), `_html` (an HTML string), or `_pages` (a list of page dicts with `slug`, `title`, `format`, and `content`), `swarmory view` renders that content inside the Extension tab. HTML runs in a sandboxed iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped. Other scalars and lists or dicts of records render automatically as summary tiles and tables.
 
 ### Async service hooks (`ServiceExtension`)
 
@@ -35,7 +35,7 @@ If an Extension needs background async work, post-commit side effects, or custom
 
 ## Action schema types
 
-Declare `actions` as a dict mapping action names to field specs. Core validates every incoming `swarmory act` payload against this schema before calling `check_action()`. The server also exposes all registered schemas at `GET /schemas` and writes them into `config.json`. Inside sandboxes, `swarmory act` caches them in `$SWARMORY_DIR/schemas.json` so custom `--int`, `--bool`, `--float`, and `--list` flags coerce cleanly without editing the CLI.
+Declare `actions` as a dict mapping action names to field specs. Core validates every incoming `swarmory act` payload against this schema before calling `check_action()`. The server exposes all registered schemas at `GET /schemas`. Inside sandboxes, `swarmory act` caches them in `$SWARMORY_DIR/schemas.json` so custom `--int`, `--bool`, `--float`, and `--list` flags coerce cleanly without editing the CLI.
 
 | Spec | Meaning |
 | --- | --- |
@@ -169,7 +169,7 @@ Four specialized Extensions live outside `swarmory/extensions/` as regular Pytho
 
 | Extension spec | Role |
 | --- | --- |
-| `./missions/eval-factory/jobs_ext.py:JobsExtension` | Async commit-pinned Harbor trial runner (`jobs.run`, `jobs.cancel`, `jobs.read`) backed by `harbor serve`, with swarm, per-agent, and model-job concurrency caps. Wired by default in `missions/eval-factory/swarmory.toml`. |
+| `./missions/eval-factory/jobs_ext.py:JobsExtension` | Async commit-pinned Harbor trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`) backed by `harbor serve`, with swarm, per-agent, and model-job concurrency caps. Wired by default in `missions/eval-factory/swarmory.toml`. |
 | `./examples/extensions/fork_flush.py:ForkFlushExtension` | Scheduled Fork-and-Flush (`arXiv:2610.07447v1`) with parallel branch fan-out, `verify` or blind comparative `llm` selection, monotonic trunk promotion, and `op.restart(reset_to, fresh_session)`. |
 | `./examples/extensions/ui.py:UIExtension` | Grounded swarm facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish` stored inline in SQLite with zero git I/O). |
 | `./examples/extensions/compute.py:ComputeExtension` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory` (MiB), and `gpu` within configured run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`, `max_resizes_per_agent`). |
