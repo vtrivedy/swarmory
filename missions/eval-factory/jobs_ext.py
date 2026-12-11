@@ -24,10 +24,10 @@ import httpx
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.git import commit_error_refusal
 from swarmory.extensions.view import TeamScopedExtension, unwrap_runtime
 from swarmory.gitutil import extract_tree_to_dir
 from swarmory.paths import check_path
+from swarmory.workspace import commit_error_refusal
 
 HARBOR_VERSION = "harbor[modal]==0.27.0"
 MODEL_FREE_AGENTS = frozenset({"oracle", "nop"})
@@ -524,11 +524,11 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             team_st.active_model_jobs = max(0, team_st.active_model_jobs + delta)
             self._active_model_swarm = max(0, self._active_model_swarm + delta)
 
-    def _resolve_commit(self, agent: str, raw_commit: str | None, team: str | None, git_ext: Any = None) -> tuple[str | None, str | None]:
-        ge = git_ext or (self._sync_rt.exts.by_name.get("git") if self._sync_rt else None)
-        if ge is None:
+    def _resolve_commit(self, agent: str, raw_commit: str | None, team: str | None, workspace: Any = None) -> tuple[str | None, str | None]:
+        ws = workspace if workspace is not None else (getattr(self._sync_rt, "workspace", None) if self._sync_rt else None)
+        if ws is None or getattr(ws, "mode", None) != "git":
             return raw_commit, None
-        return ge.resolve_agent_commit(agent, raw_commit, team=team, fallback_to_branch=True)
+        return ws.resolve_agent_commit(agent, raw_commit, team=team, fallback_to_branch=True)
 
     def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
@@ -616,8 +616,8 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
                 check_path(_normalize_job_path(body["config"]))
             if body.get("cmd") and not self.allow_cmd:
                 return Refusal("unauthorized_action", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
-            if body.get("commit") and view.has_ext("git"):
-                sha, err = self._resolve_commit(act.by, body.get("commit"), act.team, git_ext=view.ext("git"))
+            if body.get("commit") and getattr(view.workspace, "mode", None) == "git":
+                sha, err = self._resolve_commit(act.by, body.get("commit"), act.team, workspace=view.workspace)
                 if sha is None:
                     return commit_error_refusal(err, body.get("commit"), act.by)
             if self._active_per_agent[act.by] >= self.max_concurrent_per_agent:
@@ -658,11 +658,11 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
 
     def _prepare_workdir(self, job: dict[str, Any], dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
-        git_ext = self._sync_rt.exts.by_name.get("git") if self._sync_rt else None
-        if git_ext is not None and getattr(git_ext, "_store_path", None) is not None:
-            ref_sha = job.get("commit") or self._resolve_commit(job["by"], None, job.get("team"), git_ext=git_ext)[0]
+        ws = getattr(self._sync_rt, "workspace", None) if self._sync_rt else None
+        if ws is not None and getattr(ws, "mode", None) == "git" and ws.maybe_store_path is not None:
+            ref_sha = job.get("commit") or self._resolve_commit(job["by"], None, job.get("team"), workspace=ws)[0]
             if ref_sha:
-                extract_tree_to_dir(git_ext.store_path, ref_sha, dest)
+                extract_tree_to_dir(ws.store_path, ref_sha, dest)
 
     async def _list_rollouts_async(self, base: str, harbor_job_id: str) -> tuple[list[dict[str, Any]], bool]:
         assert self._http is not None

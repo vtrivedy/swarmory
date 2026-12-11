@@ -19,7 +19,6 @@ from swarmory.core import Runtime
 from swarmory.core.event_log import Event
 from swarmory.extensions import BUILTIN_EXTENSIONS
 from swarmory.extensions.channels import ChannelsExtension
-from swarmory.extensions.git import GitExtension
 from swarmory.extensions.sync_workdir import SyncWorkdirExtension, sync_commit_to_dir
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.guide import generate_guide
@@ -27,6 +26,7 @@ from swarmory.harbor_agent import SwarmoryAgent, build_local_swarm_toml
 from swarmory.launcher import AsyncLauncher
 from swarmory.registry import load_extensions
 from swarmory.sandboxes.local import LocalSandbox
+from swarmory.workspace import Workspace
 
 
 def _secrets() -> dict[str, str]:
@@ -51,13 +51,13 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
     (target_app / "keep.txt").write_text("seed\n", encoding="utf-8")
     (target_app / "obsolete.txt").write_text("old\n", encoding="utf-8")
 
-    git_ext = GitExtension(seed_path=target_app)
+    git_ext = Workspace(seed_path=target_app)
     sync_ext = SyncWorkdirExtension(target_dir=str(target_app))
     cfg = {
         "teams": [{"name": "default", "branch": "main"}],
         "agents": [{"name": "alice", "team": "default"}],
     }
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             store = git_ext.store_path
@@ -82,9 +82,9 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
     target_app2 = tmp_path / "app2"
     target_app2.mkdir()
     (target_app2 / "seed.txt").write_text("ok\n", encoding="utf-8")
-    git_ext2 = GitExtension(seed_path=target_app2)
+    git_ext2 = Workspace(seed_path=target_app2)
     sync_ext2 = SyncWorkdirExtension(target_dir=str(target_app2))
-    with closing(Runtime(tmp_path / "run2", cfg, _secrets(), extensions=[git_ext2, sync_ext2])) as rt2:
+    with closing(Runtime(tmp_path / "run2", cfg, _secrets(), extensions=[sync_ext2], workspace=git_ext2)) as rt2:
         await git_ext2.on_start(rt2)
         await sync_ext2.on_start(rt2)
         store2 = git_ext2.store_path
@@ -130,11 +130,12 @@ def test_build_local_swarm_toml_uses_builtin_sync_workdir(tmp_path: Path):
         assert design["no_web"] is True and design["midturn_inbox"] is True
         ext_names = [e["use"] for e in design["extension"]]
         if use_git:
-            assert "sync_workdir" in ext_names
-            assert "git" in ext_names
+            assert design["workspace"]["mode"] == "git"
+            assert "sync_workdir" in ext_names and "git" not in ext_names
             exts, _ = load_extensions(design["extension"])
             assert any(getattr(e, "name", "") == "sync_workdir" for e in exts)
         else:
+            assert design["workspace"]["mode"] == "none"
             assert "git" not in ext_names
             assert "sync_workdir" not in ext_names
 
@@ -217,6 +218,14 @@ def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):
         launcher = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
         spec = launcher.build_agent_spec(cfg["agents"][0])
         assert spec["env"]["SWARMORY_WORKDIR"] == str(seed_app.resolve())
+        assert spec["env"]["SWARMORY_WORKSPACE_MODE"] == "none"
+
+    shared_cfg = {**cfg, "workspace": {"mode": "shared", "seed_path": str(seed_app.resolve())}}
+    with closing(Runtime(tmp_path / "run-sh", shared_cfg, _secrets(), extensions=[])) as rt_sh:
+        launcher_sh = AsyncLauncher(rt_sh, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
+        spec_sh = launcher_sh.build_agent_spec(shared_cfg["agents"][0])
+        assert spec_sh["env"]["SWARMORY_WORKDIR"] == str(seed_app.resolve())
+        assert spec_sh["env"]["SWARMORY_WORKSPACE_MODE"] == "shared" and spec_sh["env"]["SWARMORY_HAS_GIT"] == "0"
 
 
 def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
@@ -272,10 +281,10 @@ async def test_sync_workdir_multi_land_revert_delete_and_dir_to_file_swap(tmp_pa
     live_dir = tmp_path / "live_app"
     shutil.copytree(seed, live_dir)
 
-    git_ext = GitExtension(seed_path=seed)
+    git_ext = Workspace(seed_path=seed)
     sync_ext = SyncWorkdirExtension(target_dir=str(live_dir), branch="main")
     cfg = {"agents": [{"name": "a1", "team": "default"}]}
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
         await git_ext.on_start(rt)
         await sync_ext.on_start(rt)
         store = git_ext.store_path
@@ -351,10 +360,10 @@ async def test_sync_workdir_on_stop_drains_inflight_git_land(tmp_path: Path):
     live_dir = tmp_path / "live_app"
     shutil.copytree(seed, live_dir)
 
-    git_ext = GitExtension(seed_path=seed, verify_cmd=["python3", "-c", "import time; time.sleep(0.25)"])
+    git_ext = Workspace(seed_path=seed, verify_cmd=["python3", "-c", "import time; time.sleep(0.25)"])
     sync_ext = SyncWorkdirExtension(target_dir=str(live_dir), branch="main")
     cfg = {"agents": [{"name": "a1", "team": "default"}]}
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
         await git_ext.on_start(rt)
         await sync_ext.on_start(rt)
         store = git_ext.store_path
@@ -475,7 +484,7 @@ async def test_verify_commit_prepares_verifier_dir_for_non_root_user(tmp_path: P
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
-    git_ext = GitExtension(seed_path=seed)
+    git_ext = Workspace(seed_path=seed)
     store_root = tmp_path / "store"
     seed_sha = git_ext.init_store(store_root)
     c1 = _make_commit(git_ext.store_path, seed_sha, {"app.py": b"x = 2\n"}, "update")

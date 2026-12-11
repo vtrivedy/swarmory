@@ -18,7 +18,6 @@ from swarmory.cli import (
 )
 from swarmory.config import KITS_DIR, Limits, load_design
 from swarmory.core import BaseExtension, EmittedEvent, Runtime
-from swarmory.extensions.git import GitExtension
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.reader import fold_run_state
 from swarmory.registry import (
@@ -28,6 +27,7 @@ from swarmory.server import create_app
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.traces import TraceStore
 from swarmory.viewer import ViewerState, create_viewer_app
+from swarmory.workspace import Workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,7 +79,7 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
     assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_review_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
-    assert set(get_extensions_registry()) == {"channels", "issues", "git", "verify", "review", "sync_workdir"}
+    assert set(get_extensions_registry()) == {"channels", "issues", "verify", "review", "sync_workdir"}
     assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
     assert {"local", "harbor"} <= set(get_sandboxes_registry())
     assert {"docker", "modal", "daytona", "e2b"} <= set(harbor_env_names())
@@ -91,7 +91,7 @@ async def test_schemas_endpoint_matches_registered_extensions(tmp_path: Path):
     assert reg["verify"]().actions == {}
     exts = [cls(live_feedback=True) if name == "verify" else cls() for name, cls in reg.items()]
     exts.append(VotesExtension())
-    with closing(Runtime(tmp_path / "sch", {"run_id": "sch", "agents": [{"name": "a1", "team": "default"}]}, _secrets(), extensions=exts)) as rt:
+    with closing(Runtime(tmp_path / "sch", {"run_id": "sch", "workspace": {"mode": "git"}, "agents": [{"name": "a1", "team": "default"}]}, _secrets(), extensions=exts)) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
@@ -278,13 +278,12 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
     _git(target, "add", ".")
     _git(target, "commit", "-m", "seed")
 
-    design = load_design({"kit": "message-board", "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "workspace": {"mode": "git", "seed_path": str(seed)}, "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "dev1", "team": "default"}, {"name": "dev2", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
-    git_ext = next(e for e in exts if isinstance(e, GitExtension))
-    git_ext.seed_path = seed
 
     sec, run_a, bin_bytes = _secrets(), tmp_path / "run_a", b"\x00\x01\x02\x89PNG\r\n\x1a\n\xff\xfe"
     with closing(Runtime(run_a, {**design, "run_id": "run-a", "config_hash": compute_config_hash(design, hashes)}, sec, extensions=exts)) as rt:
+        git_ext = rt.workspace
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             store, base = git_ext.store_path, git_ext.branch_tip("main")
@@ -794,9 +793,9 @@ async def test_e2e_subscription_oauth_precedence_no_web_and_utf8_patch_truncatio
     big_seed = tmp_path / "utf8_seed"
     big_seed.mkdir()
     (big_seed / "doc.txt").write_text("base\n", encoding="utf-8")
-    git_ext = GitExtension(seed_path=str(big_seed))
+    git_ext = Workspace(seed_path=str(big_seed))
     utf8_run = tmp_path / "utf8_run"
-    with closing(Runtime(utf8_run, {"run_id": "utf8-run", "teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "d1", "team": "default"}]}, _secrets(), extensions=[git_ext])) as rt_u:
+    with closing(Runtime(utf8_run, {"run_id": "utf8-run", "teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "d1", "team": "default"}]}, _secrets(), workspace=git_ext)) as rt_u:
         app_u = create_app(rt_u)
         async with app_u.router.lifespan_context(app_u):
             store, base = git_ext.store_path, git_ext.branch_tip("main")

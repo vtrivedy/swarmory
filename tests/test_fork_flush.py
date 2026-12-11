@@ -8,13 +8,13 @@ from typing import Any
 
 from swarmory.core import Runtime
 from swarmory.extensions.channels import ChannelsExtension
-from swarmory.extensions.git import GitExtension
 from swarmory.extensions.verify import VerifyExtension
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.reader import fold_run_state, read_event_topics
 from swarmory.registry import load_extension, load_object
 from swarmory.server import ServerRuntime
 from swarmory.verifier import VerifyResult
+from swarmory.workspace import Workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FF_PATH = REPO_ROOT / "examples" / "extensions" / "fork_flush.py"
@@ -30,7 +30,7 @@ UIExtension, _ = load_object(UI_SPEC)
 SECRETS = {"secret": "test-secret", "op": "op-tok", "view": "view-tok", "proxy": "px-tok"}
 
 
-def _make_commit(git_ext: GitExtension, parent: str, filename: str, content: str, author: str) -> str:
+def _make_commit(git_ext: Workspace, parent: str, filename: str, content: str, author: str) -> str:
     store = git_ext.store_path
     blob = str(run_git(store, "hash-object", "-w", "--stdin", input=content))
     entries = {filename: ("100644", blob, len(content))}
@@ -47,7 +47,8 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_time",
         {"run_id": "r_time", "seconds": 100, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[GitExtension(), ff],
+        extensions=[ff],
+        workspace=Workspace(),
     )
     try:
         rt_time.started_at -= 40.0
@@ -60,7 +61,8 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_usd",
         {"run_id": "r_usd", "seconds": 1000, "budget": {"usd": 1.0}, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[GitExtension(), ff],
+        extensions=[ff],
+        workspace=Workspace(),
     )
     try:
         rt_usd.internal_charge({"call_id": "c2", "agent": "a1", "usd": 0.40, "tokens": 1000})
@@ -73,7 +75,8 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_tok",
         {"run_id": "r_tok", "seconds": 10000, "budget": {"tokens": 2000}, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[GitExtension(), ff],
+        extensions=[ff],
+        workspace=Workspace(),
     )
     try:
         rt_tok.internal_charge({"call_id": "c3", "agent": "a1", "usd": 0.0, "tokens": 1200})
@@ -100,7 +103,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "sol.txt").write_text("base\n", encoding="utf-8")
 
-    git_ext = GitExtension(seed_path=seed_dir)
+    git_ext = Workspace(seed_path=seed_dir)
     verify_ext = VerifyExtension(live_feedback=True, metric="reward", better="higher", verify_fn=fake_verify, task_name="opt")
     ff = ForkFlushExtension(
         triggers=(0.33, 0.67),
@@ -113,15 +116,16 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
     cfg = {
         "run_id": "ff-verify",
         "seconds": 300,
+        "workspace": {"mode": "git"},
         "teams": [{"name": "b1", "branch": "b1"}, {"name": "b2", "branch": "b2"}, {"name": "b3", "branch": "b3"}],
         "agents": [
             {"name": "a1", "team": "b1", "branch": "b1"},
             {"name": "a2", "team": "b2", "branch": "b2"},
             {"name": "a3", "team": "b3", "branch": "b3"},
         ],
-        "extension": [{"use": "git"}, {"use": "verify", "live_feedback": True}, {"use": FF_SPEC}],
+        "extension": [{"use": "verify", "live_feedback": True}, {"use": FF_SPEC}],
     }
-    rt = Runtime(tmp_path / "run", cfg, SECRETS, extensions=[ChannelsExtension(), git_ext, verify_ext, ff])
+    rt = Runtime(tmp_path / "run", cfg, SECRETS, extensions=[ChannelsExtension(), verify_ext, ff], workspace=git_ext)
     restarted_ops: list[dict[str, Any]] = []
     srt = ServerRuntime(rt, op_callback=lambda ev: restarted_ops.append(dict(ev.body)) if ev.kind == "op.restart" else None)
 
@@ -218,7 +222,7 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "ans.txt").write_text("init\n", encoding="utf-8")
 
-    git_ext = GitExtension(seed_path=seed_dir)
+    git_ext = Workspace(seed_path=seed_dir)
     verify_ext = VerifyExtension(live_feedback=False, verify_fn=fake_verify, task_name="priv-bench")
     ff = ForkFlushExtension(
         triggers=(0.50,),
@@ -233,7 +237,7 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
         "teams": [{"name": "b1", "branch": "b1"}, {"name": "b2", "branch": "b2"}],
         "agents": [{"name": "a1", "team": "b1", "branch": "b1"}, {"name": "a2", "team": "b2", "branch": "b2"}],
     }
-    rt = Runtime(tmp_path / "run_priv", cfg, SECRETS, extensions=[ChannelsExtension(), git_ext, verify_ext, ff])
+    rt = Runtime(tmp_path / "run_priv", cfg, SECRETS, extensions=[ChannelsExtension(), verify_ext, ff], workspace=git_ext)
     srt = ServerRuntime(rt)
     await git_ext.on_start(srt)
     await verify_ext.on_start(srt)
@@ -298,7 +302,7 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "app.py").write_text("def solve(): return 0\n", encoding="utf-8")
 
-    git_ext = GitExtension(seed_path=seed_dir)
+    git_ext = Workspace(seed_path=seed_dir)
     ui_ext = UIExtension()
     ff = ForkFlushExtension(
         triggers=(0.35,),
@@ -321,7 +325,7 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
             {"name": "a5", "team": "t3", "branch": "t3"}, {"name": "a6", "team": "t3", "branch": "t3"},
         ],
     }
-    rt = Runtime(tmp_path / "run_mini", cfg, SECRETS, extensions=[ChannelsExtension(), git_ext, ui_ext, ff])
+    rt = Runtime(tmp_path / "run_mini", cfg, SECRETS, extensions=[ChannelsExtension(), ui_ext, ff], workspace=git_ext)
     restarted: list[dict[str, Any]] = []
     srt = ServerRuntime(rt, op_callback=lambda ev: restarted.append(dict(ev.body)) if ev.kind == "op.restart" else None)
     await git_ext.on_start(srt)
@@ -363,7 +367,7 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         rt.close()
 
     # Flush-only ablation (fork=False, flush=True)
-    git2 = GitExtension(seed_path=seed_dir)
+    git2 = Workspace(seed_path=seed_dir)
     ff2 = ForkFlushExtension(
         triggers=(0.30,),
         fork=False,
@@ -375,7 +379,8 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         tmp_path / "run_flush_only",
         {"run_id": "ff-flush", "seconds": 100, "teams": [{"name": "b1", "branch": "b1"}], "agents": [{"name": "a1", "team": "b1", "branch": "b1"}]},
         SECRETS,
-        extensions=[git2, ff2],
+        extensions=[ff2],
+        workspace=git2,
     )
     ops2: list[dict[str, Any]] = []
     srt2 = ServerRuntime(rt2, op_callback=lambda ev: ops2.append(dict(ev.body)) if ev.kind == "op.restart" else None)
@@ -402,7 +407,7 @@ def test_verdict_parser_model_tier_and_no_leak_after_end(tmp_path: Path) -> None
         seed = tmp_path / "seed_nl"
         seed.mkdir()
         (seed / "app.py").write_text("def solve(): return 0\n", encoding="utf-8")
-        git_ext = GitExtension(seed_path=seed)
+        git_ext = Workspace(seed_path=seed)
         clock_state = {"prog": 0.0}
         ff = ForkFlushExtension(
             triggers=(0.35, 0.70),
@@ -421,7 +426,8 @@ def test_verdict_parser_model_tier_and_no_leak_after_end(tmp_path: Path) -> None
                 "agents": [{"name": "a1", "team": "b1", "branch": "b1"}, {"name": "a2", "team": "b2", "branch": "b2"}],
             },
             SECRETS,
-            extensions=[git_ext, ff],
+            extensions=[ff],
+            workspace=git_ext,
         )
         ops: list[dict[str, Any]] = []
         srt = ServerRuntime(rt, op_callback=lambda ev: ops.append(dict(ev.body)) if ev.kind == "op.restart" else None)

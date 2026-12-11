@@ -102,7 +102,7 @@ class SyncWorkdirExtension(BaseExtension):
     """Syncs landed commits from `branch` into `target_dir` via a background worker task."""
 
     name = "sync_workdir"
-    needs: tuple[str, ...] = ("git",)
+    needs: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -122,8 +122,8 @@ class SyncWorkdirExtension(BaseExtension):
         if self._store_path is not None and self._store_path.is_dir():
             return self._store_path
         rt = unwrap_runtime(rt_or_srv)
-        git_ext = rt.exts.by_name.get("git") if rt is not None else None
-        sp = git_ext.maybe_store_path if git_ext is not None else None
+        ws = getattr(rt, "workspace", None) if rt is not None else None
+        sp = getattr(ws, "maybe_store_path", None)
         if sp is not None and sp.is_dir():
             self._store_path = sp
             return sp
@@ -150,8 +150,11 @@ class SyncWorkdirExtension(BaseExtension):
                 self._queue.task_done()
 
     async def on_start(self, rt_or_srv: Any) -> None:
-        self._resolve_store(rt_or_srv)
         rt = unwrap_runtime(rt_or_srv)
+        ws = getattr(rt, "workspace", None) if rt is not None else None
+        if ws is None or getattr(ws, "mode", None) != "git":
+            raise RuntimeError("sync_workdir extension requires [workspace] mode = 'git'")
+        self._resolve_store(rt_or_srv)
         if rt is not None and callable(getattr(rt, "bind_service_loop", None)):
             rt.bind_service_loop(asyncio.get_running_loop(), rt_or_srv)
         self._queue = asyncio.Queue()
@@ -170,8 +173,8 @@ class SyncWorkdirExtension(BaseExtension):
 
     async def on_stop(self, rt_or_srv: Any, reason: str) -> None:
         rt = unwrap_runtime(rt_or_srv)
-        git_ext = rt.exts.by_name.get("git") if rt is not None else None
-        drain_fn = getattr(git_ext, "drain", None)
+        ws = getattr(rt, "workspace", None) if rt is not None else None
+        drain_fn = getattr(ws, "drain", None)
         if callable(drain_fn):
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(drain_fn(), timeout=10.0)

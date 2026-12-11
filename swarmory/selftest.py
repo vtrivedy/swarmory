@@ -30,10 +30,10 @@ async def run_checks() -> dict[str, Any]:
             "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
-        # 1. Default message-board kit with git disabled (channels + issues)
+        # 1. Default message-board kit with workspace disabled (channels + issues)
         chat_design = load_design({
             "kit": "message-board",
-            "extension": [{"use": "git", "enabled": False}],
+            "workspace": {"mode": "none"},
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
         }, kits_dir=KITS_DIR)
@@ -57,6 +57,7 @@ async def run_checks() -> dict[str, Any]:
         default_design = load_design({
             "kit": "message-board",
             "no_web": True,
+            "workspace": {"mode": "git", "seed_path": str(seed_dir)},
             "extension": [{"use": "review", "require_review": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [
@@ -64,10 +65,7 @@ async def run_checks() -> dict[str, Any]:
                 {"name": "dev2", "team": "default", "model": "claude-sonnet-4-6"},
             ],
         }, kits_dir=KITS_DIR)
-        code_exts, code_hashes = load_extensions([
-            ({**e, "seed_path": str(seed_dir)} if e.get("use") == "git" else e)
-            for e in default_design["extension"]
-        ])
+        code_exts, code_hashes = load_extensions(default_design["extension"])
         code_dir = root / "code_run"
         rt_code = Runtime(code_dir, {**default_design, "run_id": "check-default", "config_hash": compute_config_hash(default_design, code_hashes)}, sec, extensions=code_exts)
 
@@ -88,8 +86,8 @@ async def run_checks() -> dict[str, Any]:
         app_code = create_app(rt_code, proxy=proxy)
         try:
             async with app_code.router.lifespan_context(app_code):
-                git_ext = rt_code.exts.by_name["git"]
-                seed_tip = git_ext.branch_tip("main")
+                ws = rt_code.workspace
+                seed_tip = ws.branch_tip("main")
                 work = root / "work_dev1"
                 subprocess.run(["git", "clone", str(code_dir / "store.git"), str(work)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "config", "user.email", "dev1@test"], check=True)
@@ -102,11 +100,11 @@ async def run_checks() -> dict[str, Any]:
                     ["git", "-C", str(work), "push", "origin", "HEAD:refs/agents/dev1/head"],
                     check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_AGENT": "dev1"},
                 )
-                git_ext.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
+                ws.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
                 rt_code.act("dev2", json.dumps({"action": "review.submit", "key": "rev-1", "body": {"commit": sha, "verdict": "approve", "text": "lgtm"}}).encode())
                 rt_code.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
-                await git_ext.drain()
-                new_tip = git_ext.branch_tip("main")
+                await ws.drain()
+                new_tip = ws.branch_tip("main")
                 assert new_tip and new_tip != seed_tip
                 diff_txt = subprocess.run(["git", "--git-dir", str(code_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout
                 assert "VALUE = 2" in diff_txt

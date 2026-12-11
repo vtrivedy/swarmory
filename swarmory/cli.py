@@ -226,7 +226,7 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         (run_dir / "instruction.md").write_text(brief_text, encoding="utf-8")
 
     staged_seed, eff_seed = None, seed_src
-    if any(e.get("use") == "git" for e in design.get("extension") or ()) and seed_src is not None and seed_src.is_dir():
+    if (design.get("workspace") or {}).get("mode") == "git" and seed_src is not None and seed_src.is_dir():
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
         _copy_seed_tree(seed_src, staged_seed, strip_agent_docs=bool(getattr(args, "strip_agent_docs", False)), skip_top=(skip_top if seed_src == mission_dir else frozenset()))
         eff_seed = staged_seed
@@ -328,17 +328,16 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             raise SystemExit("error: Modal sandbox requires the modal extra. Install with:\n  uv sync --extra modal")
 
         from swarmory.verifier import is_harbor_task
-        if task_dir is not None and seed_path is None and not use_modal_cloud and (args.sandbox != "local" or is_harbor_task(task_dir)) and any(e.get("use") == "git" for e in cfg.get("extension") or ()):
+        from swarmory.workspace import Workspace
+        is_git_ws = (cfg.get("workspace") or {}).get("mode") == "git"
+        if task_dir is not None and seed_path is None and not use_modal_cloud and (args.sandbox != "local" or is_harbor_task(task_dir)) and is_git_ws:
             boot_dir = run_dir / ".seed-boot"
             boot = await bootstrap_task_seed(task_dir, boot_dir, sandbox_kind=args.sandbox)
             if boot.get("bundle_path"): cfg["seed_bundle_path"] = str(boot["bundle_path"])
             elif boot.get("seed_path"): seed_path = Path(boot["seed_path"])
 
         ext_base = Path(args.config).resolve().parent if args.config else None
-        exts, hashes = load_extensions(
-            [({**e, "seed_path": str(seed_path)} if e.get("use") == "git" and seed_path and "seed_path" not in e else e) for e in cfg["extension"]],
-            base_dir=ext_base,
-        )
+        exts, hashes = load_extensions(cfg["extension"], base_dir=ext_base)
         cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
 
         if use_modal_cloud:
@@ -359,7 +358,8 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
         bind_host = "0.0.0.0" if (sys.platform == "linux" and args.sandbox in ("docker", "podman")) else "127.0.0.1"
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
-        rt = Runtime(run_dir, saved_cfg, sec, extensions=exts)
+        ws = Workspace.from_config(saved_cfg, seed_path=seed_path)
+        rt = Runtime(run_dir, saved_cfg, sec, extensions=exts, workspace=ws)
         proxy = ProxyServer(
             meter=InProcessMeter(rt),
             default_run=cfg["run_id"],

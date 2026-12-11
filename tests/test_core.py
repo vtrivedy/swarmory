@@ -295,8 +295,20 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
         "limits": {"max_oauth_agents": 12},
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses == ["channels", "issues", "review"] and kit_cfg["limits"]["max_oauth_agents"] == 12
+    assert uses == ["channels", "issues", "review"] and kit_cfg["workspace"]["mode"] == "none" and kit_cfg["limits"]["max_oauth_agents"] == 12
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
+
+    # Legacy `use = "git"` folds kwargs into `[workspace]` and strips it from extension list; new `[workspace]` modes + agent access validate cleanly.
+    legacy_git = load_design({"extension": [{"use": "git", "default_branch": "dev", "max_push_bytes": 1024}], "agent": [{"name": "a1", "workspace": "read"}]})
+    assert legacy_git["extension"] == [] and legacy_git["workspace"] == {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}
+    assert legacy_git["agents"][0]["workspace"] == "read"
+    shared_cfg = load_design({"kit": "message-board", "workspace": {"mode": "shared"}, "agent": [{"name": "a1"}]})
+    assert shared_cfg["workspace"]["mode"] == "shared" and [e["use"] for e in shared_cfg["extension"]] == ["channels", "issues"]
+    none_cfg = load_design({"agent": [{"name": "a1"}]})
+    assert none_cfg["workspace"] == {"mode": "none"}
+    for bad_ws in ({"workspace": {"mode": "bogus"}}, {"workspace": "git"}, {"agent": [{"name": "a1", "workspace": "admin"}]}):
+        with pytest.raises(ConfigError):
+            load_design(bad_ws)
 
     no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="message-board", no_web=True))
     assert no_web_cfg["no_web"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3

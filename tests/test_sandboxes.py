@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from swarmory.core import Runtime
-from swarmory.extensions.git import GitExtension
+from swarmory.workspace import Workspace
 from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.launcher import AsyncLauncher, PreflightError, preflight
 from swarmory.registry import load_extension
@@ -547,7 +547,7 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
     (seed / "to_dir").write_text("was file\n", encoding="utf-8")
     (seed / "old_dir" / "nested.txt").write_text("nested\n", encoding="utf-8")
 
-    git_ext = GitExtension(seed_path=seed)
+    git_ext = Workspace(seed_path=seed)
     seed_sha = git_ext.init_store(tmp_path / "run", teams=[{"name": "default", "branch": "main"}])
     cand_sha = _commit_files(
         git_ext.store_path,

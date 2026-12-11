@@ -239,6 +239,10 @@ class RunView:
     def turn(self, agent: str) -> int:
         return self._rt.turns.get(self._check_agent(agent)["name"], 0)
 
+    @property
+    def workspace(self) -> Any:
+        return getattr(self._rt, "workspace", None)
+
     def ext(self, name: str) -> Any:
         return self._rt.exts.by_name.get(name)
 
@@ -368,6 +372,8 @@ class ExtensionHost:
         view: RunView,
         agents: dict[str, dict[str, Any]],
         teams: set[str],
+        *,
+        extra_routers: tuple[Any, ...] = (),
     ) -> tuple[list[str], set[str], set[str]]:
         if ev.kind in INTERNAL_KINDS:
             return [], set(), set()
@@ -390,7 +396,7 @@ class ExtensionHost:
         suppress_wake = False
         topics_suppressed = False
 
-        for ext in self.list:
+        for ext in (*extra_routers, *self.list):
             fn = getattr(ext, "route_event", None)
             if fn is None:
                 continue

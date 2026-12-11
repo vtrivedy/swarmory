@@ -158,7 +158,7 @@ class ForkFlushExtension(BaseExtension):
     """Out-of-tree Fork-and-Flush orchestrator using public `git.landed`, `op.restart`, and `scoped_proxy_token`."""
 
     name = "fork_flush"
-    needs: tuple[str, ...] = ("git",)
+    needs: tuple[str, ...] = ()
     team_scoped = False
 
     def __init__(
@@ -517,14 +517,14 @@ class ForkFlushExtension(BaseExtension):
         rt, srt = self._sync_rt, self._server_rt
         if rt is None or srt is None or rt.ended:
             return
-        git_ext = rt.exts.by_name.get("git")
-        if git_ext is None or not self._branch_teams:
+        ws = getattr(rt, "workspace", None)
+        if ws is None or getattr(ws, "mode", None) != "git" or not self._branch_teams:
             return
         eff_sel, vext = self._active_verifier(rt)
 
-        winner, win_sha, win_score, rationale, inc_protected, cand_recs = await self._select_winner(rt, git_ext, vext, eff_sel)
+        winner, win_sha, win_score, rationale, inc_protected, cand_recs = await self._select_winner(rt, ws, vext, eff_sel)
         if win_sha:
-            await self._promote_to_trunk(rt, git_ext, winner, win_sha, win_score, f"round_{self._round}_winner", key_suffix="winner")
+            await self._promote_to_trunk(rt, ws, winner, win_sha, win_score, f"round_{self._round}_winner", key_suffix="winner")
 
         self._leader = winner
         self._phase = "trunk"
@@ -570,19 +570,19 @@ class ForkFlushExtension(BaseExtension):
         rt, srt = self._sync_rt, self._server_rt
         if rt is None or srt is None or rt.ended:
             return
-        git_ext = rt.exts.by_name.get("git")
-        if git_ext is None or not self._branch_teams:
+        ws = getattr(rt, "workspace", None)
+        if ws is None or getattr(ws, "mode", None) != "git" or not self._branch_teams:
             return
         eff_sel, vext = self._active_verifier(rt)
 
         with contextlib.suppress(Exception):
-            await self._sync_best_to_trunk(rt, git_ext, vext, eff_sel, f"pre_round_{self._round + 1}")
+            await self._sync_best_to_trunk(rt, ws, vext, eff_sel, f"pre_round_{self._round + 1}")
 
         self._next_trigger_idx += 1
         self._round += 1
         self._latest_push_by_team.clear()
         self._seen_shas_at_close.clear()
-        self._round_base_sha = self._best_sha or git_ext.branch_tip(self.trunk) or git_ext.seed_sha()
+        self._round_base_sha = self._best_sha or ws.branch_tip(self.trunk) or ws.seed_sha()
         self._fanout_soft_end, self._fanout_hard_end = self._compute_fanout_window(prog, axis)
 
         pub_score = self._best_score if (vext is None or bool(getattr(vext, "live_feedback", False))) else None
@@ -591,16 +591,16 @@ class ForkFlushExtension(BaseExtension):
         restart_ops: list[dict[str, Any]] = []
 
         for tm in self._branch_teams:
-            tbr = git_ext.team_branch(tm)
+            tbr = ws.team_branch(tm)
             if self.fork and self._round_base_sha:
                 await asyncio.to_thread(
-                    git_ext.set_branch_tip, tbr, self._round_base_sha,
+                    ws.set_branch_tip, tbr, self._round_base_sha,
                     team=tm, reset_agent_heads=True, rt=rt, by="fork_flush",
                     key=f"#ff-reset:{self._round}:{tm}:{self._round_base_sha[:12]}",
                 )
                 reset_sha = self._round_base_sha
             else:
-                reset_sha = git_ext.branch_tip(tbr) or self._round_base_sha
+                reset_sha = ws.branch_tip(tbr) or self._round_base_sha
             branch_resets[tm] = reset_sha
             for aname, ainfo in sorted(rt.agents.items()):
                 if ainfo.get("team") == tm and rt.agent_states.get(aname) != "removed":
@@ -675,7 +675,8 @@ class ForkFlushExtension(BaseExtension):
         self._stepping = True
         try:
             prog, axis, _ = self._clock(rt)
-            git_ext = rt.exts.by_name.get("git")
+            raw_ws = getattr(rt, "workspace", None)
+            git_ext = raw_ws if getattr(raw_ws, "mode", None) == "git" else None
             _, vext = self._active_verifier(rt)
             if self._phase == "fanout":
                 if len(self._branch_teams) == 1 or not self.fork:
@@ -830,12 +831,13 @@ class ForkFlushExtension(BaseExtension):
                 for n, a in self._sync_rt.agents.items()
                 if self._sync_rt.agent_states.get(n) != "removed"
             })
-        git_ext = self._sync_rt.exts.by_name.get("git")
-        if git_ext is not None:
-            if self._best_sha is None:
-                self._best_sha = git_ext.branch_tip(self.trunk) or git_ext.seed_sha()
-            if self._round_base_sha is None:
-                self._round_base_sha = self._best_sha
+        ws = getattr(self._sync_rt, "workspace", None)
+        if ws is None or getattr(ws, "mode", None) != "git":
+            raise RuntimeError("fork_flush extension requires [workspace] mode = 'git'")
+        if self._best_sha is None:
+            self._best_sha = ws.branch_tip(self.trunk) or ws.seed_sha()
+        if self._round_base_sha is None:
+            self._round_base_sha = self._best_sha
         prog, axis, _ = self._clock(self._sync_rt)
         base_prog = self._last_progress if self._round > 0 else prog
         if len(self._branch_teams) > 1 and self.fork and self._phase == "fanout":
@@ -853,7 +855,8 @@ class ForkFlushExtension(BaseExtension):
                 await self._monitor_task
             self._monitor_task = None
         if self._sync_rt is not None and not self._sync_rt.log._closed:
-            git_ext = self._sync_rt.exts.by_name.get("git")
+            raw_ws = getattr(self._sync_rt, "workspace", None)
+            git_ext = raw_ws if getattr(raw_ws, "mode", None) == "git" else None
             eff_sel, vext = self._active_verifier(self._sync_rt)
             if git_ext is not None and self._branch_teams:
                 with contextlib.suppress(asyncio.TimeoutError, Exception):

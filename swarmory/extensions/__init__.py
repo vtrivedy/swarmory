@@ -1,8 +1,7 @@
-"""Built-in Swarmory O(1)-folded extensions registry (6 core built-ins)."""
+"""Built-in Swarmory O(1)-folded extensions registry."""
 from __future__ import annotations
 
 from .channels import ChannelsExtension
-from .git import GitExtension
 from .issues import IssuesExtension
 from .review import ReviewExtension
 from .sync_workdir import SyncWorkdirExtension
@@ -19,7 +18,6 @@ from .view import (
 BUILTIN_EXTENSIONS: dict[str, type] = {
     "channels": ChannelsExtension,
     "issues": IssuesExtension,
-    "git": GitExtension,
     "verify": VerifyExtension,
     "review": ReviewExtension,
     "sync_workdir": SyncWorkdirExtension,
@@ -32,7 +30,6 @@ __all__ = [
     "EXTENSIONS",
     "ChannelsExtension",
     "IssuesExtension",
-    "GitExtension",
     "VerifyExtension",
     "ReviewExtension",
     "SyncWorkdirExtension",

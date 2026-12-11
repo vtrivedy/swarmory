@@ -135,6 +135,7 @@ async def _pull_tar(sb: Any, remote_tar: str, out_dir: Path, run_id: str) -> dic
 async def run_coordinator_main() -> None:
     """In-sandbox entrypoint for the ephemeral Modal coordinator + AsyncLauncher."""
     import uvicorn
+    from swarmory.config import normalize_workspace_config
     from swarmory.core import Runtime
     from swarmory.launcher import AsyncLauncher
     from swarmory.registry import load_extensions
@@ -143,7 +144,7 @@ async def run_coordinator_main() -> None:
 
     run_id = os.environ.get("SWARMORY_RUN_ID", "default")
     work_run = Path(os.environ.get("SWARMORY_WORK_DIR", WORK_DIR)) / "runs" / run_id
-    config: dict[str, Any] = {**json.loads((work_run / "config.json").read_text(encoding="utf-8")), "run_id": run_id}
+    config: dict[str, Any] = normalize_workspace_config({**json.loads((work_run / "config.json").read_text(encoding="utf-8")), "run_id": run_id})
     if (work_run / "seed").is_dir(): config["seed_path"] = str(work_run / "seed")
     if (work_run / "task").is_dir():
         config["task_dir"] = str(work_run / "task")
@@ -151,7 +152,7 @@ async def run_coordinator_main() -> None:
     config.setdefault("sandbox_kind", "modal")
     seed_boot_dir: Path | None = None
     try:
-        if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and any(isinstance(e, dict) and e.get("use") == "git" for e in (config.get("extension") or ())):
+        if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and (config.get("workspace") or {}).get("mode") == "git":
             boot = await bootstrap_task_seed(Path(config["task_dir"]), seed_boot_dir := work_run / ".seed-boot", sandbox_kind="modal")
             for k in ("bundle_path", "seed_path"):
                 if boot.get(k): config["seed_bundle_path" if k == "bundle_path" else "seed_path"] = str(boot[k]); break

@@ -16,16 +16,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from swarmory.client import AgentClient, Refused
+from swarmory.client import AgentClient
 from swarmory.guide import SKILL_SEARCH_ROOTS, discover_skills, format_skills_section
 from swarmory.harnesses import Endpoint, get_harness
+from swarmory.workspace_client import REBASE_WARNING, git_in_progress, setup_agent_workspace
 
 RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
 SKILL_DIRS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
-REBASE_WARNING = (
-    "Your clone is in the middle of a rebase or merge. Run `git status`, then finish it "
-    "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`)."
-)
 BUDGET_EXCEEDED_RE = re.compile(r"(?:(?:http|status|api|error)[:\s=]+402\b|budget[_ ]exceeded|budget[_ ]spent|insufficient[_ ]budget)", re.IGNORECASE)
 AUTH_ERROR_RE = re.compile(r"(?:(?:http|status|api|error)[:\s=]+401\b|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid x-api-key|\bunauthorized\b)", re.IGNORECASE)
 TRANSIENT_OUTAGE_RE = re.compile(
@@ -164,7 +161,9 @@ class AgentWorker:
         self.client = client or AgentClient.from_env(self.env)
         self.agent = getattr(self.client, "agent", "") or self.env.get("SWARMORY_AGENT") or ""
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
-        self.has_git = _env_bool(self.env, "SWARMORY_HAS_GIT", False)
+        raw_ws = (self.env.get("SWARMORY_WORKSPACE_MODE") or "").strip().lower()
+        self.workspace_mode = raw_ws if raw_ws in ("git", "shared", "none") else ("git" if _env_bool(self.env, "SWARMORY_HAS_GIT", False) else "none")
+        self.has_git = self.workspace_mode == "git"
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
         raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip()
         self.in_place_work = bool(raw_workdir)
@@ -286,17 +285,6 @@ class AgentWorker:
             env["PATH"] = f"{bdir}{os.pathsep}{cur}"
         return env
 
-    def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
-        proc = subprocess.run(["git", *args], cwd=str(cwd or self.work), env=self._subproc_env(), capture_output=True, text=True)
-        if check and proc.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()}")
-        return proc.stdout.strip()
-
-    def _configure_git_credentials(self) -> None:
-        self._git("config", "--local", "--unset-all", "credential.helper", check=False)
-        self._git("config", "--local", "credential.helper", "")
-        self._git("config", "--local", "--add", "credential.helper", "!swarmory git-credential")
-
     def _fetch_brief_md(self) -> None:
         """Fetch instruction.md into $SWARMORY_DIR/instruction.md without contaminating the git workdir."""
         if self.brief_file.is_file() and self.brief_file.read_text(encoding="utf-8", errors="replace").strip():
@@ -307,144 +295,27 @@ class AgentWorker:
                 self.dir.mkdir(parents=True, exist_ok=True)
                 self.brief_file.write_text(text, encoding="utf-8")
 
-    def _append_git_excludes(self, entries: list[str]) -> None:
-        if not entries:
-            return
-        excl = self.work / ".git" / "info" / "exclude"
-        excl.parent.mkdir(parents=True, exist_ok=True)
-        existing = set(excl.read_text(encoding="utf-8", errors="replace").splitlines()) if excl.is_file() else set()
-        add = [e for e in entries if e and e not in existing]
-        if add:
-            with excl.open("a", encoding="utf-8") as fh:
-                if existing:
-                    fh.write("\n")
-                fh.write("\n".join(add) + "\n")
-
-    def _setup_inplace_git(self, branch: str) -> None:
-        """Attach origin and checkout `branch` inside an existing container workdir without rmtree."""
-        self.work.mkdir(parents=True, exist_ok=True)
-        had_git = (self.work / ".git").is_dir()
-        if not had_git:
-            self._git("init", "-q", "-b", branch)
-
-        self._configure_git_credentials()
-        remotes = self._git("remote", check=False).splitlines()
-        if "origin" in remotes:
-            self._git("remote", "set-url", "origin", self.client.git_remote())
-        else:
-            self._git("remote", "add", "origin", self.client.git_remote())
-
-        bundle = self.dir / "seed.bundle"
-        fetched = False
-        with contextlib.suppress(Refused, ConnectionError, RuntimeError):
-            self.client.download_seed_bundle(bundle)
-            self._git("fetch", "-q", str(bundle), "+refs/heads/*:refs/remotes/origin/*")
-            bundle.unlink(missing_ok=True)
-            fetched = True
-        if not fetched:
-            self._git("fetch", "-q", "origin")
-
-        target_ref = next(
-            (r for r in (f"origin/{branch}", "origin/main", "FETCH_HEAD") if self._git("rev-parse", "-q", "--verify", r, check=False)),
-            None,
-        )
-        if target_ref is None:
-            raise RuntimeError(f"no seed ref found for branch {branch!r}")
-        self._git("checkout", "-f", "-q", "-B", branch, target_ref)
-        # Record pre-existing untracked files once (before any agent runs) so git clean -fd preserves .venv/datasets.
-        marker = self.work / ".git" / ".swarmory_excluded_init"
-        if not marker.exists():
-            untracked = [
-                ln.strip()
-                for ln in self._git("ls-files", "--others", "--exclude-standard", "--directory", check=False).splitlines()
-                if ln.strip()
-            ]
-            self._append_git_excludes(["/" + u.lstrip("/") for u in untracked])
-            marker.write_text("1\n", encoding="utf-8")
-
-    def _clone_seed(self) -> None:
-        bundle, branch = self.dir / "seed.bundle", self.env.get("SWARMORY_BRANCH") or "main"
-        if self.in_place_work:
-            self._setup_inplace_git(branch)
-            return
-        try:
-            self.client.download_seed_bundle(bundle)
-            shutil.rmtree(self.work, ignore_errors=True)
-            try:
-                self._git("clone", "-q", "-b", branch, str(bundle), str(self.work), cwd=self.dir)
-            except RuntimeError:
-                shutil.rmtree(self.work, ignore_errors=True)
-                self._git("clone", "-q", str(bundle), str(self.work), cwd=self.dir)
-                for ref in (f"origin/{branch}", "origin/main", "origin/HEAD"):
-                    if self._git("rev-parse", "-q", "--verify", ref, check=False):
-                        self._git("checkout", "-q", "-B", branch, ref)
-                        break
-            self._git("rev-parse", "-q", "--verify", "HEAD")
-            self._git("remote", "set-url", "origin", self.client.git_remote())
-            bundle.unlink(missing_ok=True)
-            return
-        except (Refused, ConnectionError, RuntimeError):
-            pass
-        # Configure credential.helper BEFORE fetching so bearer token is never written into .git/config.
-        shutil.rmtree(self.work, ignore_errors=True)
-        self.work.mkdir(parents=True, exist_ok=True)
-        self._git("init", "-q", "-b", branch)
-        self._configure_git_credentials()
-        self._git("remote", "add", "origin", self.client.git_remote())
-        self._git("fetch", "-q", "origin")
-        try:
-            self._git("checkout", "-q", "-B", branch, f"origin/{branch}")
-        except RuntimeError:
-            self._git("checkout", "-q", "-B", branch, "FETCH_HEAD")
+    def _set_running(self, proc: subprocess.Popen[Any] | None) -> None:
+        self.running = proc
 
     def setup_workspace(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self._agent_home().mkdir(parents=True, exist_ok=True)
         self._ensure_token_file()
-        if not self.has_git:
-            self._fetch_brief_md()
-            link_skills(self.work, home=self._agent_home())
-            return ""
-
-        if not (self.work / ".git").is_dir() or (self.in_place_work and not (self.work / ".git" / ".swarmory_excluded_init").exists()):
-            self._clone_seed()
-
-        (self.work / ".git" / "index.lock").unlink(missing_ok=True)
-        for k, v in (
-            ("user.name", self.client.agent), ("user.email", f"{self.client.agent}@swarmory.local"),
-            ("http.postBuffer", str(512 << 20)), ("pull.rebase", "true"), ("rebase.autoStash", "true"),
-        ):
-            self._git("config", "--local", k, v)
-        agent_refspec = "+refs/agents/*:refs/remotes/origin/agents/*"
-        if agent_refspec not in self._git("config", "--local", "--get-all", "remote.origin.fetch", check=False).splitlines():
-            self._git("config", "--local", "--add", "remote.origin.fetch", agent_refspec)
-        self._configure_git_credentials()
-        if self.reset_to:
-            for p in ("rebase-merge", "rebase-apply"):
-                shutil.rmtree(self.work / ".git" / p, ignore_errors=True)
-            (self.work / ".git" / "MERGE_HEAD").unlink(missing_ok=True)
-            branch = self.env.get("SWARMORY_BRANCH") or "main"
-            self._git("fetch", "-q", "origin")
-            self._git("checkout", "-f", "-B", branch, self.reset_to)
-            self._git("clean", "-fd")
-
+        err = ""
+        if self.workspace_mode == "git":
+            err = setup_agent_workspace(
+                self.work, self.dir, self.client,
+                env=self._subproc_env(), clean_env=_clean_env(self.env),
+                branch=self.env.get("SWARMORY_BRANCH") or "main",
+                in_place=self.in_place_work, reset_to=self.reset_to,
+                timeout=max(1.0, self.left()),
+                on_proc=self._set_running, terminate_fn=self._terminate,
+            )
         self._fetch_brief_md()
         link_skills(self.work, home=self._agent_home())
-        if not (self.work / "setup.sh").is_file():
-            return ""
-        proc = self.running = subprocess.Popen(
-            ["bash", "setup.sh"], cwd=str(self.work), env=_clean_env(self.env),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )
-        try:
-            out, _ = proc.communicate(timeout=max(1.0, self.left()))
-        except subprocess.TimeoutExpired:
-            self._terminate(proc)
-            out, _ = proc.communicate()
-        self.running = None
-        code = _exit_code(proc.returncode)
-        return "" if code == 0 else f"setup.sh failed (exit {code}):\n" + "\n".join((out or "").rstrip("\n").splitlines()[-20:])
+        return err
 
     def _terminate(self, proc: subprocess.Popen[Any]) -> None:
         proc.terminate()
@@ -484,7 +355,7 @@ class AgentWorker:
     def run_session(self, turn: int, prompt: str) -> tuple[int, list[dict[str, Any]], str | None, str]:
         """Run one harness turn with live normalized trace streaming and stderr capture."""
         was_resumed = self.allow_resume and self.started()
-        if self.has_git and any((self.work / ".git" / p).exists() for p in ("rebase-merge", "rebase-apply", "MERGE_HEAD")):
+        if self.workspace_mode == "git" and git_in_progress(self.work):
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)

@@ -6,7 +6,7 @@ from typing import Any
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team
+from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 VERDICTS = ("approve", "request_changes", "comment")
@@ -26,7 +26,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
     """Peer commit/branch review that gates `a.git.land` via `check_action()` when `require_review=True`."""
 
     name = "review"
-    needs: tuple[str, ...] = ("git",)
+    needs: tuple[str, ...] = ()
 
     def __init__(self, require_review: bool = False, min_approvals: int = 1, max_bytes: int = 2048) -> None:
         super().__init__(_TeamReviews)
@@ -68,16 +68,22 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
                 requesters.add(ev.by)
                 approvers.discard(ev.by)
 
+    async def on_start(self, rt: Any) -> None:
+        ws = getattr(unwrap_runtime(rt), "workspace", None)
+        if ws is None or getattr(ws, "mode", None) != "git":
+            raise RuntimeError("review extension requires [workspace] mode = 'git'")
+
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         kind, st = act.kind, self._team(act.team)
+        ws = view.workspace if getattr(view.workspace, "mode", None) == "git" else None
         if kind in ("a.review.ask", "a.review.submit"):
             commit = act.body["commit"]
             if not SHA_RE.match(commit):
                 return Refusal("bad_schema", "commit must be a 40-char lowercase hex SHA")
             if kind == "a.review.submit":
                 author = st.commit_authors.get(commit)
-                if author is None and (git_ext := view.ext("git")) is not None:
-                    author = git_ext.author_of_commit(commit, act.team)
+                if author is None and ws is not None:
+                    author = ws.author_of_commit(commit, act.team)
                 if author == act.by:
                     return Refusal("self_review", "cannot review your own commit", 403)
             return None
@@ -85,8 +91,8 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
         if kind == "a.git.land" and self.require_review:
             raw_commit = act.body.get("commit")
             commit = raw_commit or ""
-            if (git_ext := view.ext("git")) is not None:
-                resolved, _err = git_ext.resolve_agent_commit(act.by, raw_commit, team=act.team)
+            if ws is not None:
+                resolved, _err = ws.resolve_agent_commit(act.by, raw_commit, team=act.team)
                 if resolved is None:
                     return None
                 commit = resolved

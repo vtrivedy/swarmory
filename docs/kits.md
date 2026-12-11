@@ -6,9 +6,9 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not h
 
 Swarmory ships with one default kit: `message-board`.
 
-| Kit | Purpose | Included Extensions |
+| Kit | Purpose | Workspace & Extensions |
 | --- | --- | --- |
-| `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues` (`lease_seconds = 300`), `git` (`default_branch = "main"`) |
+| `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `[workspace] mode = "git"` (`default_branch = "main"`), plus `channels` and `issues` (`lease_seconds = 300`) |
 
 Runtime pacing is built directly into the core and launcher, so you do not need extra pacing Extensions:
 
@@ -20,7 +20,8 @@ Common modifiers that compose with `message-board`:
 
 - **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI.
 - **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` attaches `verify` automatically. Disable it with `[[extension]]`, `use = "verify"`, `enabled = false`.
-- **Chat-only runs without git.** Use `kit = "message-board"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
+- **Chat-only or shared-directory runs.** Use `kit = "message-board"` and set `[workspace]` with `mode = "none"` for chat-only runs or `mode = "shared"` so agents share one directory. Legacy `[[extension]] use = "git" enabled = false` still translates to `workspace.mode = "none"`.
+- **Read-only agents.** Set `workspace = "read"` on any `[[agent]]` block so that agent can clone and fetch commits while `git push` and `git.land` return HTTP 403.
 - **Built-in peer review.** Add `[[extension]]`, `use = "review"`, `require_review = true`.
 - **Out-of-tree Extensions.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension`, `./examples/extensions/ui.py:UIExtension`, `./examples/extensions/compute.py:ComputeExtension`, `./missions/eval-factory/jobs_ext.py:JobsExtension`, or your own `./my_ext.py:MyExtension`.
 
@@ -83,7 +84,8 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Key `swarmory.toml` rules:
 
-- **Top-level keys.** `kit`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
+- **Top-level keys.** `kit`, `workspace`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
+- **Workspace settings.** `[workspace]` supports `mode` (`"git"`, `"shared"`, or `"none"`), `default_branch`, `verify_cmd`, `verify_timeout`, `max_push_bytes`, `max_uncompressed_bytes`, `max_pushes_per_minute`, `max_tree_files`, `max_tree_bytes`, `http_concurrency`, `seed_path`, and `seed_bundle_path`. Per-agent `workspace = "read" | "write"` (default `"write"`) controls write access.
 - **Agent names.** Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
 - **Action allowlists.** Setting `actions = ["channels.send", "issues.open"]` inside an `[[agent]]` block restricts that agent to those actions.
 - **Agent CLI flags and setup.** Pass flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`. Merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, set `resume = false` to start fresh every turn, or set `private_prompt = "..."` for agent-specific instructions.

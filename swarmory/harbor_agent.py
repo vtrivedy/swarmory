@@ -114,6 +114,10 @@ def build_local_swarm_toml(
     ]
     if use_git:
         lines += [
+            "[workspace]",
+            'mode = "git"',
+            'default_branch = "main"',
+            "",
             "[[extension]]",
             'use = "sync_workdir"',
             f"target_dir = {json.dumps(workdir)}",
@@ -122,9 +126,8 @@ def build_local_swarm_toml(
         ]
     else:
         lines += [
-            "[[extension]]",
-            'use = "git"',
-            "enabled = false",
+            "[workspace]",
+            'mode = "none"',
             "",
         ]
 
