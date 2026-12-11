@@ -235,16 +235,49 @@ class RunView:
         fn = getattr(self._rt, "display_turn", None)
         return int(fn(name)) if callable(fn) else int(self._rt.turns.get(name, 0))
 
+    def locked(self) -> Any:
+        """Return the runtime re-entrant lock for taking consistent read snapshots."""
+        return self._rt.lock
+
     def iter_events(self, *, after: int = 0, limit: int = 5000) -> list[Event]:
-        events = list(self._rt.log.iter_events(after=after, limit=limit))
-        if self.viewer_team is None:
-            return events
-        vis = set(self.agents)
-        return [
-            ev for ev in events
-            if (ev.team in (None, self.viewer_team) or ev.by in vis)
-            and (ev.to in (None, "all", self.viewer_team) or ev.to in vis)
-        ]
+        if self.viewer_team is None and self.viewer_agent is None:
+            return list(self._rt.log.iter_events(after=after, limit=limit))
+        if limit <= 0:
+            return []
+        all_agents = self._rt.agents
+        if self.viewer_agent is not None:
+            team = self.viewer_team if self.viewer_team is not None else all_agents[self.viewer_agent]["team"]
+            topics: tuple[str, ...] = (
+                (f"team:{team}", f"agent:{self.viewer_agent}")
+                if self.is_isolated
+                else ("all", f"team:{team}", f"agent:{self.viewer_agent}")
+            )
+            allowed_to: set[str | None] = {None, "all", team, self.viewer_agent}
+        else:
+            assert self.viewer_team is not None
+            base = (f"team:{self.viewer_team}", *(f"agent:{a}" for a in self.agents))
+            topics = base if self.is_isolated else ("all", *base)
+            allowed_to = set()
+
+        raw = self._rt.log.iter_topic_events(topics, after=after, limit=None)
+        out: list[Event] = []
+        for ev in raw:
+            if ev.kind in INTERNAL_KINDS:
+                continue
+            if ev.kind == "verify.score" and ev.body.get("private"):
+                continue
+            if self.viewer_team is not None:
+                if ev.team is not None and ev.team != self.viewer_team:
+                    continue
+                if ev.by in all_agents and all_agents[ev.by]["team"] != self.viewer_team:
+                    continue
+            if self.viewer_agent is not None:
+                if ev.to not in allowed_to and ev.by != self.viewer_agent:
+                    continue
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
 
     def is_parked(self, agent: str) -> bool:
         return self._rt.exts.wake_at(self._check_agent(agent)["name"], 1, self) is None

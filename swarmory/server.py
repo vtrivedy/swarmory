@@ -268,16 +268,24 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                     ctx_parts: list[str] = []
                     v_ctx: Any = None
                     for ext in runtime.exts.list:
-                        fn = getattr(ext, "inbox_context", None)
-                        if callable(fn):
-                            if v_ctx is None:
-                                v_ctx = runtime.view(viewer_agent=agent)
-                            try:
-                                chunk = await asyncio.to_thread(fn, agent, v_ctx)
-                                if chunk and str(chunk).strip():
-                                    ctx_parts.append(str(chunk).strip())
-                            except Exception:
-                                logger.exception("extension %s inbox_context failed", getattr(ext, "name", ext))
+                        async_fn = getattr(ext, "async_inbox_context", None)
+                        sync_fn = getattr(ext, "inbox_context", None)
+                        if not callable(async_fn) and not callable(sync_fn):
+                            continue
+                        if v_ctx is None:
+                            v_ctx = runtime.view(viewer_agent=agent)
+                        try:
+                            if callable(async_fn):
+                                chunk = await async_fn(agent, v_ctx)
+                            else:
+                                def _run_sync(f=sync_fn, a=agent, v=v_ctx):
+                                    with runtime.lock:
+                                        return f(a, v)
+                                chunk = await asyncio.to_thread(_run_sync)
+                            if chunk and str(chunk).strip():
+                                ctx_parts.append(str(chunk).strip())
+                        except Exception:
+                            logger.exception("extension %s inbox_context failed", getattr(ext, "name", ext))
                     if ctx_parts:
                         res["context"] = "\n\n".join(ctx_parts)
                 return JSONResponse(res)

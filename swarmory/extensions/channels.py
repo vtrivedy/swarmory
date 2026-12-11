@@ -253,7 +253,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         raw_lim = params.get("limit")
         limit = min(max_lim, max(1, int(raw_lim) if raw_lim is not None and str(raw_lim).strip() else (10 if compact else self.history_limit)))
         raw_before = params.get("before")
-        before = int(raw_before) if raw_before is not None and str(raw_before).strip().isdigit() else None
+        before = int(s_before) if raw_before is not None and (s_before := str(raw_before).strip()) else None
         if target_team is not None:
             return self._snapshot_team(target_team, view, compact, params.get("channel"), params.get("thread_id"), limit, before)
         return {"teams": {t: self._snapshot_team(t, view, compact, params.get("channel"), params.get("thread_id"), limit, before) for t in teams}}

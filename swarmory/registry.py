@@ -85,13 +85,13 @@ def instantiate_builtin_extension(cls: type, cfg: dict[str, Any], **extra: Any) 
     """Instantiate a built-in extension from config, passing only parameters its constructor declares."""
     raw = {k: v for k, v in cfg.items() if k != "use"}
     raw.update(extra)
-    sig = inspect.signature(cls.__init__)
+    sig = inspect.signature(cls)
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     if accepts_var_kw:
         return cls(**raw)
     allowed = {
         name for name, p in sig.parameters.items()
-        if name != "self" and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
     return cls(**{k: v for k, v in raw.items() if k in allowed})
 

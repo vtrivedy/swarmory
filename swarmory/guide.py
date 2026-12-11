@@ -202,13 +202,16 @@ def generate_guide(
     if visible_services:
         sandbox_limits += " Call configured external services through `$SWARMORY_PROXY_URL/svc/<name>` without holding raw keys."
     if teammates:
-        coord_first = "channels" if has_prefix("channels.") else "shared state"
+        if has_prefix("channels."):
+            checkin_line = "- **Check in first.** On Turn 1, inspect `swarmory read overview` and channels, then claim a distinct slice or hypothesis in `#general` before coding."
+        else:
+            checkin_line = "- **Check in first.** On Turn 1, inspect `swarmory read overview` and shared state, then claim a distinct slice or hypothesis before coding."
         lines += [
             "",
             "## Team Workflow",
             "",
             "- **You are on a team.** The task brief below may be phrased for one person; coordinate with your teammates instead of duplicating work.",
-            f"- **Check in first.** On Turn 1, inspect `swarmory read overview` (and {coord_first}), then claim a distinct slice or hypothesis in `#general` before coding.",
+            checkin_line,
             "- **Share early.** Post findings, dead ends, and working commits as you go so teammates build on your progress.",
         ]
     lines += [

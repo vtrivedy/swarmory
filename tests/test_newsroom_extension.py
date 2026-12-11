@@ -609,10 +609,10 @@ def test_newsroom_assets_serving_and_path_traversal_protection(tmp_path: Path, m
                     assert rb.status_code in (400, 404), f"{bad} returned {rb.status_code}"
                     assert "TOP_SECRET" not in rb.text
 
-                # Falls back to review.html when dist/index.html is removed
+                # Returns 404 when dist/index.html is missing (no dead review.html fallback)
                 (fake_pkg / "dist" / "index.html").unlink()
                 r_fb = await cli.get("/ext/newsroom/app.html")
-                assert r_fb.status_code == 200 and "fallback" in r_fb.text
+                assert r_fb.status_code == 404
 
         asyncio.run(_check())
 

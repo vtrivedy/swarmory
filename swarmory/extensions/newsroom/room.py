@@ -1,22 +1,31 @@
 """Live Room Snapshot: deterministic $0 ground truth shared by Editor, Reporters, and Viewer."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 import subprocess
+import threading
 from typing import Any
 
 from swarmory.extensions.jobs import summarize_jobs_list
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 _BINARY_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".pdf", ".pyc", ".db", ".sqlite", ".bin", ".zip")
-_GIT_ROOM_CACHE: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+_GIT_ROOM_CACHE: dict[tuple[str, str, tuple[str, ...] | None], tuple[str, dict[str, Any]]] = {}
+_GIT_ROOM_CACHE_LOCK = threading.Lock()
 _MAX_GIT_CACHE = 16
 
 
 def _git(store: Path, *args: str, timeout: float = 5.0) -> str | None:
     try:
-        p = subprocess.run(["git", "--git-dir", str(store), *args], env=GIT_ENV, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "--git-dir", str(store), *args],
+            env=GIT_ENV,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
@@ -49,24 +58,33 @@ def _batch_blob_line_counts(store: Path, shas: list[str], timeout: float = 5.0) 
             break
         hdr = buf[pos:nl].decode("ascii", errors="replace").split()
         pos = nl + 1
-        if len(hdr) >= 3 and hdr[1] == "blob" and hdr[2].isdigit():
+        if len(hdr) >= 3 and hdr[2].isdigit():
             size = int(hdr[2])
             if pos + size > n:
                 break
-            blob = buf[pos : pos + size]
-            counts[sha] = blob.count(b"\n") + int(bool(blob) and not blob.endswith(b"\n"))
+            if hdr[1] == "blob":
+                blob = buf[pos : pos + size]
+                if b"\x00" not in blob:
+                    counts[sha] = blob.count(b"\n") + int(bool(blob) and not blob.endswith(b"\n"))
             pos += size + 1  # trailing newline after object body
     return counts
 
 
-def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]:
+def _git_room_state(
+    store: Path,
+    default_branch: str = "main",
+    *,
+    allowed_agents: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     if not store.is_dir():
         return {"has_git": False, "trunk": {}, "branches": []}
     raw_refs = _git(store, "for-each-ref", "--format=%(refname)\x1f%(objectname)\x1f%(committerdate:unix)\x1f%(authorname)\x1f%(subject)") or ""
-    cache_key = (str(store.resolve()), default_branch)
-    cached = _GIT_ROOM_CACHE.get(cache_key)
-    if cached is not None and cached[0] == raw_refs:
-        return cached[1]
+    allowed_key = tuple(sorted(allowed_agents)) if allowed_agents is not None else None
+    cache_key = (str(store.resolve()), default_branch, allowed_key)
+    with _GIT_ROOM_CACHE_LOCK:
+        cached = _GIT_ROOM_CACHE.get(cache_key)
+        if cached is not None and cached[0] == raw_refs:
+            return copy.deepcopy(cached[1])
 
     heads, agent_refs, seed_sha = {}, {}, None
     for line in raw_refs.splitlines():
@@ -79,38 +97,57 @@ def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]
         elif ref.startswith("refs/heads/"):
             heads[ref.removeprefix("refs/heads/")] = info
         elif ref.startswith("refs/agents/") and ref.endswith("/head"):
-            agent_refs[ref.removeprefix("refs/agents/").removesuffix("/head")] = info
+            ag = ref.removeprefix("refs/agents/").removesuffix("/head")
+            if allowed_agents is None or ag in allowed_agents:
+                agent_refs[ag] = info
 
     trunk_branch = default_branch if default_branch in heads else next(iter(heads), default_branch)
     trunk_sha = (heads.get(trunk_branch) or {}).get("sha") or ""
     trunk_files, recent_commits, branches = [], [], []
     if trunk_sha:
-        raw_entries: list[tuple[str, str, int]] = []
+        raw_entries: list[tuple[str, str, int, bool]] = []
         shas_to_count: list[str] = []
-        for ln in (_git(store, "ls-tree", "-r", "-l", trunk_sha) or "").splitlines()[:60]:
+        ls_raw = _git(store, "ls-tree", "-r", "-l", "-z", trunk_sha) or ""
+        for ln in [rec for rec in ls_raw.split("\x00") if rec][:60]:
             if "\t" not in ln or len(toks := ln.split("\t", 1)[0].split()) < 4:
                 continue
             fpath = ln.split("\t", 1)[1]
+            obj_type = toks[1]
             size = int(toks[3]) if toks[3].isdigit() else 0
             bsha = toks[2]
-            raw_entries.append((fpath, bsha, size))
-            if size <= 200_000 and not fpath.endswith(_BINARY_EXTS):
+            countable = obj_type == "blob" and size <= 200_000 and not fpath.lower().endswith(_BINARY_EXTS)
+            raw_entries.append((fpath, bsha, size, countable))
+            if countable:
                 shas_to_count.append(bsha)
         loc_map = _batch_blob_line_counts(store, shas_to_count)
-        for fpath, bsha, size in raw_entries:
-            trunk_files.append({"path": fpath, "bytes": size, "lines": loc_map.get(bsha)})
+        for fpath, bsha, size, countable in raw_entries:
+            trunk_files.append({"path": fpath, "bytes": size, "lines": loc_map.get(bsha) if countable else None})
 
         rev = f"{seed_sha}..refs/heads/{trunk_branch}" if seed_sha else f"refs/heads/{trunk_branch}"
-        log_out = _git(store, "log", "-n15", "--first-parent", "--diff-merges=first-parent", "--format=\x1e%H%x1f%an%x1f%ct%x1f%s", "--numstat", rev) or ""
+        log_out = _git(store, "log", "-n15", "--first-parent", "--diff-merges=first-parent", "--format=\x1e%H%x1f%an%x1f%ct%x1f%s", "--numstat", "-z", rev) or ""
         for blk in log_out.split("\x1e"):
-            if not blk.strip() or len(hdr := (lines := blk.splitlines())[0].split("\x1f", 3)) < 4:
+            if not blk:
+                continue
+            recs = blk.split("\x00")
+            if len(hdr := recs[0].split("\x1f", 3)) < 4:
                 continue
             files, add_tot, del_tot = [], 0, 0
-            for fln in lines[1:]:
-                if len(p := fln.split("\t")) == 3:
-                    add_tot += int(p[0]) if p[0].isdigit() else 0
-                    del_tot += int(p[1]) if p[1].isdigit() else 0
+            idx = 1
+            while idx < len(recs):
+                entry = recs[idx].lstrip("\n")
+                idx += 1
+                if not entry:
+                    continue
+                p = entry.split("\t", 2)
+                if len(p) != 3:
+                    continue
+                add_tot += int(p[0]) if p[0].isdigit() else 0
+                del_tot += int(p[1]) if p[1].isdigit() else 0
+                if p[2]:
                     files.append(p[2])
+                elif idx + 1 < len(recs):
+                    files.append(recs[idx + 1])
+                    idx += 2
             recent_commits.append({"sha": hdr[0], "short": hdr[0][:8], "author": hdr[1], "ts": int(hdr[2]) if hdr[2].isdigit() else 0, "subject": hdr[3], "files": files[:12], "add": add_tot, "del": del_tot})
 
         for ag, ainfo in sorted(agent_refs.items()):
@@ -121,7 +158,8 @@ def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]
             changed: list[str] = []
             if ahead > 0:
                 base_ref = (_git(store, "merge-base", trunk_sha, asha) or "").strip() or trunk_sha
-                changed = [x.strip() for x in (_git(store, "diff", "--name-only", f"{base_ref}..{asha}") or "").splitlines() if x.strip()][:20]
+                diff_out = _git(store, "diff", "--name-only", "-z", f"{base_ref}..{asha}") or ""
+                changed = [x for x in diff_out.split("\x00") if x][:20]
             branches.append({"agent": ag, "sha": asha, "short": asha[:8], "ts": ainfo["ts"], "subject": ainfo["subject"], "ahead": ahead, "behind": behind, "merged": ahead == 0, "changed_files": changed})
 
     result = {
@@ -129,10 +167,11 @@ def _git_room_state(store: Path, default_branch: str = "main") -> dict[str, Any]
         "trunk": {"branch": trunk_branch, "head": trunk_sha[:8] if trunk_sha else None, "head_full": trunk_sha or None, "files": trunk_files, "recent_commits": recent_commits},
         "branches": branches,
     }
-    if len(_GIT_ROOM_CACHE) >= _MAX_GIT_CACHE:
-        _GIT_ROOM_CACHE.pop(next(iter(_GIT_ROOM_CACHE)))
-    _GIT_ROOM_CACHE[cache_key] = (raw_refs, result)
-    return result
+    with _GIT_ROOM_CACHE_LOCK:
+        if len(_GIT_ROOM_CACHE) >= _MAX_GIT_CACHE:
+            _GIT_ROOM_CACHE.pop(next(iter(_GIT_ROOM_CACHE)))
+        _GIT_ROOM_CACHE[cache_key] = (raw_refs, result)
+    return copy.deepcopy(result)
 
 
 def _collect_section_jobs(jobs_sec: Any) -> list[dict[str, Any]]:
@@ -242,10 +281,11 @@ def build_room_snapshot(
     *,
     default_branch: str = "main",
     ext_summaries: dict[str, dict[str, Any]] | None = None,
+    allowed_agents: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Build a compact deterministic Room Snapshot for Editor, Reporters, and Viewer."""
     sections = summary.get("sections") or {}
-    git_state = _git_room_state(run_dir / "store.git", default_branch=default_branch)
+    git_state = _git_room_state(run_dir / "store.git", default_branch=default_branch, allowed_agents=allowed_agents)
 
     last_edition = _find_last_edition(sections, events)
     last_edition_seq = int(last_edition.get("seq") or 0)

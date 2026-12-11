@@ -246,6 +246,32 @@ class EventLog:
         next_cursor = max(after, int(page[-1][0])) if page else after
         return [_row_to_event(r[1:]) for r in page], next_cursor, len(rows) > limit
 
+    def iter_topic_events(
+        self,
+        topics: tuple[str, ...],
+        *,
+        after: int = 0,
+        limit: int | None = None,
+    ) -> list[Event]:
+        """Return events routed to any of `topics` with `event.seq > after`, ordered by `seq`."""
+        if not topics or (limit is not None and limit <= 0):
+            return []
+        ecols = ",".join(f"e.{col}" for col in _COLS.split(","))
+        placeholders = ",".join("?" for _ in topics)
+        sql = (
+            f"SELECT DISTINCT {ecols} "
+            f"FROM event_topics t JOIN events e ON e.seq = t.event_seq "
+            f"WHERE t.topic IN ({placeholders}) AND e.seq > ? "
+            f"ORDER BY e.seq ASC"
+        )
+        params: list[Any] = [*topics, int(after)]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self.lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [_row_to_event(r) for r in rows]
+
     def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
         sql = f"SELECT {_COLS} FROM events WHERE seq > ? ORDER BY seq ASC"
         params: tuple[int, ...] = (int(after),)

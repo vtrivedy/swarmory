@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
+import contextlib
 import json
 import logging
 from pathlib import Path
@@ -100,6 +101,15 @@ def _read_edition_content(item: dict[str, Any], store_path: Path | None, max_byt
     return ""
 
 
+class _TeamNewsroom:
+    def __init__(self) -> None:
+        self.interfaces: dict[str, dict[str, Any]] = {}
+        self.history: dict[str, list[dict[str, Any]]] = {}
+        self.facts: dict[str, dict[str, Any]] = {}
+        self.notes: list[dict[str, Any]] = []
+        self.pinned: str | None = None
+
+
 class NewsroomExtension(BaseExtension):
     """Opt-in Newsroom extension: worker receipts, Reporter local beats, Editor synthesis, and live Review UI."""
 
@@ -133,11 +143,7 @@ class NewsroomExtension(BaseExtension):
         self.max_bytes = max(1, int(max_bytes))
         self._store_path: Path | None = Path(store_path) if store_path else None
 
-        self._interfaces: dict[str, dict[str, Any]] = {}
-        self._history: dict[str, list[dict[str, Any]]] = {}
-        self._facts: dict[str, dict[str, Any]] = {}
-        self._notes: list[dict[str, Any]] = []
-        self._pinned: str | None = None
+        self._teams: dict[str, _TeamNewsroom] = {}
 
         self._editors: set[str] = set()
         self._reporters: set[str] = set(self.reporters)
@@ -178,6 +184,29 @@ class NewsroomExtension(BaseExtension):
                 "pin": ("opt", ("bool",)),
             },
         }
+
+    def _team_state(self, team: str | None) -> _TeamNewsroom:
+        return self._teams.setdefault(team or "default", _TeamNewsroom())
+
+    def _find_fact(self, fid: str, team: str | None, *, isolated: bool) -> dict[str, Any] | None:
+        st = self._teams.get(team or "default")
+        if st is not None and fid in st.facts:
+            return st.facts[fid]
+        if not isolated:
+            for other in self._teams.values():
+                if fid in other.facts:
+                    return other.facts[fid]
+        return None
+
+    def _find_interface(self, slug: str, team: str | None, *, isolated: bool) -> tuple[dict[str, Any] | None, str | None]:
+        st = self._teams.get(team or "default")
+        if st is not None and slug in st.interfaces:
+            return st.interfaces[slug], st.pinned
+        if not isolated:
+            for other in self._teams.values():
+                if slug in other.interfaces:
+                    return other.interfaces[slug], other.pinned
+        return None, (st.pinned if st is not None else None)
 
     def _role_of(self, name: str, view: Any) -> str:
         if view is None or not name:
@@ -255,7 +284,7 @@ class NewsroomExtension(BaseExtension):
                 return Refusal("bad_schema", f"invalid fact id {fid!r}; use lowercase [a-z0-9][a-z0-9_-]*")
             if b.get("beat") and not SLUG_RE.match(b["beat"]):
                 return Refusal("bad_schema", f"invalid beat slug {b['beat']!r}")
-            if (prev := self._facts.get(fid)) is not None:
+            if (prev := self._find_fact(fid, act.team, isolated=view.is_isolated)) is not None:
                 if (
                     prev.get("kind") == b["kind"]
                     and prev.get("label") == b["label"]
@@ -265,8 +294,10 @@ class NewsroomExtension(BaseExtension):
                     and (prev.get("beat") or None) == (b.get("beat") or None)
                 ):
                     return Refusal("no_change", f"fact {fid!r} is unchanged from v{prev['version']}", 409)
-            elif len(self._facts) >= self.max_facts:
-                return Refusal("too_many_facts", f"newsroom reached max facts ({self.max_facts})", 429)
+            else:
+                fact_count = len(self._team_state(act.team).facts) if view.is_isolated else sum(len(t.facts) for t in self._teams.values())
+                if fact_count >= self.max_facts:
+                    return Refusal("too_many_facts", f"newsroom reached max facts ({self.max_facts})", 429)
             return None
 
         if act.kind != "a.newsroom.publish":
@@ -290,7 +321,9 @@ class NewsroomExtension(BaseExtension):
                 403,
             )
 
-        if slug not in self._interfaces and len(self._interfaces) >= self.max_interfaces:
+        prev_iface, cur_pinned = self._find_interface(slug, act.team, isolated=view.is_isolated)
+        iface_count = len(self._team_state(act.team).interfaces) if view.is_isolated else sum(len(t.interfaces) for t in self._teams.values())
+        if prev_iface is None and iface_count >= self.max_interfaces:
             return Refusal("too_many_interfaces", f"newsroom reached max editions ({self.max_interfaces})", 429)
 
         new_content = str(body.get("body") or "")
@@ -325,7 +358,7 @@ class NewsroomExtension(BaseExtension):
             if err := validate_ui_spec(parsed_spec):
                 return Refusal("bad_schema", f"invalid UI spec: {err}")
 
-        if (prev := self._interfaces.get(slug)) is not None:
+        if (prev := prev_iface) is not None:
             new_status = body.get("status") or "live"
             prev_content = _read_edition_content(prev, store_path, self.max_bytes)
             if (
@@ -335,7 +368,7 @@ class NewsroomExtension(BaseExtension):
                 and (prev.get("scope") or "global") == scope
                 and (prev.get("beat") or None) == (body.get("beat") or None)
                 and (prev.get("status") or "live") == new_status
-                and (body.get("pin") is not True or self._pinned == slug)
+                and (body.get("pin") is not True or cur_pinned == slug)
             ):
                 return Refusal("no_change", f"edition {slug!r} is unchanged from v{prev['version']}", 409)
         return None
@@ -363,7 +396,7 @@ class NewsroomExtension(BaseExtension):
 
         if ev.kind == "a.newsroom.fact":
             b = ev.body
-            prev = self._facts.get(b["id"])
+            prev = self._team_state(ev.team).facts.get(b["id"])
             ver = int(prev["version"]) + 1 if prev is not None else 1
             return [
                 EmittedEvent(
@@ -393,7 +426,7 @@ class NewsroomExtension(BaseExtension):
         elif body.get("path"):
             commit = body.get("commit")
 
-        prev = self._interfaces.get(body["slug"])
+        prev = self._team_state(ev.team).interfaces.get(body["slug"])
         ver = int(prev["version"]) + 1 if prev is not None else 1
         return [
             EmittedEvent(
@@ -466,7 +499,8 @@ class NewsroomExtension(BaseExtension):
                         self._immediate_seq[ed] = ev.seq
 
         if kind == "newsroom.note_recorded":
-            self._notes.append({
+            st = self._team_state(ev.team)
+            st.notes.append({
                 "beat": b.get("beat") or "general",
                 "status": b.get("status") or "done",
                 "what": b.get("what") or "",
@@ -474,16 +508,18 @@ class NewsroomExtension(BaseExtension):
                 "proof": b.get("proof") or "",
                 "caveat": b.get("caveat"),
                 "by": b.get("by") or ev.by,
+                "team": ev.team,
                 "seq": ev.seq,
                 "ts": ev.ts,
             })
-            if len(self._notes) > self.max_notes:
-                del self._notes[:-self.max_notes]
+            if len(st.notes) > self.max_notes:
+                del st.notes[:-self.max_notes]
             return
 
         if kind == "newsroom.fact_recorded" and (fid := b.get("id")):
-            prev = self._facts.get(fid)
-            self._facts[fid] = {
+            st = self._team_state(ev.team)
+            prev = st.facts.get(fid)
+            st.facts[fid] = {
                 "id": fid,
                 "kind": b.get("kind") or "finding",
                 "label": b.get("label") or fid,
@@ -495,11 +531,13 @@ class NewsroomExtension(BaseExtension):
                 "seq": ev.seq,
                 "ts": ev.ts,
                 "by": b.get("by") or ev.by,
+                "team": ev.team,
             }
             return
 
         if kind == "newsroom.published" and (slug := b.get("slug")):
-            prev = self._interfaces.get(slug)
+            st = self._team_state(ev.team)
+            prev = st.interfaces.get(slug)
             scope = b.get("scope") or "global"
             rec = {
                 "slug": slug,
@@ -517,14 +555,15 @@ class NewsroomExtension(BaseExtension):
                 "seq": ev.seq,
                 "ts": ev.ts,
                 "by": b.get("by") or ev.by,
+                "team": ev.team,
             }
-            self._interfaces[slug] = rec
-            hist = self._history.setdefault(slug, [])
+            st.interfaces[slug] = rec
+            hist = st.history.setdefault(slug, [])
             hist.append(rec)
             if len(hist) > MAX_HISTORY_PER_SLUG:
                 del hist[:-MAX_HISTORY_PER_SLUG]
-            if b.get("pin") is True or self._pinned is None or (scope == "global" and (self._interfaces.get(self._pinned, {}).get("scope") or "global") != "global"):
-                self._pinned = slug
+            if b.get("pin") is True or st.pinned is None or (scope == "global" and (st.interfaces.get(st.pinned, {}).get("scope") or "global") != "global"):
+                st.pinned = slug
 
     def _cross_team_topics(self, ev: Event, view: RunView, targets: tuple[str, ...]) -> tuple[str, ...] | None:
         if not view.is_isolated and ev.team and any(view.team(e) != ev.team for e in targets):
@@ -705,16 +744,19 @@ class NewsroomExtension(BaseExtension):
                     logger.warning("extension %s room_summary failed", ename, exc_info=True)
         return out
 
-    def inbox_context(self, agent: str, view: RunView) -> str | None:
+    def _prepare_inbox_inputs(self, agent: str, view: RunView) -> dict[str, Any] | None:
         if not self._is_editorial(agent, view):
             return None
         sections: dict[str, Any] = {}
         for ename in view.ext_names:
+            if ename == "git":
+                continue
             ext = view.ext(ename)
             fn = getattr(ext, "read_state", None)
             if callable(fn):
                 try:
-                    snap = fn({}, view)
+                    req_params = {"compact": True} if ename == self.name else {}
+                    snap = fn(req_params, view)
                     if isinstance(snap, dict):
                         sections[ename] = snap
                 except Exception:
@@ -737,24 +779,77 @@ class NewsroomExtension(BaseExtension):
         }
         evs = [e.to_dict() for e in view.iter_events(after=0, limit=5000)]
         ext_summaries = self._collect_sibling_room_summaries(view)
-        snap = build_room_snapshot(view.folder, summary, evs, ext_summaries=ext_summaries or None)
-        md = format_room_markdown(snap)
+
+        default_branch = "main"
+        if view.has_ext("git"):
+            git_ext = view.ext("git")
+            if view.viewer_team is not None and callable(getattr(git_ext, "team_branch", None)):
+                default_branch = str(git_ext.team_branch(view.viewer_team))
+            else:
+                default_branch = str(getattr(git_ext, "default_branch", "main"))
+        allowed_agents = frozenset(view.agents) if view.viewer_team is not None else None
+
+        primary_spec: dict[str, Any] | None = None
         if self._is_editor(agent, view):
-            global_ifaces = [p for p in self._interfaces.values() if (p.get("scope") or "global") == "global"]
+            if view.viewer_team is not None:
+                st = self._teams.get(view.viewer_team)
+                buckets = [st] if st is not None else []
+            else:
+                buckets = list(self._teams.values())
+            global_ifaces = [
+                p for b in buckets for p in b.interfaces.values() if (p.get("scope") or "global") == "global"
+            ]
             if global_ifaces:
-                primary = next((p for p in global_ifaces if p["slug"] == self._pinned), global_ifaces[0])
+                pinned_slugs = {b.pinned for b in buckets if b.pinned}
+                primary = next((p for p in global_ifaces if p["slug"] in pinned_slugs), global_ifaces[0])
                 if primary.get("format") == "spec":
-                    raw_body = _read_edition_content(primary, self._resolve_store_path(view), self.max_bytes)
-                    try:
-                        parsed = json.loads(raw_body)
-                    except ValueError:
-                        parsed = None
-                    if isinstance(parsed, dict) and (warns := audit_front_page_spec(parsed)):
-                        md += (
-                            f"\n\n### Front-Page Readability Check ({primary['slug']} v{primary['version']})\n"
-                            + "\n".join(f"- {w}" for w in warns)
-                        )
+                    primary_spec = dict(primary)
+        return {
+            "folder": Path(view.folder),
+            "summary": summary,
+            "evs": evs,
+            "ext_summaries": ext_summaries or None,
+            "default_branch": default_branch,
+            "allowed_agents": allowed_agents,
+            "primary_spec": primary_spec,
+            "store_path": self._resolve_store_path(view),
+        }
+
+    def _render_inbox_context(self, inputs: dict[str, Any]) -> str:
+        snap = build_room_snapshot(
+            inputs["folder"],
+            inputs["summary"],
+            inputs["evs"],
+            default_branch=inputs["default_branch"],
+            ext_summaries=inputs["ext_summaries"],
+            allowed_agents=inputs["allowed_agents"],
+        )
+        md = format_room_markdown(snap)
+        if (primary := inputs["primary_spec"]) is not None:
+            raw_body = _read_edition_content(primary, inputs["store_path"], self.max_bytes)
+            try:
+                parsed = json.loads(raw_body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and (warns := audit_front_page_spec(parsed)):
+                md += (
+                    f"\n\n### Front-Page Readability Check ({primary['slug']} v{primary['version']})\n"
+                    + "\n".join(f"- {w}" for w in warns)
+                )
         return md
+
+    def inbox_context(self, agent: str, view: RunView) -> str | None:
+        inputs = self._prepare_inbox_inputs(agent, view)
+        return None if inputs is None else self._render_inbox_context(inputs)
+
+    async def async_inbox_context(self, agent: str, view: RunView) -> str | None:
+        lock_fn = getattr(view, "locked", None)
+        ctx = lock_fn() if callable(lock_fn) else contextlib.nullcontext()
+        with ctx:
+            inputs = self._prepare_inbox_inputs(agent, view)
+        if inputs is None:
+            return None
+        return await asyncio.to_thread(self._render_inbox_context, inputs)
 
     def epilogue_agents(self, rt: Any) -> set[str]:
         return {
@@ -857,20 +952,56 @@ class NewsroomExtension(BaseExtension):
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         store_path = self._resolve_store_path(view)
         compact = bool(params.get("compact"))
+        if view.viewer_team is not None:
+            st = self._teams.get(view.viewer_team)
+            selected: list[tuple[str, _TeamNewsroom]] = [(view.viewer_team, st)] if st is not None else []
+        else:
+            selected = sorted(self._teams.items())
+
+        slug_counts: dict[str, int] = {}
+        fact_counts: dict[str, int] = {}
+        for _, st in selected:
+            for slug in st.interfaces:
+                slug_counts[slug] = slug_counts.get(slug, 0) + 1
+            for fid in st.facts:
+                fact_counts[fid] = fact_counts.get(fid, 0) + 1
+
+        merged_ifaces: dict[str, dict[str, Any]] = {}
+        merged_history: dict[str, list[dict[str, Any]]] = {}
+        merged_facts: dict[str, dict[str, Any]] = {}
+        merged_notes: list[dict[str, Any]] = []
+        pinned_cand: str | None = None
+        multi = len(selected) > 1
+
+        for tname, st in selected:
+            for slug, rec in st.interfaces.items():
+                key = f"{tname}/{slug}" if (multi and slug_counts.get(slug, 0) > 1) else slug
+                merged_ifaces[key] = {**rec, "slug": key}
+                merged_history[key] = [{**v, "slug": key} for v in st.history.get(slug, [rec])]
+                if st.pinned == slug and pinned_cand is None:
+                    pinned_cand = key
+            for fid, frec in st.facts.items():
+                fkey = f"{tname}/{fid}" if (multi and fact_counts.get(fid, 0) > 1) else fid
+                merged_facts[fkey] = {**frec, "id": fkey}
+            merged_notes.extend(dict(n) for n in st.notes)
+        merged_notes.sort(key=lambda n: int(n.get("seq") or 0))
+        if len(merged_notes) > self.max_notes:
+            merged_notes = merged_notes[-self.max_notes:]
+
         ordered = sorted(
-            self._interfaces.values(),
+            merged_ifaces.values(),
             key=lambda p: (
-                0 if p["slug"] == self._pinned else 1,
+                0 if p["slug"] == pinned_cand else 1,
                 0 if (p.get("scope") or "global") == "global" else 1,
                 0 if p.get("status") in ATTENTION_STATUSES else 1,
                 -int(p["seq"]),
                 p["slug"],
             ),
         )
-        pinned = self._pinned if self._pinned in self._interfaces else (ordered[0]["slug"] if ordered else None)
+        pinned = pinned_cand if pinned_cand in merged_ifaces else (ordered[0]["slug"] if ordered else None)
         meta_keys = ("slug", "title", "format", "scope", "beat", "status", "version", "by", "seq", "ts", "summary", "delta", "path", "commit")
         meta_ifaces = [{k: p.get(k) for k in meta_keys} for p in ordered]
-        facts = sorted(self._facts.values(), key=lambda f: (-int(f["seq"]), f["id"]))
+        facts = sorted(merged_facts.values(), key=lambda f: (-int(f["seq"]), f["id"]))
         attention = sum(1 for p in ordered if p.get("status") in ATTENTION_STATUSES)
 
         top_status = next((p.get("status") for p in ordered if p.get("status") in ATTENTION_STATUSES), None)
@@ -895,7 +1026,7 @@ class NewsroomExtension(BaseExtension):
                         **{k: v.get(k) for k in ("version", "seq", "ts", "by", "status", "summary", "delta", "format", "scope", "beat")},
                         "content": _read_edition_content(v, store_path, self.max_bytes),
                     }
-                    for v in self._history.get(p["slug"], [p])
+                    for v in merged_history.get(p["slug"], [p])
                 ]
                 content = versions[-1]["content"] if versions else _read_edition_content(p, store_path, self.max_bytes)
                 ifaces.append({
@@ -913,12 +1044,12 @@ class NewsroomExtension(BaseExtension):
             "reporters": sorted(self._reporter_names(view)),
             "count": len(ordered),
             "facts_count": len(facts),
-            "notes_count": len(self._notes),
+            "notes_count": len(merged_notes),
             "attention_count": attention,
             "pinned": pinned,
             "interfaces": meta_ifaces,
             "facts": facts,
-            "notes": list(self._notes),
+            "notes": merged_notes,
         }
         if not compact:
             out["_interfaces"] = ifaces
@@ -931,11 +1062,9 @@ class NewsroomExtension(BaseExtension):
 
         dist_dir = Path(__file__).with_name("dist")
         assets_dir = (dist_dir / "assets").resolve()
-        fallback_html = Path(__file__).with_name("review.html")
 
         async def handle_app(_request: Request) -> Response:
-            dist_index = dist_dir / "index.html"
-            target = dist_index if dist_index.is_file() else fallback_html
+            target = dist_dir / "index.html"
             if not target.is_file():
                 return HTMLResponse("<h1>Newsroom Review UI not found</h1>", status_code=404)
             return HTMLResponse(await asyncio.to_thread(target.read_text, encoding="utf-8"))

@@ -1,4 +1,5 @@
 """Unified read-only SQLite event reader & offline state folder shared by CLI, Viewer, and Tools."""
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -128,6 +129,7 @@ class _OfflineRunView:
     def last_heartbeat(self, agent: str) -> float | None: return self._heartbeats.get(agent)
     def has_ext(self, name: str) -> bool: return name in self._exts
     def ext(self, name: str) -> Any: return self._exts.get(name)
+    def locked(self) -> Any: return contextlib.nullcontext()
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
@@ -184,6 +186,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     heartbeats: dict[str, float] = {}
     limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
     spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
+    token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
     tick, ended, end_reason, run_id, config_hash = 0, False, None, cfg.get("run_id") or run.name, cfg.get("config_hash", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
@@ -214,6 +217,10 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 break
             spent["usd"], toks = round(nxt, 6), int(b.get("tokens") or 0)
             spent["tokens"] += toks
+            if isinstance(u := b.get("usage"), dict):
+                for uk in token_usage:
+                    if isinstance(uval := u.get(uk), (int, float)) and not isinstance(uval, bool):
+                        token_usage[uk] += int(uval)
             if is_unpriced:
                 spent["unpriced"] += 1
             if (an := b.get("agent")) in agents:
@@ -315,7 +322,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),
-        "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents,
+        "spent": spent, "token_usage": token_usage, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents,
         "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
         "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,
         "git_summary": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},

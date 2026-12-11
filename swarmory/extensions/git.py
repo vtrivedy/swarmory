@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import defaultdict, deque
+from collections.abc import Iterable
 import contextlib
 import json
 import os

@@ -10,9 +10,11 @@ Usage with Harbor CLI:
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import tempfile
 from typing import Any
 
@@ -21,6 +23,8 @@ from harbor.environments.base import BaseEnvironment
 
 from swarmory.reader import fold_run_state
 from swarmory.sandboxes.harbor import CODE_DIR, PACKAGE_DIR, container_bootstrap_cmd
+
+logger = logging.getLogger(__name__)
 
 _STAGE_SKIP = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".git"})
 _REMOTE_TASK_DIR = "/tmp/swarmory-harbor-task"
@@ -262,8 +266,7 @@ class SwarmoryAgent(BaseAgent):
         budget_arg = "none" if self._budget is None else str(self._budget)
         sub_flag = "--subscription" if use_sub else ""
         no_web_flag = "--no-web" if self._no_web else ""
-        cmd = (
-            f"set -o pipefail; "
+        run_cmd = (
             f"swarmory run {shlex.quote(workdir)} "
             f"--config {shlex.quote(_REMOTE_TASK_DIR + '/swarmory.toml')} "
             f"--goal {shlex.quote(_REMOTE_TASK_DIR + '/instruction.md')} "
@@ -271,12 +274,19 @@ class SwarmoryAgent(BaseAgent):
             f"--seconds {self._seconds} "
             f"--budget {shlex.quote(budget_arg)} "
             f"{sub_flag} {no_web_flag} "
-            f"--out {shlex.quote(_REMOTE_OUT_DIR)} "
-            f"2>&1 | tee {shlex.quote(_REMOTE_OUT_DIR + '/swarmory-run.log')}"
+            f"--out {shlex.quote(_REMOTE_OUT_DIR)}"
         )
+        log_path = shlex.quote(_REMOTE_OUT_DIR + "/swarmory-run.log")
+        bash_cmd = f"set -o pipefail; {run_cmd} 2>&1 | tee {log_path}"
+        sh_cmd = (
+            f"rcf=$(mktemp); "
+            f"({run_cmd} 2>&1; printf '%s' $? > \"$rcf\") | tee {log_path}; "
+            f"rc=$(cat \"$rcf\"); rm -f \"$rcf\"; exit \"$rc\""
+        )
+        exec_cmd = f"if command -v bash >/dev/null 2>&1; then bash -c {shlex.quote(bash_cmd)}; else {sh_cmd}; fi"
 
         res = await environment.exec(
-            f"bash -lc {shlex.quote(cmd)}",
+            exec_cmd,
             env={
                 **cred_env,
                 "PYTHONPATH": CODE_DIR,
@@ -293,15 +303,32 @@ class SwarmoryAgent(BaseAgent):
         root = Path(self.logs_dir) / "swarmory"
         if not root.is_dir():
             return
-        runs = sorted(p for p in root.glob("run-*") if (p / "events.sqlite").is_file())
-        if not runs:
+        candidates: list[tuple[float, str, Path]] = []
+        for p in root.glob("run-*"):
+            db = p / "events.sqlite"
+            try:
+                if db.is_file():
+                    candidates.append((db.stat().st_mtime, p.name, p))
+            except OSError:
+                continue
+        if not candidates:
             return
-        run_dir = runs[-1]
-        st = fold_run_state(run_dir)
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        run_dir = candidates[-1][2]
+        try:
+            st = fold_run_state(run_dir)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            logger.warning("Failed to fold Swarmory run state from %s: %s", run_dir, exc)
+            return
         spent = st.get("spent") or {}
         if isinstance(spent.get("usd"), (int, float)):
             context.cost_usd = float(spent["usd"])
-        if isinstance(spent.get("tokens"), (int, float)):
+        usage = st.get("token_usage") or {}
+        if any(int(usage.get(k) or 0) > 0 for k in ("input", "cached", "written", "written_1h", "output")):
+            context.n_input_tokens = sum(int(usage.get(k) or 0) for k in ("input", "cached", "written", "written_1h"))
+            context.n_cache_tokens = int(usage.get("cached") or 0)
+            context.n_output_tokens = int(usage.get("output") or 0)
+        elif isinstance(spent.get("tokens"), (int, float)):
             context.n_input_tokens = int(spent["tokens"])
         context.metadata = {
             **(context.metadata or {}),

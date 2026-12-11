@@ -113,13 +113,9 @@ export function AuditTrail({ model, onNav }: AuditTrailProps): React.ReactElemen
               <div className="divide-y divide-[var(--line-subtle)] border-y border-[var(--line-subtle)]">
                 {recentEvents.map((ev) => {
                   const b = (ev.body || {}) as Record<string, unknown>;
-                  const isFact =
-                    ev.kind === "newsroom.fact_recorded" ||
-                    ev.kind === "ui.fact_recorded";
+                  const isFact = ev.kind === "newsroom.fact_recorded";
                   const isNote = ev.kind === "newsroom.note_recorded";
-                  const isPub =
-                    ev.kind === "newsroom.published" ||
-                    ev.kind === "ui.published";
+                  const isPub = ev.kind === "newsroom.published";
                   return (
                     <div
                       key={ev.seq}

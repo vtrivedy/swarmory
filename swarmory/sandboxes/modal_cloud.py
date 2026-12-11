@@ -1,7 +1,7 @@
 """Thin Modal cloud control plane: deploys disjoint server and proxy ASGI functions with Harbor agents."""
 from __future__ import annotations
 
-import asyncio, contextlib, json, logging, os, re, secrets, shutil, subprocess, sys, tempfile, time
+import asyncio, contextlib, inspect, json, logging, os, re, secrets, shutil, subprocess, sys, tempfile, time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +14,26 @@ BACKUP_DIR, WORK_DIR = "/data", "/tmp/swarmory-work"
 DEFAULT_MODAL_MAX_INPUTS, MAX_MODAL_INPUTS = 500, 1000
 SERVER_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}
 PROXY_SIZE = {"cpu": (0.5, 2.0), "memory": (512, 1024)}
+
+
+def _extension_epilogue_seconds(entry: dict[str, Any]) -> float:
+    """Resolve an extension's epilogue budget, respecting explicit 0 and falling back to built-in defaults."""
+    if "epilogue_seconds" in entry and entry["epilogue_seconds"] is not None:
+        return max(0.0, float(entry["epilogue_seconds"]))
+    use = entry.get("use")
+    if not isinstance(use, str) or not use:
+        return 0.0
+    from swarmory.registry import get_extensions_registry
+    target = get_extensions_registry().get(use)
+    if target is None or not callable(target):
+        return 0.0
+    try:
+        param = inspect.signature(target).parameters.get("epilogue_seconds")
+    except (TypeError, ValueError):
+        return 0.0
+    if param is not None and isinstance(param.default, (int, float)):
+        return max(0.0, float(param.default))
+    return 0.0
 
 
 def resolve_modal_max_inputs(env: dict[str, str] | None = None, *, limit: int | None = None) -> int:
@@ -377,7 +397,7 @@ async def run_modal_swarm(
             client = http_client if http_client is not None else await stack.enter_async_context(httpx.AsyncClient(timeout=30.0))
             await _wait_healthz(client, server_url, "server"); await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
-            epilogue_pad = max((float(e.get("epilogue_seconds") or 0) for e in (run_cfg.get("extension") or ()) if isinstance(e, dict)), default=0.0)
+            epilogue_pad = max((_extension_epilogue_seconds(e) for e in (run_cfg.get("extension") or ()) if isinstance(e, dict)), default=0.0)
             boot_pad = float(boot_pad_seconds) if boot_pad_seconds is not None else (180.0 if modal_mod is None else 0.0)
             deadline, stop_reason = time.monotonic() + float(seconds) + boot_pad + epilogue_pad + 30.0, "timeout"
             while time.monotonic() < deadline:

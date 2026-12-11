@@ -8,12 +8,44 @@ from pathlib import Path
 import shutil
 from typing import Any
 
+from swarmory.core.auth import Refusal
 from swarmory.core.extensions import BaseExtension, Event, RunView
 from swarmory.extensions.git import extract_tree_to_dir, run_git
 from swarmory.extensions.view import schedule_on_loop, unwrap_runtime
+from swarmory.paths import check_path
 from swarmory.verifier import compute_commit_delta
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_unresolved_child(target: Path, rel: str) -> Path | None:
+    """Validate `rel` inside `target` without following any symlink component."""
+    try:
+        check_path(rel)
+    except Refusal:
+        return None
+    dst = target / rel
+    cur = dst.parent
+    while cur != target:
+        if cur.is_symlink() or target not in cur.parents:
+            return None
+        cur = cur.parent
+    resolved_parent = dst.parent.resolve()
+    if resolved_parent != target and target not in resolved_parent.parents:
+        return None
+    return dst
+
+
+def _prune_empty_parents(path: Path, target: Path) -> None:
+    parent = path.parent
+    while parent != target and target in parent.parents:
+        if parent.is_symlink():
+            break
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
 
 
 def sync_commit_to_dir(
@@ -34,13 +66,14 @@ def sync_commit_to_dir(
     remove_paths, upload_paths = compute_commit_delta(store_path, commit_sha, base_ref=base_ref)
     removed = 0
     for rel in remove_paths:
-        dst = (target / rel).resolve()
-        if target not in dst.parents:
+        dst = _safe_unresolved_child(target, rel)
+        if dst is None:
             continue
-        if dst.is_dir() and not dst.is_symlink():
-            shutil.rmtree(dst, ignore_errors=True)
-        else:
+        if dst.is_symlink() or not dst.is_dir():
             dst.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(dst, ignore_errors=True)
+        _prune_empty_parents(dst, target)
         removed += 1
 
     for off in range(0, len(upload_paths), 200):
@@ -100,7 +133,7 @@ class SyncWorkdirExtension(BaseExtension):
     def _do_sync(self, store: Path, sha: str) -> None:
         if not sha or sha == self._last_synced:
             return
-        sync_commit_to_dir(store, sha, Path(self.target_dir))
+        sync_commit_to_dir(store, sha, Path(self.target_dir), base_ref=self._last_synced or "refs/seed")
         self._last_synced = sha
 
     async def _worker(self) -> None:
@@ -133,6 +166,13 @@ class SyncWorkdirExtension(BaseExtension):
             schedule_on_loop(self._loop, self._queue.put_nowait, sha)
 
     async def on_stop(self, rt_or_srv: Any, reason: str) -> None:
+        rt = unwrap_runtime(rt_or_srv)
+        git_ext = rt.exts.by_name.get("git") if rt is not None else None
+        drain_fn = getattr(git_ext, "drain", None)
+        if callable(drain_fn):
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(drain_fn(), timeout=10.0)
+
         if self._queue is not None and self._worker_task is not None:
             self._queue.put_nowait(None)
             with contextlib.suppress(asyncio.CancelledError):
