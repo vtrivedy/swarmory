@@ -381,9 +381,11 @@ async def verify_cmd_commit(
         rc, out = await sb.run_cmd(folder, list(cmd), timeout=float(timeout))
         ok = rc == 0
         reward = 1.0 if ok else (0.0 if rc is not None else None)
+        detail = (out or "").strip()
+        err_msg = (detail[-MAX_STDOUT_BYTES:] if detail and detail.lower() != "timed out" else "command timed out") if rc is None else None
         return VerifyResult(
             ok=ok, reward=reward, rewards=({"reward": float(reward)} if reward is not None else {}),
-            stdout=(out or "")[-MAX_STDOUT_BYTES:], error=("command timed out" if rc is None else None),
+            stdout=(out or "")[-MAX_STDOUT_BYTES:], error=err_msg,
             seconds=round(time.monotonic() - started, 3),
         )
     except Exception as exc:

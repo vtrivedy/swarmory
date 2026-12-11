@@ -2458,9 +2458,8 @@ button.drow:hover { background: var(--hover); }
 
   function renderExtension(M, name) {
     const rawSnap = (M.sections && M.sections[name]) || null;
-    const snap = (S.teamFilter !== "ALL" && rawSnap && rawSnap.teams && rawSnap.teams[S.teamFilter])
-      ? rawSnap.teams[S.teamFilter]
-      : rawSnap;
+    const teamScoped = !!(S.teamFilter !== "ALL" && rawSnap && rawSnap.teams && rawSnap.teams[S.teamFilter]);
+    const snap = teamScoped ? rawSnap.teams[S.teamFilter] : rawSnap;
     const evs = M.extEvents.get(name) || [];
     const titleLbl = formatExtTitle(name);
     $("#headMain").innerHTML = `<h1>${esc(titleLbl)}</h1><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
@@ -2489,7 +2488,8 @@ button.drow:hover { background: var(--hover); }
         const bodyStr = String(active.content ?? active._html ?? active._markdown ?? active.body ?? "");
         if (isHtml) {
           pendingIframeHtml = bodyStr;
-          nextFrameKey = `${name}|page|${slug}|${active.version || ""}|${bodyStr.length}|${bodyStr.slice(0, 48)}`;
+          const pageSlugs = pages.map(p => p.slug || "").join(",");
+          nextFrameKey = `${name}|page|${slug}|${active.version || ""}|${bodyStr.length}|${bodyStr.slice(0, 48)}|${pageSlugs}`;
           richHtml = `<section class="card"><div class="sh"><div class="sh-l">${switcher}${metaBadges}</div><span class="badge neu">html</span></div>${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}<div id="extPageFrameSlot"></div></section>`;
         } else {
           richHtml = `<section class="card"><div class="sh"><div class="sh-l">${switcher}${metaBadges}</div><span class="badge neu">markdown</span></div>${active.summary ? `<div class="cap">${esc(active.summary)}</div>` : ""}<div class="tx">${fmtText(bodyStr, M)}</div></section>`;
@@ -2544,7 +2544,7 @@ button.drow:hover { background: var(--hover); }
     const agentBars = [...byAgent.entries()].sort((a, b) => b[1] - a[1]);
     const maxA = Math.max(1, ...agentBars.map(x => x[1]));
 
-    const adjScalars = scalars.map(([k, v]) => (S.teamFilter !== "ALL" && k === "count" ? [k, evs.length] : [k, v]));
+    const adjScalars = scalars.map(([k, v]) => (S.teamFilter !== "ALL" && !teamScoped && k === "count" ? [k, evs.length] : [k, v]));
     const tilesHtml = adjScalars.length ? `<div class="tiles">${adjScalars.slice(0, 8).map(([k, v]) => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("")}</div>` : "";
     const tablesHtml = tables.map(([k, arr]) => {
       const cols = [...new Set(arr.slice(0, 20).flatMap(o => Object.keys(o)))].slice(0, 8);

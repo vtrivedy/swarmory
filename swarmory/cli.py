@@ -368,7 +368,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         server_app = create_app(rt, proxy=proxy)
         srv, srv_task, local_server_url = await _start_local_uvicorn(server_app, host=bind_host)
         local_proxy_url = local_server_url
-        rt.config["proxy_url"] = local_proxy_url
+        rt.config["proxy_url"] = explicit_proxy_url or local_proxy_url
         (run_dir / "live.json").write_text(json.dumps({
             "run_id": cfg["run_id"], "server_url": local_server_url, "proxy_url": local_proxy_url,
             "op_token": rt.op_token, "view_token": rt.view_token,

@@ -574,7 +574,14 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
     assert fail_res.ok is False and fail_res.reward == 0.0 and fail_res.error is None and "wrong" in fail_res.stdout
 
     to_res = await verify_cmd_commit(git_ext.store_path, f"{cand_sha}^{{tree}}", [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15)
-    assert to_res.ok is False and to_res.reward is None and to_res.error is not None
+    assert to_res.ok is False and to_res.reward is None and to_res.error == "command timed out"
+
+    class _ErrSb:
+        async def run_cmd(self, *_a: Any, **_kw: Any) -> tuple[int | None, str]:
+            return None, "Docker daemon unreachable"
+
+    err_res = await verify_cmd_commit(git_ext.store_path, f"{cand_sha}^{{tree}}", ["true"], sandbox=_ErrSb())
+    assert err_res.ok is False and err_res.reward is None and err_res.error == "Docker daemon unreachable"
 
     # Consistent custom metric ok thresholds
     assert evaluate_rewards({"reward": 1.0, "bytes": 42}, metric="bytes") == (True, 42.0, {"reward": 1.0, "bytes": 42.0})
@@ -1066,6 +1073,56 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
     assert res_single["proxy_url"] == res_single["server_url"]
     assert created_sandboxes[0].terminated is True
 
+    # Coordinator exiting between status polls breaks poll loop immediately via coord_proc.poll() instead of hanging.
+    class _EarlyExitProc(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(0, label="coord_early")
+            self._polls = 0
+
+        def poll(self) -> int | None:
+            self._polls += 1
+            return None if self._polls <= 2 else 0
+
+    class _EarlyExitSandbox(_FakeSandbox):
+        async def _exec(self, *cmd: str) -> _FakeProc:
+            if cmd[:3] == ("python3", "-m", "swarmory.sandboxes.modal_cloud") and cmd[3:4] == ("server",):
+                self.exec_calls.append(cmd)
+                return _EarlyExitProc()
+            return await super()._exec(*cmd)
+
+    class _EarlyExitModal(_FakeModal):
+        class Sandbox:
+            @staticmethod
+            async def _create(*cmd: str, **kw: Any) -> _FakeSandbox:
+                sb = _EarlyExitSandbox(cmd, kw, len(created_sandboxes))
+                created_sandboxes.append(sb)
+                return sb
+            create = SimpleNamespace(aio=_create)
+
+    class _DisconnectHTTP(_FakeHTTP):
+        async def get(self, url: str, **_kw: Any) -> Any:
+            if url.endswith("/api/status"):
+                raise ConnectionError("uvicorn already exited")
+            return await super().get(url, **_kw)
+
+    created_sandboxes.clear()
+    res_early = await asyncio.wait_for(
+        run_modal_swarm(
+            {"run_id": "modal-early-exit", "agents": [{"name": "a1", "harness": "mock"}]},
+            run_dir=tmp_path / "out-early",
+            env={"ANTHROPIC_API_KEY": "sk-1"},
+            split_proxy=False,
+            seconds=600.0,
+            poll_interval=0.01,
+            modal_mod=_EarlyExitModal,
+            http_client=_DisconnectHTTP(),
+        ),
+        timeout=2.0,
+    )
+    assert res_early["run_id"] == "modal-early-exit"
+    assert (tmp_path / "out-early" / "events.sqlite").read_bytes() == b"SQLITE_DATA"
+    assert created_sandboxes[0].terminated is True
+
 
 @pytest.mark.asyncio
 async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1125,3 +1182,31 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     await modal_cloud.run_coordinator_main()
     assert events_order == ["launcher_done", "uvicorn_exiting", "lifespan_done", "rt_close"]
     assert not (run_root / "events.sqlite-wal").exists() or (run_root / "events.sqlite-wal").stat().st_size == 0
+
+    # Bootstrapped task seed (.seed-boot) must remain intact until GitExtension.on_start() seeds store.git, then clean up.
+    seed_run_id = "coord-seed-boot"
+    seed_root = work_dir / "runs" / seed_run_id
+    (seed_root / "task" / "environment").mkdir(parents=True)
+    (seed_root / "task" / "environment" / "Dockerfile").write_text("FROM python:3.12-slim\nWORKDIR /app\n", encoding="utf-8")
+    (seed_root / "config.json").write_text(json.dumps({
+        "run_id": seed_run_id,
+        "agents": [{"name": "a1", "team": "default", "harness": "mock"}],
+        "extension": [{"use": "git"}],
+        "seconds": 5,
+    }), encoding="utf-8")
+    monkeypatch.setenv("SWARMORY_RUN_ID", seed_run_id)
+
+    async def _fake_bootstrap_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: str = "docker", env_factory: Any = None) -> dict[str, Any]:
+        ws = dest_dir / "ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "starter.py").write_text("VALUE = 42\n", encoding="utf-8")
+        return {"seed_path": ws, "bundle_path": None, "workdir": "/app"}
+
+    monkeypatch.setattr("swarmory.sandboxes.harbor.bootstrap_task_seed", _fake_bootstrap_seed)
+    await modal_cloud.run_coordinator_main()
+    ls_tree = subprocess.run(
+        ["git", "--git-dir", str(seed_root / "store.git"), "ls-tree", "-r", "--name-only", "refs/heads/main"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    assert "starter.py" in ls_tree
+    assert not (seed_root / ".seed-boot").exists()

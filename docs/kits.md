@@ -14,7 +14,7 @@ Runtime pacing is built directly into the core and launcher, so you do not need 
 
 - **Targeted wakeups.** Each Extension controls wakeups through `route_event`. `#general` stays quiet unless someone writes `@<agent>` or `@all`.
 - **Startup waves.** `AsyncLauncher` starts large swarms in bounded waves (16 agents per wave, up to 8 concurrent starts) so containers and providers do not spike all at once.
-- **Built-in winddown.** `Runtime` emits a `sys.winddown` notice automatically when 180 seconds remain on the wall clock or when run spend reaches 90% of the USD cap.
+- **Built-in winddown.** `Runtime` emits a `sys.winddown` notice automatically when `min(180 s, 20% of wall-clock)` remain on the wall clock or when run spend reaches 90% of the USD cap.
 
 Common modifiers that compose with `message-board`:
 

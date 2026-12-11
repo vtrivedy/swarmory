@@ -150,36 +150,38 @@ async def run_coordinator_main() -> None:
         if isinstance(config.get("extension"), list): config["extension"] = [({**e, "task_dir": config["task_dir"]} if isinstance(e, dict) and e.get("use") == "verify" else e) for e in config["extension"]]
     config.setdefault("sandbox_kind", "modal")
     seed_boot_dir: Path | None = None
-    if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and any(isinstance(e, dict) and e.get("use") == "git" for e in (config.get("extension") or ())):
-        boot = await bootstrap_task_seed(Path(config["task_dir"]), seed_boot_dir := work_run / ".seed-boot", sandbox_kind="modal")
-        for k in ("bundle_path", "seed_path"):
-            if boot.get(k): config["seed_bundle_path" if k == "bundle_path" else "seed_path"] = str(boot[k]); break
-    exts, _ = load_extensions(config.get("extension") or [], base_dir=work_run)
-    rt = Runtime(work_run, config, {k: os.environ[ev] for k, ev in (("secret", "SWARMORY_SECRET"), ("op", "SWARMORY_OP_TOKEN"), ("view", "SWARMORY_VIEW_TOKEN"), ("proxy", "SWARMORY_PROXY_AUTH"))}, extensions=exts)
-    if seed_boot_dir is not None: shutil.rmtree(seed_boot_dir, ignore_errors=True)
-    proxy = None
-    if os.environ.get("SWARMORY_EMBED_PROXY") == "1":
-        from swarmory.proxy.server import InProcessMeter, ProxyServer
-        proxy = ProxyServer(meter=InProcessMeter(rt), default_run=run_id, subscription=os.environ.get("SWARMORY_SUBSCRIPTION", "0") in ("1", "true", "True"),
-                            upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None, record_llm_dir=(work_run / "llm_calls") if os.environ.get("SWARMORY_RECORD_LLM") == "1" else None)
-    app_inst, timeout_s = create_app(rt, proxy=proxy), float(config.get("seconds") or 600)
-    srv_url = str(config.get("server_url") or os.environ.get("SWARMORY_SERVER_URL") or f"http://127.0.0.1:{SERVER_PORT}").rstrip("/")
-    px_url = str(config.get("proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or srv_url).rstrip("/")
-    sb = HarborSandbox("modal", task_dir=Path(config["task_dir"]) if config.get("task_dir") else None, sandbox_cfg=dict(config.get("sandbox") or {}), harnesses=[str(a.get("harness") or "") for a in (config.get("agents") or ()) if isinstance(a, dict)])
-    launcher = AsyncLauncher(rt, sb, server_url=srv_url, proxy_url=px_url, run_timeout_seconds=timeout_s)
-    app_inst.state.server_runtime.op_callback = launcher.reconcile_op
-    srv = uvicorn.Server(uvicorn.Config(app_inst, host="0.0.0.0", port=SERVER_PORT, log_level="warning"))
-    srv_task = asyncio.create_task(srv.serve())
-    while not srv.started and not srv_task.done(): await asyncio.sleep(0.05)
-    if srv_task.done(): await srv_task
-    try: await launcher.run(timeout_seconds=timeout_s)
+    try:
+        if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and any(isinstance(e, dict) and e.get("use") == "git" for e in (config.get("extension") or ())):
+            boot = await bootstrap_task_seed(Path(config["task_dir"]), seed_boot_dir := work_run / ".seed-boot", sandbox_kind="modal")
+            for k in ("bundle_path", "seed_path"):
+                if boot.get(k): config["seed_bundle_path" if k == "bundle_path" else "seed_path"] = str(boot[k]); break
+        exts, _ = load_extensions(config.get("extension") or [], base_dir=work_run)
+        rt = Runtime(work_run, config, {k: os.environ[ev] for k, ev in (("secret", "SWARMORY_SECRET"), ("op", "SWARMORY_OP_TOKEN"), ("view", "SWARMORY_VIEW_TOKEN"), ("proxy", "SWARMORY_PROXY_AUTH"))}, extensions=exts)
+        proxy = None
+        if os.environ.get("SWARMORY_EMBED_PROXY") == "1":
+            from swarmory.proxy.server import InProcessMeter, ProxyServer
+            proxy = ProxyServer(meter=InProcessMeter(rt), default_run=run_id, subscription=os.environ.get("SWARMORY_SUBSCRIPTION", "0") in ("1", "true", "True"),
+                                upstream_proxy=os.environ.get("SWARMORY_UPSTREAM_PROXY") or None, record_llm_dir=(work_run / "llm_calls") if os.environ.get("SWARMORY_RECORD_LLM") == "1" else None)
+        app_inst, timeout_s = create_app(rt, proxy=proxy), float(config.get("seconds") or 600)
+        srv_url = str(config.get("server_url") or os.environ.get("SWARMORY_SERVER_URL") or f"http://127.0.0.1:{SERVER_PORT}").rstrip("/")
+        px_url = str(config.get("proxy_url") or os.environ.get("SWARMORY_PROXY_URL") or srv_url).rstrip("/")
+        sb = HarborSandbox("modal", task_dir=Path(config["task_dir"]) if config.get("task_dir") else None, sandbox_cfg=dict(config.get("sandbox") or {}), harnesses=[str(a.get("harness") or "") for a in (config.get("agents") or ()) if isinstance(a, dict)])
+        launcher = AsyncLauncher(rt, sb, server_url=srv_url, proxy_url=px_url, run_timeout_seconds=timeout_s)
+        app_inst.state.server_runtime.op_callback = launcher.reconcile_op
+        srv = uvicorn.Server(uvicorn.Config(app_inst, host="0.0.0.0", port=SERVER_PORT, log_level="warning"))
+        srv_task = asyncio.create_task(srv.serve())
+        while not srv.started and not srv_task.done(): await asyncio.sleep(0.05)
+        if srv_task.done(): await srv_task
+        try: await launcher.run(timeout_seconds=timeout_s)
+        finally:
+            srv.should_exit = True  # Stop Uvicorn first so lifespan flushes commits, stops extensions, and closes proxy/traces.
+            await asyncio.gather(srv_task, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                with rt.log.lock:
+                    if not rt.log._closed: rt.log.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with contextlib.suppress(Exception): rt.close()
     finally:
-        srv.should_exit = True  # Stop Uvicorn first so lifespan flushes commits, stops extensions, and closes proxy/traces.
-        await asyncio.gather(srv_task, return_exceptions=True)
-        with contextlib.suppress(Exception):
-            with rt.log.lock:
-                if not rt.log._closed: rt.log.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        with contextlib.suppress(Exception): rt.close()
+        if seed_boot_dir is not None: shutil.rmtree(seed_boot_dir, ignore_errors=True)
 
 
 async def run_modal_swarm(
@@ -225,11 +227,15 @@ async def run_modal_swarm(
             await _wait_healthz(client, server_url, "server")
             if split_proxy: await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
-            deadline, stop_reason = time.monotonic() + float(seconds) + 30.0, "timeout"
+            deadline, stop_reason, poll_fn = time.monotonic() + float(seconds) + 30.0, "timeout", getattr(coord_proc, "poll", None)
             while time.monotonic() < deadline:
+                if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
                 await asyncio.sleep(poll_interval)
+                if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
                 try: st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
-                except Exception as exc: logger.warning("Modal status poll error: %s", exc); continue
+                except Exception as exc:
+                    if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
+                    logger.warning("Modal status poll error: %s", exc); continue
                 if st_r.status_code == 200:
                     st = st_r.json()
                     if on_status is not None: on_status(st)

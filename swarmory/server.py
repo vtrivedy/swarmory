@@ -2,7 +2,6 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hmac, inspect, json, logging, time
-from pathlib import Path
 from typing import Any, Callable
 
 from starlette.applications import Starlette

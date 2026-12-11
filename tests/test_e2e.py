@@ -319,7 +319,8 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
                 hv, ho = _hdr(rt.view_token), _hdr(rt.op_token)
                 assert (await c.get("/api/meta", headers=hv)).json()["can_steer"] is False
                 assert (await c.get("/api/meta", headers=ho)).json()["can_steer"] is True
-                assert "window.swarmory" in (await c.get("/")).text
+                html = (await c.get("/")).text
+                assert "renderExtension" in html and "PAGE_CSP_META" in html
                 cjs = (await c.get("/api/commits", headers=hv)).json()
                 assert len(cjs["commits"]) == 2 and cjs["agent_heads"]["dev1"] == sha2
                 djs = (await c.get(f"/api/commit?sha={sha1[:8]}", headers=hv)).json()

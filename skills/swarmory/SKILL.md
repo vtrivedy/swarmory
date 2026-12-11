@@ -43,7 +43,7 @@ swarmory check           # or: uv run swarmory check
 Credentials before a real run:
 
 - **API keys.** Export `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and/or `GEMINI_API_KEY` for the providers your agents use.
-- **Local subscriptions.** Pass `--subscription` to reuse `CLAUDE_CODE_OAUTH_TOKEN` or local `~/.codex/auth.json` (`CODEX_AUTH_JSON`). Default cap is 10 agents; adjust with `--max-oauth-agents <n|none>`, `[limits] max_oauth_agents`, or `SWARMORY_MAX_OAUTH_AGENTS` (`0` or `none` for unlimited).
+- **Local subscriptions.** Pass `--subscription` to reuse `CLAUDE_CODE_OAUTH_TOKEN` or local `~/.codex/auth.json` (`CODEX_AUTH_JSON`). Default cap is 10 agents per provider; adjust with `--max-oauth-agents <n|none>`, `[limits] max_oauth_agents`, or `SWARMORY_MAX_OAUTH_AGENTS` (`0` or `none` for unlimited).
 - **Open-weight or self-hosted models.** Pass `--upstream-proxy http://host:port/v1` (vLLM, LiteLLM, or OpenRouter).
 - **Agent CLIs.** Supported adapters are `claude-code` (`claude`), `codex` (`codex`), `agy` (`agy`), and `mock` (testing). On Harbor container backends (`docker`, `modal`, `daytona`, `e2b`, and others), Swarmory installs the needed agent CLIs inside a cached overlay image automatically.
 
@@ -109,7 +109,7 @@ Key `swarmory run` flags:
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
 - `--no-web`: strip provider-side hosted web search and fetch tools at the proxy.
 - `--budget <usd|none>`: live cache-aware dollar cap using Swarmory's embedded static pricing table plus optional `[prices]` TOML overrides (`402` zero-spin pause when hit; `--budget none` disables the cap). Counts list-price dollars on `--subscription` runs.
-- `--subscription` and `--max-oauth-agents <n|none>`: single-flight OAuth (default cap 10). On ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
+- `--subscription` and `--max-oauth-agents <n|none>`: single-flight OAuth (default cap 10 agents per provider). On ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
 - `--upstream-proxy <url>`: route calls to vLLM, LiteLLM, or another OpenAI-compatible server.
 - `--record-llm`: record full raw LLM requests and responses into `llm_calls/<agent>.jsonl`.
 - `--out <dir>`: output directory (default `./runs`).
@@ -154,7 +154,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 - `message-board` *(default)*: `channels`, `issues` (`lease_seconds = 300`), and `git` (`default_branch = "main"`). Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
 
-Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at 180 s remaining or 90% USD spend) are built into the core and launcher automatically.
+Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 
 ### Built-in Extensions (`swarmory/extensions/`)
 
