@@ -480,9 +480,6 @@ class AgentWorker:
     def _build_first_prompt(self, events_text: str, extra: str) -> str:
         self._fetch_brief_md()
         parts: list[str] = []
-        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "instruction.md")
-        if brief_path.is_file():
-            parts.append(brief_path.read_text(encoding="utf-8").rstrip("\n"))
         if self.guide_url and not self.guide_path.is_file():
             with contextlib.suppress(Exception):
                 if text := self.client.fetch_text(self.guide_url.removeprefix(self.client.url), timeout=30.0):
@@ -491,6 +488,11 @@ class AgentWorker:
         guide_text = self.guide_path.read_text(encoding="utf-8").rstrip("\n") if self.guide_path.is_file() else ""
         if guide_text:
             parts.append(guide_text)
+        brief_path = self.brief_file if self.brief_file.is_file() else (self.work / "instruction.md")
+        if brief_path.is_file():
+            brief_body = brief_path.read_text(encoding="utf-8").rstrip("\n")
+            if brief_body:
+                parts.append(f"## Task Brief\n\n{brief_body}" if guide_text else brief_body)
         if "## Mission Skills" not in guide_text:
             if skills_md := format_skills_section(discover_skills(self.work)):
                 parts.append(skills_md)
@@ -679,6 +681,7 @@ class AgentWorker:
 
                     stagger_wait = False
                     evs = list(res.get("events") or [])
+                    ctx_md = str(res.get("context") or "").strip()
                     if not self.started():
                         if self.fresh_on_start:
                             # Drain any remaining backlog pages (e.g. fresh Modal container with cursor=0) before slicing at latest fork_flush.round
@@ -688,16 +691,19 @@ class AgentWorker:
                                 if nxt.get("status") != "ok":
                                     break
                                 evs.extend(nxt.get("events") or [])
+                                if nxt.get("context"):
+                                    ctx_md = str(nxt["context"]).strip()
                                 more = bool(nxt.get("has_more"))
                             round_seqs = [int(e.get("seq") or 0) for e in evs if e.get("kind") == "fork_flush.round"]
                             if round_seqs:
                                 cut_seq = max(round_seqs)
                                 evs = [e for e in evs if int(e.get("seq") or 0) >= cut_seq]
-                        pending_prompt = self._build_first_prompt(format_events(evs), extra)
+                        first_extra = "\n\n".join(p for p in (extra, ctx_md) if p)
+                        pending_prompt = self._build_first_prompt(format_events(evs), first_extra)
                     elif resumed_from_budget:
                         ev_text = format_events(deferred_events + evs)
                         deferred_events = []
-                        pending_prompt = ev_text or "Budget raised. Continue your work."
+                        pending_prompt = "\n\n".join(p for p in (ctx_md, ev_text) if p) or "Budget raised. Continue your work."
                     else:
                         non_self = [ev for ev in evs if ev.get("by") != self.agent]
                         has_waking = bool(res.get("wake", True)) and bool(non_self)
@@ -707,7 +713,7 @@ class AgentWorker:
                             continue
                         deliver_evs, deferred_events = deferred_events + non_self, []
                         ev_text = format_events(deliver_evs)
-                        pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
+                        pending_prompt = "\n\n".join(p for p in (extra, ctx_md, ev_text) if p) or "Continue your work."
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
                     extra = ""

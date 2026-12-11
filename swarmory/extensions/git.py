@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import defaultdict, deque
+from collections.abc import Iterable
 import contextlib
 import json
 import os
@@ -205,11 +206,14 @@ def commit_tree(repo: Path, tree: str, parents: list[str], message: str, author:
     return str(run_git(repo, *args, env=env))
 
 
-def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
+def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path, *, paths: Iterable[str] | None = None) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish]
+    if paths:
+        cmd.extend(["--", *paths])
     with tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen(
-            ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
+            cmd,
             stdout=subprocess.PIPE, stderr=err_f, env={**os.environ, **GIT_ENV},
         )
         assert proc.stdout is not None
@@ -322,6 +326,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
     def store_path(self) -> Path:
         if self._store_path is None:
             raise RuntimeError("git store has not been initialized yet")
+        return self._store_path
+
+    @property
+    def maybe_store_path(self) -> Path | None:
         return self._store_path
 
     @property
@@ -639,6 +647,8 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.git.land":
             return None
+        if view.agent_info(act.by).get("read_only"):
+            return Refusal("unauthorized_action", "read-only agent cannot land commits", 403)
         raw_commit, branch = act.body.get("commit"), act.body.get("branch")
         resolved, err = self.resolve_agent_commit(act.by, raw_commit, team=act.team)
         if err in ("bad_schema", "ambiguous"):
@@ -754,6 +764,8 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 return JSONResponse({"error": "unauthorized_action", "text": "disallowed git request"}, status_code=403)
             is_push = rest == "/git-receive-pack"
             if is_push:
+                if agent_info.get("read_only"):
+                    return JSONResponse({"error": "unauthorized_action", "text": "read-only agent cannot push to git"}, status_code=403)
                 if not self._check_push_rate(agent):
                     return JSONResponse({"error": "rate_limited", "text": "push rate limit exceeded"}, status_code=429)
                 cl_hdr = request.headers.get("content-length")

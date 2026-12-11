@@ -581,6 +581,7 @@ button.drow:hover { background: var(--hover); }
     const next = isDark ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem("sw_theme", next); } catch {}
+    if ($("#extAppFrame")) syncExtAppFrame($("#extAppFrame"));
   };
 
   async function api(path) {
@@ -942,6 +943,9 @@ button.drow:hover { background: var(--hover); }
         const cname = b.name || "channel";
         if (!channels.has(cname)) channels.set(cname, { name: cname, about: b.about || "", messages: [], members: new Set() });
         if (allAgentSet.has(ev.by)) channels.get(cname).members.add(ev.by);
+        for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(cname).members.add(m); }
+      } else if (ev.kind === "a.channels.invite" && b.channel && channels.has(b.channel)) {
+        for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(b.channel).members.add(m); }
       } else if (ev.kind === "a.channels.join" && b.channel && channels.has(b.channel)) {
         if (allAgentSet.has(ev.by)) channels.get(b.channel).members.add(ev.by);
       } else if (ev.kind === "a.channels.leave" && b.channel && channels.has(b.channel)) {
@@ -1118,6 +1122,7 @@ button.drow:hover { background: var(--hover); }
     const hasRichSnap = s => !!(s && typeof s === "object" && (
       (Array.isArray(s._interfaces) && s._interfaces.length > 0) ||
       (Array.isArray(s.facts) && s.facts.length > 0) ||
+      typeof s._ui_url === "string" ||
       typeof s._html === "string" ||
       typeof s._markdown === "string"
     ));
@@ -1344,8 +1349,17 @@ button.drow:hover { background: var(--hover); }
     const reviewCnt = topAtt ? reviewStatusMeta(topAtt.status).lb : (ui.ifaces.length ? String(ui.ifaces.length) : (ui.facts.length ? `${ui.facts.length} facts` : ""));
     const reviewDot = topAtt ? `<span class="tab-dot ${reviewStatusMeta(topAtt.status).dot}"></span>` : "";
     const extraExts = getExtraExtensions(M);
+    const extTabs = extraExts.map(([ename, evs]) => {
+      const esnap = (M.sections && M.sections[ename]) || {};
+      const lb = (typeof esnap._tab_label === "string" && esnap._tab_label) ? esnap._tab_label : (ename === "review" ? "Peer Review" : (ename[0].toUpperCase() + ename.slice(1)));
+      const cnt = (typeof esnap._tab_badge === "string" && esnap._tab_badge) ? esnap._tab_badge : (evs.length || "");
+      return { type: "ext", id: ename, lb, cnt, primary: Boolean(esnap._tab_primary) };
+    });
+    const primaryExtTabs = extTabs.filter(t => t.primary);
+    const otherExtTabs = extTabs.filter(t => !t.primary);
 
     const tabs = [
+      ...primaryExtTabs,
       { type: "overview", lb: "Overview", cnt: "" },
       ...(ui.hasUI ? [{ type: "review", lb: "Review", cnt: reviewCnt, dot: reviewDot }] : []),
       { type: "issues", lb: "Issues", cnt: M.issues.size || "" },
@@ -1353,9 +1367,7 @@ button.drow:hover { background: var(--hover); }
       { type: "messages", lb: "Messages", cnt: M.allMessages.length || "" },
       { type: "agents", lb: "Agents", cnt: M.visibleAgents.length },
       { type: "metrics", lb: "Metrics", cnt: fmtUsd(M.totals.usd) },
-      ...extraExts.map(([ename, evs]) => ({
-        type: "ext", id: ename, lb: ename === "review" ? "Peer Review" : (ename[0].toUpperCase() + ename.slice(1)), cnt: evs.length || "",
-      })),
+      ...otherExtTabs,
     ];
     $("#tabs").innerHTML = tabs.map(t => {
       const active = S.route.type === t.type && (t.id === undefined || S.route.id === t.id);
@@ -2923,9 +2935,48 @@ button.drow:hover { background: var(--hover); }
     }
   }
 
+  let activeExtUiUrl = null;
+  function syncExtAppFrame(frame) {
+    if (!frame || !frame.contentWindow) return;
+    const theme = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    try {
+      frame.contentWindow.postMessage({
+        type: "swarmory:sync", theme, token: S.token || "",
+        tick: (S.meta && S.meta.tick) || 0, last_seq: S.lastSeq || 0,
+        ended: Boolean(S.meta && S.meta.ended), eff_t: lastModel ? lastModel.effT : S.tMax,
+      }, location.origin);
+    } catch {}
+  }
+  window.addEventListener("message", ev => {
+    if (ev.origin !== location.origin || !ev.data || ev.data.type !== "swarmory:nav") return;
+    const d = ev.data;
+    if (d.commit) openCommitDrawer(String(d.commit));
+    else if (d.issue && lastModel) openIssueDrawer(String(d.issue), lastModel);
+    else if (d.agent) go({ type: "agent", id: String(d.agent) });
+    else if (d.channel) go({ type: "channel", id: String(d.channel) });
+    else if (d.route) go({ type: String(d.route), id: d.id ? String(d.id) : undefined });
+  });
+
   function renderExtension(M, name) {
     if (name === "ui") { renderReview(M); return; }
     const snap = (M.sections && M.sections[name]) || null;
+    if (snap && typeof snap._ui_url === "string" && snap._ui_url.startsWith("/ext/")) {
+      $("#subhead").hidden = true;
+      $("#headMain").innerHTML = "";
+      $("#headRight").innerHTML = "";
+      const existing = activeExtUiUrl === snap._ui_url ? $("#extAppFrame") : null;
+      if (existing) {
+        syncExtAppFrame(existing);
+        return;
+      }
+      activeExtUiUrl = snap._ui_url;
+      activePageFrameKey = null;
+      $("#pane").innerHTML = `<iframe id="extAppFrame" src="${esc(snap._ui_url)}" style="width:100%;height:100%;border:0;display:block;background:var(--bg)"></iframe>`;
+      const frame = $("#extAppFrame");
+      if (frame) frame.addEventListener("load", () => syncExtAppFrame(frame));
+      return;
+    }
+    activeExtUiUrl = null;
     const evs = M.extEvents.get(name) || [];
     const titleLbl = name === "review" ? "Peer Review" : (name ? name[0].toUpperCase() + name.slice(1) : name);
     $("#headMain").innerHTML = `<h1>${esc(titleLbl)}</h1><span class="hsub">${evs.length} event${evs.length === 1 ? "" : "s"} up to ${fmtRel(M.effT)}</span>`;
@@ -3070,6 +3121,7 @@ button.drow:hover { background: var(--hover); }
     renderTimeline(M);
 
     const rt = S.route.type;
+    if (rt !== "ext") activeExtUiUrl = null;
     $("#subhead").hidden = (rt === "review");
     if (rt === "overview") {
       renderOverview(M);
@@ -3241,6 +3293,9 @@ button.drow:hover { background: var(--hover); }
         ]);
         S.brief = br.text || "";
         S.commitsData = cm;
+        const secs = (summary && summary.sections) || {};
+        const primaryExt = Object.keys(secs).find(k => secs[k] && typeof secs[k] === "object" && secs[k]._tab_primary);
+        if (primaryExt && S.route.type === "overview") S.route = { type: "ext", id: primaryExt };
       } else if (meta.has_git) {
         S.commitsData = await api("/api/commits?limit=500").catch(() => S.commitsData);
       }

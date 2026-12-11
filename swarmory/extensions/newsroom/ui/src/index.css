@@ -1,0 +1,203 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --bg: #ffffff;
+  --surface: #f9f9f8;
+  --surface-2: #f3f3f0;
+  --code-bg: #f6f6f4;
+  --line: #e6e6e2;
+  --line-subtle: #efefec;
+
+  --ink: #141518;
+  --ink-2: #3d4049;
+  --ink-3: #6c707c;
+
+  --hover: rgba(20, 21, 24, 0.035);
+  --accent: #2f44d4;
+  --accent-soft: rgba(47, 68, 212, 0.08);
+  --accent-ink: #2638b8;
+  --on-accent: #ffffff;
+
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.08);
+  --ok-line: rgba(21, 128, 61, 0.24);
+
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.09);
+  --warn-line: rgba(180, 83, 9, 0.25);
+
+  --bad: #b91c1c;
+  --bad-soft: rgba(185, 28, 28, 0.08);
+  --bad-line: rgba(185, 28, 28, 0.24);
+
+  --drawer-shadow: -8px 0 32px rgba(20, 21, 24, 0.08);
+
+  --p0: #3d4bdb;
+  --p1: #0f7b6c;
+  --p2: #b83b66;
+  --p3: #9e6210;
+  --p4: #6b4ac2;
+  --p5: #176fa3;
+  --p6: #3d751b;
+  --p7: #b54722;
+  --human: #4b4e57;
+  --on-av: #ffffff;
+
+  --sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"],
+:root.dark {
+  --bg: #141518;
+  --surface: #1a1b20;
+  --surface-2: #212329;
+  --code-bg: #1b1d22;
+  --line: #2a2c34;
+  --line-subtle: #22242b;
+
+  --ink: #ededef;
+  --ink-2: #b9bcc6;
+  --ink-3: #838794;
+
+  --hover: rgba(255, 255, 255, 0.04);
+  --accent: #8b96f5;
+  --accent-soft: rgba(139, 150, 245, 0.14);
+  --accent-ink: #a8b1fa;
+  --on-accent: #101224;
+
+  --ok: #4cc38a;
+  --ok-soft: rgba(76, 195, 138, 0.12);
+  --ok-line: rgba(76, 195, 138, 0.3);
+
+  --warn: #e5a93c;
+  --warn-soft: rgba(229, 169, 60, 0.13);
+  --warn-line: rgba(229, 169, 60, 0.3);
+
+  --bad: #ea7b74;
+  --bad-soft: rgba(234, 123, 116, 0.12);
+  --bad-line: rgba(234, 123, 116, 0.3);
+
+  --drawer-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+
+  --p0: #7c89f0;
+  --p1: #35b8a6;
+  --p2: #de6f96;
+  --p3: #d69c3e;
+  --p4: #a384ea;
+  --p5: #52b0e6;
+  --p6: #7eba59;
+  --p7: #e5835c;
+  --human: #8b8f9c;
+  --on-av: #121318;
+
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141518;
+    --surface: #1a1b20;
+    --surface-2: #212329;
+    --code-bg: #1b1d22;
+    --line: #2a2c34;
+    --line-subtle: #22242b;
+
+    --ink: #ededef;
+    --ink-2: #b9bcc6;
+    --ink-3: #838794;
+
+    --hover: rgba(255, 255, 255, 0.04);
+    --accent: #8b96f5;
+    --accent-soft: rgba(139, 150, 245, 0.14);
+    --accent-ink: #a8b1fa;
+    --on-accent: #101224;
+
+    --ok: #4cc38a;
+    --ok-soft: rgba(76, 195, 138, 0.12);
+    --ok-line: rgba(76, 195, 138, 0.3);
+
+    --warn: #e5a93c;
+    --warn-soft: rgba(229, 169, 60, 0.13);
+    --warn-line: rgba(229, 169, 60, 0.3);
+
+    --bad: #ea7b74;
+    --bad-soft: rgba(234, 123, 116, 0.12);
+    --bad-line: rgba(234, 123, 116, 0.3);
+
+    --drawer-shadow: -12px 0 40px rgba(0, 0, 0, 0.45);
+    --human: #8b8f9c;
+    --on-av: #121318;
+
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+body {
+  overflow: hidden;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--mono);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
+}

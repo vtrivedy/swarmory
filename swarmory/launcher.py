@@ -394,6 +394,18 @@ class AsyncLauncher:
         ext = self.rt.exts.by_name.get("compute")
         return dict(ext.resources_for(name) or {}) if ext is not None and callable(getattr(ext, "resources_for", None)) else {}
 
+    def _epilogue_agents(self) -> tuple[set[str], float]:
+        agents: set[str] = set()
+        max_sec = 0.0
+        for ext in self.rt.exts.list:
+            fn = getattr(ext, "epilogue_agents", None)
+            if callable(fn):
+                agents.update(str(a) for a in (fn(self.rt) or ()))
+            sfn = getattr(ext, "epilogue_seconds", None)
+            if callable(sfn):
+                max_sec = max(max_sec, float(sfn(self.rt) or 0.0))
+        return agents, max_sec
+
     def build_agent_spec(
         self,
         agent: dict[str, Any],
@@ -404,7 +416,10 @@ class AsyncLauncher:
         name = agent["name"]
         gen = int(self.rt.sessions.get(name, 1))
         has_git = "git" in self.rt.exts.by_name
-        deadline = time.time() + float(self.run_timeout_seconds or 3600.0)
+        ep_agents, ep_sec = self._epilogue_agents()
+        boot_pad = 180.0 if self.sandbox.kind != "local" else 0.0
+        extra_pad = (ep_sec + 60.0) if (name in ep_agents and ep_sec > 0) else 0.0
+        deadline = time.time() + float(self.run_timeout_seconds or 3600.0) + boot_pad + extra_pad
         compute_overrides = self._compute_overrides(name)
         if self.sandbox.kind != "local":
             adir = self.agents_root / name
@@ -429,6 +444,8 @@ class AsyncLauncher:
             HOME=str(adir / "home"), SWARMORY_DIR=str(adir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
+        if not has_git and (raw_seed := self.rt.config.get("seed_path")) and Path(str(raw_seed)).is_dir():
+            local_env.setdefault("SWARMORY_WORKDIR", str(Path(str(raw_seed)).resolve()))
         check_agent_env(local_env, extra_forbidden=forbidden_env)
         cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
         spec: dict[str, Any] = {
@@ -605,14 +622,28 @@ class AsyncLauncher:
                     pass
             await self._stop_all_locked()
 
+    async def _run_extension_epilogues(self) -> None:
+        ep_exts = [ext for ext in self.rt.exts.list if callable(getattr(ext, "run_epilogue", None))]
+        if not ep_exts:
+            return
+        ep_agents, _ = self._epilogue_agents()
+        non_ep = [n for n in list(self.sandbox_ids) if n not in ep_agents]
+        if non_ep:
+            await asyncio.gather(*(self.stop_agent(n) for n in non_ep), return_exceptions=True)
+        for ext in ep_exts:
+            try:
+                await ext.run_epilogue(self, self.rt)
+            except Exception:
+                logger.exception("extension %s run_epilogue failed", getattr(ext, "name", ext))
+
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
-        deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
         tick_interval = float(self.rt.tick_cfg.get("interval_seconds", 30))
         last_tick = time.monotonic()
         last_seen_tick = self.rt.tick
         try:
             await self.start_waves()
+            deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
             while not self.rt.ended and not self._stop_event.is_set():
                 await asyncio.sleep(self.reconcile_interval)
                 if self.rt.tick != last_seen_tick:
@@ -628,6 +659,7 @@ class AsyncLauncher:
                     self.rt.end("completed")
                     break
                 if deadline is not None and time.monotonic() >= deadline:
+                    await self._run_extension_epilogues()
                     self.rt.end("timeout")
                     break
         finally:

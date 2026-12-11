@@ -1,7 +1,7 @@
 """Thin Modal cloud control plane: deploys disjoint server and proxy ASGI functions with Harbor agents."""
 from __future__ import annotations
 
-import asyncio, contextlib, json, logging, os, re, secrets, shutil, subprocess, sys, tempfile, time
+import asyncio, contextlib, inspect, json, logging, os, re, secrets, shutil, subprocess, sys, tempfile, time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +14,26 @@ BACKUP_DIR, WORK_DIR = "/data", "/tmp/swarmory-work"
 DEFAULT_MODAL_MAX_INPUTS, MAX_MODAL_INPUTS = 500, 1000
 SERVER_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}
 PROXY_SIZE = {"cpu": (0.5, 2.0), "memory": (512, 1024)}
+
+
+def _extension_epilogue_seconds(entry: dict[str, Any]) -> float:
+    """Resolve an extension's epilogue budget, respecting explicit 0 and falling back to built-in defaults."""
+    if "epilogue_seconds" in entry and entry["epilogue_seconds"] is not None:
+        return max(0.0, float(entry["epilogue_seconds"]))
+    use = entry.get("use")
+    if not isinstance(use, str) or not use:
+        return 0.0
+    from swarmory.registry import get_extensions_registry
+    target = get_extensions_registry().get(use)
+    if target is None or not callable(target):
+        return 0.0
+    try:
+        param = inspect.signature(target).parameters.get("epilogue_seconds")
+    except (TypeError, ValueError):
+        return 0.0
+    if param is not None and isinstance(param.default, (int, float)):
+        return max(0.0, float(param.default))
+    return 0.0
 
 
 def resolve_modal_max_inputs(env: dict[str, str] | None = None, *, limit: int | None = None) -> int:
@@ -65,7 +85,7 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
 
 def _bake_swarmory(image: Any, package_dir: Path | None = None) -> Any:
     pkg = Path(package_dir) if package_dir else PACKAGE_DIR
-    image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__"])
+    image = image.add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__", "**/node_modules"])
     if kits := next((p for p in (pkg.parent / "kits", pkg / "kits") if p.is_dir()), None):
         image = image.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return image.run_commands(CLI_SHIM_CMD).env({"PYTHONPATH": CODE_DIR})
@@ -176,8 +196,12 @@ def server_asgi_app() -> Any:
                 elif boot.get("seed_path"): rt.config["seed_path"] = str(boot["seed_path"])
 
             async def _run_and_stop() -> None:
-                try: await launcher.run(timeout_seconds=timeout_s)
-                except asyncio.CancelledError: pass
+                try:
+                    await launcher.run(timeout_seconds=timeout_s)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("auto-launch runner failed")
                 await app.state.server_runtime.stop_extensions("completed" if rt.ended else "shutdown")
 
             async with orig_lifespan(app):
@@ -218,12 +242,12 @@ def create_modal_app(
 
     proxy = app.function(
         image=proxy_image(package_dir, modal_mod=m), secrets=[p_sec], cpu=PROXY_SIZE["cpu"],
-        memory=PROXY_SIZE["memory"], max_containers=1 if subscription else 4, name="proxy",
+        memory=PROXY_SIZE["memory"], max_containers=1 if subscription else 4, timeout=900, name="proxy",
     )(p_target)
 
     server = app.function(
         image=server_image(package_dir, modal_mod=m, sandbox=sandbox), secrets=[s_sec], volumes={BACKUP_DIR: vol},
-        cpu=SERVER_SIZE["cpu"], memory=SERVER_SIZE["memory"], max_containers=1, scaledown_window=300, name="server",
+        cpu=SERVER_SIZE["cpu"], memory=SERVER_SIZE["memory"], max_containers=1, scaledown_window=300, timeout=600, name="server",
     )(s_target)
 
     return {"app": app, "volume": vol, "proxy": proxy, "server": server}
@@ -316,6 +340,7 @@ async def run_modal_swarm(
     subscription: bool = False, upstream_proxy: str | None = None, seconds: float = 600.0,
     app_name: str | None = None, volume_name: str | None = None, keep_remote: bool = False,
     poll_interval: float = 5.0, on_status: Callable[[dict[str, Any]], None] | None = None,
+    boot_pad_seconds: float | None = None,
     modal_mod: Any = None, http_client: Any = None,
 ) -> dict[str, Any]:
     """Deploy disjoint Modal server and proxy functions, run Harbor agents inside server lifespan, and export results."""
@@ -340,6 +365,7 @@ async def run_modal_swarm(
         with contextlib.suppress(Exception):
             tid, tsec = m.config.config.get("token_id"), m.config.config.get("token_secret")
             if tid and tsec: server_env.update(MODAL_TOKEN_ID=str(tid), MODAL_TOKEN_SECRET=str(tsec))
+    server_env["MODAL_IMAGE_BUILDER_VERSION"] = str(host_env.get("MODAL_IMAGE_BUILDER_VERSION") or "2025.06")
     base_proxy_env = {
         **split["proxy"], "SWARMORY_PROXY_AUTH": run_secrets["proxy"], "SWARMORY_RUN_ID": run_id,
         "SWARMORY_SUBSCRIPTION": "1" if subscription else "0", **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}),
@@ -371,7 +397,9 @@ async def run_modal_swarm(
             client = http_client if http_client is not None else await stack.enter_async_context(httpx.AsyncClient(timeout=30.0))
             await _wait_healthz(client, server_url, "server"); await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
-            deadline, stop_reason = time.monotonic() + float(seconds) + 30.0, "timeout"
+            epilogue_pad = max((_extension_epilogue_seconds(e) for e in (run_cfg.get("extension") or ()) if isinstance(e, dict)), default=0.0)
+            boot_pad = float(boot_pad_seconds) if boot_pad_seconds is not None else (180.0 if modal_mod is None else 0.0)
+            deadline, stop_reason = time.monotonic() + float(seconds) + boot_pad + epilogue_pad + 30.0, "timeout"
             while time.monotonic() < deadline:
                 await asyncio.sleep(poll_interval)
                 try: st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)

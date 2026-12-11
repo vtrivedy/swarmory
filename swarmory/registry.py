@@ -81,6 +81,21 @@ def load_object(spec: str, base_dir: Path | None = None) -> tuple[Any, str]:
     return obj, _ast_hash_obj(obj)
 
 
+def instantiate_builtin_extension(cls: type, cfg: dict[str, Any], **extra: Any) -> Any:
+    """Instantiate a built-in extension from config, passing only parameters its constructor declares."""
+    raw = {k: v for k, v in cfg.items() if k != "use"}
+    raw.update(extra)
+    sig = inspect.signature(cls)
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_var_kw:
+        return cls(**raw)
+    allowed = {
+        name for name, p in sig.parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return cls(**{k: v for k, v in raw.items() if k in allowed})
+
+
 def load_extension(
     entry: dict[str, Any],
     base_dir: Path | None = None,

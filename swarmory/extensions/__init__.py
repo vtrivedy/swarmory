@@ -8,10 +8,12 @@ from .git import GitExtension
 from .isolate import IsolateExtension
 from .issues import IssuesExtension
 from .jobs import JobsExtension
+from .newsroom import NewsroomExtension
 from .ui import UIExtension
 from .review import ReviewExtension
 from .stagger import StaggerExtension
 from .stall import StallExtension
+from .sync_workdir import SyncWorkdirExtension
 from .verify import VerifyExtension
 from .view import (
     RunView,
@@ -38,8 +40,10 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "verify": VerifyExtension,
     "isolate": IsolateExtension,
     "ui": UIExtension,
+    "newsroom": NewsroomExtension,
     "compute": ComputeExtension,
     "fork_flush": ForkFlushExtension,
+    "sync_workdir": SyncWorkdirExtension,
 }
 
 EXTENSIONS = BUILTIN_EXTENSIONS
@@ -53,9 +57,11 @@ __all__ = [
     "IssuesExtension",
     "GitExtension",
     "JobsExtension",
+    "NewsroomExtension",
     "UIExtension",
     "ReviewExtension",
     "StallExtension",
+    "SyncWorkdirExtension",
     "WakeExtension",
     "StaggerExtension",
     "WinddownExtension",

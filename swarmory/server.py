@@ -264,6 +264,30 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
             budget_changed = cur_budget != start_budget
             if (res["events"] and (res.get("wake", True) or res.get("has_more"))) or res["status"] in ("ended", "paused", "removed") or ((was_budget_spent or was_wait) and res["status"] == "ok") or budget_changed or wait <= 0 or left <= 0:
                 res["budget"] = cur_budget
+                if res.get("status") == "ok" and (res.get("wake", True) or after == 0):
+                    ctx_parts: list[str] = []
+                    v_ctx: Any = None
+                    for ext in runtime.exts.list:
+                        async_fn = getattr(ext, "async_inbox_context", None)
+                        sync_fn = getattr(ext, "inbox_context", None)
+                        if not callable(async_fn) and not callable(sync_fn):
+                            continue
+                        if v_ctx is None:
+                            v_ctx = runtime.view(viewer_agent=agent)
+                        try:
+                            if callable(async_fn):
+                                chunk = await async_fn(agent, v_ctx)
+                            else:
+                                def _run_sync(f=sync_fn, a=agent, v=v_ctx):
+                                    with runtime.lock:
+                                        return f(a, v)
+                                chunk = await asyncio.to_thread(_run_sync)
+                            if chunk and str(chunk).strip():
+                                ctx_parts.append(str(chunk).strip())
+                        except Exception:
+                            logger.exception("extension %s inbox_context failed", getattr(ext, "name", ext))
+                    if ctx_parts:
+                        res["context"] = "\n\n".join(ctx_parts)
                 return JSONResponse(res)
             was_budget_spent = was_budget_spent or (res["status"] == "budget_spent")
             was_wait = was_wait or (res["status"] == "wait")
@@ -297,7 +321,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         ai = srt.auth_agent(req)
         v = runtime.view(viewer_agent=ai["name"])
         vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
-        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents)
+        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents, view=v)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_brief_md(req: Request) -> Response:

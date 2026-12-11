@@ -143,7 +143,7 @@ class ViewerState:
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
             state = "paused" if (pw > 0 and rt.agent_states.get(name) != "removed") else rt.agent_states.get(name, "waiting")
             agents_out.append({
-                "name": name, "team": info.get("team", "default"), "model": info.get("model", ""),
+                "name": name, "team": info.get("team", "default"), "role": info.get("role"), "model": info.get("model", ""),
                 "harness": info.get("harness", ""), "state": state, "turn": rt.display_turn(name),
                 "usd": rt.budgets.spent_of(f"agent/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{name}", "tokens")),
                 "heartbeat_age_s": round(now_wall - hb, 1) if hb else None, "paused_wait_s": round(pw, 1) if pw > 0 else 0.0,
@@ -174,7 +174,7 @@ class ViewerState:
         for name, i in sorted(f["agents"].items()):
             state, wait_s = effective_agent_state(i, now)
             agents_out.append({
-                "name": name, "team": i["team"], "model": i["model"], "harness": i["harness"],
+                "name": name, "team": i["team"], "role": i.get("role"), "model": i["model"], "harness": i["harness"],
                 "state": state, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                 "heartbeat_age_s": None, "paused_wait_s": wait_s,
             })
@@ -417,7 +417,25 @@ def viewer_routes(state: ViewerState) -> list[Route]:
         s = state.summary()
         return {"tick": s["tick"], "last_seq": s["last_seq"], "ended": s["ended"], "agents": [x["name"] for x in s["agents"]], "teams": s.get("teams", ["default"]), "sections": s["sections"]}
 
+    extra_routes: list[Route] = []
+    if state.runtime is not None:
+        for ext in state.runtime.exts.list:
+            if callable(fn := getattr(ext, "viewer_routes", None)):
+                extra_routes.extend(fn(state) or ())
+    else:
+        from swarmory.extensions import BUILTIN_EXTENSIONS
+        from swarmory.registry import instantiate_builtin_extension
+        cfg = load_run_config(state.run_dir)
+        for ecfg in (cfg.get("extension") or ()):
+            if not isinstance(ecfg, dict) or not ecfg.get("use"):
+                continue
+            cls = BUILTIN_EXTENSIONS.get(str(ecfg["use"]))
+            if cls is not None and callable(getattr(cls, "viewer_routes", None)):
+                inst = instantiate_builtin_extension(cls, ecfg)
+                extra_routes.extend(inst.viewer_routes(state) or ())
+
     return [
+        *extra_routes,
         Route("/", handle_index, methods=["GET"]),
         Route("/api/meta", _get(lambda r: state.meta(r)), methods=["GET"]),
         Route("/api/brief", _get(lambda _r: {"text": state.brief_text()}), methods=["GET"]),

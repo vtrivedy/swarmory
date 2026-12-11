@@ -1,4 +1,5 @@
 """Unified read-only SQLite event reader & offline state folder shared by CLI, Viewer, and Tools."""
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -117,14 +118,18 @@ class _OfflineRunView:
     viewer_agent: str | None = None
     viewer_team: str | None = None
 
-    def __init__(self, agents: dict[str, dict[str, Any]], teams: set[str], *, now: float, isolated: bool, heartbeats: dict[str, float], exts: dict[str, Any]) -> None:
+    def __init__(self, agents: dict[str, dict[str, Any]], teams: set[str], *, now: float, isolated: bool, heartbeats: dict[str, float], exts: dict[str, Any], folder: Path | None = None) -> None:
         self._agents, self.agents, self.teams = agents, tuple(sorted(agents)), tuple(sorted(teams))
         self.now, self.is_isolated, self._heartbeats, self._exts = now, isolated, heartbeats, exts
+        self.folder = folder
+        self.ext_names: tuple[str, ...] = tuple(exts.keys())
 
     def team(self, agent: str) -> str: return str(self._agents[agent].get("team", "default"))
+    def agent_role(self, agent: str) -> str: return str((self._agents.get(agent) or {}).get("role") or "")
     def last_heartbeat(self, agent: str) -> float | None: return self._heartbeats.get(agent)
     def has_ext(self, name: str) -> bool: return name in self._exts
     def ext(self, name: str) -> Any: return self._exts.get(name)
+    def locked(self) -> Any: return contextlib.nullcontext()
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, Any]:
@@ -146,6 +151,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     channels_ext = ChannelsExtension(
         history_limit=int(ch_cfg.get("history_limit", 50)),
         general_wakes_all=bool(ch_cfg.get("general_wakes_all", False)),
+        allow_dms=bool(ch_cfg.get("allow_dms", False)),
     )
     issues_ext = IssuesExtension(lease_seconds=float(iss_cfg.get("lease_seconds", 300.0)))
     store_dir = run / "store.git"
@@ -164,11 +170,23 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         ff_kw = {k: v for k, v in ff_cfg.items() if k in ("triggers", "branch_frac", "fanout_frac", "fork", "flush", "selector", "judge_model", "rubric", "trunk")}
         ff_ext = ForkFlushExtension(**ff_kw)
         fold_exts["fork_flush"] = ff_ext
+    extra_replay_exts: list[Any] = []
+    from swarmory.extensions import BUILTIN_EXTENSIONS
+    from swarmory.registry import instantiate_builtin_extension
+    for ename, ecfg in ext_cfgs.items():
+        if ename in fold_exts:
+            continue
+        cls = BUILTIN_EXTENSIONS.get(ename)
+        if cls is not None and getattr(cls, "offline_replay", False):
+            inst = instantiate_builtin_extension(cls, ecfg, store_path=store_dir if store_dir.is_dir() else None)
+            fold_exts[ename] = inst
+            extra_replay_exts.append(inst)
     agents: dict[str, dict[str, Any]] = {}
     teams: set[str] = {t["name"] for t in (cfg.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
     heartbeats: dict[str, float] = {}
     limits: dict[str, dict[str, float]] = {"run": {k: float(v) for k, v in (cfg.get("budget") or {}).items() if isinstance(v, (int, float))}}
     spent, tips = {"usd": 0.0, "tokens": 0, "unpriced": 0}, {}
+    token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
     tick, ended, end_reason, run_id, config_hash = 0, False, None, cfg.get("run_id") or run.name, cfg.get("config_hash", "")
     lands = pushes = conflicts = messages = broadcasts = turns = 0
     speakers, scores, best_score, cutoff_seq, last_ts = set(), [], {}, None, None
@@ -178,7 +196,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
     def _add_agent(a: dict[str, Any], ts: float) -> None:
         tm = a.get("team", "default")
         teams.add(tm)
-        agents[a["name"]] = {"name": a["name"], "team": tm, "model": a.get("model", ""), "harness": a.get("harness", ""),
+        agents[a["name"]] = {"name": a["name"], "team": tm, "role": a.get("role"), "model": a.get("model", ""), "harness": a.get("harness", ""),
                              "state": "waiting", "turn": 0, "usd": 0.0, "tokens": 0, "unpriced": 0, "paused_until": 0.0, "last_error": None, "last_act_ts": ts}
 
     def _touch(an: str, ts: float, *, clear_error: bool = True) -> None:
@@ -199,6 +217,10 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
                 break
             spent["usd"], toks = round(nxt, 6), int(b.get("tokens") or 0)
             spent["tokens"] += toks
+            if isinstance(u := b.get("usage"), dict):
+                for uk in token_usage:
+                    if isinstance(uval := u.get(uk), (int, float)) and not isinstance(uval, bool):
+                        token_usage[uk] += int(uval)
             if is_unpriced:
                 spent["unpriced"] += 1
             if (an := b.get("agent")) in agents:
@@ -279,6 +301,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         isolated=is_isolated(cfg),
         heartbeats=heartbeats,
         exts=fold_exts,
+        folder=run,
     )
     sections: dict[str, Any] = {
         "channels": channels_ext.read_state({}, view),
@@ -293,10 +316,13 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None) -> dict[str, 
         sections["verify"] = verify_ext.read_state({}, view)
     if ff_ext is not None:
         sections["fork_flush"] = ff_ext.read_state({}, view)
+    for ext in extra_replay_exts:
+        if snap := ext.read_state({}, view):
+            sections[ext.name] = snap
     return {
         "run_id": run_id, "config_hash": config_hash, "tick": tick, "ended": ended, "end_reason": end_reason, "last_seq": last_seq,
         "isolated": is_isolated(cfg), "has_git": store_dir.is_dir(),
-        "spent": spent, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents,
+        "spent": spent, "token_usage": token_usage, "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents,
         "turns": turns, "messages": messages, "broadcasts": broadcasts, "active_speakers": speakers,
         "scores": scores, "best_score": best_score, "cutoff_seq": cutoff_seq,
         "git_summary": {"tips": tips, "lands": lands, "pushes": pushes, "conflicts": conflicts},

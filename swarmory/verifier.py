@@ -302,6 +302,13 @@ async def verify_commit(
             env_factory=env_factory,
         )
         await env.start(force_build=False)
+        from harbor.models.trial.paths import EnvironmentPaths
+
+        ver_dir = str(EnvironmentPaths.for_os(getattr(env, "os", None)).verifier_dir)
+        if hasattr(env, "ensure_dirs"):
+            await env.ensure_dirs([ver_dir], chmod=True)
+        else:
+            await env.exec(f"mkdir -p -- {shlex.quote(ver_dir)} && chmod 777 -- {shlex.quote(ver_dir)}", user="root", timeout_sec=15)
         if task.config.verifier.user is not None:
             env.default_user = task.config.verifier.user
         workdir = await _resolve_container_workdir(env, env_dir, workdir)

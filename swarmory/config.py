@@ -384,7 +384,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         p = f"design.agent[{i}]"
         _strict(
             a,
-            {"name", "team", "count", "harness", "model", "provider", "role", "actions",
+            {"name", "team", "count", "harness", "model", "provider", "role", "read_only", "actions",
              "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources"},
             set(),
             p,
@@ -422,7 +422,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
             agent_args = {k: list(v) if isinstance(v, list) else v for k, v in norm_args.items()}
             agent = {"name": name, "team": tm, "branch": branch, "actions": a.get("actions"),
                      "budget": dict(a.get("budget") or {}), "args": agent_args}
-            for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
+            for k in ("harness", "model", "provider", "role", "read_only", "cmd", "resume", "setup", "private_prompt"):
                 if k in a:
                     agent[k] = a[k]
             if resources is not None:

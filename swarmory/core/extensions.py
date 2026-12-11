@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+from pathlib import Path
 import time
 from typing import Any, Protocol, runtime_checkable
 
@@ -153,6 +154,18 @@ class BaseExtension:
     def read_state(self, params: dict[str, Any], view: "RunView") -> dict[str, Any]:
         return {}
 
+    def guide_section(self, agent: dict[str, Any], view: "RunView | None") -> str | None:
+        """Optional Markdown section appended to an agent's guide."""
+        return None
+
+    def inbox_context(self, agent: str, view: "RunView") -> str | None:
+        """Optional Markdown context injected into an agent's turn inbox."""
+        return None
+
+    def room_summary(self, view: "RunView") -> dict[str, Any] | None:
+        """Optional compact ground-truth summary exposed to observer extensions."""
+        return None
+
 
 class RunView:
     """Read-only, team-isolation-enforced window into Runtime state."""
@@ -172,7 +185,10 @@ class RunView:
         self.now: float = time.time() if now is None else float(now)
         self.started_at: float = rt.started_at
         self.last_seq: int = rt.log.last_seq()
+        self.ended: bool = bool(rt.ended)
+        self.folder: Path = Path(rt.folder)
         self.is_isolated: bool = rt.isolated
+        self.ext_names: tuple[str, ...] = tuple(rt.exts.by_name.keys())
         self.agents: tuple[str, ...] = tuple(
             sorted(a for a, info in rt.agents.items() if viewer_team is None or info["team"] == viewer_team)
         )
@@ -210,6 +226,58 @@ class RunView:
 
     def agent_state(self, agent: str) -> str:
         return self._rt.agent_states.get(self._check_agent(agent)["name"], "waiting")
+
+    def agent_role(self, agent: str) -> str:
+        return str(self._check_agent(agent).get("role") or "")
+
+    def display_turn(self, agent: str) -> int:
+        name = self._check_agent(agent)["name"]
+        fn = getattr(self._rt, "display_turn", None)
+        return int(fn(name)) if callable(fn) else int(self._rt.turns.get(name, 0))
+
+    def locked(self) -> Any:
+        """Return the runtime re-entrant lock for taking consistent read snapshots."""
+        return self._rt.lock
+
+    def iter_events(self, *, after: int = 0, limit: int = 5000) -> list[Event]:
+        if self.viewer_team is None and self.viewer_agent is None:
+            return list(self._rt.log.iter_events(after=after, limit=limit))
+        if limit <= 0:
+            return []
+        all_agents = self._rt.agents
+        if self.viewer_agent is not None:
+            team = self.viewer_team if self.viewer_team is not None else all_agents[self.viewer_agent]["team"]
+            topics: tuple[str, ...] = (
+                (f"team:{team}", f"agent:{self.viewer_agent}")
+                if self.is_isolated
+                else ("all", f"team:{team}", f"agent:{self.viewer_agent}")
+            )
+            allowed_to: set[str | None] = {None, "all", team, self.viewer_agent}
+        else:
+            assert self.viewer_team is not None
+            base = (f"team:{self.viewer_team}", *(f"agent:{a}" for a in self.agents))
+            topics = base if self.is_isolated else ("all", *base)
+            allowed_to = set()
+
+        raw = self._rt.log.iter_topic_events(topics, after=after, limit=None)
+        out: list[Event] = []
+        for ev in raw:
+            if ev.kind in INTERNAL_KINDS:
+                continue
+            if ev.kind == "verify.score" and ev.body.get("private"):
+                continue
+            if self.viewer_team is not None:
+                if ev.team is not None and ev.team != self.viewer_team:
+                    continue
+                if ev.by in all_agents and all_agents[ev.by]["team"] != self.viewer_team:
+                    continue
+            if self.viewer_agent is not None:
+                if ev.to not in allowed_to and ev.by != self.viewer_agent:
+                    continue
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
 
     def is_parked(self, agent: str) -> bool:
         return self._rt.exts.wake_at(self._check_agent(agent)["name"], 1, self) is None
