@@ -596,13 +596,13 @@ class AgentWorker:
         hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.agent}", daemon=True)
         hb_t.start()
         deferred_events: list[dict[str, Any]] = []
-        stagger_wait = False
+        wait_poll = False
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
             while self.left() > 0:
                 if pending_turn is None:
-                    poll_wait = 0.0 if (not budget_blocked and not self.started() and not stagger_wait) else min(25.0, max(0.1, self.left()))
+                    poll_wait = 0.0 if (not budget_blocked and not self.started() and not wait_poll) else min(25.0, max(0.1, self.left()))
                     res = self.client.deliver(wait=poll_wait)
                     st = res.get("status")
                     if st in ("ended", "removed"):
@@ -632,10 +632,10 @@ class AgentWorker:
                         if "budget" in res:
                             last_budget = res.get("budget")
                         if st != "ok":
-                            stagger_wait = st == "wait"
+                            wait_poll = st == "wait"
                             continue
 
-                    stagger_wait = False
+                    wait_poll = False
                     evs = list(res.get("events") or [])
                     if not self.started():
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)

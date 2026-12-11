@@ -19,26 +19,6 @@ from .base import SandboxError, check_agent_env, validate_net
 logger = logging.getLogger(__name__)
 
 
-def extract_tree(store_path: Path, tree: str) -> Path:
-    """Extract a git tree into a fresh temporary directory with safe permissions."""
-    from swarmory.gitutil import extract_tree_to_dir
-
-    folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
-    os.chmod(folder, 0o755)
-    try:
-        extract_tree_to_dir(store_path, tree, folder)
-    except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-    for root, dirs, files in os.walk(folder):
-        for d in dirs:
-            os.chmod(os.path.join(root, d), 0o755)
-        for f in files:
-            fp = os.path.join(root, f)
-            os.chmod(fp, 0o755 if os.stat(fp).st_mode & 0o111 else 0o644)
-    return folder
-
-
 class LocalSandbox:
     """Local subprocess sandbox for zero-Docker runs, pytest, and swarmory check."""
 

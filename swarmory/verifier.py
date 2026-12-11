@@ -23,12 +23,11 @@ import tempfile
 import time
 from typing import Any
 
-from swarmory.gitutil import extract_tree_to_dir, run_git
+from swarmory.gitutil import GIT_ENV, extract_tree_to_dir, run_git
 from swarmory.paths import check_path
 from swarmory.sandboxes.harbor import _create_trial_env, _resolve_container_workdir, read_task_toml
-from swarmory.sandboxes.local import LocalSandbox, extract_tree
+from swarmory.sandboxes.local import LocalSandbox
 
-GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_STDOUT_BYTES = 16384
 logger = logging.getLogger(__name__)
 
@@ -372,25 +371,19 @@ async def verify_cmd_commit(
     owns_sb = sandbox is None
     sb: Any = sandbox
     try:
-        folder = await asyncio.to_thread(extract_tree, Path(store_path), tree_sha)
+        folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
+        os.chmod(folder, 0o755)
+        await asyncio.to_thread(extract_tree_to_dir, Path(store_path), tree_sha, folder)
         if sb is None:
-            if sandbox_kind == "local":
-                sb = LocalSandbox()
-            else:
-                sb = make_sandbox(
-                    sandbox_kind,
-                    sandbox_cfg=sandbox_cfg,
-                    **({"task_dir": task_dir} if task_dir is not None else {}),
-                )
+            sb = LocalSandbox() if sandbox_kind == "local" else make_sandbox(
+                sandbox_kind, sandbox_cfg=sandbox_cfg, **({"task_dir": task_dir} if task_dir is not None else {}),
+            )
         rc, out = await sb.run_cmd(folder, list(cmd), timeout=float(timeout))
         ok = rc == 0
         reward = 1.0 if ok else (0.0 if rc is not None else None)
         return VerifyResult(
-            ok=ok,
-            reward=reward,
-            rewards=({"reward": float(reward)} if reward is not None else {}),
-            stdout=(out or "")[-MAX_STDOUT_BYTES:],
-            error=("command timed out" if rc is None else None),
+            ok=ok, reward=reward, rewards=({"reward": float(reward)} if reward is not None else {}),
+            stdout=(out or "")[-MAX_STDOUT_BYTES:], error=("command timed out" if rc is None else None),
             seconds=round(time.monotonic() - started, 3),
         )
     except Exception as exc:
@@ -401,27 +394,3 @@ async def verify_cmd_commit(
                 sb.close()
         if folder is not None:
             shutil.rmtree(folder, ignore_errors=True)
-
-
-def verify_cmd_commit_sync(
-    store_path: Path,
-    tree_sha: str,
-    cmd: list[str],
-    *,
-    sandbox_kind: str = "local",
-    sandbox_cfg: dict[str, Any] | None = None,
-    task_dir: Path | None = None,
-    timeout: float = 60.0,
-) -> VerifyResult:
-    """Synchronous wrapper around `verify_cmd_commit` for sync extension callers."""
-    return asyncio.run(
-        verify_cmd_commit(
-            store_path,
-            tree_sha,
-            cmd,
-            sandbox_kind=sandbox_kind,
-            sandbox_cfg=sandbox_cfg,
-            task_dir=task_dir,
-            timeout=timeout,
-        )
-    )

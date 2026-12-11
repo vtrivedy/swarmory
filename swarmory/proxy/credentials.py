@@ -16,6 +16,8 @@ from typing import Any, Callable
 import httpx
 
 MAX_OAUTH_AGENTS = 10
+OAUTH_HARNESS_PROVIDER: dict[str, str] = {"claude-code": "anthropic", "codex": "openai"}
+OAUTH_HARNESSES: frozenset[str] = frozenset(OAUTH_HARNESS_PROVIDER)
 
 
 def resolve_max_oauth_agents(env: dict[str, str] | None = None, *, limit: int | None = None) -> int | None:

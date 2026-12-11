@@ -12,7 +12,7 @@ from .harbor import (
     network_policy_for, prepare_agent_env_dir, resource_overrides,
     rewrite_agent_env_urls, rewrite_loopback_url, stage_container_package,
 )
-from .local import LocalSandbox, extract_tree
+from .local import LocalSandbox
 from .modal_cloud import (
     DEFAULT_APP_NAME, proxy_image, run_coordinator_main, run_modal_swarm,
     run_proxy_main, server_image, split_disjoint_env,

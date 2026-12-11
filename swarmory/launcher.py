@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
-from swarmory.proxy.credentials import ROUTES, resolve_codex_auth, resolve_max_oauth_agents
+from swarmory.proxy.credentials import OAUTH_HARNESSES, ROUTES, resolve_codex_auth, resolve_max_oauth_agents
 from swarmory.proxy.usage import model_provider
 from swarmory.sandboxes.base import check_agent_env, filter_sandbox_env
 
@@ -200,7 +200,6 @@ def preflight(
     subscription: bool = False,
     upstream_proxy: str | None = None,
     check_cli: bool = False,
-    max_containers_proxy: int | None = None,
     verify_keys: bool = False,
 ) -> dict[str, Any]:
     """Fast 2-second preflight check: validates sandbox, agents, harnesses, routes, credentials, and OAuth caps."""
@@ -251,7 +250,7 @@ def preflight(
         if not has_modal_env and not (modal_toml is not None and modal_toml.is_file()):
             raise PreflightError("Modal sandbox requires MODAL_TOKEN_ID/MODAL_TOKEN_SECRET or ~/.modal.toml")
 
-    oauth_agents = 0
+    oauth_by_prov: dict[str, int] = {}
     seen_names: set[str] = set()
     pinged: set[str] = set()
 
@@ -292,10 +291,10 @@ def preflight(
             continue
 
         login_var = getattr(route, "login_var", None)
-        if subscription and login_var:
-            oauth_agents += 1
+        if subscription and login_var and hname in OAUTH_HARNESSES:
+            oauth_by_prov[prov] = oauth_by_prov.get(prov, 0) + 1
             if login_var == "CODEX_AUTH_JSON":
-                if err := resolve_codex_auth(host_env, allow_default_home=(env is None))[1]:
+                if err := resolve_codex_auth(host_env, allow_default_home=(env is None), require_tokens=True)[1]:
                     raise PreflightError(f"agent {aname!r}: {err}")
             elif not (host_env.get(login_var) or "").strip():
                 raise PreflightError(f"agent {aname!r}: OAuth subscription mode requires {login_var} in proxy environment")
@@ -308,19 +307,19 @@ def preflight(
                 pinged.add(prov)
                 _ping_provider_key(prov, found, env=host_env)
 
+    oauth_agents = sum(oauth_by_prov.values())
     if subscription:
         raw_lim = (design.get("limits") or {}).get("max_oauth_agents")
         try:
             max_oauth = resolve_max_oauth_agents(host_env, limit=raw_lim)
         except Exception as exc:
             raise PreflightError(str(exc)) from exc
-        if max_oauth is not None and oauth_agents > max_oauth:
-            raise PreflightError(
-                f"OAuth subscription mode supports at most {max_oauth} agents (got {oauth_agents}); "
-                "set [limits] max_oauth_agents, --max-oauth-agents, or SWARMORY_MAX_OAUTH_AGENTS (0 for unlimited)"
-            )
-    if subscription and oauth_agents > 0 and max_containers_proxy is not None and max_containers_proxy != 1:
-        raise PreflightError(f"OAuth subscription mode requires proxy max_containers=1 (got {max_containers_proxy})")
+        for p_name, p_cnt in oauth_by_prov.items():
+            if max_oauth is not None and p_cnt > max_oauth:
+                raise PreflightError(
+                    f"OAuth subscription mode supports at most {max_oauth} agents per provider ({p_name} got {p_cnt}); "
+                    "set [limits] max_oauth_agents, --max-oauth-agents, or SWARMORY_MAX_OAUTH_AGENTS (0 for unlimited)"
+                )
 
     return {"ok": True, "sandbox_kind": norm_kind, "agent_count": len(agents), "oauth_agents": oauth_agents, "warnings": warnings}
 
