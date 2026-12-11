@@ -132,6 +132,7 @@ class _MetricsFold(BaseExtension):
         self.agents, self.speakers, self.counts = set(), set(), Counter()
         self.last_error, self.last_act_ts, self.paused_until, self.tips = {}, {}, {}, {}
         self.scores, self.best_score, self.ext_activity = [], {}, {}
+        self.token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
 
     def apply_event(self, ev: Event) -> None:
         kind, b = ev.kind, ev.body
@@ -153,8 +154,13 @@ class _MetricsFold(BaseExtension):
             self.paused_until[tgt] = max(self.paused_until.get(tgt, 0.0), float(b.get("until_wall", 0.0)))
             for an in (self.agents if tgt is None else ([tgt] if tgt in self.agents else ())):
                 self.last_error[an] = err
-        elif kind == "budget.charge" and not b.get("aborted") and (an := b.get("agent")) in self.agents:
-            self.last_act_ts[an] = ev.ts
+        elif kind == "budget.charge" and not b.get("aborted"):
+            if isinstance(u := b.get("usage"), dict):
+                for uk in self.token_usage:
+                    if isinstance(uval := u.get(uk), (int, float)) and not isinstance(uval, bool):
+                        self.token_usage[uk] += int(uval)
+            if (an := b.get("agent")) in self.agents:
+                self.last_act_ts[an] = ev.ts
         elif kind in ("git.push", "git.landed", "git.conflict"):
             self.counts[kind] += 1
             if kind == "git.landed" and b.get("branch") and b.get("tip"):
@@ -213,6 +219,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
             "run_id": m.run_id, "config_hash": m.config_hash, "tick": rt.tick, "ended": rt.ended, "end_reason": rt.end_reason,
             "last_seq": last_seq, "isolated": len(rt.teams) > 1, "has_git": (run / "store.git").is_dir(),
             "spent": {"usd": rt.budgets.spent_of("run", "usd"), "tokens": int(rt.budgets.spent_of("run", "tokens")), "unpriced": int(rt.budgets.unpriced.get("run", 0))},
+            "token_usage": dict(m.token_usage),
             "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary, "sections": sections,
             "turns": m.counts["turns"], "messages": m.counts["messages"], "broadcasts": m.counts["broadcasts"], "active_speakers": m.speakers,
             "scores": m.scores, "best_score": m.best_score, "cutoff_seq": rt.cutoff_seq,

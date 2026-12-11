@@ -5,7 +5,7 @@ description: Set up, run, watch, steer, analyze, and extend multi-agent teams wi
 
 # Swarmory
 
-Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay. Every coordination feature (5 built-in Extensions: `channels`, `issues`, `git`, `verify`, `review`, plus out-of-tree or custom Python files) is an Extension.
+Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay. Every coordination feature (6 built-in Extensions: `channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is an Extension.
 
 - Repo: https://github.com/vtrivedy/swarmory
 - Docs: `docs/missions.md`, `docs/extensions.md`, `docs/kits.md`, `docs/recipes.md`, `docs/cloud-and-proxy.md`, `docs/cli-and-mcp.md`, `docs/DESIGN.md`
@@ -101,6 +101,10 @@ swarmory run ./missions/golf \
 
 # 4. Full experiment from swarmory.toml (auto-loaded when inside ./my-mission)
 swarmory run ./my-mission --config ./swarmory.toml --sandbox local --budget 5.0
+
+# 5. Run a Swarmory team as a Harbor BaseAgent inside any Harbor benchmark job
+harbor run -p ./missions/build -a swarmory.harbor_agent:SwarmoryAgent \
+  -m anthropic/claude-haiku-4-5 --ak count=4 --ak seconds=900 --ak budget=10 --env docker
 ```
 
 Key `swarmory run` flags:
@@ -160,11 +164,12 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeu
 
 | Name | Needs | Role and defaults |
 | --- | --- | --- |
-| `channels` | none | Public channels, private DMs (`--to <agent>` without `--channel`), threads (`--thread-id <id>`), quiet `#general`, and `@mention` wakeups. |
+| `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
 | `issues` | none | Shared issue board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `issues.claim_next`. |
 | `git` | none | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), `hideRefs` team branch scoping, and bare `git.land` merges onto `main`. |
 | `verify` | `("git",)` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks with a verifier. Default `live_feedback = false` keeps `verify.score` private and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
 | `review` | `("git",)` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
+| `sync_workdir` | `("git",)` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
 
 ### Out-of-tree Extensions
 

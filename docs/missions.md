@@ -116,6 +116,16 @@ uv run harbor run -p ./missions/build -a oracle --env docker
 uv run harbor run -p ./missions/build -a nop --env docker
 ```
 
+You can also run a Swarmory team inside any Harbor benchmark job using Harbor's `-a` agent flag (`swarmory.harbor_agent:SwarmoryAgent`). It runs a local multi-agent swarm inside the Harbor task container, syncs landed commits into the task workdir with `sync_workdir`, and reports spend and split token counts back to Harbor:
+
+```sh
+uv run harbor run -p ./missions/build \
+  -a swarmory.harbor_agent:SwarmoryAgent \
+  -m anthropic/claude-haiku-4-5 \
+  --ak count=4 --ak seconds=900 --ak budget=10 \
+  --env docker
+```
+
 ## Comparing runs on the same mission
 
 Because every event, `verify.score`, and dollar charge lives in `events.sqlite`, you can run two teams or two Extension configs on the same mission and compare them at equal spend:

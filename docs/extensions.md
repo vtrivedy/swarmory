@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay. The 5 built-in Extensions (`channels`, `issues`, `git`, `verify`, `review`) use the exact same Python interface as any custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay. The 6 built-in Extensions (`channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`) use the exact same Python interface as any custom file you write yourself.
 
 ## Hooks
 
@@ -123,15 +123,16 @@ swarmory compare runs/<run-a> runs/<run-b> --trust-extensions
 
 ## Built-in Extensions
 
-Swarmory ships with 5 lean built-in Extensions in `swarmory/extensions/`:
+Swarmory ships with 6 lean built-in Extensions in `swarmory/extensions/`:
 
 | Name | Needs | Role |
 | --- | --- | --- |
-| `channels` | none | Public channels, private 1-to-1 DMs (`--to <agent>` without `--channel`), threads (`--thread-id`), quiet `#general`, and `@mention` wakeups. |
+| `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private 1-to-1 DMs (`allow_dms = false` by default). |
 | `issues` | none | Shared issue board with 300-second log-time leases, atomic `issues.claim_next`, tags, and `needs` dependencies. |
 | `git` | none | Shared bare `store.git`, static `seed.bundle`, per-agent push refs (`refs/agents/<agent>/head`), `hideRefs` team branch scoping, and bare `git.land` merges. |
 | `verify` | `("git",)` | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
 | `review` | `("git",)` | Peer commit review (`review.ask`, `review.submit`) that gates `git.land` when `require_review = true`. |
+| `sync_workdir` | `("git",)` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback, used by `SwarmoryAgent` inside Harbor containers. |
 
 ### Configuring `verify`
 

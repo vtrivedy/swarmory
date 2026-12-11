@@ -79,7 +79,7 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
     assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_review_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
-    assert set(get_extensions_registry()) == {"channels", "issues", "git", "verify", "review"}
+    assert set(get_extensions_registry()) == {"channels", "issues", "git", "verify", "review", "sync_workdir"}
     assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
     assert {"local", "harbor"} <= set(get_sandboxes_registry())
     assert {"docker", "modal", "daytona", "e2b"} <= set(harbor_env_names())
@@ -186,7 +186,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
 
 @pytest.mark.asyncio
 async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}, {"use": "channels", "allow_dms": True}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(VotesExtension())
     run_dir = tmp_path / "run"

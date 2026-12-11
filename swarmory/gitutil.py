@@ -1,6 +1,7 @@
 """Shared bare-git subprocess helpers (tree inspection, validation, commit creation, extraction)."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import os
 from pathlib import Path
 import subprocess
@@ -140,12 +141,15 @@ def commit_tree(repo: Path, tree: str, parents: list[str], message: str, author:
     return str(run_git(repo, *args, env=env))
 
 
-def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
-    """Extract `tree_ish` from bare `repo` into `dest` via `git archive` with safe tar data filtering."""
+def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path, *, paths: Iterable[str] | None = None) -> None:
+    """Extract `tree_ish` (or selected `paths`) from bare `repo` into `dest` via `git archive` with safe tar data filtering."""
     dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish]
+    if paths:
+        cmd.extend(["--", *paths])
     with tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen(
-            ["git", "--git-dir", str(repo), "archive", "--format=tar", tree_ish],
+            cmd,
             stdout=subprocess.PIPE,
             stderr=err_f,
             env={**os.environ, **GIT_ENV},

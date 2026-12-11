@@ -35,8 +35,34 @@ def stage_container_package(src_pkg: Path, dst_pkg: Path) -> Path:
     for dname in _CONTAINER_PKG_DIRS:
         src = src_pkg / dname
         if src.is_dir():
-            shutil.copytree(src, dst_pkg / dname, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+            shutil.copytree(src, dst_pkg / dname, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "node_modules"))
     return dst_pkg
+
+
+def container_bootstrap_cmd(harness: str, *, server_deps: bool = False) -> str:
+    """Build a shell command that installs system packages, one agent CLI, optional server deps, and the swarmory CLI shim."""
+    apt_pip = " && (python3 -m pip --version >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3-pip)" if server_deps else ""
+    dnf_pip = " python3-pip" if server_deps else ""
+    apk_pip = " py3-pip" if server_deps else ""
+    parts = [
+        "if command -v apt-get >/dev/null 2>&1; then "
+        "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
+        "apt-get install -y --no-install-recommends bash git ca-certificates curl procps && "
+        f"(command -v python3 >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3){apt_pip} && "
+        "rm -rf /var/lib/apt/lists/*; "
+        f"elif command -v dnf >/dev/null 2>&1; then dnf install -y bash git ca-certificates curl procps-ng python3{dnf_pip} && dnf clean all; "
+        f"elif command -v apk >/dev/null 2>&1; then apk add --no-cache bash git ca-certificates curl procps python3{apk_pip}; fi",
+        *harness_install_commands([harness]),
+    ]
+    if server_deps:
+        parts.append(
+            "python3 -c 'import starlette, uvicorn, httpx' >/dev/null 2>&1 || "
+            "((python3 -m pip --version >/dev/null 2>&1 || python3 -m ensurepip --upgrade >/dev/null 2>&1) && "
+            "(python3 -m pip install --no-cache-dir --break-system-packages 'starlette>=0.40' 'uvicorn>=0.30' 'httpx>=0.27' || "
+            "python3 -m pip install --no-cache-dir 'starlette>=0.40' 'uvicorn>=0.30' 'httpx>=0.27'))"
+        )
+    parts.append(CLI_SHIM_CMD)
+    return " && ".join(p for p in parts if p)
 
 
 def harbor_env_names() -> tuple[str, ...]:

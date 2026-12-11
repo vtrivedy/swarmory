@@ -393,7 +393,8 @@ class AsyncLauncher:
         name = agent["name"]
         gen = int(self.rt.sessions.get(name, 1))
         has_git = "git" in self.rt.exts.by_name
-        deadline = time.time() + float(self.run_timeout_seconds or 3600.0)
+        boot_pad = 180.0 if self.sandbox.kind != "local" else 0.0
+        deadline = time.time() + float(self.run_timeout_seconds or 3600.0) + boot_pad
         compute_overrides = self._resource_overrides(name)
         if self.sandbox.kind != "local":
             adir = self.agents_root / name
@@ -417,6 +418,8 @@ class AsyncLauncher:
             HOME=str(adir / "home"), SWARMORY_DIR=str(adir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
+        if not has_git and (raw_seed := self.rt.config.get("seed_path")) and Path(str(raw_seed)).is_dir():
+            local_env.setdefault("SWARMORY_WORKDIR", str(Path(str(raw_seed)).resolve()))
         check_agent_env(local_env)
         cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
         spec: dict[str, Any] = {
@@ -581,9 +584,9 @@ class AsyncLauncher:
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
-        deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
         try:
             await self.start_waves()
+            deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
             while not self.rt.ended and not self._stop_event.is_set():
                 await asyncio.sleep(self.reconcile_interval)
                 await self.check_liveness()

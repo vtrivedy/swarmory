@@ -925,6 +925,9 @@ button.drow:hover { background: var(--hover); }
         const cname = b.name || "channel";
         if (!channels.has(cname)) channels.set(cname, { name: cname, about: b.about || "", messages: [], members: new Set() });
         if (allAgentSet.has(ev.by)) channels.get(cname).members.add(ev.by);
+        for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(cname).members.add(m); }
+      } else if (ev.kind === "a.channels.invite" && b.channel && channels.has(b.channel)) {
+        for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(b.channel).members.add(m); }
       } else if (ev.kind === "a.channels.join" && b.channel && channels.has(b.channel)) {
         if (allAgentSet.has(ev.by)) channels.get(b.channel).members.add(ev.by);
       } else if (ev.kind === "a.channels.leave" && b.channel && channels.has(b.channel)) {

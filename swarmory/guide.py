@@ -55,7 +55,7 @@ def format_skills_section(skills: Iterable[tuple[str, str, str]]) -> str:
         return ""
     lines = [
         "## Mission Skills", "",
-        "These mission skills are installed in your workspace. When a task matches a skill's description, read its `SKILL.md` before starting and follow it:", "",
+        "These mission skills are installed in your workspace. Before designing, building, or reviewing, **read every relevant `SKILL.md` and any linked `references/*.md` files** and follow them:", "",
     ]
     for rel_path, name, desc in items:
         lines.append(f"- **`{name}`** (`{rel_path}`){f': {desc}' if desc else ''}")
@@ -147,6 +147,18 @@ def generate_guide(
     ]
     if teammates:
         lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {', '.join(teammates)}")
+        has_channels = any(v.startswith("channels.") for v in enabled_verbs)
+        checkin_line = (
+            "- **Check in first.** On Turn 1, inspect `swarmory read overview` and channels, then claim a distinct slice or hypothesis in `#general` before coding."
+            if has_channels
+            else "- **Check in first.** On Turn 1, inspect `swarmory read overview` and shared state, then claim a distinct slice or hypothesis before coding."
+        )
+        lines += [
+            "", "## Team Workflow", "",
+            "- **You are on a team.** The task brief below may be phrased for one person; coordinate with your teammates instead of duplicating work.",
+            checkin_line,
+            "- **Share early.** Post findings, dead ends, and working commits as you go so teammates build on your progress.",
+        ]
 
     lines += [
         "", "## Your Sandbox and Coordination", "",

@@ -155,6 +155,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             raise RuntimeError("git store has not been initialized yet")
         return self._store_path
 
+    @property
+    def maybe_store_path(self) -> Path | None:
+        return self._store_path
+
     def team_branch(self, team: str | None) -> str:
         if team and team in self._team_branches:
             return self._team_branches[team]

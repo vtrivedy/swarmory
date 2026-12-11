@@ -249,6 +249,8 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         cfg["brief"] = brief_text
     if task_dir is not None:
         cfg["task_dir"] = str(task_dir)
+    if seed_src is not None and seed_src.is_dir():
+        cfg["seed_path"] = str(seed_src)
 
     exts_list = list(cfg.get("extension") or ())
     if task_dir is not None and has_harbor_verifier(task_dir) and "verify" not in set(design.get("disabled_extensions") or ()):

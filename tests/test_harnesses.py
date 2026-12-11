@@ -402,8 +402,10 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues], actions={**channels.actions, "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}, agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("## Git", "git.land", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`"))
-    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "--to <teammate>", "swarmory read issues", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
+    assert all(x not in chat_guide for x in ("## Git", "git.land", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "--to <teammate>"))
+    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "No private DMs", "swarmory read issues", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
+    dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["channels"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
+    assert "--to <teammate>" in dm_guide
 
     multi = generate_guide(
         agent, extensions=[channels, git_ext, ui_ext, compute],

@@ -13,9 +13,11 @@ from typing import Any, Callable, Protocol
 MAX_TEXT_CHARS = 6000
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 NODE22_INSTALL = (
-    "command -v node >/dev/null 2>&1 || "
-    "(curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && "
-    "apt-get install -y --no-install-recommends nodejs)"
+    "(command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1) || ("
+    "if command -v apt-get >/dev/null 2>&1; then curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs; "
+    "elif command -v dnf >/dev/null 2>&1; then curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - && dnf install -y nodejs; "
+    "elif command -v apk >/dev/null 2>&1; then apk add --no-cache nodejs npm; "
+    "else echo 'Cannot install nodejs: unsupported package manager' >&2; exit 1; fi)"
 )
 POST_TOOL_HOOK = {
     "PostToolUse": [
