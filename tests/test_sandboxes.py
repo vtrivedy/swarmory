@@ -1,12 +1,17 @@
 """Behavior tests for LocalSandbox, HarborSandbox, verifier delta sync, Modal env split, preflight, and AsyncLauncher."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import asyncio
 import contextlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tarfile
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -34,16 +39,19 @@ from swarmory.sandboxes import (
     rewrite_agent_env_urls,
     rewrite_loopback_url,
     split_disjoint_env,
+    stage_container_package,
     validate_net,
 )
 from swarmory.server import create_app as create_server_app
 from swarmory.verifier import (
     VerifyResult,
     compute_commit_delta,
+    evaluate_rewards,
     is_harbor_task,
     read_harbor_instruction,
     read_swarmory_metadata,
     verify_cmd_commit,
+    verify_cmd_commit_sync,
     verify_commit,
 )
 
@@ -106,6 +114,9 @@ class _RecordingSandbox:
         env: dict[str, str] | None = None,
     ) -> tuple[int | None, str]:
         return 0, "ok"
+
+    def close(self) -> None:
+        return None
 
 
 class _StubHarborEnv:
@@ -248,6 +259,40 @@ async def test_local_sandbox_lifecycle_net_env_and_run_cmd(tmp_path: Path):
     rc_to, _ = await sb.run_cmd(tmp_path, [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15)
     assert rc_to is None
 
+    # Local proxy blackhole: NO_PROXY only excludes loopback (not "*"), so external calls hit 127.0.0.1:0 while loopback works
+    class _PingHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"pong")
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+    httpd = HTTPServer(("127.0.0.1", 0), _PingHandler)
+    port = httpd.server_address[1]
+    srv_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_t.start()
+    try:
+        probe = (
+            "import os, urllib.request, urllib.error\n"
+            "assert os.environ['NO_PROXY'] == '127.0.0.1,localhost,::1', os.environ['NO_PROXY']\n"
+            "assert os.environ['HTTP_PROXY'] == 'http://127.0.0.1:0'\n"
+            "assert os.environ['HTTPS_PROXY'] == 'http://127.0.0.1:0'\n"
+            f"assert urllib.request.urlopen('http://127.0.0.1:{port}/', timeout=2).read() == b'pong'\n"
+            "try:\n"
+            "    urllib.request.urlopen('http://example.invalid/', timeout=2)\n"
+            "    raise SystemExit(2)\n"
+            "except Exception as exc:\n"
+            "    assert '127.0.0.1' in str(exc) or 'Errno' in str(exc) or 'Connection' in str(exc) or 'Address' in str(exc)\n"
+            "print('BLACKHOLE_OK')\n"
+        )
+        rc_net, out_net = await sb.run_cmd(tmp_path, [sys.executable, "-c", probe], timeout=5.0)
+        assert rc_net == 0 and "BLACKHOLE_OK" in out_net, out_net
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    sb.close()
+
 
 def test_harbor_sandbox_url_rewrite_extra_hosts_resources_and_dockerfile_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     names = harbor_env_names()
@@ -314,6 +359,18 @@ def test_harbor_sandbox_url_rewrite_extra_hosts_resources_and_dockerfile_cache(t
     assert d2 != d1 and n2 != n1
     df2 = (d2 / "Dockerfile").read_text(encoding="utf-8")
     assert "numpy" in df2 and "@anthropic-ai/claude-code" in df2 and "@openai/codex" in df2
+
+    # Both "antigravity" alias and "agy" install the agy CLI and share the exact same cache key
+    d_ag, n_ag, _, _ = prepare_agent_env_dir(cache, sandbox_cfg={"image": "ubuntu:24.04"}, harnesses=["antigravity"])
+    d_agy, n_agy, _, _ = prepare_agent_env_dir(cache, sandbox_cfg={"image": "ubuntu:24.04"}, harnesses=["agy"])
+    assert d_ag == d_agy and n_ag == n_agy
+    assert "antigravity.google/cli/install.sh" in (d_ag / "Dockerfile").read_text(encoding="utf-8")
+
+    # Concurrent prepare_agent_env_dir promotions on a fresh cache dir are race-free
+    race_cache = tmp_path / "race-cache"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: prepare_agent_env_dir(race_cache, sandbox_cfg={"image": "ubuntu:24.04"}, harnesses=["codex"]), range(8)))
+    assert len({r[0] for r in results}) == 1 and (results[0][0] / ".swarmory-ready").is_file()
 
     # Harbor task with custom Dockerfile preserves final WORKDIR, non-root USER, and chowns created workdir
     tdir = tmp_path / "harbor-task"
@@ -382,7 +439,19 @@ async def test_harbor_sandbox_runtime_lifecycle_and_bootstrap_seed(tmp_path: Pat
     assert env0.create_kw["network_policy"].network_mode.value == "allowlist"
     assert list(env0.create_kw["network_policy"].allowed_hosts or ()) == ["host.docker.internal"]
     assert env0.create_kw["override_cpus"] == 4.0 and env0.create_kw["override_memory_mb"] == 4096 and env0.create_kw["override_gpus"] == 1
-    assert any(target == "/opt/swarmory/swarmory" and "cli.py" in files for _, target, files in env0.uploaded_dirs)
+    pkg_upload = next(files for _, target, files in env0.uploaded_dirs if target == "/opt/swarmory/swarmory")
+    assert {"__init__.py", "worker.py", "client.py", "cli.py", "guide.py", "harnesses/agy.py", "harnesses/codex.py", "harnesses/claude_code.py"} <= set(pkg_upload)
+    assert not any(f.endswith((".pyc", ".pyo")) or "__pycache__" in f for f in pkg_upload)
+    for host_only in ("server.py", "launcher.py", "verifier.py", "mcp.py", "proxy/", "viewer/", "sandboxes/", "tools/", "extensions/", "core/"):
+        assert not any(f == host_only or f.startswith(host_only) for f in pkg_upload), f"host-only leaked: {host_only}"
+    # Verify staged slim package imports cleanly inside an isolated subprocess
+    staged_parent = tmp_path / "slim-check"
+    stage_container_package(Path(__file__).resolve().parents[1] / "swarmory", staged_parent / "swarmory")
+    imp_res = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import swarmory.worker, swarmory.cli, swarmory.harnesses; print('SLIM_OK')", str(staged_parent)],
+        capture_output=True, text=True, check=False,
+    )
+    assert imp_res.returncode == 0 and "SLIM_OK" in imp_res.stdout, imp_res.stderr
     assert any("chmod 1777" in c["command"] and "/var/lib/swarmory-agent/home" in c["command"] for c in env0.exec_calls)
 
     live = await sb.list_live({"run": "r-hb", "agent": "a1"})
@@ -506,6 +575,18 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
 
     to_res = await verify_cmd_commit(git_ext.store_path, f"{cand_sha}^{{tree}}", [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15)
     assert to_res.ok is False and to_res.reward is None and to_res.error is not None
+
+    # Sync wrapper and consistent custom metric ok thresholds
+    sync_res = await asyncio.to_thread(verify_cmd_commit_sync, git_ext.store_path, f"{cand_sha}^{{tree}}", [sys.executable, "-c", "import keep; assert keep.x == 2"])
+    assert sync_res.ok is True and sync_res.reward == 1.0
+    assert evaluate_rewards({"reward": 1.0, "bytes": 42}, metric="bytes") == (True, 42.0, {"reward": 1.0, "bytes": 42.0})
+    assert evaluate_rewards({"reward": 0.0, "bytes": 42}, metric="bytes") == (False, 42.0, {"reward": 0.0, "bytes": 42.0})
+    assert evaluate_rewards({"reward": 1.0}, metric="bytes") == (False, None, {"reward": 1.0})
+    assert evaluate_rewards({"score": 0.0}, metric="reward") == (False, 0.0, {"score": 0.0})
+    assert evaluate_rewards({"score": 0.0}, metric="score") == (False, 0.0, {"score": 0.0})
+    assert evaluate_rewards({"score": 0.85}, metric="score") == (True, 0.85, {"score": 0.85})
+    assert evaluate_rewards({"loss": 0.0}, metric="loss", pass_threshold=0.0) == (True, 0.0, {"loss": 0.0})
+    assert evaluate_rewards({"reward": float("nan")}, metric="reward") == (False, None, {})
 
     # verify_commit reports infrastructure error cleanly when task lacks tests/test.sh
     no_test = await verify_commit(tdir, git_ext.store_path, cand_sha)
@@ -750,23 +831,12 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
         rt_par.close()
 
 
-def test_modal_concurrent_max_inputs_configurable():
-    from swarmory.config import load_limits
-    from swarmory.sandboxes.modal_cloud import DEFAULT_MODAL_MAX_INPUTS, create_modal_app, resolve_modal_max_inputs
+@pytest.mark.asyncio
+async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_extensions(tmp_path: Path):
+    from swarmory.sandboxes.modal_cloud import run_modal_swarm
 
-    assert load_limits().modal_max_inputs == DEFAULT_MODAL_MAX_INPUTS == 500
-    assert load_limits({"modal_max_inputs": 250}).modal_max_inputs == 250
-    assert resolve_modal_max_inputs({}) == 500
-    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}) == 200
-    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}, limit=500) == 200
-    assert resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "200"}, limit=800) == 800
-    with pytest.raises(ValueError):
-        resolve_modal_max_inputs({}, limit=0)
-    with pytest.raises(ValueError):
-        resolve_modal_max_inputs({"SWARMORY_MODAL_MAX_INPUTS": "2000"})
-
-    recorded_conc: list[int] = []
-    recorded_fns: list[dict[str, Any]] = []
+    created_sandboxes: list[Any] = []
+    app_lookups: list[tuple[str, bool]] = []
 
     class _FakeImg:
         def apt_install(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
@@ -775,31 +845,193 @@ def test_modal_concurrent_max_inputs_configurable():
         def run_commands(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
         def env(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
 
-    class _FakeApp:
-        def __init__(self, name: str) -> None: self.name = name
-        def function(self, **kw: Any) -> Any:
-            recorded_fns.append(kw)
-            return lambda fn: fn
+    class _FakeProc:
+        def __init__(self, rc: int = 0) -> None:
+            self._rc = rc
+            self.stderr = SimpleNamespace(read=lambda: b"")
+        def wait(self) -> int:
+            return self._rc
+
+    class _FakeSandbox:
+        def __init__(self, cmd: tuple[str, ...], kw: dict[str, Any], idx: int) -> None:
+            self.cmd = cmd
+            self.kw = kw
+            self.idx = idx
+            self.terminated = False
+            self.exec_calls: list[tuple[str, ...]] = []
+            self.files: dict[str, bytes] = {}
+            self.remote_root = tmp_path / f"remote-sb-{idx}"
+            self.remote_root.mkdir(parents=True, exist_ok=True)
+            ports = kw.get("encrypted_ports") or [8000]
+            self._tunnels = {p: SimpleNamespace(url=f"https://sb-{idx}-{p}.modal.test") for p in ports}
+            self.tunnels = SimpleNamespace(aio=self._tunnels_aio)
+            self.filesystem = SimpleNamespace(
+                copy_from_local=SimpleNamespace(aio=self._copy_from_local),
+                copy_to_local=SimpleNamespace(aio=self._copy_to_local),
+            )
+            self.exec = SimpleNamespace(aio=self._exec)
+            self.terminate = SimpleNamespace(aio=self._terminate)
+
+        async def _tunnels_aio(self) -> dict[int, Any]:
+            return self._tunnels
+
+        async def _copy_from_local(self, src: Path, dst: str) -> None:
+            self.files[dst] = Path(src).read_bytes()
+
+        async def _copy_to_local(self, src: str, dst: Path) -> None:
+            Path(dst).write_bytes(self.files[src])
+
+        async def _exec(self, *cmd: str) -> _FakeProc:
+            self.exec_calls.append(cmd)
+            if cmd[:2] == ("sh", "-c") and "swarmory-inputs.tar.gz" in cmd[2]:
+                in_tar = self.remote_root / "in.tar.gz"
+                in_tar.write_bytes(self.files["/tmp/swarmory-inputs.tar.gz"])
+                work = self.remote_root / "run"
+                work.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(in_tar, "r:gz") as tf:
+                    tf.extractall(work, filter="data")
+            elif cmd[:3] == ("tar", "-czf", "/tmp/swarmory-export.tar.gz"):
+                work = self.remote_root / "run"
+                (work / "events.sqlite").write_bytes(b"SQLITE_DATA")
+                (work / "traces").mkdir(exist_ok=True)
+                (work / "traces" / "a1.jsonl").write_text('{"kind":"say","text":"hi"}\n', encoding="utf-8")
+                (work / "seed").mkdir(exist_ok=True)
+                (work / "seed" / "skip.txt").write_text("ignore", encoding="utf-8")
+                (work / "task").mkdir(exist_ok=True)
+                (work / "task" / "skip.txt").write_text("ignore", encoding="utf-8")
+                out_tar = self.remote_root / "out.tar.gz"
+                with tarfile.open(out_tar, "w:gz") as tf:
+                    for p in sorted(work.rglob("*")):
+                        if p.is_file():
+                            tf.add(p, arcname=p.relative_to(work).as_posix())
+                self.files["/tmp/swarmory-export.tar.gz"] = out_tar.read_bytes()
+            return _FakeProc(0)
+
+        async def _terminate(self) -> None:
+            self.terminated = True
 
     class _FakeModal:
-        App = _FakeApp
         class Image:
             @staticmethod
             def debian_slim(**_kw: Any) -> _FakeImg: return _FakeImg()
-        class Volume:
-            @staticmethod
-            def from_name(*_a: Any, **_kw: Any) -> object: return object()
+
         class Secret:
             @staticmethod
-            def from_name(*_a: Any, **_kw: Any) -> object: return object()
-        @staticmethod
-        def asgi_app() -> Any:
-            return lambda fn: fn
-        @staticmethod
-        def concurrent(*, max_inputs: int) -> Any:
-            recorded_conc.append(max_inputs)
-            return lambda fn: fn
+            def from_dict(d: dict[str, str]) -> dict[str, str]: return dict(d)
 
-    create_modal_app(app_name="t", volume_name="v", subscription=True, max_inputs=333, modal_mod=_FakeModal)
-    assert recorded_conc == [333, 333]
-    assert [f["name"] for f in recorded_fns] == ["proxy", "server"]
+        class App:
+            @staticmethod
+            async def _lookup(name: str, *, create_if_missing: bool = True) -> Any:
+                app_lookups.append((name, create_if_missing))
+                return SimpleNamespace(name=name)
+            lookup = SimpleNamespace(aio=_lookup)
+
+        class Sandbox:
+            @staticmethod
+            async def _create(*cmd: str, **kw: Any) -> _FakeSandbox:
+                sb = _FakeSandbox(cmd, kw, len(created_sandboxes))
+                created_sandboxes.append(sb)
+                return sb
+            create = SimpleNamespace(aio=_create)
+
+    class _FakeHTTP:
+        def __init__(self) -> None:
+            self.posts: list[tuple[str, dict[str, Any]]] = []
+            self.stopped = False
+
+        async def get(self, url: str, **_kw: Any) -> Any:
+            if url.endswith("/healthz"):
+                return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "stop_done": self.stopped}, text="ok")
+            if url.endswith("/api/status"):
+                return SimpleNamespace(status_code=200, json=lambda: {"ended": True, "tick": 2}, text="ok")
+            return SimpleNamespace(status_code=404, json=lambda: {}, text="not found")
+
+        async def post(self, url: str, **kw: Any) -> Any:
+            self.posts.append((url, kw.get("json") or {}))
+            self.stopped = True
+            return SimpleNamespace(status_code=200, json=lambda: {"seq": 1}, text="ok")
+
+    # External .py extension AND pkg.mod:Obj extension both handled cleanly without crashing
+    ext_dir = tmp_path / "mission"
+    ext_dir.mkdir()
+    (ext_dir / "custom_ext.py").write_text("class CustomExt:\n    pass\n", encoding="utf-8")
+    seed_dir = tmp_path / "seed_src"
+    seed_dir.mkdir()
+    (seed_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    run_dir = tmp_path / "out-run"
+    http = _FakeHTTP()
+    res = await run_modal_swarm(
+        {
+            "run_id": "modal-r1",
+            "agents": [{"name": "a1", "harness": "claude-code"}],
+            "extension": [
+                {"use": "channels"},
+                {"use": "./custom_ext.py:CustomExt"},
+                {"use": "my_pkg.custom:PkgExt"},
+            ],
+        },
+        run_dir=run_dir,
+        seed_path=seed_dir,
+        brief_text="# Mission\n",
+        ext_base_dir=ext_dir,
+        env={
+            "ANTHROPIC_API_KEY": "sk-ant-1",
+            "CLAUDE_CODE_OAUTH_TOKEN": "oauth-claude",
+            "CODEX_AUTH_JSON": '{"tokens":{"access_token":"oauth-codex"}}',
+            "MODAL_TOKEN_ID": "ak-modal",
+            "MODAL_TOKEN_SECRET": "as-modal",
+        },
+        subscription=True,
+        seconds=30.0,
+        poll_interval=0.01,
+        modal_mod=_FakeModal,
+        http_client=http,
+    )
+
+    # Disjoint secrets: coord sandbox has Modal/server secrets only; proxy sandbox has LLM/OAuth secrets + coord URL
+    assert len(created_sandboxes) == 2 and len(app_lookups) == 1
+    coord_sb, proxy_sb = created_sandboxes
+    coord_sec = coord_sb.kw["secrets"][0]
+    proxy_sec = proxy_sb.kw["secrets"][0]
+    assert coord_sb.kw["encrypted_ports"] == [8000] and proxy_sb.kw["encrypted_ports"] == [8000]
+    assert "SWARMORY_SECRET" in coord_sec and "MODAL_TOKEN_ID" in coord_sec
+    assert not ({"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON"} & set(coord_sec))
+    assert proxy_sec["SWARMORY_SERVER_URL"] == "https://sb-0-8000.modal.test"
+    assert proxy_sec["SWARMORY_SUBSCRIPTION"] == "1"
+    assert proxy_sec["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-claude"
+    assert "oauth-codex" in proxy_sec["CODEX_AUTH_JSON"]
+    assert not ({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "MODAL_TOKEN_ID"} & set(proxy_sec))
+
+    # Uploaded config rewrote .py extension and preserved pkg.mod:Obj untouched
+    uploaded_cfg = json.loads((coord_sb.remote_root / "run" / "config.json").read_text(encoding="utf-8"))
+    assert uploaded_cfg["extension"][1]["use"] == "./ext/1_custom_ext.py:CustomExt"
+    assert uploaded_cfg["extension"][2]["use"] == "my_pkg.custom:PkgExt"
+    assert (coord_sb.remote_root / "run" / "ext" / "1_custom_ext.py").is_file()
+
+    # Exported tarball extracted run artifacts and excluded seed/task; sandboxes terminated and live.json cleaned up
+    assert res["server_url"] == "https://sb-0-8000.modal.test"
+    assert res["proxy_url"] == "https://sb-1-8000.modal.test"
+    assert (run_dir / "events.sqlite").read_bytes() == b"SQLITE_DATA"
+    assert (run_dir / "traces" / "a1.jsonl").is_file()
+    assert not (run_dir / "seed").exists() and not (run_dir / "task").exists()
+    assert not (run_dir / "live.json").exists()
+    assert coord_sb.terminated is True and proxy_sb.terminated is True
+
+    # Single-sandbox mode (split_proxy=False) creates 1 sandbox exposing ports 8000 and 8001
+    created_sandboxes.clear()
+    res_single = await run_modal_swarm(
+        {"run_id": "modal-single", "agents": [{"name": "a1", "harness": "mock"}]},
+        run_dir=tmp_path / "out-single",
+        env={"ANTHROPIC_API_KEY": "sk-1"},
+        split_proxy=False,
+        seconds=10.0,
+        poll_interval=0.01,
+        modal_mod=_FakeModal,
+        http_client=_FakeHTTP(),
+    )
+    assert len(created_sandboxes) == 1
+    assert created_sandboxes[0].kw["encrypted_ports"] == [8000, 8001]
+    assert created_sandboxes[0].kw["secrets"][0]["SWARMORY_EMBED_PROXY"] == "1"
+    assert res_single["proxy_url"].endswith("-8001.modal.test")
+    assert created_sandboxes[0].terminated is True

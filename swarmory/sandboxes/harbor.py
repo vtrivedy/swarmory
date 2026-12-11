@@ -1,12 +1,13 @@
 """Harbor execution backend wrapping EnvironmentFactory across all 38 Harbor runtimes."""
 from __future__ import annotations
 
-import asyncio, contextlib, hashlib, json, logging, os, re, secrets, shlex, shutil, sys, tarfile, tempfile, tomllib
+import asyncio, contextlib, fcntl, hashlib, json, logging, os, re, secrets, shlex, shutil, sys, tarfile, tempfile, tomllib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from swarmory.harnesses import BUILTIN_HARNESSES, harness_install_commands
 from .base import SandboxError, check_agent_env, filter_sandbox_env, parse_resources, validate_net
 
 logger = logging.getLogger(__name__)
@@ -20,11 +21,22 @@ _USER_RE = re.compile(r"^\s*USER\s+(\S+)", re.IGNORECASE)
 _WORKDIR_RE = re.compile(r"^\s*WORKDIR\s+(.+?)\s*$", re.IGNORECASE)
 _SEED_EXCLUDES = (".git", ".venv", "venv", "node_modules", "__pycache__", ".cache")
 _SEED_MAX_FILE_BYTES = 10 * 1024 * 1024
-_CLI_INSTALL_SNIPPETS: dict[str, tuple[str, ...]] = {
-    "claude-code": ("command -v node >/dev/null 2>&1 || (curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs)", "command -v claude >/dev/null 2>&1 || npm install -g @anthropic-ai/claude-code@2.1.312"),
-    "codex": ("command -v node >/dev/null 2>&1 || (curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y --no-install-recommends nodejs)", "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex@0.166.0"),
-    "agy": ("command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin",),
-}
+_CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "client.py", "cli.py", "guide.py")
+_CONTAINER_PKG_DIRS = ("harnesses",)
+
+
+def stage_container_package(src_pkg: Path, dst_pkg: Path) -> Path:
+    """Copy only the stdlib-only worker + agent CLI modules into a clean staging dir for container upload."""
+    dst_pkg.mkdir(parents=True, exist_ok=True)
+    for fname in _CONTAINER_PKG_FILES:
+        src = src_pkg / fname
+        if src.is_file():
+            shutil.copy2(src, dst_pkg / fname)
+    for dname in _CONTAINER_PKG_DIRS:
+        src = src_pkg / dname
+        if src.is_dir():
+            shutil.copytree(src, dst_pkg / dname, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+    return dst_pkg
 
 
 def harbor_env_names() -> tuple[str, ...]:
@@ -183,7 +195,7 @@ def _overlay_dockerfile_snippet(
         "elif command -v apk >/dev/null 2>&1; then apk add --no-cache git ca-certificates curl procps python3; "
         "elif command -v dnf >/dev/null 2>&1; then dnf install -y git ca-certificates curl procps-ng python3 && dnf clean all; fi"
     )
-    if cli_cmds := list(dict.fromkeys(cmd for h in harnesses for cmd in _CLI_INSTALL_SNIPPETS.get(h, ()))):
+    if cli_cmds := harness_install_commands(harnesses):
         lines.append("RUN " + " && ".join(cli_cmds))
     if pip_pkgs := [str(p) for p in (sb.get("pip") or ()) if str(p).strip()]:
         pq = " ".join(shlex.quote(p) for p in pip_pkgs)
@@ -207,7 +219,12 @@ def prepare_agent_env_dir(
     cache_root: Path, *, task_dir: Path | None = None, sandbox_cfg: dict[str, Any] | None = None, harnesses: Iterable[str] = (),
 ) -> tuple[Path, str, Any, str | None]:
     """Build a content-addressed Harbor environment dir and EnvironmentConfig. Returns (env_dir, env_name, env_cfg, task_workdir)."""
-    sb, needed = dict(sandbox_cfg or {}), tuple(sorted({str(h) for h in harnesses if h and h in _CLI_INSTALL_SNIPPETS}))
+    sb = dict(sandbox_cfg or {})
+    needed = tuple(sorted({
+        str(getattr(cls, "name", "") or h)
+        for h in harnesses
+        if h and (cls := BUILTIN_HARNESSES.get(str(h))) is not None and (getattr(cls, "install_snippet", "") or "").strip()
+    }))
     task_env_dir, base_cfg, task_workdir, agent_user = _load_env_source(task_dir)
     if task_env_dir is not None and (task_env_dir / "docker-compose.yaml").is_file():
         if task_workdir is None and (task_env_dir / "Dockerfile").is_file():
@@ -232,18 +249,27 @@ def prepare_agent_env_dir(
     env_dir, marker = Path(cache_root) / f"env-{env_hash}", Path(cache_root) / f"env-{env_hash}" / ".swarmory-ready"
 
     if not marker.is_file():
-        tmp_dir = Path(cache_root) / f".tmp-{env_hash}-{secrets.token_hex(4)}"
-        tmp_dir.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            if task_env_dir is not None and task_env_dir.is_dir(): shutil.copytree(task_env_dir, tmp_dir)
-            else: tmp_dir.mkdir(parents=True, exist_ok=True)
-            (tmp_dir / "Dockerfile").write_text(full_df, encoding="utf-8")
-            (tmp_dir / ".swarmory-ready").write_text(env_hash, encoding="utf-8")
-            try: tmp_dir.replace(env_dir)
-            except OSError:
-                if not marker.is_file(): shutil.rmtree(env_dir, ignore_errors=True); tmp_dir.rename(env_dir)
-        finally:
-            if tmp_dir.exists(): shutil.rmtree(tmp_dir, ignore_errors=True)
+        cache_p = Path(cache_root)
+        cache_p.mkdir(parents=True, exist_ok=True)
+        lock_path = cache_p / f".lock-{env_hash}"
+        with lock_path.open("a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            try:
+                if not marker.is_file():
+                    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{env_hash}-", dir=cache_p))
+                    try:
+                        if task_env_dir is not None and task_env_dir.is_dir():
+                            shutil.copytree(task_env_dir, tmp_dir, dirs_exist_ok=True)
+                        (tmp_dir / "Dockerfile").write_text(full_df, encoding="utf-8")
+                        (tmp_dir / ".swarmory-ready").write_text(env_hash, encoding="utf-8")
+                        if env_dir.exists():
+                            shutil.rmtree(env_dir)
+                        os.replace(tmp_dir, env_dir)
+                    finally:
+                        if tmp_dir.exists():
+                            shutil.rmtree(tmp_dir, ignore_errors=True)
+            finally:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return env_dir, f"swarmory-{env_hash[:12]}", base_cfg.model_copy(update={"docker_image": None, "workdir": task_workdir}), task_workdir
 
 
@@ -272,7 +298,7 @@ class HarborSandbox:
     def _get_staged_pkg(self) -> Path:
         if self._pkg_stage_dir is None or not (self._pkg_stage_dir / "swarmory").is_dir():
             self._pkg_stage_dir = Path(tempfile.mkdtemp(prefix="sw-pkg-stage-"))
-            shutil.copytree(PACKAGE_DIR, self._pkg_stage_dir / "swarmory", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+            stage_container_package(PACKAGE_DIR, self._pkg_stage_dir / "swarmory")
         return self._pkg_stage_dir / "swarmory"
 
     def close(self) -> None:

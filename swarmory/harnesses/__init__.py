@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from swarmory.harnesses.agy import AgyHarness
-from swarmory.harnesses.base import BaseHarness, Endpoint, Harness
+from swarmory.harnesses.base import BaseHarness, Endpoint, Harness, resolve_home
 from swarmory.harnesses.claude_code import ClaudeCodeHarness
 from swarmory.harnesses.codex import CodexHarness
 from swarmory.harnesses.mock import MockHarness
@@ -25,6 +27,21 @@ def get_harness(name: str) -> Harness:
     return cls()
 
 
+def harness_install_commands(names: Iterable[str]) -> list[str]:
+    """Return deduplicated container install commands for the given harness names or aliases."""
+    cmds: list[str] = []
+    for name in names:
+        cls = BUILTIN_HARNESSES.get(str(name))
+        if cls is None:
+            continue
+        snippet = getattr(cls, "install_snippet", "") or ""
+        for line in snippet.splitlines():
+            s = line.strip()
+            if s and s not in cmds:
+                cmds.append(s)
+    return cmds
+
+
 __all__ = [
     "AgyHarness",
     "BUILTIN_HARNESSES",
@@ -35,4 +52,6 @@ __all__ = [
     "Harness",
     "MockHarness",
     "get_harness",
+    "harness_install_commands",
+    "resolve_home",
 ]

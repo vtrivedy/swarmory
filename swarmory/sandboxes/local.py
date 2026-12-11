@@ -21,7 +21,10 @@ logger = logging.getLogger(__name__)
 
 def extract_tree(store_path: Path, tree: str) -> Path:
     """Extract a git tree into a fresh temporary directory with safe permissions."""
-    from swarmory.extensions.git import extract_tree_to_dir
+    try:
+        from swarmory.gitutil import extract_tree_to_dir
+    except ImportError:
+        from swarmory.extensions.git import extract_tree_to_dir
 
     folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
     os.chmod(folder, 0o755)
@@ -123,9 +126,12 @@ class LocalSandbox:
             "HOME": str(tmp),
             "TMPDIR": str(tmp),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "NO_PROXY": "*",
+            "NO_PROXY": "127.0.0.1,localhost,::1",
+            "no_proxy": "127.0.0.1,localhost,::1",
             "HTTP_PROXY": "http://127.0.0.1:0",
+            "http_proxy": "http://127.0.0.1:0",
             "HTTPS_PROXY": "http://127.0.0.1:0",
+            "https_proxy": "http://127.0.0.1:0",
             **extra_env,
         }
         kw: dict[str, Any] = {
@@ -169,3 +175,13 @@ class LocalSandbox:
         env: dict[str, str] | None = None,
     ) -> tuple[int | None, str]:
         return await asyncio.to_thread(self._run_cmd_sync, Path(cwd), list(cmd), float(timeout), env)
+
+    def close(self) -> None:
+        """Terminate any tracked subprocesses left running."""
+        with self._lock:
+            items = list(self._procs.values())
+            self._procs.clear()
+        for proc, _ in items:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)

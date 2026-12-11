@@ -15,7 +15,7 @@ from swarmory.config import (
 from swarmory.core import Runtime
 from swarmory.extensions import BUILTIN_EXTENSIONS
 from swarmory.guide import discover_skills, format_skills_section, generate_guide
-from swarmory.harnesses import AgyHarness, ClaudeCodeHarness, CodexHarness, Endpoint, MockHarness, get_harness
+from swarmory.harnesses import AgyHarness, ClaudeCodeHarness, CodexHarness, Endpoint, MockHarness, get_harness, harness_install_commands
 from swarmory.server import create_app
 from swarmory.worker import SKILL_DIRS, AgentWorker, format_overview, link_skills
 
@@ -138,6 +138,73 @@ def test_harnesses_env_cmd_setup_and_parse(tmp_path: Path, monkeypatch: pytest.M
 
     mk = get_harness("mock")
     assert isinstance(mk, MockHarness) and mk.terminal_error([{"kind": "error", "text": "boom"}]) == "boom" and mk.used_tokens([{"kind": "usage", "input": 10, "output": 5}]) == 15
+
+    # Dead attributes removed; install snippets live on Harness classes and cover both agy + antigravity
+    for cls in (ClaudeCodeHarness, CodexHarness, AgyHarness, MockHarness):
+        assert not hasattr(cls, "can_resume") and not hasattr(cls, "hooks")
+    assert "@anthropic-ai/claude-code" in ClaudeCodeHarness.install_snippet
+    assert "@openai/codex" in CodexHarness.install_snippet
+    assert "antigravity.google/cli/install.sh" in AgyHarness.install_snippet
+    assert MockHarness.install_snippet == ""
+    assert harness_install_commands(["antigravity"]) == harness_install_commands(["agy"])
+    both_node = harness_install_commands(["claude-code", "codex"])
+    assert sum("setup_22.x" in c for c in both_node) == 1
+    assert any("@anthropic-ai/claude-code" in c for c in both_node) and any("@openai/codex" in c for c in both_node)
+
+
+def test_harnesses_respect_worker_home_and_codex_nested_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host_home = tmp_path / "host-home"
+    worker_home_env = tmp_path / "worker-home-env"
+    worker_home_arg = tmp_path / "worker-home-arg"
+    work = tmp_path / "work"
+    host_home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(host_home))
+    llm = Endpoint("http://proxy.local:8081", "tok-worker")
+
+    # Respect env["HOME"] and explicit home= without touching global host HOME
+    ClaudeCodeHarness().setup(work, llm, midturn_inbox=True, env={"HOME": str(worker_home_env)})
+    assert (worker_home_env / ".claude" / "settings.json").is_file()
+    assert not (host_home / ".claude").exists()
+
+    AgyHarness().setup(work, llm, midturn_inbox=True, home=worker_home_arg)
+    assert (worker_home_arg / ".gemini" / "antigravity-cli" / "settings.json").is_file()
+    assert not (host_home / ".gemini").exists()
+
+    # Nested tables, dotted keys, lists of inline tables serialize as valid TOML (never stringified dicts)
+    CodexHarness().setup(
+        work,
+        llm,
+        midturn_inbox=True,
+        home=worker_home_arg,
+        config={
+            "model_reasoning_effort": "high",
+            "features": {"shell_tool": True},
+            "mcp_servers": {
+                "docs": {
+                    "command": "npx",
+                    "args": ["-y", "docs-mcp"],
+                    "env": {"DOCS_API": "val-1"},
+                },
+                "my.server": {"enabled": True},
+            },
+            "profiles": {"fast": {"model": "gpt-5.4-mini", "retries": 2}},
+            "items": [{"name": "a", "weight": 1}],
+        },
+    )
+    assert not (host_home / ".codex").exists()
+    parsed = tomllib.loads((worker_home_arg / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert parsed["model_provider"] == "swarmory"
+    assert parsed["model_reasoning_effort"] == "high"
+    assert parsed["features"] == {"shell_tool": True}
+    assert parsed["mcp_servers"]["docs"] == {
+        "command": "npx",
+        "args": ["-y", "docs-mcp"],
+        "env": {"DOCS_API": "val-1"},
+    }
+    assert parsed["mcp_servers"]["my.server"] == {"enabled": True}
+    assert parsed["profiles"]["fast"] == {"model": "gpt-5.4-mini", "retries": 2}
+    assert parsed["items"] == [{"name": "a", "weight": 1}]
 
 
 def test_cursor_store_flock_concurrent_threads_and_processes(tmp_path: Path):

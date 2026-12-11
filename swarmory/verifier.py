@@ -11,6 +11,7 @@ import contextlib
 from dataclasses import dataclass
 import hashlib
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -25,6 +26,11 @@ from typing import Any
 from swarmory.paths import check_path
 from swarmory.sandboxes.harbor import _create_trial_env, _resolve_container_workdir, read_task_toml
 from swarmory.sandboxes.local import LocalSandbox, extract_tree
+
+try:
+    from swarmory.gitutil import extract_tree_to_dir, run_git
+except ImportError:
+    from swarmory.extensions.git import extract_tree_to_dir, run_git
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_STDOUT_BYTES = 16384
@@ -97,17 +103,9 @@ def read_swarmory_metadata(task_dir: Path | str) -> dict[str, Any]:
     return out
 
 
-def _run_git(repo: Path, *args: str, check: bool = True, text: bool = True) -> Any:
-    p = subprocess.run(["git", "--git-dir", str(repo), *args], capture_output=True, text=text, env={**os.environ, **GIT_ENV})
-    if check and p.returncode != 0:
-        err = p.stderr if text else p.stderr.decode(errors="replace")
-        raise RuntimeError(f"git {' '.join(args)}: {err.strip()}")
-    return (p.stdout.strip() if text else p.stdout) if p.returncode == 0 else None
-
-
 def compute_commit_delta(store_path: Path, commit_sha: str, *, base_ref: str = "refs/seed") -> tuple[list[str], list[str]]:
     """Return `(remove_paths, upload_paths)` from `base_ref` to `commit_sha` (including D, T, and dir-to-file)."""
-    raw = _run_git(store_path, "diff-tree", "-r", "-z", "--no-renames", base_ref, commit_sha, text=False, check=True) or b""
+    raw = run_git(store_path, "diff-tree", "-r", "-z", "--no-renames", base_ref, commit_sha, text=False, check=True) or b""
     parts = raw.split(b"\x00")
     remove_paths: list[str] = []
     upload_paths: list[str] = []
@@ -197,8 +195,6 @@ async def _sync_verifier_workspace(
     *, is_separate: bool, same_base: bool, has_base: bool, remove_paths: list[str], upload_paths: list[str],
 ) -> None:
     """Sync candidate commit files into a fresh verifier container (delta sync or separate artifact materialization)."""
-    from swarmory.extensions.git import extract_tree_to_dir
-
     wd_clean = "/" + workdir.strip("/")
     full_dir: Path | None = None
 
@@ -250,6 +246,32 @@ async def _sync_verifier_workspace(
                 await env.upload_file(cand_path, src_clean)
 
 
+def evaluate_rewards(
+    raw_rewards: dict[str, Any] | None,
+    *,
+    metric: str = "reward",
+    pass_threshold: float | None = None,
+) -> tuple[bool, float | None, dict[str, float]]:
+    """Normalize numeric verifier rewards and compute a consistent `(ok, primary, rewards)` verdict."""
+    rewards = {
+        str(k): float(v)
+        for k, v in (raw_rewards or {}).items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    }
+    primary = rewards.get(metric) if metric in rewards else (next(iter(rewards.values())) if (metric == "reward" and rewards) else None)
+    if primary is None:
+        ok = False
+    elif pass_threshold is not None:
+        ok = primary >= pass_threshold
+    elif "reward" in rewards:
+        ok = rewards["reward"] >= 1.0
+    elif metric == "reward":
+        ok = primary >= 1.0
+    else:
+        ok = primary > 0.0
+    return ok, primary, rewards
+
+
 async def verify_commit(
     task_dir: Path,
     store_path: Path,
@@ -257,6 +279,7 @@ async def verify_commit(
     *,
     env_kind: str = "docker",
     metric: str = "reward",
+    pass_threshold: float | None = None,
     timeout: float | None = None,
     base_ref: str = "refs/seed",
     env_factory: Any = None,
@@ -286,7 +309,7 @@ async def verify_commit(
     env = None
     trial_paths = None
     try:
-        has_base = bool(_run_git(Path(store_path), "rev-parse", "-q", "--verify", base_ref, check=False))
+        has_base = bool(run_git(Path(store_path), "rev-parse", "-q", "--verify", base_ref, check=False))
         remove_paths, upload_paths = (
             await asyncio.to_thread(compute_commit_delta, Path(store_path), commit_sha, base_ref=base_ref)
             if has_base else ([], [])
@@ -317,9 +340,7 @@ async def verify_commit(
             timeout=eff_timeout,
         )
         stdout = trial_paths.test_stdout_path.read_text(encoding="utf-8", errors="replace")[-MAX_STDOUT_BYTES:] if trial_paths.test_stdout_path.is_file() else ""
-        rewards = {str(k): float(v) for k, v in (ver_res.rewards or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
-        primary = rewards.get(metric) if metric in rewards else (next(iter(rewards.values())) if (metric == "reward" and rewards) else None)
-        ok = (rewards["reward"] >= 1.0) if "reward" in rewards else (primary is not None)
+        ok, primary, rewards = evaluate_rewards(ver_res.rewards, metric=metric, pass_threshold=pass_threshold)
         return VerifyResult(ok=ok, reward=primary, rewards=rewards, stdout=stdout, error=None, seconds=round(time.monotonic() - started, 3))
     except asyncio.TimeoutError:
         return VerifyResult(ok=False, reward=None, rewards={}, error=f"verifier timed out after {eff_timeout}s", seconds=round(time.monotonic() - started, 3))
@@ -337,22 +358,74 @@ async def verify_commit(
 
 
 async def verify_cmd_commit(
-    store_path: Path, tree_sha: str, cmd: list[str], *, sandbox: Any = None, timeout: float = 60.0,
+    store_path: Path,
+    tree_sha: str,
+    cmd: list[str],
+    *,
+    sandbox: Any = None,
+    sandbox_kind: str = "local",
+    sandbox_cfg: dict[str, Any] | None = None,
+    task_dir: Path | None = None,
+    timeout: float = 60.0,
 ) -> VerifyResult:
-    """Run a lightweight command verification against an extracted git tree using Sandbox.run_cmd."""
+    """Run command verification against an extracted git tree using a local or Harbor sandbox."""
+    from swarmory.sandboxes import make_sandbox
+
     started = time.monotonic()
-    folder = await asyncio.to_thread(extract_tree, Path(store_path), tree_sha)
-    sb = sandbox if sandbox is not None else LocalSandbox()
+    folder: Path | None = None
+    owns_sb = sandbox is None
+    sb: Any = sandbox
     try:
+        folder = await asyncio.to_thread(extract_tree, Path(store_path), tree_sha)
+        if sb is None:
+            if sandbox_kind == "local":
+                sb = LocalSandbox()
+            else:
+                sb = make_sandbox(
+                    sandbox_kind,
+                    sandbox_cfg=sandbox_cfg,
+                    **({"task_dir": task_dir} if task_dir is not None else {}),
+                )
         rc, out = await sb.run_cmd(folder, list(cmd), timeout=float(timeout))
         ok = rc == 0
         reward = 1.0 if ok else (0.0 if rc is not None else None)
         return VerifyResult(
-            ok=ok, reward=reward, rewards=({"reward": float(reward)} if reward is not None else {}),
-            stdout=(out or "")[-MAX_STDOUT_BYTES:], error=("command timed out" if rc is None else None),
+            ok=ok,
+            reward=reward,
+            rewards=({"reward": float(reward)} if reward is not None else {}),
+            stdout=(out or "")[-MAX_STDOUT_BYTES:],
+            error=("command timed out" if rc is None else None),
             seconds=round(time.monotonic() - started, 3),
         )
     except Exception as exc:
         return VerifyResult(ok=False, reward=None, rewards={}, error=str(exc), seconds=round(time.monotonic() - started, 3))
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        if owns_sb and sb is not None and callable(getattr(sb, "close", None)):
+            with contextlib.suppress(Exception):
+                sb.close()
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def verify_cmd_commit_sync(
+    store_path: Path,
+    tree_sha: str,
+    cmd: list[str],
+    *,
+    sandbox_kind: str = "local",
+    sandbox_cfg: dict[str, Any] | None = None,
+    task_dir: Path | None = None,
+    timeout: float = 60.0,
+) -> VerifyResult:
+    """Synchronous wrapper around `verify_cmd_commit` for sync extension callers."""
+    return asyncio.run(
+        verify_cmd_commit(
+            store_path,
+            tree_sha,
+            cmd,
+            sandbox_kind=sandbox_kind,
+            sandbox_cfg=sandbox_cfg,
+            task_dir=task_dir,
+            timeout=timeout,
+        )
+    )
