@@ -27,14 +27,14 @@ my-mission/
 
 When you launch a mission, Swarmory uses one progressive loader across open-ended and verified missions:
 
-1. **Goal (`instruction.md`).** Resolves `--goal`, else `instruction.md` (with Harbor canary lines stripped automatically). The server serves it via `GET /instruction.md` into `$SWARMORY_DIR/instruction.md` (and inlines it into every agent's first prompt) without polluting `store.git`.
+1. **Goal (`instruction.md`).** Resolves `--goal`, else `instruction.md` (stripping Harbor canary lines automatically). The server serves it via `GET /instruction.md` into `$SWARMORY_DIR/instruction.md` and inlines it into every agent's first prompt without polluting `store.git`.
 2. **Environment.** Recognizes `environment/Dockerfile` or `environment/docker-compose.yaml` in any mission folder, even without `task.toml`, so open-ended missions can define a standard Harbor container environment directly.
-3. **Seed files.** Seeds `store.git` from `environment/workspace/` if present, else bootstraps the container working directory when `environment/Dockerfile` or `docker_image` exists, else snapshots the folder itself (stripping `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, out-of-tree symlinks, and top-level `instruction.md` and `swarmory.toml`; keeping `tests/` in regular repos while excluding `environment/` when `environment/` defines a container, and excluding `tests/`, `solution/`, `steps/`, and `task.toml` when `task.toml` is present).
-4. **Config and verification.** Loads `swarmory.toml` automatically when present (or use `--config <file>`). Open-ended missions do not auto-enable `verify` and run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
+3. **Seed files.** Seeds `store.git` from `environment/workspace/` if present. Otherwise it bootstraps the container working directory when `environment/Dockerfile` exists, or snapshots the folder itself. Staging strips `.git/`, `runs/`, `.env*`, `*.pem`, `*.key`, out-of-tree symlinks, and top-level `instruction.md` and `swarmory.toml`. It keeps `tests/` in regular repositories, excludes `environment/` when that directory defines a container, and excludes `tests/`, `solution/`, `steps/`, and `task.toml` when `task.toml` is present.
+4. **Config and verification.** Loads `swarmory.toml` automatically when present (or use `--config <file>`). Open-ended missions do not auto-enable `verify`. They run with zero Docker calls on `--sandbox local`, or inside containers on `--sandbox docker`, `modal`, `daytona`, `e2b`, or any other Harbor backend.
 
 ## Verified missions (Harbor task format)
 
-Verified missions use standard Harbor task files (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`). Because they follow Harbor's task specification, they are natively verifiable and spawnable by Harbor itself (`harbor lint`, `harbor run`) as well as by Swarmory on any sandbox backend.
+Verified missions use standard Harbor task files (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`). Because they follow Harbor's task specification, both Harbor (`harbor lint`, `harbor run`) and Swarmory can run and verify them on any sandbox backend.
 
 ```text
 my-verified-mission/
@@ -49,13 +49,13 @@ my-verified-mission/
     solve.sh              # Reference oracle solution for `harbor run -a oracle`
 ```
 
-When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`), Swarmory auto-enables the `verify` Extension (ordered before `fork_flush` so trunk promotion finishes before final grading) unless you disable it in `swarmory.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`), and reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
+When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`, `tests/test.bat`, or `steps/`), Swarmory auto-enables the built-in `verify` Extension unless you disable it in `swarmory.toml` (`[[extension]]` with `use = "verify"` and `enabled = false`). It also reads optional verifier settings from `[metadata.swarmory]` in `task.toml`.
 
 ### Private benchmark mode (`live_feedback = false`)
 
-By default, `verify` runs in private benchmark mode (`live_feedback = false`). Agents never see `tests/`, cannot call `verify.submit`, and receive `{"mode": "private"}` from `swarmory read verify`. Any `verify.score` event writes to `events.sqlite` for the viewer and CLI with empty `event_topics` so it never enters `/deliver` or `inbox`.
+By default, `verify` runs in private benchmark mode (`live_feedback = false`). Agents never see `tests/`, cannot call `verify.submit`, and receive `{"mode": "private"}` from `swarmory read verify`. Any `verify.score` event writes to `events.sqlite` for the viewer and CLI with empty `event_topics`, so it never enters `/deliver` or `inbox`.
 
-When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbor verifier container against each team's landed branch tip (falling back to the latest pushed commit if nothing landed). Swarmory syncs only the git delta (`git diff-tree`) from `refs/seed` to the candidate commit, handling file additions, modifications, deletions, and type changes without requiring `git` inside the verifier image.
+When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbor verifier container against each team's landed branch tip (falling back to the latest pushed commit if nothing landed). Swarmory syncs only the git delta (`git diff-tree`) from `refs/seed` to the candidate commit. This handles file additions, modifications, deletions, and type changes without needing `git` inside the verifier image.
 
 ### Live scoreboard mode (`live_feedback = true`)
 
@@ -77,7 +77,7 @@ When `live_feedback = true`:
 
 - Agents gain `swarmory act verify.submit [--commit <sha>] [--note "..."]`.
 - `verify` checks optional `frozen` paths against `refs/seed`, grades the commit in a fresh no-network Harbor verifier container, and reads `rewards[metric]` from `/logs/verifier/reward.json`.
-- If the submission passes and beats the current best score under `better` (`"higher"` or `"lower"`) by at least `min_improvement`, `verify` advances the team branch to that commit.
+- If the submission passes and beats the current best score under `better` (`"higher"` or `"lower"`) by at least `min_improvement`, `verify` advances the team branch to that commit and emits `git.landed`.
 - `verify.score` reports numeric scores and pass/fail state only. It never leaks `test.sh` or verifier stdout to agents.
 
 ### Verifier backend (`verifier_env`)
@@ -94,9 +94,9 @@ Swarmory ships with three ready-to-run missions in `missions/`:
 | --- | --- | --- |
 | [`missions/build`](../missions/build) | Verified mission (Harbor task, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
 | [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
-| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md` and mission skills) | Multi-agent evaluation engineering workflow with Review Interfaces and `jobs`. |
+| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md`, `swarmory.toml`, `jobs_ext.py`) | Multi-agent evaluation engineering workflow using the out-of-tree `./jobs_ext.py:JobsExtension` and built-in `review`. |
 
-Run a verified Harbor mission with any topology kit (`verify` attaches automatically; add `--no-web` for closed-book benchmarks):
+Run a verified Harbor mission (`verify` attaches automatically; add `--no-web` for closed-book benchmarks):
 
 ```sh
 uv run swarmory run ./missions/golf \
@@ -123,3 +123,5 @@ Because every event, `verify.score`, and dollar charge lives in `events.sqlite`,
 ```sh
 uv run swarmory compare runs/<run-a> runs/<run-b>
 ```
+
+Add `--trust-extensions` if either run uses a custom `.py` Extension whose state you want replayed during comparison.

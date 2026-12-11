@@ -21,10 +21,7 @@ logger = logging.getLogger(__name__)
 
 def extract_tree(store_path: Path, tree: str) -> Path:
     """Extract a git tree into a fresh temporary directory with safe permissions."""
-    try:
-        from swarmory.gitutil import extract_tree_to_dir
-    except ImportError:
-        from swarmory.extensions.git import extract_tree_to_dir
+    from swarmory.gitutil import extract_tree_to_dir
 
     folder = Path(tempfile.mkdtemp(prefix="sw-check-"))
     os.chmod(folder, 0o755)

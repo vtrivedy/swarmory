@@ -1,40 +1,36 @@
 # Kits and `swarmory.toml`
 
-Kits are TOML presets in `swarmory/kits/` that bundle Extensions and defaults so you do not have to repeat them on every run.
+Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not have to repeat them on every run.
 
-## Built-in topology kits
+## Built-in kit (`message-board`)
 
-Swarmory ships with 2 topology kits. Every kit enables automatic runtime pacing (`wake`, `stagger`, `winddown` at 3 min / 2 ticks / 90% USD, and `stall`), which you can tune under `[pacing]` or disable with `pacing = false`.
+Swarmory ships with one default kit: `message-board`.
 
-| Kit | Purpose | Included Extensions and defaults |
+| Kit | Purpose | Included Extensions |
 | --- | --- | --- |
-| `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues`, `git`, `ui` (Review Interfaces) |
-| `fork-and-flush` | Parallel idea exploration with scheduled workspace fork and context flush (`arXiv:2610.07447v1`) | `channels`, `issues`, `git`, `ui`, `isolate`, `fork_flush` |
+| `message-board` *(default)* | Collaborative swarm on a repository, plain folder, Harbor task, or `--goal` alone | `channels`, `issues` (`lease_seconds = 300`), `git` (`default_branch = "main"`) |
 
-Orthogonal modifiers that compose with any kit:
+Runtime pacing is built directly into the core and launcher, so you do not need extra pacing Extensions:
 
-- **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI (useful for closed-book swarm benchmarks).
-- **Isolate competing teams.** Set `isolate = true` in `swarmory.toml` alongside `[[team]]` blocks (auto-attaches the `isolate` Extension so teams have separate event streams and git branches).
-- **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` auto-attaches `verify` on any kit. Disable it explicitly with `[[extension]]`, `use = "verify"`, `enabled = false`.
+- **Targeted wakeups.** Each Extension controls wakeups through `route_event`. `#general` stays quiet unless someone writes `@<agent>` or `@all`.
+- **Startup waves.** `AsyncLauncher` starts large swarms in bounded waves (16 agents per wave, up to 8 concurrent starts) so containers and providers do not spike all at once.
+- **Built-in winddown.** `Runtime` emits a `sys.winddown` notice automatically when 180 seconds remain on the wall clock or when run spend reaches 90% of the USD cap.
+
+Common modifiers that compose with `message-board`:
+
+- **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI.
+- **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` attaches `verify` automatically. Disable it with `[[extension]]`, `use = "verify"`, `enabled = false`.
 - **Chat-only runs without git.** Use `kit = "message-board"` and disable `git` with `[[extension]]`, `use = "git"`, `enabled = false`.
-- **Opt-in built-in Extensions.** Add `review` (`require_review = true`), `jobs` (agents submit & inspect `harbor serve` trials), or `compute` (live CPU, memory, and GPU resizing) with `[[extension]]`.
-
-## Fork-and-Flush (`--kit fork-and-flush`)
-
-The `fork-and-flush` kit splits agents across isolated branches, selects the strongest candidate at scheduled progress points, promotes the winner monotonically onto `trunk` (`main`), and resets losing branches with fresh agent sessions.
-
-- **Solo branches or mini-swarms.** Pass `--agents codex:gpt-6-astra=4 --kit fork-and-flush` to assign 4 solo branches (`b1` through `b4`), or define explicit `[[team]]` blocks in `swarmory.toml` to run multi-agent mini-swarm branches.
-- **Selector (`selector = "auto" | "verify" | "llm"`).** In `"auto"` mode (the default), `fork_flush` uses `verify` whenever an active `VerifyExtension` has a Harbor task or `verify_cmd`, grading any ungraded landed or pushed branch commits deterministically. On open-ended tasks without a verifier, it uses a blind comparative LLM selector (`"llm"`) with anonymized labels (`A`, `B`, ...) and optional `judge_model` and `rubric`.
-- **Budget and time clocks.** Progress triggers (`triggers = [0.33, 0.67]`, `branch_frac = 0.06`) advance on the highest active fraction across `usd`, `tokens`, and wall-clock `seconds`.
-- **Ablation toggles.** Set `fork = false` or `flush = false` on the `fork_flush` Extension block to test workspace forking and context flushing independently.
+- **Built-in peer review.** Add `[[extension]]`, `use = "review"`, `require_review = true`.
+- **Out-of-tree Extensions.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension`, `./examples/extensions/ui.py:UIExtension`, `./examples/extensions/compute.py:ComputeExtension`, `./missions/eval-factory/jobs_ext.py:JobsExtension`, or your own `./my_ext.py:MyExtension`.
 
 ## Configuring runs with `swarmory.toml`
 
-Use `--agents` for quick CLI runs. Use `--config swarmory.toml` when you want multiple teams, custom Extension overrides, per-agent options, or reproducible experiments.
+Use `--agents` for quick CLI runs. Use `--config swarmory.toml` when you want teams, Extension options, custom pricing, per-agent settings, or reproducible experiments.
 
 ```toml
 kit = "message-board"
-isolate = true
+no_web = false
 
 [tick]
 driver = "timer"
@@ -42,6 +38,14 @@ interval_seconds = 30
 
 [budget]
 usd = 5.0
+seconds = 300
+
+[limits]
+max_oauth_agents = 10
+
+[prices."my-custom-model"]
+input_cost_per_token = 0.000002
+output_cost_per_token = 0.000010
 
 [[team]]
 name = "alpha"
@@ -67,15 +71,10 @@ harness = "agy"
 model = "gemini-4-neon"
 team = "beta"
 
-# Override an option on a kit Extension by matching `use`
+# Add built-in peer review
 [[extension]]
 use = "review"
 require_review = true
-
-# Turn off a kit Extension with `enabled = false`
-[[extension]]
-use = "stagger"
-enabled = false
 
 # Add a custom single-file Extension
 [[extension]]
@@ -84,13 +83,15 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Key `swarmory.toml` rules:
 
-- Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
-- Setting `actions = ["channels.send", "issues.open"]` inside an `[[agent]]` block restricts that agent to those actions.
-- Pass CLI flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`, merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, or set `resume = false` to start a fresh context every turn.
-- Setting `isolate = true` keeps separate teams isolated in their own chat and git branch. Use `share_every = 20` and `share_only = ["notebook.recorded"]` on the `isolate` Extension to share selected events between teams on a schedule.
-- Set optional initial hardware per agent with `[agent.resources]` (`cpu`, `memory` in MiB, `gpu`). Harbor container backends pass these as `override_cpus`, `override_memory_mb`, and `override_gpus`.
-- Add `[[proxy_service]]` blocks to expose external HTTP APIs through `$SWARMORY_PROXY_URL/svc/<name>` without placing raw API keys inside agent sandboxes. See [Sandboxes and model proxy](cloud-and-proxy.md).
-- Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
+- **Top-level keys.** `kit`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
+- **Agent names.** Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
+- **Action allowlists.** Setting `actions = ["channels.send", "issues.open"]` inside an `[[agent]]` block restricts that agent to those actions.
+- **Agent CLI flags and setup.** Pass flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`. Merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, set `resume = false` to start fresh every turn, or set `private_prompt = "..."` for agent-specific instructions.
+- **Teams and branches.** Multiple `[[team]]` blocks scope chat topics and git branches (using `hideRefs` on the shared `store.git`). For hard isolation between competing setups, run them as separate runs and compare with `swarmory compare`.
+- **Per-agent hardware.** Set optional initial hardware per agent with `[agent.resources]` (`cpu`, `memory` in MiB, `gpu`). Harbor container backends pass these as container resource overrides.
+- **Custom prices.** Add per-model tables under `[prices]` to override or extend Swarmory's embedded static pricing table.
+- **Limits.** Tune `[limits]` keys (`max_act_bytes`, `max_str_bytes`, `max_tree_bytes`, `max_tree_files`, `max_push_bytes`, `max_emits_per_event`, `hold_ttl`, `max_inflight`, `max_oauth_agents`).
+- **CLI budget override.** Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
 ## Customizing the agent container with `[sandbox]`
 
@@ -109,8 +110,8 @@ memory = 4096
 PYTHONUNBUFFERED = "1"
 ```
 
-- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one content-addressed overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`), and merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides.
-- On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal `server` image so `jobs` and custom Extensions use your benchmark's exact dependencies.
+- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one cached overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`). It merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides.
+- On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal coordinator sandbox image so `jobs_ext.py` and custom Extensions have your exact dependencies.
 - On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
 

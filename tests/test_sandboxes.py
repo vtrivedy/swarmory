@@ -19,9 +19,10 @@ from typing import Any
 import pytest
 
 from swarmory.core import Runtime
-from swarmory.extensions.compute import ComputeExtension
-from swarmory.extensions.git import GitExtension, build_tree, commit_tree, ls_tree_entries, run_git
+from swarmory.extensions.git import GitExtension
+from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.launcher import AsyncLauncher, PreflightError, preflight
+from swarmory.registry import load_extension
 from swarmory.proxy.credentials import resolve_codex_auth
 from swarmory.sandboxes import (
     HarborSandbox,
@@ -690,7 +691,7 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
         },
         SECRETS,
     )
-    launcher = AsyncLauncher(rt, rec_sb, server_url="https://srv.example.com", proxy_url="https://prx.example.com", wave_size=2, wave_concurrency=2, heartbeat_timeout=10.0)
+    launcher = AsyncLauncher(rt, rec_sb, server_url="https://srv.example.com", proxy_url="https://prx.example.com", wave_size=2, wave_concurrency=2)
     try:
         assert len(await launcher.start_waves()) == 4 and rec_sb.peak_in_flight <= 2
         crash_sid, clean_sid = launcher.sandbox_ids["a0"], launcher.sandbox_ids["a1"]
@@ -698,11 +699,10 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
         rec_sb.exit_codes[crash_sid] = 137
         rec_sb.live.discard(clean_sid)
         rec_sb.exit_codes[clean_sid] = 0
-        rt.heartbeats["a2"], rt.heartbeats["a3"] = time.time() - 30.0, time.time()
 
         live = await launcher.check_liveness()
         assert "a0" in live["restarted"] and launcher.sandbox_ids["a0"] != crash_sid and "a0" not in launcher.exited_clean
-        assert "a1" in launcher.exited_clean and "a1" not in launcher.sandbox_ids and "a2" in live["stale"] and "a3" not in launcher.stale_agents
+        assert "a1" in launcher.exited_clean and "a1" not in launcher.sandbox_ids and "stale" not in live
 
         await launcher.apply_op({"action": "add", "key": "k-add", "agent": {"name": "a4", "team": "default", "harness": "mock"}})
         assert "a4" in launcher.sandbox_ids
@@ -721,18 +721,21 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
         await launcher.stop_all()
         rt.close()
 
-    # Live compute.resize restarts container with updated resources and forbidden_env forwarding
+    # Live compute.resize (out-of-tree extension with resources_for hook) restarts container with updated resources
     sb_res = _RecordingSandbox()
+    compute_ext, _ = load_extension({
+        "use": f"{Path(__file__).resolve().parents[1] / 'examples' / 'extensions' / 'compute.py'}:ComputeExtension",
+        "max_cpu": 16.0, "max_memory": 32768, "allow_gpu": True,
+    })
     rt_res = Runtime(
         tmp_path / "resize-run",
         {
             "run_id": "run-resize",
             "teams": [{"name": "default", "branch": "main"}],
             "agents": [{"name": "gpu-1", "team": "default", "harness": "mock", "resources": {"cpu": 2.0, "memory": 2048, "gpu": "T4"}}],
-            "proxy_service": [{"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY"}],
         },
         SECRETS,
-        extensions=[ComputeExtension(max_cpu=16.0, max_memory=32768, allow_gpu=True)],
+        extensions=[compute_ext],
     )
     launcher_res = AsyncLauncher(rt_res, sb_res, server_url="https://srv.example.com", proxy_url="https://prx.example.com")
     app = create_server_app(rt_res, op_callback=launcher_res.reconcile_op)
@@ -741,7 +744,6 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
             await launcher_res.start_waves()
             sid0 = launcher_res.sandbox_ids["gpu-1"]
             assert sb_res.specs[sid0]["resources"] == {"cpu": 2.0, "memory": 2048, "gpu": "T4"}
-            assert sb_res.specs[sid0]["forbidden_env"] == ["DOCS_KEY"]
 
             rt_res.act("gpu-1", json.dumps({"action": "compute.resize", "key": "rs-1", "body": {"cpu": 4.0, "memory": 8192, "gpu": "A10G"}}).encode())
             for _ in range(50):

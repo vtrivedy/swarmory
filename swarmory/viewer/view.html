@@ -1445,7 +1445,7 @@ button.drow:hover { background: var(--hover); }
     for (const [tm, list] of [...byTeam.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       html += `<div class="sec"><div class="sec-h"><span>${multi ? esc(tm) : "Agents"}</span><span>${list.length}</span></div>`;
       for (const st of list) {
-        const active = !ended && st.state === "running";
+        const active = !ended && (st.state === "working" || st.state === "running");
         const ringCls = st.state === "paused" ? "paused" : (active || (M.effT - st.lastTs < 15 && st.lastTs > 0) ? "on" : "");
         html += `<button class="row ${activeName === st.name ? "sel" : ""}" data-open-agent="${esc(st.name)}">
           ${av(st.name, "s20", M.allAgentNames)}

@@ -14,8 +14,8 @@ import time
 from typing import Any
 
 from swarmory.cli import build_status_report, git_apply_run, git_diff_run
-from swarmory.client import build_op_payload, post_op, read_live_meta, resolve_op_target
-from swarmory.reader import has_event_source
+from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
+from swarmory.reader import has_event_source, has_local_events
 from swarmory.selftest import run_checks
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.viewer.server import ViewerState
@@ -41,7 +41,7 @@ def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
 
 
 TOOLS: list[dict[str, Any]] = [
-    {"name": "swarmory_check", "description": "Run zero-spend offline smoke checks across message-board kit (git.land + ui), no-git chat mode, and isolated multi-team mode (isolate + no_web + external extension).", "inputSchema": _schema({})},
+    {"name": "swarmory_check", "description": "Run zero-credential offline smoke checks across built-in extensions, co-located InProcessMeter proxy, custom external extensions, and schema coercion.", "inputSchema": _schema({})},
     {
         "name": "swarmory_run",
         "description": "Launch a Swarmory run (local or any Harbor backend such as docker, modal, daytona, e2b) asynchronously and return run_id, run_dir, pid, and log_path.",
@@ -49,7 +49,7 @@ TOOLS: list[dict[str, Any]] = [
             "path": {"type": "string", "description": "Optional seed repository, instruction.md folder, or Harbor task directory."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "config": {"type": "string", "description": "Optional path to swarmory.toml (alternative to agents/kit)."},
-            "kit": {"type": "string", "default": "message-board", "description": "Topology kit preset: 'message-board' (default: channels+issues+git+ui) or 'fork-and-flush' (isolated branches + scheduled workspace fork and context flush)."},
+            "kit": {"type": "string", "default": "message-board", "description": "Topology kit preset (default: 'message-board' with channels+issues+git)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to instruction.md."},
             "sandbox": {"type": "string", "default": "local", "description": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)."},
@@ -65,7 +65,7 @@ TOOLS: list[dict[str, Any]] = [
         }),
     },
     {"name": "swarmory_runs", "description": "List Swarmory runs inside a directory with status, spend, agents, and git lands.", "inputSchema": _schema({"out": {"type": "string", "default": "./runs"}, "limit": {"type": "integer", "default": 20}})},
-    {"name": "swarmory_status", "description": "Get self-explaining status, spend, git summary, and per-agent state for a run.", "inputSchema": _schema({"run": {"type": "string"}}, ["run"])},
+    {"name": "swarmory_status", "description": "Get self-explaining status, spend, git summary, and per-agent state for a run.", "inputSchema": _schema({"run": {"type": "string"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run"])},
     {
         "name": "swarmory_inspect",
         "description": "Read-only inspection of a run: summary, events (with routing topics), commits, commit diff, trace search, chronological agent_trace, brief, or extension state.",
@@ -79,7 +79,8 @@ TOOLS: list[dict[str, Any]] = [
             "agent": {"type": "string"},
             "kind": {"type": "string"},
             "ext": {"type": "string"},
-            "params": {"type": "object", "description": "Optional query parameters for what='ext' (e.g. job_id, rollout, artifact, tail)."},
+            "params": {"type": "object", "description": "Optional query parameters passed through for what='ext'."},
+            "trust_extensions": {"type": "boolean", "default": False, "description": "Import external extensions during offline replay."},
         }, ["run"]),
     },
     {"name": "swarmory_steer", "description": "Send a live operator steer message to a running swarm.", "inputSchema": _schema({"run": {"type": "string"}, "text": {"type": "string"}, "to": {"type": "string"}}, ["run", "text"])},
@@ -90,7 +91,7 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "swarmory_apply", "description": "Apply (or dry-run check) a run's landed git diff onto a target repository.", "inputSchema": _schema({"run": {"type": "string"}, "to": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "check_only": {"type": "boolean", "default": False}}, ["run", "to"])},
     {"name": "swarmory_explain", "description": "Explain event visibility and refusals for an agent.", "inputSchema": _schema({"run": {"type": "string"}, "agent": {"type": "string"}, "seq": {"type": "integer", "description": "Optional specific event sequence number to explain."}}, ["run", "agent"])},
     {"name": "swarmory_fork", "description": "Create a deterministic fork of a run at an event sequence number.", "inputSchema": _schema({"run": {"type": "string"}, "at_seq": {"type": "integer"}, "out": {"type": "string", "default": "./forks"}}, ["run", "at_seq"])},
-    {"name": "swarmory_compare", "description": "Compare two runs at equal USD budget.", "inputSchema": _schema({"run_a": {"type": "string"}, "run_b": {"type": "string"}, "budget_usd": {"type": "number"}}, ["run_a", "run_b"])},
+    {"name": "swarmory_compare", "description": "Compare two runs at equal USD budget.", "inputSchema": _schema({"run_a": {"type": "string"}, "run_b": {"type": "string"}, "budget_usd": {"type": "number"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run_a", "run_b"])},
 ]
 
 
@@ -136,7 +137,7 @@ class SwarmoryMCPServer:
         if name == "swarmory_runs":
             return self._list_runs(Path(a.get("out") or "./runs"), int(a.get("limit") or 20))
         if name == "swarmory_status":
-            return build_status_report(Path(a["run"]))
+            return build_status_report(Path(a["run"]), trust_extensions=bool(a.get("trust_extensions", False)))
         if name == "swarmory_inspect":
             return self._inspect(a)
         if name == "swarmory_steer":
@@ -168,7 +169,12 @@ class SwarmoryMCPServer:
             dest = fork_run(Path(a["run"]), int(a["at_seq"]), Path(a.get("out") or "./forks"))
             return {"fork_dir": str(dest), "at_seq": int(a["at_seq"])}
         if name == "swarmory_compare":
-            return compare_runs([Path(a["run_a"]), Path(a["run_b"])], equal_budget=True, budget_usd=(float(a["budget_usd"]) if a.get("budget_usd") is not None else None))
+            return compare_runs(
+                [Path(a["run_a"]), Path(a["run_b"])],
+                equal_budget=True,
+                budget_usd=(float(a["budget_usd"]) if a.get("budget_usd") is not None else None),
+                trust_extensions=bool(a.get("trust_extensions", False)),
+            )
         raise KeyError(f"unknown tool: {name!r}")
 
     def _run(self, a: dict[str, Any]) -> dict[str, Any]:
@@ -252,9 +258,25 @@ class SwarmoryMCPServer:
         return {"out": str(root), "runs": items}
 
     def _inspect(self, a: dict[str, Any]) -> dict[str, Any]:
-        vs = ViewerState(run_dir=Path(a["run"]))
+        run_path = Path(a["run"])
+        what = str(a.get("what") or "summary")
+        if what == "ext":
+            ext_name = str(a.get("ext") or "")
+            raw_params = a.get("params")
+            params = {str(k): str(v) for k, v in raw_params.items()} if isinstance(raw_params, dict) else {}
+            live = read_live_meta(run_path)
+            if (base := str(live.get("server_url") or "").strip()) and (tok := str(live.get("view_token") or live.get("op_token") or "").strip()):
+                try:
+                    return AgentClient(base, tok, "mcp", timeout=15.0, max_retries=1).state(ext_name, params or None)
+                except Refused as exc:
+                    if exc.status == 404:
+                        raise ValueError(f"extension not found: {ext_name!r}") from None
+                    raise
+                except ConnectionError:
+                    if not has_local_events(run_path):
+                        raise
+        vs = ViewerState(run_dir=run_path, trust_extensions=bool(a.get("trust_extensions", False)))
         try:
-            what = str(a.get("what") or "summary")
             if what == "summary":
                 return vs.summary(force=True)
             if what == "brief":
@@ -315,6 +337,18 @@ class SwarmoryMCPServer:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
 
 
+def _read_exact(stream: Any, n: int) -> bytes:
+    chunks: list[bytes] = []
+    rem = n
+    while rem > 0:
+        chunk = stream.read(rem)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+    return b"".join(chunks)
+
+
 def _read_message(stream: Any) -> tuple[dict[str, Any] | None, str]:
     """Read either newline-delimited JSON or Content-Length framed JSON-RPC from stdin."""
     while True:
@@ -324,15 +358,30 @@ def _read_message(stream: Any) -> tuple[dict[str, Any] | None, str]:
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.lower().startswith(b"content-length:"):
-            length = int(stripped.split(b":", 1)[1].strip())
-            while True:
-                hdr = stream.readline()
-                if not hdr or hdr in (b"\r\n", b"\n"):
-                    break
-            body = stream.read(length)
-            return (json.loads(body.decode("utf-8")) if body else None), "lsp"
-        return json.loads(stripped.decode("utf-8")), "jsonl"
+        if stripped.startswith((b"{", b"[")):
+            return json.loads(stripped.decode("utf-8")), "jsonl"
+        headers: dict[str, str] = {}
+        cur = stripped
+        while True:
+            if b":" not in cur:
+                raise ValueError(f"malformed header line: {cur!r}")
+            k, v = cur.split(b":", 1)
+            headers[k.strip().lower().decode("ascii", errors="replace")] = v.strip().decode("ascii", errors="replace")
+            nxt = stream.readline()
+            if not nxt or nxt in (b"\r\n", b"\n"):
+                break
+            cur = nxt.strip()
+            if not cur:
+                break
+        if "content-length" not in headers:
+            raise ValueError("missing Content-Length header")
+        length = int(headers["content-length"])
+        if length < 0:
+            raise ValueError(f"invalid Content-Length: {length}")
+        body = _read_exact(stream, length)
+        if len(body) < length:
+            return None, "lsp"
+        return json.loads(body.decode("utf-8")), "lsp"
 
 
 def _write_message(stream: Any, msg: dict[str, Any], mode: str) -> None:

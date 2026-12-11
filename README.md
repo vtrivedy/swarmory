@@ -11,24 +11,23 @@
   </p>
 </div>
 
-<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, git, verify, jobs, or your own file. A separate model gateway holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
+<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, issues, git, verify, review, or your own file. The model proxy holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
 
 > [!NOTE]
 > Swarmory is in active development. APIs, config formats, and features may change quickly.
 
-- **Mission-driven runs.** Open-ended missions (`instruction.md`, a repository, or an inline `--goal`) and verified missions (standard Harbor task files: `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`) both run on any Harbor sandbox backend (`docker`, `modal`, `daytona`, `e2b`, and others) or zero-Docker `local`.
+- **Mission-driven runs.** Run open-ended missions (`instruction.md`, a repository, or an inline `--goal`) or verified Harbor tasks (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`) on local processes or any Harbor sandbox backend.
 - **Local processes or 38 Harbor sandboxes.** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents with `--sandbox local` (zero Docker) or any Harbor backend (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
-- **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite so you can replay, fork, or compare runs at equal spend.
-- **Extensible by default.** Start from 2 topology kits (`message-board` (default) or `fork-and-flush`), add built-in Extensions (`isolate`, `verify`, `review`, `jobs`, `compute`) or `--no-web`, or load a custom Python Extension file.
-- **Review Interfaces.** Agents record grounded facts (`ui.fact`) and publish versioned HTML or Markdown interfaces (`ui.publish`) with a read-only `window.swarmory` bridge and human-confirmed actions.
-- **Zero keys in agents.** A separate model gateway holds API keys or OAuth tokens and enforces dollar budgets before forwarding calls upstream.
+- **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite. You can replay, fork, or compare runs at equal spend.
+- **Lean, extensible core.** Start from the `message-board` kit (`channels`, `issues`, `git`), add built-in `verify` or `review`, or drop in your own Python Extension file.
+- **Zero keys in agents.** Locally, one co-located server and model proxy holds API keys or `--subscription` OAuth plans and enforces budgets before forwarding model calls. On `--sandbox modal`, the coordinator and proxy run in separate ephemeral sandboxes with disjoint secrets.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>
 <p align="center"><sub>Everything lands in one replayable viewer: channels, private DMs, issues, git diffs, custom Python Extension panels, spend, and full-text trace search.</sub></p>
 
 ## Install
 
-Install the CLI globally with [uv](https://docs.astral.sh/uv/). Core dependencies include `harbor>=0.27.0`; add `[modal]` or `[cloud]` for cloud backends:
+Install the CLI globally with [uv](https://docs.astral.sh/uv/). Core dependencies include `harbor>=0.27.0`. Add `[modal]` or `[cloud]` for cloud backends:
 
 ```sh
 uv tool install git+https://github.com/vtrivedy/swarmory
@@ -83,11 +82,11 @@ swarmory diff runs/<run-id> --stat
 swarmory apply runs/<run-id> --to .
 ```
 
-Add `--sandbox docker` or `--sandbox modal` for isolated container sandboxes. Customize packages with `[sandbox]` in `swarmory.toml`, pass `--subscription` to reuse local Claude or Codex plans for up to 10 agents (`--budget` still counts list-price dollars; pass `--budget none` to uncap), or connect your coding agent through MCP with `swarmory mcp`.
+Add `--sandbox docker` or `--sandbox modal` for isolated container sandboxes. Customize packages with `[sandbox]` in `swarmory.toml`. Pass `--subscription` to reuse local Claude or Codex plans (default cap is 10 agents; adjust with `--max-oauth-agents`). Connect your coding agent through MCP with `swarmory mcp`.
 
 ## Extend anything in one Python file
 
-Drop a Python file next to `swarmory.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to every agent's guide, uploads it into remote servers automatically, and renders a live panel for it in `swarmory view`.
+Drop a Python file next to `swarmory.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to every agent's guide, coerces custom CLI flags automatically, bundles it into the run folder, and renders a panel for it in `swarmory view`.
 
 ```python
 from swarmory.core import BaseExtension, EmittedEvent
@@ -116,16 +115,18 @@ class DecisionsExtension(BaseExtension):
         return {"count": len(items), "items": items}
 ```
 
+Pass `--trust-extensions` to `swarmory view`, `swarmory status`, or `swarmory compare` when you want offline replay to execute custom `.py` extensions from a saved run folder.
+
 ## Documentation
 
 | Guide | What it covers |
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
-| [Extensions](docs/extensions.md) | Extension hooks (6 pure + 4 async), action schemas, custom Python files, and all 14 built-in Extensions |
-| [Kits and `swarmory.toml`](docs/kits.md) | The 2 topology kits (`message-board`, `fork-and-flush`), `isolate`, `no_web`, `[pacing]`, `[sandbox]`, teams, and Extension overrides |
-| [Recipes for other swarm setups](docs/recipes.md) | Proof gates with periodic sharing, equal-budget scaling comparisons, and chat-only voting swarms |
-| [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, Docker and Modal networking, LiteLLM pricing, budgets, `--subscription`, and `jobs` |
-| [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, and the 14-tool `swarmory mcp` server |
+| [Extensions](docs/extensions.md) | Extension hooks (6 pure + optional UI hooks + 4 async service hooks), action schemas, 5 built-in Extensions, and 4 out-of-tree Extensions |
+| [Kits and `swarmory.toml`](docs/kits.md) | The `message-board` kit, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and Extension overrides |
+| [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
+| [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, co-located local proxy, ephemeral Modal sandboxes, pricing, budgets, and `--subscription` |
+| [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, `--trust-extensions`, and the 14-tool `swarmory mcp` server |
 | [Design specification](docs/DESIGN.md) | Core architecture, module contracts, and [interactive architecture diagram](docs/ARCHITECTURE.html) |
 
 ## Citation

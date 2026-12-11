@@ -1,10 +1,9 @@
 """Read-only Viewer server: cached summary, events with routing topics, git commits/diffs, traces & search."""
 import asyncio
 import hmac
-import os
 from pathlib import Path
 import re
-import subprocess
+import threading
 import time
 from typing import Any, Callable
 
@@ -14,7 +13,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
-from swarmory.extensions.ui import _read_git_blob_checked
+from swarmory.gitutil import read_git_blob_checked, run_git
 from swarmory.paths import check_path, norm_rel_path
 from swarmory.reader import (
     connect_sqlite_ro,
@@ -29,7 +28,6 @@ from swarmory.traces import TraceStore
 VIEW_HTML_PATH = Path(__file__).with_name("view.html")
 SHA_QUERY_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 REF_QUERY_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}\Z")
-GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_PATCH_BYTES = 256 * 1024
 _TOPICS_SQL = "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic"
 
@@ -42,14 +40,8 @@ def _bearer(request: Request) -> str:
 def _git(store: Path, *args: str) -> str | None:
     if not store.is_dir():
         return None
-    p = subprocess.run(
-        ["git", "--git-dir", str(store), *args],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        env={**os.environ, **GIT_ENV},
-    )
-    return p.stdout if p.returncode == 0 else None
+    raw = run_git(store, *args, check=False, text=False)
+    return raw.decode("utf-8", errors="replace") if raw is not None else None
 
 
 def _brief_title(text: str) -> str:
@@ -90,6 +82,7 @@ class ViewerState:
         op_token: str | None = None,
         cache_ttl: float = 2.5,
         ui_path: Path | None = None,
+        trust_extensions: bool = False,
     ):
         self.runtime = runtime
         self.run_dir = Path(run_dir) if run_dir else (runtime.folder if runtime is not None else None)
@@ -105,8 +98,10 @@ class ViewerState:
         self.view_token = view_token if view_token is not None else (runtime.view_token if runtime else "")
         self.op_token = op_token if op_token is not None else (runtime.op_token if runtime else "")
         self.cache_ttl = float(cache_ttl)
+        self.trust_extensions = bool(trust_extensions)
         self._owns_traces = traces is None
         self.traces = traces or TraceStore(self.run_dir / "traces", read_only=(runtime is None))
+        self._cache_lock = threading.Lock()
         self._cache_at = 0.0
         self._cache_val: dict[str, Any] | None = None
         self._commits_cache: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -127,12 +122,13 @@ class ViewerState:
         return str(cfg.get("brief") or "")
 
     def summary(self, *, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
-        if not force and self._cache_val is not None and (now - self._cache_at) < self.cache_ttl:
-            return self._cache_val
-        data = self._build_live_summary() if self.runtime is not None else self._build_offline_summary()
-        self._cache_val, self._cache_at = data, now
-        return data
+        with self._cache_lock:
+            now = time.monotonic()
+            if not force and self._cache_val is not None and (now - self._cache_at) < self.cache_ttl:
+                return self._cache_val
+            data = self._build_live_summary() if self.runtime is not None else self._build_offline_summary()
+            self._cache_val, self._cache_at = data, now
+            return data
 
     def _build_live_summary(self) -> dict[str, Any]:
         rt = self.runtime
@@ -152,24 +148,33 @@ class ViewerState:
         t_snaps = list((git_snap.get("teams") or {}).values()) if "teams" in git_snap else ([git_snap] if git_snap else [])
         tips = {t["branch"]: t["tip"] for t in t_snaps if t.get("branch") and t.get("tip")}
         teams = sorted(rt.teams) if getattr(rt, "teams", None) else sorted({a["team"] for a in agents_out} or {"default"})
-        spent = {**st["spent"], "unpriced": int(st.get("unpriced", 0))}
+        spent = {
+            "usd": float(st["spent"].get("usd", 0.0)),
+            "tokens": int(st["spent"].get("tokens", 0)),
+            "unpriced": int(st.get("unpriced", 0)),
+        }
         return {
             "mode": "live", "run_id": st["run_id"], "config_hash": rt.config.get("config_hash", ""), "tick": st["tick"],
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "teams": teams, "isolated": bool(getattr(rt, "isolated", False)),
             "has_git": (self.run_dir / "store.git").is_dir(),
-            "git_summary": {"tips": tips, "lands": sum(int(t.get("total_lands", 0)) for t in t_snaps), "pushes": sum(int(t.get("total_pushes", 0)) for t in t_snaps)},
+            "git_summary": {
+                "tips": tips,
+                "lands": sum(int(t.get("total_lands", 0)) for t in t_snaps),
+                "pushes": sum(int(t.get("total_pushes", 0)) for t in t_snaps),
+                "conflicts": sum(int(t.get("conflicts", 0)) for t in t_snaps),
+            },
             "agents": agents_out, "sections": sections,
         }
 
     def _build_offline_summary(self) -> dict[str, Any]:
         if not has_event_source(self.run_dir):
             return {"mode": "offline", "run_id": self.run_dir.name, "config_hash": "", "tick": 0, "ended": False, "last_seq": 0,
-                    "spent": {"usd": 0.0, "tokens": 0}, "budget_usd": None, "teams": ["default"], "isolated": False,
+                    "spent": {"usd": 0.0, "tokens": 0, "unpriced": 0}, "budget_usd": None, "teams": ["default"], "isolated": False,
                     "has_git": (self.run_dir / "store.git").is_dir(),
-                    "git_summary": {"tips": {}, "lands": 0, "pushes": 0}, "agents": [], "sections": {}}
-        f, now = fold_run_state(self.run_dir), time.time()
+                    "git_summary": {"tips": {}, "lands": 0, "pushes": 0, "conflicts": 0}, "agents": [], "sections": {}}
+        f, now = fold_run_state(self.run_dir, trust_extensions=self.trust_extensions), time.time()
         agents_out = []
         for name, i in sorted(f["agents"].items()):
             state, wait_s = effective_agent_state(i, now)
@@ -333,9 +338,10 @@ class ViewerState:
         full_sha = info["sha"]
         ns_out = _git(store, "show", "--format=", "--numstat", "-m", "--first-parent", full_sha) or ""
         patch = _git(store, "show", "--format=", "--patch", "--no-color", "-m", "--first-parent", full_sha) or ""
-        truncated = len(patch.encode("utf-8", errors="replace")) > MAX_PATCH_BYTES
+        patch_bytes = patch.encode("utf-8", errors="replace")
+        truncated = len(patch_bytes) > MAX_PATCH_BYTES
         if truncated:
-            patch = patch[:MAX_PATCH_BYTES] + "\n... [diff truncated at 256 KB] ..."
+            patch = patch_bytes[:MAX_PATCH_BYTES].decode("utf-8", errors="ignore") + "\n... [diff truncated at 256 KB] ..."
         return {
             **info,
             "body": parts[5].strip() if len(parts) > 5 else "",
@@ -364,7 +370,7 @@ class ViewerState:
         else:
             tips = (self.summary().get("git_summary") or {}).get("tips") or {}
             ref = tips.get("main") or next(iter(tips.values()), None) or "refs/heads/main"
-        text, err = _read_git_blob_checked(store, ref, rel, MAX_PATCH_BYTES)
+        text, err = read_git_blob_checked(store, ref, rel, MAX_PATCH_BYTES)
         if err is not None or text is None:
             return None, err or Refusal("not_found", f"file {rel!r} not found", 404)
         return {"path": rel, "commit": ref, "size": len(text), "content": text}, None

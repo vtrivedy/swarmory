@@ -2,15 +2,15 @@
 
 Swarmory keeps its core small and puts coordination rules into Extensions. You can switch between multi-agent setups by editing `swarmory.toml` or adding a short Python file.
 
-## 1. Separate teams, proof checker, and periodic sharing
+## 1. Team branches, proof checker, and shared notebook
 
-Split agents into isolated teams, require a passing check before code merges, and share verified notes between teams on a schedule (modeled on [DeepMind's quantum algorithms and Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/)).
+Split agents into separate teams with their own chat and git branches, require a passing verification job before code lands, and record verified claims in a shared notebook (modeled on [DeepMind's quantum algorithms and Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/)).
 
 What you use:
 
-- **Separate teams (`[[team]]` and `isolate`).** Each team gets its own chat and git branch.
-- **Periodic selective sharing (`share_every` and `share_only`).** Every 20 ticks, Swarmory shares only verified notebook entries across teams instead of dumping all internal chat.
-- **Custom merge gate (`ProofGateExtension`).** Blocks `git.land` unless a passing verifier job succeeded on that commit, and adds a shared `notebook` tab to `swarmory view`.
+- **Team scoping (`[[team]]`).** Each team gets its own chat topics and git branch on the shared `store.git` (enforced with `hideRefs`).
+- **Out-of-tree Harbor jobs (`missions/eval-factory/jobs_ext.py:JobsExtension`).** Agents submit commit-pinned verification jobs and receive pass/fail results.
+- **Custom merge gate (`ProofGateExtension`).** Blocks `git.land` unless a passing job succeeded on that commit, and adds a `proof_gate` tab to `swarmory view`.
 
 ```python
 # proof_gate_ext.py
@@ -19,6 +19,7 @@ from swarmory.core import BaseExtension, EmittedEvent, Refusal
 
 class ProofGateExtension(BaseExtension):
     name = "proof_gate"
+    needs = ("git",)
     team_scoped = True
     actions = {
         "notebook.add": {"claim": ("str", 200), "commit": ("str", 40), "metric": ("str", 120)},
@@ -33,8 +34,6 @@ class ProofGateExtension(BaseExtension):
             self.verified_commits.setdefault(ev.team or "default", set()).add(str(ev.body["commit"]))
         elif ev.kind == "notebook.recorded":
             self.notes.append({"team": ev.team, **ev.body})
-        elif ev.kind == "isolate.share" and ev.body.get("kind") == "notebook.recorded":
-            self.notes.append({"team": ev.team, "from_team": ev.body.get("from_team"), **(ev.body.get("body") or {})})
 
     def check_action(self, act, view) -> Refusal | None:
         if act.action == "git.land":
@@ -65,7 +64,6 @@ class ProofGateExtension(BaseExtension):
 ```toml
 # swarmory.toml
 kit = "message-board"
-isolate = true
 
 [tick]
 driver = "timer"
@@ -92,12 +90,7 @@ team = "team_b"
 count = 4
 
 [[extension]]
-use = "jobs"
-
-[[extension]]
-use = "isolate"
-share_every = 20
-share_only = ["notebook.recorded"]
+use = "./missions/eval-factory/jobs_ext.py:JobsExtension"
 
 [[extension]]
 use = "./proof_gate_ext.py:ProofGateExtension"
@@ -109,39 +102,23 @@ Run dozens or hundreds of agents, keep them from clobbering git history, and com
 
 What you use:
 
-- **Waves of 10 (`stagger`).** Starts 10 agents every 30 seconds by default so large teams do not hit provider rate limits all at once.
+- **Built-in startup waves.** `AsyncLauncher` launches agents in waves (16 per wave, 8 concurrent starts) so large teams do not hit provider rate limits all at once.
 - **Server-side merges (`git`).** Agents push to their own ref and the server merges onto `main` without checkout contention.
-- **Equal-budget comparison (`swarmory compare`).** Run a 1-agent team and a 20-agent team on the same Harbor task with the same dollar cap, then compare `verify.score` results at equal spend.
+- **Separate runs for hard isolation.** Run the 1-agent baseline and the 20-agent swarm as two separate runs on the same Harbor task, then compare `verify.score` at equal dollar spend with `swarmory compare`.
 - **Direct agent CLI settings.** Use `args.cli_args`, `setup`, and `resume = false` on any `[[agent]]` to pass flags (`--max-turns`, reasoning effort, or fresh context per turn) to Claude Code, Codex, or Agy.
 
 ```toml
-# swarmory.toml
+# swarm-20.toml
 kit = "message-board"
-isolate = true
 no_web = true
 
-[[team]]
-name = "solo"
-branch = "solo"
-[team.budget]
+[budget]
 usd = 2.0
-
-[[team]]
-name = "swarm"
-branch = "swarm"
-[team.budget]
-usd = 2.0
+seconds = 600
 
 [[agent]]
 harness = "codex"
 model = "gpt-6-astra"
-team = "solo"
-count = 1
-
-[[agent]]
-harness = "codex"
-model = "gpt-6-astra"
-team = "swarm"
 count = 20
 [agent.args]
 cli_args = ["--full-auto"]
@@ -149,32 +126,33 @@ cli_args = ["--full-auto"]
 model_reasoning_effort = "medium"
 ```
 
-Run it on a Harbor task, export trajectories, or compare runs:
+Run the baseline and the swarm on the same Harbor task, export trajectories, and compare them at equal spend:
 
 ```sh
-swarmory run ./missions/build --config ./swarmory.toml --sandbox modal --record-llm
-swarmory export runs/<run-id> --out ./trajectories.jsonl --format trajectories
-swarmory compare runs/<run-a> runs/<run-b>
+# 1-agent baseline
+swarmory run ./missions/build --agents codex:gpt-6-astra=1 --no-web --budget 2.0 --sandbox modal
+
+# 20-agent swarm
+swarmory run ./missions/build --config ./swarm-20.toml --sandbox modal --record-llm
+
+# Export trajectories and compare at equal USD spend
+swarmory export runs/<swarm-run-id> --out ./trajectories.jsonl --format trajectories
+swarmory compare runs/<solo-run-id> runs/<swarm-run-id>
 ```
 
-## 3. Fork-and-Flush exploration (`--kit fork-and-flush`)
+## 3. Fork-and-Flush exploration (`examples/extensions/fork_flush.py`)
 
-Run independent parallel branches, keep the best workspace at scheduled budget or time checkpoints, and flush agent context so teams keep iterating from the winning commit without carrying stale context.
+Run independent parallel branches, keep the best workspace at scheduled budget or time checkpoints, and flush agent context so teams keep iterating from the winning commit without carrying stale context (`arXiv:2610.07447v1`).
 
-```sh
-# 4 solo branches (b1..b4) with deterministic Harbor verification on missions/golf
-swarmory run ./missions/golf \
-  --agents codex:gpt-6-astra=4 \
-  --kit fork-and-flush \
-  --sandbox docker \
-  --budget 5.0 \
-  --seconds 300
-```
-
-For multi-agent mini-swarm branches on an open-ended task, define explicit `[[team]]` blocks in `swarmory.toml` and let `selector = "auto"` fall back to the blind comparative LLM selector:
+Load `ForkFlushExtension` from `examples/extensions/fork_flush.py` in `swarmory.toml` alongside explicit `[[team]]` branches:
 
 ```toml
-kit = "fork-and-flush"
+# fork-flush.toml
+kit = "message-board"
+
+[budget]
+usd = 5.0
+seconds = 300
 
 [[team]]
 name = "branch_a"
@@ -197,11 +175,19 @@ team = "branch_b"
 count = 2
 
 [[extension]]
-use = "fork_flush"
+use = "./examples/extensions/fork_flush.py:ForkFlushExtension"
 triggers = [0.33, 0.67]
 selector = "auto"
 rubric = "Prefer simpler code with full test coverage."
 ```
+
+Run it on a verified mission (where `selector = "auto"` uses `verify` deterministically) or an open-ended mission (where `selector = "auto"` uses a blind comparative LLM judge with optional `judge_model` and `rubric`):
+
+```sh
+swarmory run ./missions/golf --config ./fork-flush.toml --sandbox docker
+```
+
+Set `fork = false` or `flush = false` on the `ForkFlushExtension` block to test workspace forking and context flushing independently.
 
 ## 4. Chat and voting swarms without git
 

@@ -627,7 +627,7 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
         with pytest.raises(Refusal) as mm:
             rt.internal_hold({"token": rt.proxy_token("a1"), "call_id": "c-s", "est_usd": 0.05, "model": "gpt-6.2-astra"})
         assert mm.value.kind == "model_mismatch"
-        jtok = rt.job_proxy_token("a1", "j1")
+        jtok = rt.scoped_proxy_token("a1", "job:j1")
         assert rt.internal_hold({"token": jtok, "call_id": "c-j", "est_usd": 0.1, "model": "gpt-6.2-astra"})["ok"] is True
         with pytest.raises(OverBudget):
             rt.internal_hold({"token": jtok, "call_id": "c-o", "est_usd": 1.0, "model": "gpt-6.2-astra"})

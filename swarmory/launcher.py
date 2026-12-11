@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
-from swarmory.proxy.credentials import MAX_OAUTH_AGENTS, ROUTES, resolve_codex_auth, resolve_max_oauth_agents
+from swarmory.proxy.credentials import ROUTES, resolve_codex_auth, resolve_max_oauth_agents
 from swarmory.proxy.usage import model_provider
 from swarmory.sandboxes.base import check_agent_env, filter_sandbox_env
 
@@ -71,14 +71,6 @@ def _ping_provider_key(prov: str, key: str, timeout: float = 2.0, *, env: dict[s
 def allowlist_hosts(*urls: str) -> list[str]:
     hosts = list(dict.fromkeys(h for u in urls if (h := urlsplit(u).hostname)))
     return hosts or ["127.0.0.1"]
-
-
-def forbidden_proxy_env(cfg: dict[str, Any]) -> list[str]:
-    return list(dict.fromkeys(
-        str(s["secret_env"])
-        for s in (cfg.get("proxy_service") or ())
-        if isinstance(s, dict) and s.get("secret_env")
-    ))
 
 
 def merge_agent_resources(agent: dict[str, Any], overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -143,12 +135,11 @@ def build_container_agent_spec(
     fresh_session: bool = False,
 ) -> dict[str, Any]:
     """Build a container agent spec for HarborSandbox backends."""
-    forbidden_env = forbidden_proxy_env(cfg)
     container_env = build_agent_env(
         agent, cfg, server_url=server_url, proxy_url=proxy_url, agent_token=agent_token, proxy_token=proxy_token,
         deadline=deadline, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
     )
-    check_agent_env(container_env, extra_forbidden=forbidden_env)
+    check_agent_env(container_env)
     spec: dict[str, Any] = {
         "cmd": list(agent.get("cmd") or ("python3", "-m", "swarmory.worker")),
         "env": container_env,
@@ -163,8 +154,6 @@ def build_container_agent_spec(
         spec["sandbox"] = sb_cfg
     if eff_res := merge_agent_resources(agent, compute_overrides):
         spec["resources"] = eff_res
-    if forbidden_env:
-        spec["forbidden_env"] = forbidden_env
     return spec
 
 
@@ -350,7 +339,6 @@ class AsyncLauncher:
         wave_size: int = 16,
         wave_concurrency: int = 8,
         max_restarts: int = 5,
-        heartbeat_timeout: float = 120.0,
         reconcile_interval: float = 0.25,
         run_timeout_seconds: float | None = None,
     ) -> None:
@@ -362,7 +350,6 @@ class AsyncLauncher:
         self.wave_size = max(1, int(wave_size))
         self.wave_concurrency = max(1, int(wave_concurrency))
         self.max_restarts = max(0, int(max_restarts))
-        self.heartbeat_timeout = float(heartbeat_timeout)
         self.reconcile_interval = max(0.02, float(reconcile_interval))
         self.run_timeout_seconds = run_timeout_seconds
 
@@ -371,7 +358,6 @@ class AsyncLauncher:
         self.agent_gens: dict[str, int] = {}
         self.restart_counts: dict[str, int] = {}
         self.exited_clean: set[str] = set()
-        self.stale_agents: set[str] = set()
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
         self._agent_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -390,9 +376,13 @@ class AsyncLauncher:
         os.chmod(tok_file, 0o600)
         return adir, tok_file
 
-    def _compute_overrides(self, name: str) -> dict[str, Any]:
-        ext = self.rt.exts.by_name.get("compute")
-        return dict(ext.resources_for(name) or {}) if ext is not None and callable(getattr(ext, "resources_for", None)) else {}
+    def _resource_overrides(self, name: str) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for ext in self.rt.exts.list:
+            if callable(fn := getattr(ext, "resources_for", None)):
+                if ov := fn(name):
+                    merged.update(ov)
+        return merged
 
     def build_agent_spec(
         self,
@@ -405,7 +395,7 @@ class AsyncLauncher:
         gen = int(self.rt.sessions.get(name, 1))
         has_git = "git" in self.rt.exts.by_name
         deadline = time.time() + float(self.run_timeout_seconds or 3600.0)
-        compute_overrides = self._compute_overrides(name)
+        compute_overrides = self._resource_overrides(name)
         if self.sandbox.kind != "local":
             adir = self.agents_root / name
             adir.mkdir(parents=True, exist_ok=True)
@@ -416,10 +406,9 @@ class AsyncLauncher:
                 reset_to=reset_to, fresh_session=fresh_session,
             )
 
-        forbidden_env = forbidden_proxy_env(self.rt.config)
         adir, tok_file = self._write_local_agent_files(agent)
         local_env = {k: v for k, v in os.environ.items() if k in SAFE_LOCAL_ENV and k != "HOME"}
-        local_env.update(filter_sandbox_env((self.rt.config.get("sandbox") or {}).get("env"), extra_forbidden=forbidden_env))
+        local_env.update(filter_sandbox_env((self.rt.config.get("sandbox") or {}).get("env")))
         local_env.update(
             build_agent_env(
                 agent, self.rt.config, server_url=self.server_url, proxy_url=self.proxy_url,
@@ -429,7 +418,7 @@ class AsyncLauncher:
             HOME=str(adir / "home"), SWARMORY_DIR=str(adir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
-        check_agent_env(local_env, extra_forbidden=forbidden_env)
+        check_agent_env(local_env)
         cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
         spec: dict[str, Any] = {
             "cmd": cmd, "cwd": str(adir), "env": local_env,
@@ -455,7 +444,6 @@ class AsyncLauncher:
             return None
         self.sandbox_ids[name] = sid
         self.agent_gens[name] = int(self.rt.sessions.get(name, 1))
-        self.stale_agents.discard(name)
         return sid
 
     async def stop_agent(self, name: str) -> None:
@@ -469,7 +457,6 @@ class AsyncLauncher:
     async def restart_agent(self, name: str, *, reset_to: str | None = None, fresh_session: bool = False) -> str | None:
         await self.stop_agent(name)
         self.exited_clean.discard(name)
-        self.stale_agents.discard(name)
         return await self.start_agent(name, reset_to=reset_to, fresh_session=fresh_session)
 
     async def start_waves(self) -> list[str]:
@@ -523,18 +510,16 @@ class AsyncLauncher:
         await self.reconcile_op(ev)
         return ev
 
-    async def check_liveness(self, now: float | None = None) -> dict[str, Any]:
-        """Reconcile sandbox exits, live op.add/op.restart session bumps, and heartbeat staleness."""
+    async def check_liveness(self) -> dict[str, Any]:
+        """Reconcile sandbox exits and live op.add/op.restart session bumps."""
         async with self._op_lock:
-            return await self._check_liveness_locked(now)
+            return await self._check_liveness_locked()
 
-    async def _check_liveness_locked(self, now: float | None = None) -> dict[str, Any]:
-        cur = time.time() if now is None else float(now)
+    async def _check_liveness_locked(self) -> dict[str, Any]:
         snap_ids = {n: s for n, s in self.sandbox_ids.items() if not self._agent_locks[n].locked()}
         live_ids = {item["id"] for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent"})}
         restarted: list[str] = []
         exited: list[str] = []
-        newly_stale: list[str] = []
 
         for name, agent in list(self.rt.agents.items()):
             if not self._is_runnable(agent) or self.rt.ended or self._stop_event.is_set() or self._agent_locks[name].locked():
@@ -569,17 +554,7 @@ class AsyncLauncher:
             snapshot_ids=check_ids,
         )
         restarted.extend(exit_restarted)
-        if self.heartbeat_timeout > 0:
-            for name in list(self.sandbox_ids):
-                hb = self.rt.heartbeats.get(name, self.rt.started_at)
-                if (cur - hb) >= self.heartbeat_timeout:
-                    if name not in self.stale_agents:
-                        self.stale_agents.add(name)
-                        newly_stale.append(name)
-                else:
-                    self.stale_agents.discard(name)
-
-        return {"live": len(self.sandbox_ids), "restarted": restarted, "exited": exited, "stale": newly_stale}
+        return {"live": len(self.sandbox_ids), "restarted": restarted, "exited": exited}
 
     async def _stop_all_locked(self) -> None:
         ids = list(dict.fromkeys([*self.sandbox_ids.values(), *(i["id"] for i in await self.sandbox.list_live({"run": self.run_id, "role": "agent"}))]))
@@ -608,20 +583,10 @@ class AsyncLauncher:
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
         deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
-        tick_interval = float(self.rt.tick_cfg.get("interval_seconds", 30))
-        last_tick = time.monotonic()
-        last_seen_tick = self.rt.tick
         try:
             await self.start_waves()
             while not self.rt.ended and not self._stop_event.is_set():
                 await asyncio.sleep(self.reconcile_interval)
-                if self.rt.tick != last_seen_tick:
-                    last_seen_tick = self.rt.tick
-                    last_tick = time.monotonic()
-                elif self.rt.tick_driver == "timer" and not self.rt.ended and (time.monotonic() - last_tick) >= tick_interval:
-                    last_tick = time.monotonic()
-                    self.rt.step_tick()
-                    last_seen_tick = self.rt.tick
                 await self.check_liveness()
                 active = [n for n, a in self.rt.agents.items() if self._is_runnable(a) and self.rt.agent_states.get(n) != "removed"]
                 if active and all(n not in self.sandbox_ids and (n in self.exited_clean or self.restart_counts.get(n, 0) > self.max_restarts) for n in active):

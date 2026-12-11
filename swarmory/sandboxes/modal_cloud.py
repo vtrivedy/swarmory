@@ -274,8 +274,7 @@ async def run_modal_swarm(
         raise ValueError(f"invalid run_id: {run_id!r}")
 
     run_secrets = {k: secrets.token_hex(32 if k == "secret" else 24) for k in ("secret", "op", "view", "proxy")}
-    extra_px = [str(s["secret_env"]) for s in (cfg.get("proxy_service") or ()) if isinstance(s, dict) and s.get("secret_env")]
-    split = split_disjoint_env({**host_env, "SWARMORY_PROXY_AUTH": run_secrets["proxy"]}, extra_proxy_keys=extra_px)
+    split = split_disjoint_env({**host_env, "SWARMORY_PROXY_AUTH": run_secrets["proxy"]})
     server_env = {**split["server"], "SWARMORY_SECRET": run_secrets["secret"], "SWARMORY_OP_TOKEN": run_secrets["op"], "SWARMORY_VIEW_TOKEN": run_secrets["view"], "SWARMORY_PROXY_AUTH": run_secrets["proxy"], "SWARMORY_RUN_ID": run_id, "SWARMORY_MODAL_APP": app_nm}
     if modal_mod is None and "MODAL_TOKEN_ID" not in server_env:
         with contextlib.suppress(Exception):

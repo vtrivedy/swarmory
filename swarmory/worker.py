@@ -22,17 +22,18 @@ from swarmory.harnesses import Endpoint, get_harness
 
 RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
 SKILL_DIRS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
-INTERNAL_OVERVIEW_SECTIONS = frozenset({"stagger", "stall", "wake", "winddown"})
 REBASE_WARNING = (
     "Your clone is in the middle of a rebase or merge. Run `git status`, then finish it "
     "(resolve, `git add`, `git rebase --continue`) or undo it (`git rebase --abort`)."
 )
-BUDGET_EXCEEDED_RE = re.compile(r"(?:\b402\b|budget[_ ]exceeded|budget[_ ]spent|insufficient[_ ]budget)", re.IGNORECASE)
-AUTH_ERROR_RE = re.compile(r"(?:\b401\b|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid x-api-key|\bunauthorized\b)", re.IGNORECASE)
+BUDGET_EXCEEDED_RE = re.compile(r"(?:(?:http|status|api|error)[:\s=]+402\b|budget[_ ]exceeded|budget[_ ]spent|insufficient[_ ]budget)", re.IGNORECASE)
+AUTH_ERROR_RE = re.compile(r"(?:(?:http|status|api|error)[:\s=]+401\b|invalid[_ ]api[_ ]key|authentication[_ ]error|invalid x-api-key|\bunauthorized\b)", re.IGNORECASE)
 TRANSIENT_OUTAGE_RE = re.compile(
-    r"(?:\b429\b|\b500\b|\b502\b|\b503\b|\b504\b|rate[ _-]?limit|overloaded|"
-    r"resource_exhausted|resets in|\bquota\b|"
-    r"temporarily unavailable|service unavailable|upstream unreachable|connection reset)",
+    r"(?:(?:http|status|api|error|code)[:\s=]+(?:429|500|502|503|504)\b|"
+    r"\b(?:429|500|502|503|504)\s+(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded)|"
+    r"\brate[ _-]?limit(?:ed|[ _-](?:exceeded|error))?\b|too many requests|overloaded_error|\bapi\b.{0,40}overloaded|"
+    r"resource_exhausted|quota[ _-]?(?:exceeded|exhausted|depleted|limit)|exceeded your (?:current )?quota|"
+    r"temporarily unavailable|service unavailable|upstream unreachable|connection reset by peer)",
     re.IGNORECASE,
 )
 
@@ -136,52 +137,12 @@ def format_overview(overview: dict[str, Any]) -> str:
         "## Current Swarm State",
         f"- Active agents: {len(overview.get('agents') or ())} | Tick: {overview.get('tick', 0)} | Events: {overview.get('last_seq', 0)}",
     ]
-    for name, snap in sorted((overview.get("sections") or {}).items()):
-        if name in INTERNAL_OVERVIEW_SECTIONS or not snap:
-            continue
-        if name == "issues" and isinstance(snap, dict):
-            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
-            for tag, ts in snaps:
-                c = ts.get("counts") or {}
-                if not c.get("total"):
-                    continue
-                lines.append(
-                    f"- **issues{tag}**: {c.get('open', 0)} open ({c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, "
-                    f"{c.get('blocked', 0)} blocked), {c.get('closed', 0)} closed"
-                )
-                for iss in (ts.get("issues") or [])[:10]:
-                    who = f" @{iss['assignee']}" if iss.get("assignee") else ""
-                    lines.append(f"  - `{iss.get('id')}` [{iss.get('status')}{who}]: {iss.get('title')}")
-        elif name == "channels" and isinstance(snap, dict):
-            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
-            for tag, ts in snaps:
-                active = [f"#{c} ({i.get('total_messages', 0)} msgs)" for c, i in sorted((ts.get("channels") or {}).items()) if isinstance(i, dict)]
-                if active:
-                    lines.append(f"- **channels{tag}**: {', '.join(active)}")
-        elif name == "git" and isinstance(snap, dict):
-            branches: dict[str, str] = {}
-            if snap.get("branch") and snap.get("tip"):
-                branches[str(snap["branch"])] = str(snap["tip"])
-            elif isinstance(snap.get("teams"), dict):
-                for tinfo in snap["teams"].values():
-                    if isinstance(tinfo, dict) and tinfo.get("branch") and tinfo.get("tip"):
-                        branches[str(tinfo["branch"])] = str(tinfo["tip"])
-            elif isinstance(snap.get("tips"), dict):
-                branches = {str(b): str(sha) for b, sha in snap["tips"].items() if sha}
-            if branches:
-                lines.append("- **git**: " + ", ".join(f"`{b}`@{sha[:8]}" for b, sha in sorted(branches.items())))
-        elif name == "jobs" and isinstance(snap, dict):
-            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
-            for tag, ts in snaps:
-                if jobs := (ts.get("jobs") or []):
-                    lines.append(f"- **jobs{tag}**: {len(jobs)} total")
-        elif name == "review" and isinstance(snap, dict):
-            snaps = [(f" [{t}]", ts) for t, ts in sorted(snap["teams"].items()) if isinstance(ts, dict)] if isinstance(snap.get("teams"), dict) else [("", snap)]
-            for tag, ts in snaps:
-                items = ts.get("items") or []
-                if items or ts.get("require_review"):
-                    lines.append(f"- **review{tag}**: require_review={ts.get('require_review', False)}, {len(items)} item(s)")
-        else:
+    formatted = overview.get("formatted") or {}
+    sections = overview.get("sections") or {}
+    for name in sorted(set(sections) | set(formatted)):
+        if text := formatted.get(name):
+            lines.append(f"- {text}")
+        elif snap := sections.get(name):
             lines.append(f"- **{name}**: {json.dumps(snap, ensure_ascii=False)}")
     return "\n".join(lines)
 
@@ -286,6 +247,21 @@ class AgentWorker:
             shim.chmod(0o755)
         return bdir
 
+    def _ensure_token_file(self) -> Path | None:
+        if tf_env := (self.env.get("SWARMORY_TOKEN_FILE") or "").strip():
+            tf = Path(tf_env)
+            if tf.is_file():
+                return tf
+        if tok := getattr(self.client, "token", ""):
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tf = self.dir / ".agent_token"
+            with os.fdopen(os.open(str(tf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            with contextlib.suppress(OSError):
+                tf.chmod(0o600)
+            return tf
+        return None
+
     def _subproc_env(self, *, clean: bool = False, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {
             **(_clean_env(self.env) if clean else self.env),
@@ -297,8 +273,13 @@ class AgentWorker:
             env.setdefault("SWARMORY_SERVER_URL", self.client.url)
         if self.agent:
             env.setdefault("SWARMORY_AGENT", self.agent)
-        if getattr(self.client, "token", ""):
-            env["SWARMORY_TOKEN"] = self.client.token
+        if not env.get("SWARMORY_TOKEN_FILE"):
+            if tf := self._ensure_token_file():
+                env["SWARMORY_TOKEN_FILE"] = str(tf)
+            elif not clean and getattr(self.client, "token", ""):
+                env["SWARMORY_TOKEN"] = self.client.token
+        if clean or env.get("SWARMORY_TOKEN_FILE"):
+            env.pop("SWARMORY_TOKEN", None)
         bdir = str(self._ensure_cli_shim())
         cur = env.get("PATH") or os.environ.get("PATH") or "/usr/bin:/bin"
         if cur.split(os.pathsep)[0] != bdir:
@@ -420,12 +401,7 @@ class AgentWorker:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self._agent_home().mkdir(parents=True, exist_ok=True)
-        if tok := getattr(self.client, "token", ""):
-            tf = self.dir / ".agent_token"
-            with os.fdopen(os.open(str(tf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
-                fh.write(tok + "\n")
-            with contextlib.suppress(OSError):
-                tf.chmod(0o600)
+        self._ensure_token_file()
         if not self.has_git:
             self._fetch_brief_md()
             link_skills(self.work, home=self._agent_home())
@@ -510,7 +486,7 @@ class AgentWorker:
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
-        self.harness.setup(self.work, llm, model=self.model, midturn_inbox=self.midturn_inbox, config=self.setup_cfg)
+        self.harness.setup(self.work, llm, model=self.model, midturn_inbox=self.midturn_inbox, config=self.setup_cfg, home=self._agent_home())
         cmd = self.harness.cmd(prompt, resume=was_resumed, model=self.model, args=self.args)
         n = len(list(self.sessions.glob("session-*.jsonl"))) + 1
         out_f, err_f = self.sessions / f"session-{n:03d}.jsonl", self.sessions / f"session-{n:03d}.err"
@@ -597,24 +573,6 @@ class AgentWorker:
             self._clear_empty_conversations()
         return code, all_events, term_err, err_tail
 
-    def _call_server(self, fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        backoff = 1.0
-        while True:
-            try:
-                return fn(*args, **kwargs)
-            except Refused as exc:
-                if exc.status not in (502, 503, 504) or self.left() <= 0:
-                    raise
-                self._log_diag(f"transient server HTTP {exc.status}; retrying in {backoff:.1f}s")
-            except ConnectionError as exc:
-                if self.left() <= 0:
-                    raise
-                self._log_diag(f"transient server connection error: {exc}; retrying in {backoff:.1f}s")
-            self.nap(backoff)
-            if self.left() <= 0:
-                return {"status": "ended"}
-            backoff = min(backoff * 2.0, 15.0)
-
     def live(self) -> None:
         failed_setup = self.setup_workspace()
         fresh_note = self.set_aside("restart requested fresh session") if self.fresh_on_start else ""
@@ -645,7 +603,7 @@ class AgentWorker:
             while self.left() > 0:
                 if pending_turn is None:
                     poll_wait = 0.0 if (not budget_blocked and not self.started() and not stagger_wait) else min(25.0, max(0.1, self.left()))
-                    res = self._call_server(self.client.deliver, wait=poll_wait)
+                    res = self.client.deliver(wait=poll_wait)
                     st = res.get("status")
                     if st in ("ended", "removed"):
                         break
@@ -680,19 +638,6 @@ class AgentWorker:
                     stagger_wait = False
                     evs = list(res.get("events") or [])
                     if not self.started():
-                        if self.fresh_on_start:
-                            # Drain any remaining backlog pages (e.g. fresh Modal container with cursor=0) before slicing at latest fork_flush.round
-                            more = bool(res.get("has_more"))
-                            while more:
-                                nxt = self._call_server(self.client.deliver, wait=0.0)
-                                if nxt.get("status") != "ok":
-                                    break
-                                evs.extend(nxt.get("events") or [])
-                                more = bool(nxt.get("has_more"))
-                            round_seqs = [int(e.get("seq") or 0) for e in evs if e.get("kind") == "fork_flush.round"]
-                            if round_seqs:
-                                cut_seq = max(round_seqs)
-                                evs = [e for e in evs if int(e.get("seq") or 0) >= cut_seq]
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)
                     elif resumed_from_budget:
                         ev_text = format_events(deferred_events + evs)
@@ -724,11 +669,11 @@ class AgentWorker:
                     "budget_spent" if budget_hit
                     else ("paused" if transient else ("ok" if (code == 0 and term_err is None) else f"error:{term_err or f'exit:{code}'}"))
                 )
-                end = self._call_server(self.client.turn_end, pending_turn, status=turn_status, check_model=self.check_model)
+                end = self.client.turn_end(pending_turn, status=turn_status, check_model=self.check_model)
                 est = end.get("status", "ok")
                 if est == "no_model_answer" and self.harness.used_tokens(events) > 0 and self.left() > 0:
                     self.nap(0.5)
-                    end = self._call_server(self.client.turn_end, pending_turn, status=turn_status, check_model=self.check_model)
+                    end = self.client.turn_end(pending_turn, status=turn_status, check_model=self.check_model)
                     est = end.get("status", "ok")
 
                 if est == "budget_spent" or budget_hit:

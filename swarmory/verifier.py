@@ -23,14 +23,10 @@ import tempfile
 import time
 from typing import Any
 
+from swarmory.gitutil import extract_tree_to_dir, run_git
 from swarmory.paths import check_path
 from swarmory.sandboxes.harbor import _create_trial_env, _resolve_container_workdir, read_task_toml
 from swarmory.sandboxes.local import LocalSandbox, extract_tree
-
-try:
-    from swarmory.gitutil import extract_tree_to_dir, run_git
-except ImportError:
-    from swarmory.extensions.git import extract_tree_to_dir, run_git
 
 GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
 MAX_STDOUT_BYTES = 16384

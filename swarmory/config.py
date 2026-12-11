@@ -48,13 +48,13 @@ class Limits:
     max_emits_per_event: int = 64
     hold_ttl: float = 300.0
     max_inflight: int = 8
-    max_oauth_agents: int = 10
+    max_oauth_agents: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-_NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes", "max_oauth_agents"})
+_NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -76,6 +76,9 @@ def load_limits(raw: dict[str, Any] | None = None) -> Limits:
         if k == "hold_ttl":
             if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                 raise ConfigError(f"limits.{k}: expected non-negative number")
+        elif k == "max_oauth_agents":
+            if v is not None and (type(v) is not int or v < 0):
+                raise ConfigError(f"limits.{k}: expected non-negative int")
         elif k in _NONNEG_INT_LIMITS:
             if type(v) is not int or v < 0:
                 raise ConfigError(f"limits.{k}: expected non-negative int")

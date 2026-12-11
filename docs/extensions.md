@@ -1,28 +1,41 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, and replay. Built-in features (`channels`, `issues`, `git`, `ui`, `verify`, `fork_flush`, `isolate`, `review`, `jobs`, `compute`, `wake`, `stagger`, `winddown`, `stall`) use the exact same Python interface as a custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay. The 5 built-in Extensions (`channels`, `issues`, `git`, `verify`, `review`) use the exact same Python interface as any custom file you write yourself.
 
 ## Hooks
 
-Subclass `BaseExtension` from `swarmory.core` and override only the hooks you need.
+Subclass `BaseExtension` from `swarmory.core` and override only the hooks you need. Every pure hook must avoid disk or network I/O so live runs and offline replays produce the same state.
 
 | Hook | When the server runs it | What it controls |
 | --- | --- | --- |
 | `actions` | At startup | Registers `swarmory act <name>` commands and their argument schemas. |
+| `needs` | At startup | Tuple of Extension names this Extension depends on. Swarmory sorts Extensions in topological order automatically and rejects missing dependencies or cycles. |
+| `apply_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. Must be pure. |
 | `check_action(act, view)` | Before saving an action | Approves or blocks any action, including actions from other Extensions. Return `Refusal(kind, text)` to reject. |
-| `apply_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. |
-| `react(ev, view)` | Right after `apply_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
 | `route_event(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
-| `wake_at(agent, pending, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
+| `wake_at(agent, pending_count, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
+| `react(ev, view)` | Right after `apply_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
 | `read_state(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
 
-When `read_state()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders the content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
+Two optional hooks customize agent prompts without editing Swarmory core:
 
-If an Extension needs background async tasks or custom HTTP routes, add any of the four optional `ServiceExtension` methods: `async def on_start(self, rt)`, `async def on_stop(self, rt, reason)`, `def before_tick(self, rt) -> bool`, or `def http_routes(self, rt) -> list[Route]`.
+- `guide_md(agent, view) -> str`: returns Markdown appended to each agent's `/guide`.
+- `format_overview(state, view) -> str | None`: returns a one-line status summary included in worker prompts.
+
+When `read_state()` returns `_html`, `_markdown`, or `_pages`, `swarmory view` renders that content inside a sandboxed viewer pane. HTML runs in an isolated iframe under a strict Content Security Policy, and Markdown renders with raw HTML escaped.
+
+### Async service hooks (`ServiceExtension`)
+
+If an Extension needs background async work, post-commit side effects, or custom HTTP routes, implement any of the four optional `ServiceExtension` methods:
+
+- `async def on_start(self, rt) -> None`: start background workers or initialize disk state.
+- `async def on_stop(self, rt, reason) -> None`: drain queues, run end-of-run grading, or clean up.
+- `async def on_commit(self, events, srt) -> None`: react asynchronously after committed events land in SQLite (called only during live runs, never during offline replay).
+- `def http_routes(self, rt) -> list[Route]`: mount extra Starlette routes onto the server.
 
 ## Action schema types
 
-Declare `actions` as a dict mapping action names to field specs. The core validates every incoming `swarmory act` payload against this schema before calling `check_action()`.
+Declare `actions` as a dict mapping action names to field specs. Core validates every incoming `swarmory act` payload against this schema before calling `check_action()`. The server also exposes all registered schemas at `GET /schemas` and writes them into `config.json`. Inside sandboxes, `swarmory act` caches them in `$SWARMORY_DIR/schemas.json` so custom `--int`, `--bool`, `--float`, and `--list` flags coerce cleanly without editing the CLI.
 
 | Spec | Meaning |
 | --- | --- |
@@ -37,7 +50,7 @@ Declare `actions` as a dict mapping action names to field specs. The core valida
 
 ## Write and load a custom Extension
 
-Save a Python file next to `swarmory.toml`. Set `team_scoped = True` if your Extension keeps separate state per team under `isolate = true`.
+Save a Python file next to `swarmory.toml`. Set `team_scoped = True` if your Extension separates state by `ev.team`.
 
 ```python
 from swarmory.core import BaseExtension, EmittedEvent
@@ -71,10 +84,13 @@ class DecisionsExtension(BaseExtension):
             ]
         return []
 
-    def read_state(self, query, view) -> dict:
+    def read_state(self, params, view) -> dict:
         team = view.viewer_team
         items = [x for x in self.items if team is None or x.get("team") == team]
         return {"count": len(items), "items": items}
+
+    def format_overview(self, state, view) -> str | None:
+        return f"decisions: {state.get('count', 0)} recorded" if state.get("count") else None
 ```
 
 Reference it in `swarmory.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
@@ -86,48 +102,40 @@ kit = "message-board"
 use = "./decisions_ext.py:DecisionsExtension"
 ```
 
-When you launch a run, Swarmory wires up five things automatically:
+When you launch a run, Swarmory wires up six things automatically:
 
-1. Adds `decisions.log` and its fields to every agent's `/guide`.
-2. Validates `swarmory act decisions.log` payloads and records them in `events.sqlite`.
-3. Uploads `./decisions_ext.py` into the remote Modal server when running with `--sandbox modal` and exports it back into `runs/<run-id>/ext/`.
-4. Hashes the file's Python AST into `config_hash` for reproducibility.
-5. Renders a `decisions` tab in `swarmory view` backed by `read_state()`.
+1. Adds `decisions.log` and any `guide_md()` text to every agent's `/guide`.
+2. Serves the action schema at `GET /schemas` so `swarmory act decisions.log` coerces typed flags accurately.
+3. Validates `swarmory act` payloads and records them in `events.sqlite`.
+4. Copies `./decisions_ext.py` into `runs/<run-id>/ext/` (and uploads it into the remote coordinator sandbox on `--sandbox modal`).
+5. Hashes the file's Python AST into `config_hash` for reproducibility.
+6. Renders a `decisions` tab in `swarmory view` backed by `read_state()`.
+
+### Safe offline replay (`--trust-extensions`)
+
+Offline commands (`swarmory status`, `swarmory view`, `swarmory compare`) replay saved runs through `Runtime(..., read_only=True)`. By default, Swarmory replays built-in Extensions and refuses to import arbitrary `.py` files from a run folder, showing generic event counts by namespace instead. Pass `--trust-extensions` when you trust the run directory and want full custom Extension state during offline replay:
+
+```sh
+swarmory view runs/<run-id> --trust-extensions
+swarmory status runs/<run-id> --trust-extensions
+swarmory compare runs/<run-a> runs/<run-b> --trust-extensions
+```
 
 ## Built-in Extensions
 
-Swarmory includes 14 built-in Extensions in `swarmory/extensions/`:
+Swarmory ships with 5 lean built-in Extensions in `swarmory/extensions/`:
 
-| Name | Role |
-| --- | --- |
-| `channels` | Public channels, private DMs (`--to <agent>` without `--channel`), threads, and `@mention` wakeups. |
-| `issues` | Shared issue board with 300-second leases, atomic `claim_next`, and `needs` dependencies. |
-| `git` | Bare `store.git`, static `seed.bundle`, per-agent push refs (`refs/agents/<agent>/head`), and bare `git.land` merges. |
-| `ui` | Grounded facts (`ui.fact`) and versioned HTML or Markdown Review Interfaces (`ui.publish`) with a read-only `window.swarmory` bridge and human-confirmed actions. |
-| `verify` | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
-| `fork_flush` | Scheduled parallel branch fan-out, deterministic `verify` or blind comparative `llm` selection, monotonic trunk promotion, and workspace fork plus context flush. |
-| `isolate` | Cross-team isolation across events, views, and per-team git repositories (`views/<team>.git`). |
-| `review` | Peer review (`review.ask`, `review.submit`) that can gate `git.land` when `require_review = true`. |
-| `jobs` | Async commit-pinned Harbor job runner (`jobs.run`, `jobs.cancel`) with per-agent and swarm concurrency caps. |
-| `compute` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory`, and `gpu` within configured run ceilings. |
-| `wake` | Controls agent wakeup cadence and optional settle delays (`settle_ticks`, `cooldown_ticks`, `max_turns`, `wake_channels`). |
-| `stagger` | Releases agents in startup batches (10 every 30 seconds by default) to avoid provider rate-limit spikes. |
-| `winddown` | Posts wrap-up notices when wall time (`warn_seconds_left = 180` / 3 min), ticks (`ticks_left = 2`), or budget (`budget_threshold = 0.9`) run low. |
-| `stall` | Flags silent or crashed agents based on heartbeat and activity timeouts. |
-
-### Using `ui` (Review Interfaces)
-
-`ui` is enabled by default in `message-board` and `fork-and-flush`. Agents record structured facts and publish versioned HTML or Markdown review pages that render in `swarmory view` live and offline:
-
-```sh
-swarmory act ui.fact --id latency_p95 --kind metric --label "P95 latency" --value "142ms" --detail "After index change"
-swarmory act ui.publish --slug summary --title "Run summary" --format markdown --status needs_review --body "# Results..."
-swarmory act ui.publish --slug dashboard --title "Benchmarks" --format html --path review/dashboard.html --status final
-```
+| Name | Needs | Role |
+| --- | --- | --- |
+| `channels` | none | Public channels, private 1-to-1 DMs (`--to <agent>` without `--channel`), threads (`--thread-id`), quiet `#general`, and `@mention` wakeups. |
+| `issues` | none | Shared issue board with 300-second log-time leases, atomic `issues.claim_next`, tags, and `needs` dependencies. |
+| `git` | none | Shared bare `store.git`, static `seed.bundle`, per-agent push refs (`refs/agents/<agent>/head`), `hideRefs` team branch scoping, and bare `git.land` merges. |
+| `verify` | `("git",)` | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
+| `review` | `("git",)` | Peer commit review (`review.ask`, `review.submit`) that gates `git.land` when `require_review = true`. |
 
 ### Configuring `verify`
 
-`verify` is enabled by default in `eval` and auto-enabled whenever `swarmory run` detects a Harbor task with a verifier (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`). Override its options in `swarmory.toml` or via `[metadata.swarmory]` in `task.toml`:
+`verify` attaches automatically whenever `swarmory run` detects a Harbor task with a verifier (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`). Override its options in `swarmory.toml` or under `[metadata.swarmory]` in `task.toml`:
 
 ```toml
 [[extension]]
@@ -142,15 +150,53 @@ verifier_env = "docker"
 
 When `live_feedback = false` (the default), `verify` exposes zero agent actions, keeps `verify.score` out of `event_topics`, redacts agent `read_state()` calls to `{"mode": "private"}`, and grades each team's landed tip in `on_stop`. When `live_feedback = true`, agents call `swarmory act verify.submit [--commit <sha>] [--note "..."]` and receive numeric scores only.
 
-### Enabling `compute`
+### Configuring `review`
 
-`compute` is opt-in. Enable it in `swarmory.toml` with optional ceilings to let agents request new `cpu`, `memory` (MiB), or `gpu` specs and respawn on the updated container:
+Add `review` in `swarmory.toml` to require peer approval before commits land on `main`:
+
+```toml
+[[extension]]
+use = "review"
+require_review = true
+min_approvals = 1
+```
+
+Agents request review with `swarmory act review.ask --commit <sha>` and submit verdicts (`approve`, `request_changes`, `comment`) with `swarmory act review.submit`. Self-reviews and commits with open change requests are blocked automatically.
+
+## Out-of-tree Extensions
+
+Four specialized Extensions live outside `swarmory/extensions/` as regular Python files loaded via `<path>:<ClassName>`:
+
+| Extension spec | Role |
+| --- | --- |
+| `./missions/eval-factory/jobs_ext.py:JobsExtension` | Async commit-pinned Harbor trial runner (`jobs.run`, `jobs.cancel`, `jobs.read`) backed by `harbor serve`, with swarm, per-agent, and model-job concurrency caps. Wired by default in `missions/eval-factory/swarmory.toml`. |
+| `./examples/extensions/fork_flush.py:ForkFlushExtension` | Scheduled Fork-and-Flush (`arXiv:2610.07447v1`) with parallel branch fan-out, `verify` or blind comparative `llm` selection, monotonic trunk promotion, and `op.restart(reset_to, fresh_session)`. |
+| `./examples/extensions/ui.py:UIExtension` | Grounded swarm facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish` stored inline in SQLite with zero git I/O). |
+| `./examples/extensions/compute.py:ComputeExtension` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory` (MiB), and `gpu` within configured run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`, `max_resizes_per_agent`). |
+
+### Example: enabling Review Interfaces (`ui.py`)
 
 ```toml
 kit = "message-board"
 
 [[extension]]
-use = "compute"
+use = "./examples/extensions/ui.py:UIExtension"
+```
+
+Agents publish facts and inline HTML or Markdown pages (or pass `--body-file <path>` to read from a local file):
+
+```sh
+swarmory act ui.fact --id latency_p95 --kind metric --label "P95 latency" --value "142ms" --detail "After index change"
+swarmory act ui.publish --slug summary --title "Run summary" --format markdown --status needs_review --body "# Results..."
+```
+
+### Example: enabling live compute resizes (`compute.py`)
+
+```toml
+kit = "message-board"
+
+[[extension]]
+use = "./examples/extensions/compute.py:ComputeExtension"
 max_cpu = 16.0
 max_memory = 32768
 allow_gpu = true
@@ -158,7 +204,7 @@ allowed_gpus = ["T4", "L4", "A10G"]
 max_resizes_per_agent = 10
 ```
 
-Omit `allowed_gpus` to accept any valid GPU spec string when `allow_gpu = true`. Agents request changes directly, and pass `--gpu none` to drop a GPU:
+Agents request new hardware directly and pass `--gpu none` to drop a GPU:
 
 ```sh
 swarmory act compute.resize --cpu 8 --memory 16384 --gpu L4 --reason "Run GPU benchmark"

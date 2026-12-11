@@ -1,7 +1,7 @@
 """Unified async Starlette/Uvicorn server shell wrapping pure sync Runtime."""
 import asyncio
 from contextlib import asynccontextmanager
-import hashlib, hmac, inspect, json, logging, shutil, sqlite3, subprocess, time
+import hmac, inspect, json, logging, shutil, sqlite3, time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -69,16 +69,6 @@ def _err(st: int, k: str, d: str) -> JSONResponse:
     return JSONResponse({"error": k, "detail": d}, status_code=st)
 
 
-def _git_refs_hash(store_git: Path) -> str | None:
-    try:
-        proc = subprocess.run(["git", "--git-dir", str(store_git), "for-each-ref"], capture_output=True, timeout=10.0)
-        if proc.returncode == 0:
-            return hashlib.sha256(proc.stdout).hexdigest()
-    except Exception:
-        pass
-    return None
-
-
 class ServerRuntime:
     """Async shell context passed to ServiceExtension hooks and route handlers."""
 
@@ -92,7 +82,6 @@ class ServerRuntime:
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
         self._stopped_exts, self._stop_done, self._stop_tasks = False, False, []
-        self._last_git_refs_hash: str | None = None
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -138,26 +127,6 @@ class ServerRuntime:
                     tmp.replace(dst_tr / "traces.sqlite")
                 elif f.is_file() and not f.name.endswith(("-wal", "-shm", ".tmp")):
                     shutil.copy2(f, dst_tr / f.name)
-        if (store_git := self.folder / "store.git").is_dir():
-            dst_git, tmp_git = self.backup_dir / "store.git", self.backup_dir / "store.git.tmp"
-            refs_hash = _git_refs_hash(store_git)
-            if refs_hash is None or refs_hash != self._last_git_refs_hash or not dst_git.is_dir():
-                def _safe_copy2(src: str, dst: str) -> str:
-                    try:
-                        return shutil.copy2(src, dst)
-                    except FileNotFoundError:
-                        return dst
-
-                shutil.rmtree(tmp_git, ignore_errors=True)
-                try:
-                    shutil.copytree(store_git, tmp_git, copy_function=_safe_copy2, ignore_dangling_symlinks=True)
-                    shutil.rmtree(dst_git, ignore_errors=True)
-                    tmp_git.replace(dst_git)
-                    if refs_hash is not None:
-                        self._last_git_refs_hash = refs_hash
-                except (FileNotFoundError, shutil.Error) as exc:
-                    logger.warning("transient store.git backup error: %s", exc)
-                    shutil.rmtree(tmp_git, ignore_errors=True)
         if self.on_backup:
             self.on_backup(self.backup_dir)
         return dest
@@ -194,12 +163,33 @@ class ServerRuntime:
 
 
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
-    sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view))}
-    return {"tick": view.tick, "last_seq": view.last_seq, "ended": rt.ended, "agents": list(view.agents), "teams": list(view.teams), "sections": sections}
+    sections: dict[str, Any] = {}
+    formatted: dict[str, str] = {}
+    for ext in rt.exts.list:
+        if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view)):
+            sections[ext.name] = snap
+            if (fmt := getattr(ext, "format_overview", None)) and (line := fmt(snap, view)):
+                formatted[ext.name] = str(line)
+    return {
+        "tick": view.tick,
+        "last_seq": view.last_seq,
+        "ended": rt.ended,
+        "agents": list(view.agents),
+        "teams": list(view.teams),
+        "sections": sections,
+        "formatted": formatted,
+    }
 
 
-def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0,
-               op_callback: Callable[[Any], Any] | None = None, on_backup: Callable[[Path], Any] | None = None) -> Starlette:
+def create_app(
+    runtime: Runtime,
+    *,
+    backup_dir: Path | None = None,
+    backup_interval: float = 45.0,
+    op_callback: Callable[[Any], Any] | None = None,
+    on_backup: Callable[[Path], Any] | None = None,
+    proxy: Any | None = None,
+) -> Starlette:
     srt = ServerRuntime(runtime, backup_dir=backup_dir, backup_interval=backup_interval, op_callback=op_callback, on_backup=on_backup)
 
     async def _backup_loop() -> None:
@@ -224,7 +214,9 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        srt.hub.bind_loop(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
+        srt.hub.bind_loop(loop)
+        runtime.bind_service_loop(loop, srt)
         for ext in runtime.exts.list:
             if fn := getattr(ext, "on_start", None):
                 await fn(srt)
@@ -239,7 +231,10 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
                     await asyncio.gather(task, return_exceptions=True)
             if srt._stop_tasks:
                 await asyncio.gather(*srt._stop_tasks, return_exceptions=True)
+            await runtime.flush_commits()
             await srt.stop_extensions("shutdown")
+            if proxy is not None:
+                await proxy.aclose()
             srt.traces.close()
 
     async def handle_act(req: Request) -> Response:
@@ -297,8 +292,12 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         ai = srt.auth_agent(req)
         v = runtime.view(viewer_agent=ai["name"])
         vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
-        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents)
+        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents, view=v)
         return Response(content=text, media_type="text/markdown; charset=utf-8")
+
+    async def handle_schemas(req: Request) -> Response:
+        srt.auth_view(req)
+        return JSONResponse(runtime.action_schemas())
 
     async def handle_brief_md(req: Request) -> Response:
         srt.auth_view(req)
@@ -344,6 +343,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         *viewer_routes(srt.viewer),
         Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended, "stop_done": srt._stop_done}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
+        Route("/schemas", handle_schemas, methods=["GET"]),
         Route("/instruction.md", handle_brief_md, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),
@@ -374,4 +374,7 @@ def create_app(runtime: Runtime, *, backup_dir: Path | None = None, backup_inter
         },
     )
     app.state.server_runtime = srt
+    if proxy is not None:
+        from swarmory.proxy.server import mount_proxy
+        mount_proxy(app, proxy)
     return app

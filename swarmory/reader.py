@@ -16,6 +16,30 @@ from swarmory.registry import get_extensions_registry, load_extension
 _CORE_NS = frozenset({"sys", "op", "budget"})
 
 
+def _event_from_dict(raw: dict[str, Any]) -> Event:
+    return Event(
+        seq=int(raw["seq"]), ts=float(raw.get("ts") or 0.0), tick=int(raw.get("tick") or 0),
+        by=str(raw.get("by") or ""), kind=str(raw.get("kind") or ""), key=raw.get("key") or "",
+        on=raw.get("on"), to=raw.get("to"), team=raw.get("team"),
+        body=dict(raw.get("body") or {}), meta=dict(raw.get("meta") or {}),
+    )
+
+
+def _read_jsonl_events(jsonl_path: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
+    out: list[Event] = []
+    last = 0
+    with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            ev = _event_from_dict(json.loads(s))
+            last = max(last, ev.seq)
+            if ev.seq > after and (limit is None or len(out) < int(limit)):
+                out.append(ev)
+    return out, last
+
+
 def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
     """Fetch events from a live remote server described by `live.json`."""
     meta = read_live_meta(run_dir)
@@ -34,14 +58,9 @@ def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
         batch = data.get("events") or []
         last = max(last, int(data.get("last_seq") or 0))
         for raw in batch:
-            seq = int(raw["seq"])
-            out.append(Event(
-                seq=seq, ts=float(raw.get("ts") or 0.0), tick=int(raw.get("tick") or 0),
-                by=str(raw.get("by") or ""), kind=str(raw.get("kind") or ""), key=raw.get("key") or "",
-                on=raw.get("on"), to=raw.get("to"), team=raw.get("team"),
-                body=dict(raw.get("body") or {}), meta=dict(raw.get("meta") or {}),
-            ))
-            cursor = max(cursor, seq)
+            ev = _event_from_dict(raw)
+            out.append(ev)
+            cursor = max(cursor, ev.seq)
         if not batch or cursor >= last or (limit is not None and len(out) >= int(limit)):
             break
     return out, last
@@ -56,10 +75,16 @@ def load_run_config(run_dir: Path) -> dict[str, Any]:
     return {}
 
 
-def has_event_source(run_dir: Path) -> bool:
-    """True when `run_dir` has a local `events.sqlite` or a `live.json` remote pointer."""
+def has_local_events(run_dir: Path) -> bool:
+    """True when `run_dir` has a local `events.sqlite` or `events.jsonl` file."""
     run = Path(run_dir)
-    return (run / "events.sqlite").is_file() or (run / "live.json").is_file()
+    return (run / "events.sqlite").is_file() or (run / "events.jsonl").is_file()
+
+
+def has_event_source(run_dir: Path) -> bool:
+    """True when `run_dir` has a local event log or a `live.json` remote pointer."""
+    run = Path(run_dir)
+    return has_local_events(run) or (run / "live.json").is_file()
 
 
 def effective_agent_state(info: dict[str, Any], now: float) -> tuple[str, float]:
@@ -84,6 +109,8 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
     run = Path(run_dir)
     db = run / "events.sqlite"
     if not db.is_file():
+        if (jl := run / "events.jsonl").is_file():
+            return _read_jsonl_events(jl, after=after, limit=limit)
         if (run / "live.json").is_file():
             return _fetch_live_events(run, after=after, limit=limit)
         raise FileNotFoundError(f"missing {db}")

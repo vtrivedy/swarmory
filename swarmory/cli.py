@@ -8,34 +8,11 @@ from urllib.parse import urlsplit
 
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_agent_token, resolve_op_target
 
-BUILTIN_ACTION_SCHEMAS: dict[str, dict[str, tuple]] = {
-    "channels.create": {"name": ("str", 40), "about": ("opt", ("str", 200))},
-    "channels.join": {"channel": ("str", 40)},
-    "channels.leave": {"channel": ("str", 40)},
-    "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", 4096), "thread_id": ("opt", ("str", 64))},
-    "compute.resize": {"cpu": ("opt", ("float", 0.25, 64.0)), "memory": ("opt", ("int", 256, 262144)), "gpu": ("opt", ("str", 32)), "reason": ("opt", ("str", 300))},
-    "git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))},
-    "issues.open": {"title": ("str", 200), "body": ("opt", ("str", 4096)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
-    "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
-    "issues.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
-    "issues.release": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "issues.comment": {"id": ("str", 64), "text": ("str", 4096)},
-    "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", ("done", "wontfix", "duplicate")))},
-    "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-    "jobs.run": {"path": ("str", 256), "harbor_agent": ("opt", ("str", 256)), "model": ("opt", ("str", 128)), "cmd": ("opt", ("list", ("str", 256), 32)), "attempts": ("opt", ("int", 1, 10)), "env": ("opt", ("enum", ("docker", "modal"))), "config": ("opt", ("str", 256)), "commit": ("opt", ("str", 40))},
-    "jobs.cancel": {"job_id": ("str", 64)},
-    "review.ask": {"commit": ("str", 40), "branch": ("opt", ("str", 64)), "note": ("opt", ("str", 2048))},
-    "review.submit": {"commit": ("str", 40), "verdict": ("enum", ("approve", "request_changes", "comment")), "text": ("str", 2048)},
-    "ui.fact": {"id": ("str", 64), "kind": ("enum", ("metric", "finding", "decision", "risk", "artifact")), "label": ("str", 120), "value": ("str", 400), "detail": ("opt", ("str", 2000)), "source": ("opt", ("str", 256))},
-    "ui.publish": {"slug": ("str", 64), "title": ("str", 120), "format": ("enum", ("html", "markdown")), "status": ("opt", ("enum", ("live", "needs_review", "decision", "final"))), "summary": ("opt", ("str", 300)), "body": ("opt", ("str", 16384)), "path": ("opt", ("str", 256)), "commit": ("opt", ("str", 40)), "pin": ("opt", ("bool",))},
-    "verify.submit": {"commit": ("opt", ("str", 40)), "note": ("opt", ("str", 1024))},
-}
-
 _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
 _HARBOR_TOP_SKIP = frozenset({"environment", "tests", "solution", "steps", "task.toml", "instruction.md", "swarmory.toml"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
-_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path"})
+_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path", "action_schemas"})
 _VERIFY_META_KEYS = frozenset({"live_feedback", "metric", "better", "min_improvement", "frozen", "timeout", "verifier_env", "task_name"})
 
 
@@ -110,11 +87,11 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, strip_agent_docs: bool = 
             _copy_seed_entry(cur_path / fname, target_dir / fname, src_resolved, strip_agent_docs=strip_agent_docs)
 
 
-def build_status_report(run_dir: Path) -> dict[str, Any]:
+def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
     import time
     from swarmory.reader import effective_agent_state, fold_run_state
 
-    f, now = fold_run_state(run_dir), time.time()
+    f, now = fold_run_state(run_dir, trust_extensions=trust_extensions), time.time()
     agents, gs = f["agents"], f["git_summary"]
     agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
     paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
@@ -188,7 +165,7 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, Path | None, Path | None, str | None, Path | None]:
     import secrets, tempfile
-    from swarmory.config import KITS_DIR, load_design, load_proxy_policy, parse_agents_spec
+    from swarmory.config import KITS_DIR, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
     if not args.config and not args.agents and (raw_dir := getattr(args, "path", None)):
@@ -201,7 +178,6 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     else: raise SystemExit("error: specify --config <path> or --agents harness:model[=count]")
     if getattr(args, "no_web", False) and not design.get("no_web"):
         design["no_web"] = True
-        design["proxy_policy"] = load_proxy_policy({**(design.get("proxy_policy") or {}), "no_hosted_tools": True})
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
@@ -277,13 +253,30 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         v_idx = next((i for i, e in enumerate(exts_list) if isinstance(e, dict) and e.get("use") == "verify"), None)
         v_entry = {"use": "verify", **verify_defaults, **({k: v for k, v in exts_list.pop(v_idx).items() if k != "use"} if v_idx is not None else {})}
         exts_list.append(v_entry)
-    # Place verify before fork_flush so reversed on_stop promotes trunk before verify grades main.
-    v_idx = next((i for i, e in enumerate(exts_list) if isinstance(e, dict) and e.get("use") == "verify"), None)
-    ff_idx = next((i for i, e in enumerate(exts_list) if isinstance(e, dict) and e.get("use") == "fork_flush"), None)
-    if v_idx is not None and ff_idx is not None and v_idx > ff_idx:
-        exts_list.insert(ff_idx, exts_list.pop(v_idx))
     cfg["extension"] = exts_list
     return cfg, run_dir, eff_seed, task_dir, brief_text, staged_seed
+
+
+def _bundle_local_extensions(run_dir: Path, entries: list[dict[str, Any]], base_dir: Path | None) -> list[dict[str, Any]]:
+    """Copy external .py extension files into `<run_dir>/ext/` so offline `--trust-extensions` replay is self-contained."""
+    import shutil
+
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict) and ":" in str(entry.get("use", "")):
+            mod_part, cls_name = str(entry["use"]).rsplit(":", 1)
+            if mod_part.endswith(".py") or "/" in mod_part or mod_part.startswith("."):
+                src = Path(mod_part).expanduser()
+                src = (base_dir / src).resolve() if (not src.is_absolute() and base_dir is not None) else src.resolve()
+                if src.is_file():
+                    dst_dir = run_dir / "ext"
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    dst_name = f"{idx}_{src.name}"
+                    shutil.copy2(src, dst_dir / dst_name)
+                    out.append({**entry, "use": f"./ext/{dst_name}:{cls_name}"})
+                    continue
+        out.append(entry)
+    return out
 
 
 async def _start_local_uvicorn(app: Any, *, host: str = "127.0.0.1") -> tuple[Any, Any, str]:
@@ -292,6 +285,9 @@ async def _start_local_uvicorn(app: Any, *, host: str = "127.0.0.1") -> tuple[An
     srv = uvicorn.Server(uvicorn.Config(app, host=host, port=0, log_level="warning"))
     task = asyncio.create_task(srv.serve())
     while not srv.started:
+        if task.done():
+            await task
+            raise RuntimeError("local server exited before starting")
         await asyncio.sleep(0.02)
     return srv, task, f"http://127.0.0.1:{srv.servers[0].sockets[0].getsockname()[1]}"
 
@@ -299,8 +295,9 @@ async def _start_local_uvicorn(app: Any, *, host: str = "127.0.0.1") -> tuple[An
 async def _run_swarm_async(args: argparse.Namespace) -> int:
     import asyncio, importlib.util, secrets, shutil
     from swarmory.core import Runtime
+    from swarmory.core.extensions import ExtensionHost
     from swarmory.launcher import AsyncLauncher, PreflightError, preflight
-    from swarmory.proxy.server import ProxyServer, create_app as create_proxy_app
+    from swarmory.proxy.server import InProcessMeter, ProxyServer
     from swarmory.reader import fold_run_state
     from swarmory.registry import compute_config_hash, load_extensions
     from swarmory.sandboxes import bootstrap_task_seed, make_sandbox
@@ -336,10 +333,11 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             base_dir=ext_base,
         )
         cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
-        (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        cfg["action_schemas"] = ExtensionHost(exts).action_schemas()
 
         if use_modal_cloud:
-            from swarmory.sandboxes import run_modal_swarm
+            (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            from swarmory.sandboxes.modal_cloud import run_modal_swarm
 
             res = await run_modal_swarm(
                 cfg, run_dir=run_dir, seed_path=seed_path, task_dir=task_dir, brief_text=brief_text,
@@ -349,17 +347,22 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
             return 0
 
+        saved_cfg = {**cfg, "extension": _bundle_local_extensions(run_dir, list(cfg["extension"]), ext_base)}
+        (run_dir / "config.json").write_text(json.dumps(saved_cfg, indent=2), encoding="utf-8")
+
         bind_host = "0.0.0.0" if (sys.platform == "linux" and args.sandbox in ("docker", "podman")) else "127.0.0.1"
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
-        rt = Runtime(run_dir, cfg, sec, extensions=exts)
-        server_app = create_app(rt)
-        srv, srv_task, local_server_url = await _start_local_uvicorn(server_app, host=bind_host)
+        rt = Runtime(run_dir, saved_cfg, sec, extensions=exts)
         proxy = ProxyServer(
-            runs={cfg["run_id"]: (local_server_url, rt.proxy_auth)}, default_run=cfg["run_id"],
-            subscription=args.subscription, upstream_proxy=args.upstream_proxy,
+            meter=InProcessMeter(rt),
+            default_run=cfg["run_id"],
+            subscription=args.subscription,
+            upstream_proxy=args.upstream_proxy,
             record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None,
         )
-        px_srv, px_task, local_proxy_url = await _start_local_uvicorn(create_proxy_app(proxy), host=bind_host)
+        server_app = create_app(rt, proxy=proxy)
+        srv, srv_task, local_server_url = await _start_local_uvicorn(server_app, host=bind_host)
+        local_proxy_url = local_server_url
         rt.config["proxy_url"] = local_proxy_url
         (run_dir / "live.json").write_text(json.dumps({
             "run_id": cfg["run_id"], "server_url": local_server_url, "proxy_url": local_proxy_url,
@@ -379,10 +382,9 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         finally:
             try: (run_dir / "live.json").unlink(missing_ok=True)
             except OSError: pass
+            srv.should_exit = True
+            await asyncio.gather(srv_task, return_exceptions=True)
             await server_app.state.server_runtime.stop_extensions("shutdown")
-            srv.should_exit = px_srv.should_exit = True
-            await asyncio.gather(srv_task, px_task, return_exceptions=True)
-            await proxy.aclose()
             rt.close()
     finally:
         for d in (staged_seed, boot_dir):
@@ -391,7 +393,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    r = build_status_report(Path(args.run))
+    r = build_status_report(Path(args.run), trust_extensions=bool(getattr(args, "trust_extensions", False)))
     if args.json:
         print(json.dumps(r, indent=2))
         return 0
@@ -412,7 +414,12 @@ def _cmd_view(args: argparse.Namespace) -> int:
     import uvicorn
     from swarmory.viewer import ViewerState, create_viewer_app
 
-    state = ViewerState(run_dir=Path(args.run), view_token=args.token or "", ui_path=(Path(args.ui) if getattr(args, "ui", None) else None))
+    state = ViewerState(
+        run_dir=Path(args.run),
+        view_token=args.token or "",
+        ui_path=(Path(args.ui) if getattr(args, "ui", None) else None),
+        trust_extensions=bool(getattr(args, "trust_extensions", False)),
+    )
     print(f"viewer listening on http://{args.host}:{args.port}/")
     try: uvicorn.run(create_viewer_app(state), host=args.host, port=args.port, log_level="warning")
     finally: state.close()
@@ -468,7 +475,12 @@ def _cmd_fork(args: argparse.Namespace) -> int:
 def _cmd_compare(args: argparse.Namespace) -> int:
     from swarmory.tools import compare_runs
 
-    res = compare_runs([Path(r) for r in args.runs], equal_budget=not args.no_equal_budget, budget_usd=args.budget_usd)
+    res = compare_runs(
+        [Path(r) for r in args.runs],
+        equal_budget=not args.no_equal_budget,
+        budget_usd=args.budget_usd,
+        trust_extensions=bool(getattr(args, "trust_extensions", False)),
+    )
     if args.json: print(json.dumps(res, indent=2)); return 0
     cap_s = f"${res['budget_usd']:.4f}" if res["budget_usd"] is not None else "uncapped"
     print(f"compare (budget={cap_s})")
@@ -501,7 +513,49 @@ def _parse_extra_flags(extra: list[str], cmd: str) -> dict[str, list[str]]:
     return pairs
 
 
-def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
+def _load_action_schemas(client: AgentClient | None = None, *, action: str | None = None) -> dict[str, dict[str, Any]]:
+    sdir = (os.environ.get("SWARMORY_DIR") or "").strip()
+    cache_path = Path(sdir) / "schemas.json" if sdir else None
+    if cache_path is not None and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and (action is None or action in cached):
+                return cached
+        except (OSError, ValueError):
+            pass
+    if client is None:
+        return {}
+    try:
+        fetched = client.schemas()
+    except Exception:
+        return {}
+    if not isinstance(fetched, dict):
+        return {}
+    if cache_path is not None:
+        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(fetched, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return fetched
+
+
+def _try_parse_json_list(raw: str) -> list[Any] | None:
+    if not raw.startswith("["):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _coerce_cli_val(raw: str, spec: tuple | list | None = None) -> Any:
     if spec is not None:
         tag = spec[0]
         if tag == "opt": return _coerce_cli_val(raw, spec[1])
@@ -513,7 +567,8 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
             if low in ("false", "0", "no"): return False
             raise ValueError(f"expected bool, got {raw!r}")
         if tag == "list":
-            items = json.loads(raw) if raw.startswith("[") else [x.strip() for x in raw.split(",") if x.strip()]
+            parsed_list = _try_parse_json_list(raw)
+            items = parsed_list if parsed_list is not None else [x.strip() for x in raw.split(",") if x.strip()]
             return [_coerce_cli_val(str(x), spec[1]) for x in items]
     if (low := raw.strip().lower()) in ("true", "false"): return low == "true"
     if raw.startswith(("[", "{")):
@@ -526,8 +581,15 @@ def _coerce_cli_val(raw: str, spec: tuple | None = None) -> Any:
     return raw
 
 
-def _parse_act_body(action: str, raw_json: str | None, raw_body: str | None, extra: list[str]) -> dict[str, Any]:
-    schema, body = BUILTIN_ACTION_SCHEMAS.get(action, {}), {}
+def _parse_act_body(
+    action: str,
+    raw_json: str | None,
+    raw_body: str | None,
+    extra: list[str],
+    *,
+    schemas: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    schema, body = (schemas or {}).get(action, {}), {}
     if raw_json is not None:
         try: parsed = json.loads(raw_json)
         except ValueError as exc: raise SystemExit(f"error: --json must be a valid JSON object ({exc})") from None
@@ -538,16 +600,23 @@ def _parse_act_body(action: str, raw_json: str | None, raw_body: str | None, ext
     for fn, vals in pairs.items():
         sp = schema.get(fn)
         is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
-        if is_list or len(vals) > 1:
-            esp = (sp[1] if sp[0] == "list" else sp[1][1]) if is_list else None
-            items: list[Any] = []
-            for v in vals:
-                if v.startswith("["): items.extend(_coerce_cli_val(str(x), esp) for x in json.loads(v))
-                elif len(vals) == 1 and "," in v and is_list: items.extend(_coerce_cli_val(x.strip(), esp) for x in v.split(",") if x.strip())
-                else: items.append(_coerce_cli_val(v, esp))
-            body[fn] = items
-        else:
-            body[fn] = _coerce_cli_val(vals[0], sp)
+        try:
+            if is_list or len(vals) > 1:
+                esp = (sp[1] if sp[0] == "list" else sp[1][1]) if is_list else None
+                items: list[Any] = []
+                for v in vals:
+                    parsed_list = _try_parse_json_list(v)
+                    if parsed_list is not None:
+                        items.extend(_coerce_cli_val(str(x), esp) for x in parsed_list)
+                    elif len(vals) == 1 and "," in v and is_list:
+                        items.extend(_coerce_cli_val(x.strip(), esp) for x in v.split(",") if x.strip())
+                    else:
+                        items.append(_coerce_cli_val(v, esp))
+                body[fn] = items
+            else:
+                body[fn] = _coerce_cli_val(vals[0], sp)
+        except ValueError as exc:
+            raise SystemExit(f"error: invalid value for --{fn.replace('_', '-')}: {exc}") from None
     return body
 
 
@@ -556,8 +625,10 @@ def _cmd_act(args: argparse.Namespace, extra: list[str]) -> int:
     if getattr(args, "body_file", None):
         if raw_body is not None: raise SystemExit("error: pass either --body or --body-file, not both")
         raw_body = Path(args.body_file).read_text(encoding="utf-8")
-    body = _parse_act_body(args.action, getattr(args, "json_payload", None), raw_body, extra)
-    try: print(json.dumps(AgentClient.from_env().act(args.action, body, key=args.key, to=args.to, on=args.reply_to)))
+    client = AgentClient.from_env()
+    schemas = _load_action_schemas(client, action=args.action)
+    body = _parse_act_body(args.action, getattr(args, "json_payload", None), raw_body, extra, schemas=schemas)
+    try: print(json.dumps(client.act(args.action, body, key=args.key, to=args.to, on=args.reply_to)))
     except Refused as exc: print(json.dumps({"error": exc.error, "detail": exc.detail, "status": exc.status}), file=sys.stderr); return 1
     return 0
 
@@ -624,7 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--goal", {"help": "Inline mission goal text or path to an instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "message-board", "help": "Topology kit preset when using --agents: 'message-board' (default) or 'fork-and-flush'"}),
+        ("--kit", {"default": "message-board", "help": "Topology kit preset when using --agents (default: 'message-board')"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
@@ -642,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("status", help="Show self-explaining run status")
     ps.add_argument("run", help="Path to run directory")
+    ps.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
     ps.add_argument("--json", action="store_true", help="Output raw JSON")
     ps.set_defaults(fn=_cmd_status)
 
@@ -651,6 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
     pv.add_argument("--token", default="", help="Optional bearer token required to access viewer")
     pv.add_argument("--ui", default=None, help="Path to custom HTML viewer file to serve instead of built-in UI")
+    pv.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
     pv.set_defaults(fn=_cmd_view)
 
     sub.add_parser("mcp", help="Run stdlib stdio MCP server for launching, steering, and inspecting runs").set_defaults(fn=_cmd_mcp)
@@ -720,6 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("runs", nargs="+", help="Paths to run directories to compare")
     pc.add_argument("--budget-usd", type=float, default=None, help="Explicit USD cutoff for comparison")
     pc.add_argument("--no-equal-budget", action="store_true", help="Disable auto-capping to smallest run spend")
+    pc.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
     pc.add_argument("--json", action="store_true", help="Output raw JSON")
     pc.set_defaults(fn=_cmd_compare)
 
