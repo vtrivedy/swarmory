@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay. The 6 built-in Extensions (`channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`) use the exact same Python interface as any custom file you write yourself.
+Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles only the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay. The built-in Extensions (`channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`) use the exact same Python interface as any custom file you write yourself.
 
 ## Hooks
 
@@ -123,7 +123,7 @@ swarmory compare runs/<run-a> runs/<run-b> --trust-extensions
 
 ## Built-in Extensions
 
-Swarmory ships with 6 lean built-in Extensions in `swarmory/extensions/`:
+Swarmory ships with lean built-in Extensions in `swarmory/extensions/`:
 
 | Name | Needs | Role |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ Agents request review with `swarmory act review.ask --commit <sha>` and submit v
 
 ## Out-of-tree Extensions
 
-Four specialized Extensions live outside `swarmory/extensions/` as regular Python files loaded via `<path>:<ClassName>`:
+Specialized out-of-tree Extensions live outside `swarmory/extensions/` as regular Python files loaded via `<path>:<ClassName>`:
 
 | Extension spec | Role |
 | --- | --- |

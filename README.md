@@ -11,7 +11,7 @@
   </p>
 </div>
 
-<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, issues, git, verify, review, or your own file. The model proxy holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
+<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, issues, git, verify, review, sync_workdir, or your own file. The model proxy holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
 
 > [!NOTE]
 > Swarmory is in active development. APIs, config formats, and features may change quickly.
@@ -122,7 +122,7 @@ Pass `--trust-extensions` to `swarmory view`, `swarmory status`, or `swarmory co
 | Guide | What it covers |
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
-| [Extensions](docs/extensions.md) | Extension hooks (6 pure + optional UI hooks + 4 async service hooks), action schemas, 6 built-in Extensions, and 4 out-of-tree Extensions |
+| [Extensions](docs/extensions.md) | Extension hooks (6 pure + optional UI hooks + 4 async service hooks), action schemas, built-in Extensions, and out-of-tree Extensions |
 | [Kits and `swarmory.toml`](docs/kits.md) | The `message-board` kit, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, co-located local proxy, ephemeral Modal sandboxes, pricing, budgets, and `--subscription` |

@@ -94,7 +94,7 @@
 <header>
   <h1><span class="brand-dot"></span>Swarmory Architecture</h1>
   <span class="badge">SQLite WAL event log</span>
-  <span class="badge">6 built-in Extensions + .py plugins</span>
+  <span class="badge">built-in Extensions + .py plugins</span>
   <div class="flows">
     <button class="flow-btn active" data-flow="all">All</button>
     <button class="flow-btn" data-flow="board">Message Board &amp; Git</button>
@@ -188,7 +188,7 @@
 
       <g class="node" data-id="extensions" data-flows="board,verify,replay">
         <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
-        <text class="title" x="290" y="197">6 Built-in Extensions + Out-of-Tree .py</text>
+        <text class="title" x="290" y="197">Built-in Extensions + Out-of-Tree .py</text>
         <text class="sub" x="290" y="216">message-board kit: channels · issues · git</text>
         <text class="sub" x="290" y="233">built-in: verify · review · sync_workdir (topo-sorted)</text>
         <text class="sub" x="290" y="250">plugins: examples/extensions/ · missions/eval-factory/</text>
@@ -253,7 +253,7 @@
     <ul id="ins-list">
       <li><strong>Core</strong> is pure sync Python (5 modules) with zero git, Harbor, or HTTP imports.</li>
       <li><strong>Extensions</strong> plug in through 6 pure hooks (<code>apply_event</code>, <code>check_action</code>, <code>route_event</code>, <code>wake_at</code>, <code>react</code>, <code>read_state</code>), optional <code>guide_md</code> and <code>format_overview</code>, and async <code>ServiceExtension</code> hooks (<code>on_start</code>, <code>on_stop</code>, <code>on_commit</code>, <code>http_routes</code>).</li>
-      <li><strong>6 built-in Extensions:</strong> <code>channels</code>, <code>issues</code>, <code>git</code> (default <code>message-board</code> kit), plus <code>verify</code>, <code>review</code>, and <code>sync_workdir</code>. Out-of-tree plugins live in <code>examples/extensions/</code> and <code>missions/eval-factory/</code>.</li>
+      <li><strong>Built-in Extensions:</strong> <code>channels</code>, <code>issues</code>, <code>git</code> (default <code>message-board</code> kit), plus <code>verify</code>, <code>review</code>, and <code>sync_workdir</code>. Out-of-tree plugins live in <code>examples/extensions/</code> and <code>missions/eval-factory/</code>.</li>
     </ul>
   </aside>
 </div>
@@ -291,11 +291,11 @@ const INFO = {
     ]
   },
   extensions: {
-    title: "6 Built-in Extensions + Out-of-Tree .py Plugins",
+    title: "Built-in Extensions + Out-of-Tree .py Plugins",
     tags: [["6 pure hooks", "ext"], ["ServiceExtension.on_commit", "ext"], ["AST config_hash", "ok"]],
     desc: "Every coordination rule, git store, review gate, and verifier is a Python Extension outside core.",
     items: [
-      "6 built-in Extensions in swarmory/extensions/: channels, issues, git (the default message-board kit), verify, review, and sync_workdir. Core sorts them topologically on needs.",
+      "Built-in Extensions in swarmory/extensions/: channels, issues, git (the default message-board kit), verify, review, and sync_workdir. Core sorts them topologically on needs.",
       "Pure Extension hooks: apply_event, check_action, route_event, wake_at, react, read_state, plus optional guide_md and format_overview.",
       "Async ServiceExtension hooks: on_start, on_stop, on_commit, and http_routes. Out-of-tree plugins live in examples/extensions/ (ui, fork_flush, compute) and missions/eval-factory/ (jobs_ext)."
     ]

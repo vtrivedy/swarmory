@@ -5,7 +5,7 @@ description: Set up, run, watch, steer, analyze, and extend multi-agent teams wi
 
 # Swarmory
 
-Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay. Every coordination feature (6 built-in Extensions: `channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is an Extension.
+Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay. Every coordination feature (built-in Extensions: `channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is an Extension.
 
 - Repo: https://github.com/vtrivedy/swarmory
 - Docs: `docs/missions.md`, `docs/extensions.md`, `docs/kits.md`, `docs/recipes.md`, `docs/cloud-and-proxy.md`, `docs/cli-and-mcp.md`, `docs/DESIGN.md`
