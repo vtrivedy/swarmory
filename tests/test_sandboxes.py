@@ -1210,3 +1210,155 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     ).stdout.splitlines()
     assert "starter.py" in ls_tree
     assert not (seed_root / ".seed-boot").exists()
+
+
+def test_local_os_sandbox_seatbelt_and_bwrap_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from swarmory.sandboxes import local as local_mod
+    from swarmory.sandboxes.local import build_bwrap_cmd, build_seatbelt_profile, wrap_os_sandbox_cmd
+
+    work = tmp_path / "work"
+    extra = tmp_path / 'extra"dir'
+    work.mkdir()
+    extra.mkdir()
+    work_r, extra_r = str(work.resolve()), str(extra.resolve())
+
+    # macOS Seatbelt profile: write-fencing, SBPL escaping, and net="none" vs net="full" vs loopback
+    sb_none = build_seatbelt_profile([work, extra, work], net="none")
+    assert "(deny file-write*)" in sb_none and f'(subpath "{work_r}")' in sb_none
+    assert sb_none.count(f'(subpath "{work_r}")') == 1
+    assert extra_r.replace('"', '\\"') in sb_none
+    assert "(deny network-outbound)" in sb_none and '(remote ip "localhost:*")' in sb_none
+
+    sb_loop = build_seatbelt_profile([work], net=["127.0.0.1"])
+    assert "(deny network-outbound)" in sb_loop
+
+    sb_full = build_seatbelt_profile([work], net="full")
+    assert "(deny file-write*)" in sb_full and "(deny network-outbound)" not in sb_full
+
+    # Linux bubblewrap argv: read-only root, private /tmp, writable binds, --chdir, --unshare-net
+    bw_none = build_bwrap_cmd(["python3", "-V"], [work, extra, "/tmp"], cwd=work, net="none", bwrap_bin="/usr/bin/bwrap")
+    assert bw_none[:10] == ["/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    assert "--unshare-net" in bw_none and "--die-with-parent" in bw_none
+    assert ["--bind", work_r, work_r] == bw_none[bw_none.index(work_r) - 1 : bw_none.index(work_r) + 2]
+    assert extra_r in bw_none and bw_none[-3:] == ["--", "python3", "-V"]
+    assert ["--bind", "/tmp", "/tmp"] != bw_none[bw_none.index("/tmp") - 1 : bw_none.index("/tmp") + 2]
+
+    bw_full = build_bwrap_cmd(["echo", "ok"], [work], cwd=work, net="full")
+    assert "--unshare-net" not in bw_full and bw_full[-3:] == ["--", "echo", "ok"]
+
+    # Mode dispatch: none, invalid, auto selection + fallback when binary missing or probe fails, explicit missing error
+    assert wrap_os_sandbox_cmd(["echo", "hi"], cwd=work, mode="none") == (["echo", "hi"], "none")
+    with pytest.raises(ValueError, match="unknown os_sandbox mode"):
+        wrap_os_sandbox_cmd(["echo"], cwd=work, mode="bogus")
+    with pytest.raises(ValueError, match="unknown os_sandbox mode"):
+        LocalSandbox(os_sandbox="bogus")
+
+    monkeypatch.setattr(local_mod.shutil, "which", lambda exe: f"/mock/{exe}" if exe in ("sandbox-exec", "bwrap") else None)
+    argv_mac, be_mac = wrap_os_sandbox_cmd(["echo", "1"], cwd=work, writable_paths=[extra], net="none", mode="auto", platform="darwin", probe=False)
+    assert be_mac == "seatbelt" and argv_mac[:2] == ["/mock/sandbox-exec", "-p"] and argv_mac[-2:] == ["echo", "1"] and extra_r.replace('"', '\\"') in argv_mac[2]
+
+    argv_lin, be_lin = wrap_os_sandbox_cmd(["echo", "2"], cwd=work, writable_paths=[extra], net="none", mode="auto", platform="linux", probe=False)
+    assert be_lin == "bubblewrap" and argv_lin[0] == "/mock/bwrap" and "--unshare-net" in argv_lin and extra_r in argv_lin
+
+    # Probe failure in auto mode falls back cleanly to unsandboxed
+    monkeypatch.setattr(local_mod, "_probe_os_sandbox", lambda _be, _bin: False)
+    assert wrap_os_sandbox_cmd(["echo", "3"], cwd=work, mode="auto", platform="darwin", probe=True) == (["echo", "3"], "none")
+
+    # Missing binaries: auto falls back cleanly, explicit seatbelt/bubblewrap raises RuntimeError
+    monkeypatch.setattr(local_mod.shutil, "which", lambda _exe: None)
+    assert wrap_os_sandbox_cmd(["echo", "4"], cwd=work, mode="auto", platform="darwin") == (["echo", "4"], "none")
+    assert wrap_os_sandbox_cmd(["echo", "5"], cwd=work, mode="auto", platform="linux") == (["echo", "5"], "none")
+    with pytest.raises(RuntimeError, match="sandbox-exec"):
+        wrap_os_sandbox_cmd(["echo"], cwd=work, mode="seatbelt")
+    with pytest.raises(RuntimeError, match="bwrap"):
+        wrap_os_sandbox_cmd(["echo"], cwd=work, mode="bubblewrap")
+
+
+@pytest.mark.asyncio
+async def test_local_os_sandbox_live_write_fencing(tmp_path: Path):
+    from swarmory.sandboxes.local import wrap_os_sandbox_cmd
+
+    work = tmp_path / "work"
+    extra = tmp_path / "extra"
+    forbidden = tmp_path / "forbidden"
+    for d in (work, extra, forbidden):
+        d.mkdir()
+
+    _, active_backend = wrap_os_sandbox_cmd([sys.executable, "-c", "pass"], cwd=work, mode="auto")
+    if active_backend == "none":
+        pytest.skip("no live OS sandbox backend (sandbox-exec/bwrap) available on this host")
+
+    sb = LocalSandbox()
+    try:
+        # 1. LocalSandbox.start(): writes inside work & writable_paths succeed; writes to sibling forbidden dir are DENIED
+        # Even if host TMPDIR points to tmp_path (parent of forbidden), TMPDIR redirect keeps forbidden fenced!
+        probe_script = (
+            "import pathlib, socket, sys\n"
+            "work, extra, forb = map(pathlib.Path, sys.argv[1:4])\n"
+            "(work / 'ok.txt').write_text('allowed-work', encoding='utf-8')\n"
+            "(extra / 'ok.txt').write_text('allowed-extra', encoding='utf-8')\n"
+            "try:\n"
+            "    (forb / 'bad.txt').write_text('escaped', encoding='utf-8')\n"
+            "    raise SystemExit(10)\n"
+            "except OSError:\n"
+            "    pass\n"
+            "if sys.platform == 'darwin':\n"
+            "    try:\n"
+            "        socket.create_connection(('1.1.1.1', 80), timeout=1)\n"
+            "        raise SystemExit(11)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "print('FENCE_OK')\n"
+        )
+        log_path = tmp_path / "fence.log"
+        sid = await sb.start({
+            "cmd": [sys.executable, "-c", probe_script, str(work), str(extra), str(forbidden)],
+            "cwd": str(work),
+            "env": {"TMPDIR": str(tmp_path)},
+            "writable_paths": [str(extra)],
+            "net": "none",
+            "log_path": str(log_path),
+        })
+        for _ in range(200):
+            if sb.poll_exit(sid) is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert sb.poll_exit(sid) == 0, log_path.read_text(encoding="utf-8")
+        assert "FENCE_OK" in log_path.read_text(encoding="utf-8")
+        assert (work / "ok.txt").read_text(encoding="utf-8") == "allowed-work"
+        assert (extra / "ok.txt").read_text(encoding="utf-8") == "allowed-extra"
+        assert not (forbidden / "bad.txt").exists()
+
+        # 2. run_cmd(): also fences writes to cwd + per-cmd tmp, denying sibling forbidden dir
+        rc, out = await sb.run_cmd(
+            work,
+            [
+                sys.executable, "-c",
+                "import pathlib, sys\n"
+                "(pathlib.Path(sys.argv[1]) / 'cmd_ok.txt').write_text('ok', encoding='utf-8')\n"
+                "try:\n"
+                "    (pathlib.Path(sys.argv[2]) / 'cmd_bad.txt').write_text('no', encoding='utf-8')\n"
+                "    raise SystemExit(20)\n"
+                "except OSError:\n"
+                "    print('RUN_CMD_FENCE_OK')\n",
+                str(work), str(forbidden),
+            ],
+            timeout=5.0,
+        )
+        assert rc == 0 and "RUN_CMD_FENCE_OK" in out, out
+        assert (work / "cmd_ok.txt").read_text(encoding="utf-8") == "ok"
+        assert not (forbidden / "cmd_bad.txt").exists()
+
+        # 3. os_sandbox="none" escape hatch in spec disables fencing
+        sid_off = await sb.start({
+            "cmd": [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('off', encoding='utf-8')", str(forbidden / "off.txt")],
+            "cwd": str(work),
+            "os_sandbox": "none",
+        })
+        for _ in range(200):
+            if sb.poll_exit(sid_off) is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert sb.poll_exit(sid_off) == 0 and (forbidden / "off.txt").read_text(encoding="utf-8") == "off"
+    finally:
+        sb.close()
