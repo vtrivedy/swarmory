@@ -21,7 +21,7 @@ _USER_RE = re.compile(r"^\s*USER\s+(\S+)", re.IGNORECASE)
 _WORKDIR_RE = re.compile(r"^\s*WORKDIR\s+(.+?)\s*$", re.IGNORECASE)
 _SEED_EXCLUDES = (".git", ".venv", "venv", "node_modules", "__pycache__", ".cache")
 _SEED_MAX_FILE_BYTES = 10 * 1024 * 1024
-_CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "client.py", "cli.py", "guide.py")
+_CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "workspace_client.py", "client.py", "cli.py", "guide.py")
 _CONTAINER_PKG_DIRS = ("harnesses",)
 
 

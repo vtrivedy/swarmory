@@ -181,16 +181,16 @@
       <g class="node" data-id="core" data-flows="board,llm,verify,replay">
         <rect class="blue-stroke" x="276" y="60" width="378" height="86"/>
         <text class="title" x="290" y="83">Core &amp; HTTP Shell (swarmory/core + server.py)</text>
-        <text class="sub" x="290" y="103">events.sqlite (WAL) · HMAC auth · Budgets</text>
-        <text class="sub" x="290" y="121">/act · /deliver · /schemas · /guide · /op</text>
+        <text class="sub" x="290" y="103">events.sqlite (WAL) · Workspace (git/shared/none)</text>
+        <text class="sub" x="290" y="121">HMAC auth · Budgets · /act · /deliver · /schemas</text>
         <text class="sub" x="290" y="137">AsyncLauncher + LocalSandbox or HarborSandbox</text>
       </g>
 
       <g class="node" data-id="extensions" data-flows="board,verify,replay">
         <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
         <text class="title" x="290" y="197">Built-in Extensions + Out-of-Tree .py</text>
-        <text class="sub" x="290" y="216">message-board kit: channels · issues · git</text>
-        <text class="sub" x="290" y="233">built-in: verify · review · sync_workdir (topo-sorted)</text>
+        <text class="sub" x="290" y="216">message-board kit: channels · issues (+ git workspace)</text>
+        <text class="sub" x="290" y="233">opt-in: verify · review · sync_workdir (topo-sorted)</text>
         <text class="sub" x="290" y="250">plugins: examples/extensions/ · missions/eval-factory/</text>
       </g>
 
@@ -251,9 +251,9 @@
     <p id="ins-desc">Select a component on the diagram to see what it owns and which files implement it, or pick a flow above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li><strong>Core</strong> is pure sync Python (5 modules) with zero git, Harbor, or HTTP imports.</li>
+      <li><strong>Core &amp; Workspace:</strong> pure sync core (<code>swarmory/core/</code>) plus the core Workspace service (<code>swarmory/workspace.py</code>: <code>git</code>, <code>shared</code>, or <code>none</code>, with per-agent <code>read</code>/<code>write</code> checks).</li>
       <li><strong>Extensions</strong> plug in through 6 pure hooks (<code>apply_event</code>, <code>check_action</code>, <code>route_event</code>, <code>wake_at</code>, <code>react</code>, <code>read_state</code>), optional <code>guide_md</code> and <code>format_overview</code>, and async <code>ServiceExtension</code> hooks (<code>on_start</code>, <code>on_stop</code>, <code>on_commit</code>, <code>http_routes</code>).</li>
-      <li><strong>Built-in Extensions:</strong> <code>channels</code>, <code>issues</code>, <code>git</code> (default <code>message-board</code> kit), plus <code>verify</code>, <code>review</code>, and <code>sync_workdir</code>. Out-of-tree plugins live in <code>examples/extensions/</code> and <code>missions/eval-factory/</code>.</li>
+      <li><strong>Built-in Extensions:</strong> <code>channels</code> and <code>issues</code> (default <code>message-board</code> kit), plus <code>verify</code>, <code>review</code>, and <code>sync_workdir</code>. Out-of-tree plugins live in <code>examples/extensions/</code> and <code>missions/eval-factory/</code>.</li>
     </ul>
   </aside>
 </div>
@@ -266,7 +266,7 @@ const INFO = {
     desc: "Start with a single instruction.md or --goal, then add swarmory.toml, environment/Dockerfile, or task.toml + tests/test.sh only when needed.",
     items: [
       "instruction.md is Harbor's standard goal file, delivered to every agent at $SWARMORY_DIR/instruction.md without polluting store.git.",
-      "swarmory.toml configures kit (message-board), no_web, [prices], [[team]] branches, [[agent]] roles and actions, [[extension]] plugins, and [sandbox].",
+      "swarmory.toml configures kit (message-board), [workspace] (git, shared, or none), no_web, [prices], [[team]] branches, [[agent]] roles, workspace access, and actions, [[extension]] plugins, and [sandbox].",
       "If task.toml plus a verifier exist, Swarmory auto-attaches verify and the folder works directly with harbor run."
     ]
   },
@@ -285,7 +285,7 @@ const INFO = {
     tags: [["pure sync core", "ok"], ["GET /schemas", "ext"], ["co-located local", "ok"]],
     desc: "Append-only SQLite WAL event log plus async Starlette shell (swarmory/core/ + server.py) and AsyncLauncher.",
     items: [
-      "Owns events.sqlite, session-fenced HMAC auth, Budgets, WakeupHub, built-in wrap-up notices, and unified read-only replay.",
+      "Owns events.sqlite, the Workspace service (store.git, /seed.bundle, /git/*, git.land, and read/write checks), session-fenced HMAC auth, Budgets, WakeupHub, built-in wrap-up notices, and unified read-only replay.",
       "Serves GET /schemas so swarmory act caches $SWARMORY_DIR/schemas.json and coerces typed flags for built-in and custom Extensions.",
       "Locally, server.py mounts the model proxy in the same Starlette process via InProcessMeter. On --sandbox modal, it runs in an ephemeral coordinator modal.Sandbox."
     ]
@@ -293,9 +293,9 @@ const INFO = {
   extensions: {
     title: "Built-in Extensions + Out-of-Tree .py Plugins",
     tags: [["6 pure hooks", "ext"], ["ServiceExtension.on_commit", "ext"], ["AST config_hash", "ok"]],
-    desc: "Every coordination rule, git store, review gate, and verifier is a Python Extension outside core.",
+    desc: "Every coordination rule, review gate, and verifier is a pluggable Python Extension outside core, with zero special cases.",
     items: [
-      "Built-in Extensions in swarmory/extensions/: channels, issues, git (the default message-board kit), verify, review, and sync_workdir. Core sorts them topologically on needs.",
+      "Built-in Extensions in swarmory/extensions/: channels and issues (included in the message-board kit alongside git workspace mode), plus verify, review, and sync_workdir. Core sorts them topologically on needs.",
       "Pure Extension hooks: apply_event, check_action, route_event, wake_at, react, read_state, plus optional guide_md and format_overview.",
       "Async ServiceExtension hooks: on_start, on_stop, on_commit, and http_routes. Out-of-tree plugins live in examples/extensions/ (ui, fork_flush, compute) and missions/eval-factory/ (jobs_ext)."
     ]
@@ -325,7 +325,7 @@ const INFO = {
     desc: "Runs headless Claude Code (claude -p), Codex (codex exec), or Agy (agy -p) via --sandbox local (default) or any of 38 Harbor backends (docker, modal, daytona, e2b, ...).",
     items: [
       "HarborSandbox builds one cached overlay Dockerfile per base image and needed CLIs, then uploads only container-needed modules.",
-      "worker.py fetches /instruction.md, /guide, and /schemas, checks out git in place preserving pre-baked files via .git/info/exclude, and sleeps at $0 until woken.",
+      "worker.py fetches /instruction.md, /guide, and /schemas, delegates git checkout and setup.sh to workspace_client.py when SWARMORY_WORKSPACE_MODE is git, and sleeps at $0 until woken.",
       "Harbor NetworkPolicy(ALLOWLIST) restricts container egress; AsyncLauncher starts large swarms in bounded waves."
     ]
   },

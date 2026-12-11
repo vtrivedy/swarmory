@@ -19,7 +19,6 @@ from swarmory.core import BaseExtension, EmittedEvent, Refusal
 
 class ProofGateExtension(BaseExtension):
     name = "proof_gate"
-    needs = ("git",)
     team_scoped = True
     actions = {
         "notebook.add": {"claim": ("str", 200), "commit": ("str", 40), "metric": ("str", 120)},
@@ -38,8 +37,8 @@ class ProofGateExtension(BaseExtension):
     def check_action(self, act, view) -> Refusal | None:
         if act.action == "git.land":
             sha = str(act.body.get("commit") or "")
-            if not sha and view.has_ext("git"):
-                sha = view.ext("git").resolve_agent_commit(act.by, None, team=act.team)[0] or ""
+            if not sha and getattr(view.workspace, "mode", None) == "git":
+                sha = view.workspace.resolve_agent_commit(act.by, None, team=act.team)[0] or ""
             verified = self.verified_commits.get(act.team, ())
             if not any(sha and c.startswith(sha) for c in verified):
                 return Refusal("proof_required", "Run a passing check on this commit before landing.")
@@ -233,9 +232,8 @@ class VotesExtension(BaseExtension):
 # swarmory.toml
 kit = "message-board"
 
-[[extension]]
-use = "git"
-enabled = false
+[workspace]
+mode = "none"
 
 [[extension]]
 use = "./votes_ext.py:VotesExtension"

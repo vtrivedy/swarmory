@@ -75,10 +75,12 @@ def _fmt_spec(spec: tuple[Any, ...]) -> str:
     return f"str(<={spec[1]}B)" if tag == "str" else str(tag)
 
 
-def _collect_actions(extensions: Iterable[Any], actions: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+def _collect_actions(
+    extensions: Iterable[Any], actions: dict[str, dict[str, Any]] | None, workspace: Any = None,
+) -> dict[str, dict[str, Any]]:
     if actions is not None:
         return dict(actions)
-    out: dict[str, dict[str, Any]] = {}
+    out: dict[str, dict[str, Any]] = dict(getattr(workspace, "actions", None) or {})
     for ext in extensions:
         ename = getattr(ext, "name", "")
         for vname, schema in (getattr(ext, "actions", None) or {}).items():
@@ -89,9 +91,10 @@ def _collect_actions(extensions: Iterable[Any], actions: dict[str, dict[str, Any
 class _MinimalGuideView:
     """Fallback RunView when `generate_guide` is called without a live Runtime."""
 
-    def __init__(self, agent: dict[str, Any], ext_list: list[Any], raw_agents: list[Any]) -> None:
+    def __init__(self, agent: dict[str, Any], ext_list: list[Any], raw_agents: list[Any], workspace: Any = None) -> None:
         self.viewer_agent = str(agent["name"])
         self.viewer_team = str(agent.get("team", "default"))
+        self.workspace = workspace
         self._exts = {getattr(e, "name", ""): e for e in ext_list}
         self.agents = tuple(sorted({
             a if isinstance(a, str) else str(a.get("name") or "")
@@ -110,15 +113,17 @@ def generate_guide(
     agent: dict[str, Any],
     *,
     extensions: Iterable[Any] = (),
+    workspace: Any = None,
     actions: dict[str, dict[str, Any]] | None = None,
     design: dict[str, Any] | None = None,
     agents: Iterable[dict[str, Any] | str] | None = None,
     skills: Iterable[tuple[str, str, str]] | None = None,
     view: Any = None,
 ) -> str:
-    """Render a concise Markdown agent guide by delegating to each extension's `guide_md(agent, view)`."""
+    """Render a concise Markdown agent guide by delegating to workspace and each extension's `guide_md(agent, view)`."""
     ext_list = list(extensions)
-    all_actions = _collect_actions(ext_list, actions)
+    eff_ws = workspace if workspace is not None else getattr(view, "workspace", None)
+    all_actions = _collect_actions(ext_list, actions, workspace=eff_ws)
     allowed = set(agent["actions"]) if agent.get("actions") is not None else None
     enabled_verbs = {v: sc for v, sc in all_actions.items() if allowed is None or v in allowed}
 
@@ -127,7 +132,7 @@ def generate_guide(
     teams = {team} | {str(t["name"]) if isinstance(t, dict) else str(t) for t in ((design or {}).get("teams") or (design or {}).get("team") or ()) if t}
     teams |= {str(a["team"]) for a in raw_agents if isinstance(a, dict) and a.get("team")}
     multi_team = len(teams) > 1
-    eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents)
+    eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents, workspace=eff_ws)
 
     lines = [f"# Swarmory Agent Guide: {name}", ""]
     if multi_team:
@@ -172,6 +177,8 @@ def generate_guide(
         lines += ["", "## Private Instructions", "", private_prompt]
 
     ext_sections: list[str] = []
+    if eff_ws is not None and (fn := getattr(eff_ws, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
+        ext_sections.append(md)
     for ext in ext_list:
         if (fn := getattr(ext, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
             ext_sections.append(md)

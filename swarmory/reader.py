@@ -15,7 +15,7 @@ from swarmory.core.extensions import BaseExtension
 from swarmory.core.runtime import Runtime
 from swarmory.registry import get_extensions_registry, load_extension
 
-_CORE_NS = frozenset({"sys", "op", "budget"})
+_CORE_NS = frozenset({"sys", "op", "budget", "git"})
 
 
 def _event_from_dict(r: dict[str, Any]) -> Event:
@@ -101,7 +101,7 @@ def _load_offline_extensions(run: Path, cfg: dict[str, Any], events: list[Event]
     reg, entries, loaded, seen = get_extensions_registry(), list(cfg.get("extension") or ()), [], set()
     if not entries:
         seen_ns = {_event_ns(ev.kind) for ev in events}
-        to_add = [ns for ns in ("channels", "issues", "git", "verify", "review") if ns in seen_ns and ns in reg]
+        to_add = [ns for ns in ("channels", "issues", "verify", "review") if ns in seen_ns and ns in reg]
         for ns in list(to_add):
             to_add.extend(dep for dep in (getattr(reg[ns], "needs", ()) or ()) if dep in reg and dep not in to_add)
         entries = [{"use": ns} for ns in to_add]
@@ -210,6 +210,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         }
         view = rt.view(now=rt.last_event_ts if rt.last_event_ts is not None else time.time())
         sections = {ext.name: snap for ext in rt.exts.list if ext is not m and (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
+        if rt.workspace is not None and rt.workspace.mode == "git" and (ws_snap := rt.workspace.read_state({}, view)):
+            sections["git"] = ws_snap
         sections.update(m.ext_activity)
         git_summary = {"tips": m.tips, "lands": m.counts["git.landed"], "pushes": m.counts["git.push"], "conflicts": m.counts["git.conflict"]}
         if "git" not in sections and any(git_summary.values()):

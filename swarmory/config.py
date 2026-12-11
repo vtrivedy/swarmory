@@ -55,6 +55,15 @@ class Limits:
 
 
 _NONNEG_INT_LIMITS = frozenset({"max_tree_bytes", "max_tree_files", "max_push_bytes"})
+WORKSPACE_MODES = frozenset({"git", "shared", "none"})
+AGENT_WORKSPACE_MODES = frozenset({"read", "write"})
+_WORKSPACE_KEYS = frozenset({
+    "mode", "default_branch", "verify_cmd", "verify_timeout", "max_push_bytes",
+    "max_uncompressed_bytes", "max_pushes_per_minute", "max_tree_files",
+    "max_tree_bytes", "http_concurrency", "seed_path", "seed_bundle_path",
+})
+_WS_NONNEG_INTS = frozenset({"max_push_bytes", "max_uncompressed_bytes", "max_tree_files", "max_tree_bytes"})
+_WS_POS_INTS = frozenset({"max_pushes_per_minute", "http_concurrency"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -85,6 +94,65 @@ def load_limits(raw: dict[str, Any] | None = None) -> Limits:
         elif type(v) is not int or v <= 0:
             raise ConfigError(f"limits.{k}: expected positive int")
     return Limits(**data)
+
+
+def load_workspace(raw: dict[str, Any] | None = None, *, default_mode: str = "git") -> dict[str, Any]:
+    """Validate optional `[workspace]` table and return a canonical dict."""
+    if raw is None:
+        return {"mode": default_mode}
+    _strict(raw, set(_WORKSPACE_KEYS), set(), "workspace")
+    mode = raw.get("mode", default_mode)
+    if type(mode) is not str or mode not in WORKSPACE_MODES:
+        raise ConfigError(f"workspace.mode: expected one of {sorted(WORKSPACE_MODES)}, got {mode!r}")
+    out: dict[str, Any] = {"mode": mode}
+    for sk in ("default_branch", "seed_path", "seed_bundle_path"):
+        if sk in raw:
+            val = raw[sk]
+            if type(val) is not str or not val.strip():
+                raise ConfigError(f"workspace.{sk}: expected non-empty string")
+            out[sk] = val.strip()
+    if "verify_cmd" in raw:
+        vc = raw["verify_cmd"]
+        if not isinstance(vc, list) or not vc or not all(type(x) is str and x.strip() for x in vc):
+            raise ConfigError("workspace.verify_cmd: expected non-empty list of non-empty strings")
+        out["verify_cmd"] = list(vc)
+    if "verify_timeout" in raw:
+        vt = raw["verify_timeout"]
+        if isinstance(vt, bool) or not isinstance(vt, (int, float)) or vt <= 0:
+            raise ConfigError("workspace.verify_timeout: expected positive number")
+        out["verify_timeout"] = float(vt)
+    for nk in _WS_NONNEG_INTS:
+        if nk in raw:
+            if type(raw[nk]) is not int or raw[nk] < 0:
+                raise ConfigError(f"workspace.{nk}: expected non-negative int")
+            out[nk] = raw[nk]
+    for pk in _WS_POS_INTS:
+        if pk in raw:
+            if type(raw[pk]) is not int or raw[pk] <= 0:
+                raise ConfigError(f"workspace.{pk}: expected positive int")
+            out[pk] = raw[pk]
+    return out
+
+
+def normalize_workspace_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Fold any legacy `[[extension]] use = 'git'` entries into `cfg['workspace']` in place and return `cfg`."""
+    raw_exts = list(cfg.get("extension") or ())
+    ws = dict(cfg["workspace"]) if isinstance(cfg.get("workspace"), dict) else None
+    clean_exts: list[dict[str, Any]] = []
+    for ex in raw_exts:
+        if isinstance(ex, dict) and ex.get("use") == "git":
+            if ex.get("enabled") is False:
+                ws = {**(ws or {}), "mode": "none"}
+            else:
+                folded = {k: v for k, v in ex.items() if k not in ("use", "enabled")}
+                ws = {"mode": "git", **folded, **(ws or {})}
+            continue
+        clean_exts.append(ex)
+    if "extension" in cfg or clean_exts:
+        cfg["extension"] = clean_exts
+    if ws is not None:
+        cfg["workspace"] = ws
+    return cfg
 
 
 def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -157,8 +225,10 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
             if not kfile.is_file():
                 raise ConfigError(f"design.kit: unknown kit {kname!r}")
             kdata = tomllib.loads(kfile.read_text())
-            _strict(kdata, {"extension", "limits", "no_web"}, {"extension"}, f"kit.{kname}")
+            _strict(kdata, {"extension", "workspace", "limits", "no_web"}, {"extension"}, f"kit.{kname}")
             expanded.extend(kdata["extension"])
+            if "workspace" in kdata:
+                defaults["workspace"] = {**(defaults.get("workspace") or {}), **kdata["workspace"]}
             for opt_k in ("limits", "no_web"):
                 if opt_k in kdata:
                     defaults[opt_k] = kdata[opt_k]
@@ -176,7 +246,15 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
             merged.append(ex)
     final: list[dict[str, Any]] = []
     disabled_exts: list[str] = []
+    legacy_ws: dict[str, Any] | None = None
     for ex in merged:
+        if isinstance(ex, dict) and ex.get("use") == "git":
+            if ex.get("enabled") is False:
+                legacy_ws = {"mode": "none"}
+                disabled_exts.append("git")
+            else:
+                legacy_ws = {"mode": "git", **{k: v for k, v in ex.items() if k not in ("use", "enabled")}}
+            continue
         if isinstance(ex, dict) and ex.get("enabled") is False:
             if isinstance(ex.get("use"), str):
                 disabled_exts.append(ex["use"])
@@ -184,6 +262,8 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         if isinstance(ex, dict) and "enabled" in ex:
             ex = {k: v for k, v in ex.items() if k != "enabled"}
         final.append(ex)
+    if legacy_ws is not None:
+        defaults["legacy_workspace"] = legacy_ws
     if disabled_exts:
         defaults["disabled_extensions"] = sorted(set(disabled_exts))
     return final, defaults
@@ -216,7 +296,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         _strict(
             a,
             {"name", "team", "count", "harness", "model", "provider", "role", "actions",
-             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources"},
+             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "workspace"},
             set(),
             p,
         )
@@ -238,6 +318,10 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
                 resources = parse_resources(a["resources"])
             except ValueError as exc:
                 raise ConfigError(f"{p}.resources: {exc}") from exc
+        if "workspace" in a:
+            ws_access = a["workspace"]
+            if type(ws_access) is not str or ws_access not in AGENT_WORKSPACE_MODES:
+                raise ConfigError(f"{p}.workspace: expected 'read' or 'write', got {ws_access!r}")
         raw_args = a.get("args")
         if raw_args is None:
             norm_args: dict[str, Any] = {}
@@ -253,7 +337,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
             agent_args = {k: list(v) if isinstance(v, list) else v for k, v in norm_args.items()}
             agent = {"name": name, "team": tm, "branch": branch, "actions": a.get("actions"),
                      "budget": dict(a.get("budget") or {}), "args": agent_args}
-            for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt"):
+            for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt", "workspace"):
                 if k in a:
                     agent[k] = a[k]
             if resources is not None:
@@ -265,7 +349,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
 def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
     data = tomllib.loads((src / "swarmory.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
     allowed = {
-        "tick", "team", "agent", "budget", "kit", "extension", "limits",
+        "tick", "team", "agent", "budget", "kit", "extension", "workspace", "limits",
         "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
     }
     _strict(data, allowed, set(), "design")
@@ -292,11 +376,22 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
             raise ConfigError(f"design.extension[{i}].use: invalid extension spec {use!r}")
     merged_limits = {**(kit_defaults.get("limits") or {}), **(data.get("limits") or {})}
     limits = load_limits(merged_limits)
+    ws_base: dict[str, Any] = {}
+    if kit_defaults.get("workspace"):
+        ws_base.update(kit_defaults["workspace"])
+    if kit_defaults.get("legacy_workspace"):
+        ws_base.update(kit_defaults["legacy_workspace"])
+    if "workspace" in data:
+        if not isinstance(data["workspace"], dict):
+            raise ConfigError("design.workspace: expected table")
+        ws_base.update(data["workspace"])
+    workspace = load_workspace(ws_base, default_mode="git") if ws_base else {"mode": "none"}
     eff_no_web = bool(data["no_web"]) if "no_web" in data else bool(kit_defaults.get("no_web", False))
     agents = expand_agents(data)
     teams_out = list(data.get("team") or [{"name": "default", "branch": "main"}])
     out = dict(data)
     out["extension"] = exts
+    out["workspace"] = workspace
     if kit_defaults.get("disabled_extensions"):
         out["disabled_extensions"] = list(kit_defaults["disabled_extensions"])
     out["agents"] = agents

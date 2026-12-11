@@ -83,6 +83,16 @@ def merge_agent_resources(agent: dict[str, Any], overrides: dict[str, Any] | Non
     return {rk: rv for rk, rv in eff.items() if rv is not None}
 
 
+def _config_workspace_mode(cfg: dict[str, Any]) -> str:
+    ws = cfg.get("workspace")
+    if isinstance(ws, dict) and ws.get("mode"):
+        return str(ws["mode"])
+    for e in cfg.get("extension") or ():
+        if isinstance(e, dict) and e.get("use") == "git":
+            return "none" if e.get("enabled") is False else "git"
+    return "none"
+
+
 def build_agent_env(
     agent: dict[str, Any],
     cfg: dict[str, Any],
@@ -92,18 +102,21 @@ def build_agent_env(
     agent_token: str,
     proxy_token: str,
     deadline: float,
+    workspace_mode: str | None = None,
     has_git: bool | None = None,
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, str]:
-    git_on = any(e.get("use") == "git" for e in (cfg.get("extension") or ())) if has_git is None else has_git
+    ws_mode = workspace_mode if workspace_mode is not None else (("git" if has_git else "none") if has_git is not None else _config_workspace_mode(cfg))
+    git_on = ws_mode == "git"
     env: dict[str, str] = {
         "SWARMORY_SERVER_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
         "SWARMORY_TOKEN": agent_token, "SWARMORY_PROXY_TOKEN": proxy_token,
         "SWARMORY_AGENT": agent["name"], "SWARMORY_TEAM": agent.get("team", "default"),
         "SWARMORY_BRANCH": agent.get("branch", "main"),
         "SWARMORY_HARNESS": str(agent.get("harness") or ""), "SWARMORY_MODEL": str(agent.get("model") or ""),
-        "SWARMORY_HAS_GIT": "1" if git_on else "0", "SWARMORY_GUIDE": f"{server_url}/guide",
+        "SWARMORY_WORKSPACE_MODE": ws_mode, "SWARMORY_HAS_GIT": "1" if git_on else "0",
+        "SWARMORY_GUIDE": f"{server_url}/guide",
         "SWARMORY_ARGS": json.dumps(agent.get("args") or {}),
         "SWARMORY_RESUME": "0" if agent.get("resume") is False else "1",
         "SWARMORY_SETUP": json.dumps(agent.get("setup")) if agent.get("setup") is not None else "",
@@ -128,6 +141,7 @@ def build_container_agent_spec(
     agent_token: str,
     proxy_token: str,
     deadline: float,
+    workspace_mode: str | None = None,
     has_git: bool | None = None,
     compute_overrides: dict[str, Any] | None = None,
     log_path: Path | None = None,
@@ -137,7 +151,7 @@ def build_container_agent_spec(
     """Build a container agent spec for HarborSandbox backends."""
     container_env = build_agent_env(
         agent, cfg, server_url=server_url, proxy_url=proxy_url, agent_token=agent_token, proxy_token=proxy_token,
-        deadline=deadline, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
+        deadline=deadline, workspace_mode=workspace_mode, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
     )
     check_agent_env(container_env)
     spec: dict[str, Any] = {
@@ -392,7 +406,8 @@ class AsyncLauncher:
     ) -> dict[str, Any]:
         name = agent["name"]
         gen = int(self.rt.sessions.get(name, 1))
-        has_git = "git" in self.rt.exts.by_name
+        ws = getattr(self.rt, "workspace", None)
+        ws_mode = ws.mode if ws is not None else _config_workspace_mode(self.rt.config)
         boot_pad = 180.0 if self.sandbox.kind != "local" else 0.0
         deadline = time.time() + float(self.run_timeout_seconds or 3600.0) + boot_pad
         compute_overrides = self._resource_overrides(name)
@@ -402,7 +417,7 @@ class AsyncLauncher:
             return build_container_agent_spec(
                 agent, self.rt.config, run_id=self.run_id, gen=gen, server_url=self.server_url, proxy_url=self.proxy_url,
                 agent_token=self.rt.agent_token(name), proxy_token=self.rt.proxy_token(name), deadline=deadline,
-                has_git=has_git, compute_overrides=compute_overrides, log_path=adir / "worker.log",
+                workspace_mode=ws_mode, compute_overrides=compute_overrides, log_path=adir / "worker.log",
                 reset_to=reset_to, fresh_session=fresh_session,
             )
 
@@ -413,12 +428,13 @@ class AsyncLauncher:
             build_agent_env(
                 agent, self.rt.config, server_url=self.server_url, proxy_url=self.proxy_url,
                 agent_token=self.rt.agent_token(name), proxy_token=self.rt.proxy_token(name),
-                deadline=deadline, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
+                deadline=deadline, workspace_mode=ws_mode, reset_to=reset_to, fresh_session=fresh_session,
             ),
             HOME=str(adir / "home"), SWARMORY_DIR=str(adir), SWARMORY_TOKEN_FILE=str(tok_file),
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
-        if not has_git and (raw_seed := self.rt.config.get("seed_path")) and Path(str(raw_seed)).is_dir():
+        raw_seed = (ws.seed_path if ws is not None else None) or self.rt.config.get("seed_path")
+        if ws_mode != "git" and raw_seed and Path(str(raw_seed)).is_dir():
             local_env.setdefault("SWARMORY_WORKDIR", str(Path(str(raw_seed)).resolve()))
         check_agent_env(local_env)
         cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]

@@ -1,5 +1,9 @@
-# MessageBoard Kit (default): channels + issues + git.
+# MessageBoard Kit (default): git workspace + channels + issues.
 # Works on an existing repo, a plain folder, or an empty workspace from --goal.
+
+[workspace]
+mode = "git"
+default_branch = "main"
 
 [[extension]]
 use = "channels"
@@ -7,7 +11,3 @@ use = "channels"
 [[extension]]
 use = "issues"
 lease_seconds = 300
-
-[[extension]]
-use = "git"
-default_branch = "main"

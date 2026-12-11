@@ -126,6 +126,11 @@ class ServerRuntime:
                         await fn(self, reason)
                     except Exception:
                         logger.exception("extension %s on_stop failed", getattr(ext, "name", ext))
+            if (ws := getattr(self.rt, "workspace", None)) is not None and (fn := getattr(ws, "on_stop", None)):
+                try:
+                    await fn(self, reason)
+                except Exception:
+                    logger.exception("workspace on_stop failed")
         finally:
             self._stop_done = True
 
@@ -133,6 +138,11 @@ class ServerRuntime:
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
     sections: dict[str, Any] = {}
     formatted: dict[str, str] = {}
+    if (ws := getattr(rt, "workspace", None)) is not None and getattr(ws, "mode", "none") == "git":
+        if snap := ws.read_state({"compact": True}, view):
+            sections["git"] = snap
+            if line := ws.format_overview(snap, view):
+                formatted["git"] = str(line)
     for ext in rt.exts.list:
         if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view)):
             sections[ext.name] = snap
@@ -173,6 +183,8 @@ def create_app(
         loop = asyncio.get_running_loop()
         srt.hub.bind_loop(loop)
         runtime.bind_service_loop(loop, srt)
+        if (ws := getattr(runtime, "workspace", None)) is not None and (fn := getattr(ws, "on_start", None)):
+            await fn(srt)
         for ext in runtime.exts.list:
             if fn := getattr(ext, "on_start", None):
                 await fn(srt)
@@ -234,7 +246,12 @@ def create_app(
 
     async def handle_state_ext(req: Request) -> Response:
         ai = srt.auth_view(req)
-        if (ext := runtime.exts.by_name.get(name := req.path_params["ext"])) is None:
+        name = req.path_params["ext"]
+        ext = runtime.exts.by_name.get(name)
+        if ext is None and (ws := getattr(runtime, "workspace", None)) is not None:
+            if name == "workspace" or (name == "git" and getattr(ws, "mode", "none") == "git"):
+                ext = ws
+        if ext is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
         view = runtime.view(viewer_agent=ai["name"] if ai else None)
         if fn := getattr(ext, "async_read_state", None):
@@ -246,7 +263,10 @@ def create_app(
         ai = srt.auth_agent(req)
         v = runtime.view(viewer_agent=ai["name"])
         vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
-        text = generate_guide(ai, extensions=runtime.exts.list, actions=runtime.exts.actions, design=runtime.config, agents=vis_agents, view=v)
+        text = generate_guide(
+            ai, extensions=runtime.exts.list, workspace=runtime.workspace,
+            actions=runtime.all_actions(), design=runtime.config, agents=vis_agents, view=v,
+        )
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_schemas(req: Request) -> Response:
@@ -313,6 +333,8 @@ def create_app(
         Route("/internal/charge", _proxy_call(runtime.internal_charge), methods=["POST"]),
         Route("/internal/pause", _proxy_call(runtime.internal_pause), methods=["POST"]),
     ]
+    if (ws := getattr(runtime, "workspace", None)) is not None and (fn := getattr(ws, "http_routes", None)):
+        routes.extend(fn(srt) or ())
     for ext in runtime.exts.list:
         if fn := getattr(ext, "http_routes", None):
             routes.extend(fn(srt) or ())

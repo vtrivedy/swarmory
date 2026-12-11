@@ -130,10 +130,18 @@ class ViewerState:
             self._cache_val, self._cache_at = data, now
             return data
 
+    def _store_path(self) -> Path:
+        ws = getattr(self.runtime, "workspace", None) if self.runtime is not None else None
+        sp = getattr(ws, "maybe_store_path", None)
+        return sp if sp is not None else (self.run_dir / "store.git")
+
     def _build_live_summary(self) -> dict[str, Any]:
         rt = self.runtime
         st, view, now_wall = rt.status(), rt.view(), time.time()
         sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
+        ws = getattr(rt, "workspace", None)
+        if ws is not None and getattr(ws, "mode", "none") == "git" and (ws_snap := ws.read_state({}, view)):
+            sections["git"] = ws_snap
         agents_out = []
         for name, info in sorted(rt.agents.items()):
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
@@ -158,7 +166,7 @@ class ViewerState:
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "teams": teams, "isolated": bool(getattr(rt, "isolated", False)),
-            "has_git": (self.run_dir / "store.git").is_dir(),
+            "has_git": self._store_path().is_dir(),
             "git_summary": {
                 "tips": tips,
                 "lands": sum(int(t.get("total_lands", 0)) for t in t_snaps),
@@ -210,15 +218,22 @@ class ViewerState:
         return {"run_id": s["run_id"], "tick": s["tick"], "ended": s["ended"], "last_seq": s["last_seq"], "spent": s["spent"],
                 "agents": {x["name"]: {"team": x["team"], "state": x["state"], "turn": x["turn"], "heartbeat": None} for x in s["agents"]}}
 
+    def _live_state_target(self, name: str) -> Any:
+        ext = self.runtime.exts.by_name.get(name)
+        if ext is None and (ws := getattr(self.runtime, "workspace", None)) is not None:
+            if name == "workspace" or (name == "git" and getattr(ws, "mode", "none") == "git"):
+                return ws
+        return ext
+
     def state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self.runtime.exts.by_name.get(name)
+            ext = self._live_state_target(name)
             return None if ext is None else (ext.read_state(params, self.runtime.view()) if hasattr(ext, "read_state") else {})
         return self.summary()["sections"].get(name)
 
     async def async_state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self.runtime.exts.by_name.get(name)
+            ext = self._live_state_target(name)
             if ext is None:
                 return None
             view = self.runtime.view()
@@ -264,7 +279,7 @@ class ViewerState:
         return {"events": items, "last_seq": last_seq}
 
     def commits(self, *, branch: str | None = None, limit: int = 500) -> dict[str, Any]:
-        store = self.run_dir / "store.git"
+        store = self._store_path()
         if not store.is_dir():
             return {"commits": [], "branches": {}, "agent_heads": {}, "seed": None}
         refs_raw = _git(store, "for-each-ref", "--format=%(refname) %(objectname)") or ""
@@ -325,7 +340,7 @@ class ViewerState:
     def commit_detail(self, sha: str) -> dict[str, Any] | None:
         if not SHA_QUERY_RE.match(sha or ""):
             raise ValueError("commit sha must be 7-40 lowercase hex chars")
-        store = self.run_dir / "store.git"
+        store = self._store_path()
         if not store.is_dir():
             return None
         meta_out = _git(store, "show", "-s", "--format=%H%x1f%P%x1f%an%x1f%ct%x1f%s%x1f%b", sha)
@@ -358,7 +373,7 @@ class ViewerState:
         rel = norm_rel_path(path)
         if not rel:
             return None, Refusal("bad_path", "file path required", 400)
-        store = self.run_dir / "store.git"
+        store = self._store_path()
         if not store.is_dir():
             return None, Refusal("not_found", "no git store in this run", 404)
         ref = (commit or "").strip()

@@ -13,11 +13,11 @@ from typing import Any, Callable
 
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.git import commit_error_refusal
 from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
 from swarmory.gitutil import commit_tree, run_git, validate_tree_entries
 from swarmory.paths import in_paths
 from swarmory.verifier import VerifyResult, has_harbor_verifier, read_swarmory_metadata, verify_cmd_commit, verify_commit
+from swarmory.workspace import commit_error_refusal
 
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
@@ -40,7 +40,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
     """Harbor verifier extension supporting private end-of-run scoring and live optimization submissions."""
 
     name = "verify"
-    needs: tuple[str, ...] = ("git",)
+    needs: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -76,7 +76,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         self._seed_cache: tuple[str, dict[str, tuple[str, str, int]]] | None = None
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._sync_rt: Any = None
-        self._git_ext: Any = None
+        self._ws: Any = None
         self._queue: asyncio.Queue[tuple[str, str]] | None = None
         self._worker_task: asyncio.Task[Any] | None = None
         self._seq_to_attempt: dict[int, tuple[str, str]] = {}
@@ -107,8 +107,8 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         return self.verifier_env or ("docker" if self._sandbox_kind == "local" else self._sandbox_kind)
 
     def _resolve_branch(self, team: str | None) -> str:
-        if self._git_ext is not None:
-            return self._git_ext.team_branch(team)
+        if self._ws is not None and getattr(self._ws, "mode", None) == "git":
+            return self._ws.team_branch(team)
         return self._team_branches[team] if (team and team in self._team_branches) else ("main" if team in (None, "default") else team)
 
     def _seed_tree(self, store_path: Path) -> tuple[str, dict[str, tuple[str, str, int]]]:
@@ -185,19 +185,19 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             )
             if not is_beat:
                 return False, None, "scored", ("did not pass verification" if not passed else "did not beat best score")
-            cur_tip = self._git_ext.branch_tip(branch)
+            cur_tip = self._ws.branch_tip(branch)
             if cur_tip == commit_sha:
                 return True, cur_tip, "passed", None
             if cur_tip is None:
                 return False, None, "scored", f"unknown branch {branch!r}"
-            store_path = self._git_ext.store_path
+            store_path = self._ws.store_path
             base = run_git(store_path, "merge-base", cur_tip, commit_sha, check=False)
             if base == cur_tip:
                 new_tip = commit_sha
             else:
                 ctree = str(run_git(store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
                 new_tip = commit_tree(store_path, ctree, [cur_tip, commit_sha], f"verify {label} landed", author="verify")
-            self._git_ext.advance_branch(
+            self._ws.advance_branch(
                 branch,
                 new_tip,
                 old_sha=cur_tip,
@@ -248,10 +248,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         final: bool = False, on_seq: int | None = None, key: str | None = None,
     ) -> dict[str, Any]:
         """Verify `commit_sha`, optionally land on beat, and emit numeric-only `verify.score`."""
-        assert self._sync_rt is not None and self._git_ext is not None
+        assert self._sync_rt is not None and self._ws is not None
         eff_branch = branch or self._resolve_branch(team)
         is_private = (not self.live_feedback) if private is None else bool(private)
-        res, body = await self._eval_commit(self._git_ext.store_path, commit_sha, attempt_id=attempt_id, branch=eff_branch, by=by, private=is_private, final=final)
+        res, body = await self._eval_commit(self._ws.store_path, commit_sha, attempt_id=attempt_id, branch=eff_branch, by=by, private=is_private, final=final)
         if res is not None and res.error is None and land_on_beat:
             landed, tip, state, reason = self._try_land(
                 team, eff_branch, commit_sha, res.reward, res.ok, res.rewards, attempt_id or commit_sha[:8], by=by, on_seq=on_seq
@@ -275,7 +275,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.verify.submit":
             commit = body.get("commit")
-            if self._git_ext is not None and (resolved := self._git_ext.resolve_agent_commit(ev.by, commit, team=ev.team)[0]):
+            if self._ws is not None and getattr(self._ws, "mode", None) == "git" and (resolved := self._ws.resolve_agent_commit(ev.by, commit, team=ev.team)[0]):
                 commit = resolved
             st.counter += 1
             aid = f"v{st.counter}"
@@ -313,8 +313,9 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             return None
         if not self.live_feedback:
             return Refusal("unauthorized_action", "verify.submit is disabled in private verification mode", 403)
-        if (git_ext := view.ext("git") or self._git_ext) is not None:
-            resolved, err = git_ext.resolve_agent_commit(act.by, act.body.get("commit"), team=act.team)
+        ws = view.workspace if getattr(view.workspace, "mode", None) == "git" else self._ws
+        if ws is not None and getattr(ws, "mode", None) == "git":
+            resolved, err = ws.resolve_agent_commit(act.by, act.body.get("commit"), team=act.team)
             if resolved is None:
                 return commit_error_refusal(err, act.body.get("commit"), act.by)
         return None
@@ -360,7 +361,9 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             self.task_dir = Path(config["task_dir"]).resolve()
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
-        self._git_ext = self._sync_rt.exts.by_name.get("git")
+        self._ws = getattr(self._sync_rt, "workspace", None)
+        if self._ws is None or getattr(self._ws, "mode", None) != "git":
+            raise RuntimeError("verify extension requires [workspace] mode = 'git'")
         self._sync_rt.bind_service_loop(asyncio.get_running_loop(), rt)
         self._queue = asyncio.Queue()
         for team_key, st in self._teams.items():
@@ -403,22 +406,22 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
-        if self._sync_rt is None or self._git_ext is None or not self.has_verifier or self._sync_rt.log._closed:
+        if self._sync_rt is None or self._ws is None or getattr(self._ws, "mode", None) != "git" or not self.has_verifier or self._sync_rt.log._closed:
             return
         with contextlib.suppress(asyncio.TimeoutError, Exception):
-            await asyncio.wait_for(self._git_ext.drain(), timeout=30.0)
+            await asyncio.wait_for(self._ws.drain(), timeout=30.0)
 
-        seed_sha = self._git_ext.seed_sha()
+        seed_sha = self._ws.seed_sha()
         teams = sorted(self._sync_rt.teams) if getattr(self._sync_rt, "teams", None) else ["default"]
         seen_branches: set[str] = set()
         for tm in teams:
-            br = self._git_ext.team_branch(tm)
+            br = self._ws.team_branch(tm)
             if br in seen_branches:
                 continue
             seen_branches.add(br)
-            cand_sha = self._git_ext.branch_tip(br)
+            cand_sha = self._ws.branch_tip(br)
             if not cand_sha or cand_sha == seed_sha:
-                if heads := self._git_ext._team(tm).latest_agent_head:
+                if heads := self._ws._team(tm).latest_agent_head:
                     cand_sha = list(heads.values())[-1]
             if not cand_sha:
                 continue

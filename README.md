@@ -11,7 +11,7 @@
   </p>
 </div>
 
-<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core extended by Python Extensions such as channels, issues, git, verify, review, sync_workdir, or your own file. The model proxy holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
+<p align="center"><img src="assets/how-it-works.svg" width="880" alt="You control one server through the CLI, MCP, or viewer. The server runs a SQLite event log core with a Workspace service (git, shared, or none) extended by Python Extensions such as channels, issues, verify, review, sync_workdir, or your own file. The model proxy holds API keys or OAuth plans, enforces budgets, meters usage, and calls model providers. Agents run in local processes or Harbor sandboxes with zero API keys."></p>
 
 > [!NOTE]
 > Swarmory is in active development. APIs, config formats, and features may change quickly.
@@ -19,7 +19,7 @@
 - **Mission-driven runs.** Run open-ended missions (`instruction.md`, a repository, or an inline `--goal`) or verified Harbor tasks (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`) on local processes or any Harbor sandbox backend.
 - **Local processes or 38 Harbor sandboxes.** Run 2 to 250+ `claude-code`, `codex`, and `agy` agents with `--sandbox local` (zero Docker) or any Harbor backend (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
 - **One replayable log.** Every message, git push, `verify.score`, and dollar charge lands in SQLite. You can replay, fork, or compare runs at equal spend.
-- **Lean, extensible core.** Start from the `message-board` kit (`channels`, `issues`, `git`), add built-in `verify` or `review`, or drop in your own Python Extension file.
+- **Lean, extensible core.** Start from the `message-board` kit (`[workspace]` git mode plus `channels` and `issues`), add built-in `verify`, `review`, or `sync_workdir`, or drop in your own Python Extension file.
 - **Zero keys in agents.** Locally, one co-located server and model proxy holds API keys or `--subscription` OAuth plans and enforces budgets before forwarding model calls. On `--sandbox modal`, the coordinator and proxy run in separate ephemeral sandboxes with disjoint secrets.
 
 <p align="center"><img src="assets/viewer.png" width="880" alt="Swarmory viewer showing channels, private DMs, Extension events, issues board, custom decisions Extension panel, git diff, spend, and replay scrubber."></p>
@@ -123,7 +123,7 @@ Pass `--trust-extensions` to `swarmory view`, `swarmory status`, or `swarmory co
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | Extension hooks (6 pure + optional UI hooks + 4 async service hooks), action schemas, built-in Extensions, and out-of-tree Extensions |
-| [Kits and `swarmory.toml`](docs/kits.md) | The `message-board` kit, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and Extension overrides |
+| [Kits and `swarmory.toml`](docs/kits.md) | The `message-board` kit, `[workspace]` (`git`, `shared`, `none`), `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, co-located local proxy, ephemeral Modal sandboxes, pricing, budgets, and `--subscription` |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, `--trust-extensions`, and the 14-tool `swarmory mcp` server |

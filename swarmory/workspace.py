@@ -1,4 +1,4 @@
-"""Git ServiceExtension: shared bare store.git, seed.bundle, 1 ref/agent, hideRefs team scoping, bare merge-tree git.land."""
+"""Core Workspace service: git (bare store.git, seed.bundle, hideRefs, merge-tree git.land), shared dir, or none."""
 from __future__ import annotations
 
 import asyncio
@@ -18,15 +18,12 @@ import time
 from typing import Any
 from urllib.parse import parse_qs
 
-from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
-from starlette.routing import Route
-
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
 from swarmory.gitutil import GIT_ENV, commit_tree, run_git, validate_land_tree
 
+WORKSPACE_MODES = frozenset({"git", "shared", "none"})
+AGENT_WORKSPACE_MODES = frozenset({"read", "write"})
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 SHORT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}\Z")
@@ -100,15 +97,37 @@ class _TeamGitState:
         self.total_lands: int = 0
 
 
-class GitExtension(TeamScopedExtension[_TeamGitState]):
-    """ServiceExtension owning bare store.git, seed.bundle, hideRefs team scoping, HTTP routes, and bare merge-tree git.land."""
+_WS_KWARGS = frozenset({
+    "mode", "seed_path", "seed_bundle_path", "default_branch", "max_push_bytes",
+    "max_uncompressed_bytes", "max_pushes_per_minute", "max_tree_files",
+    "max_tree_bytes", "http_concurrency", "verify_cmd", "verify_timeout",
+})
+
+
+def _unwrap_rt(rt: Any) -> Any:
+    return getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+
+
+def _scope_team(view: RunView, requested: str | None = None) -> str | None:
+    vt = view.viewer_team
+    if vt is not None:
+        if requested is not None and requested != vt:
+            raise PermissionError(f"cross-team read forbidden under team isolation ({vt!r} cannot read {requested!r})")
+        return vt
+    return requested
+
+
+class Workspace:
+    """Core workspace service: `'git'` (bare store.git + HTTP + git.land), `'shared'`, or `'none'`."""
 
     name = "git"
-    needs: tuple[str, ...] = ()
+    team_scoped = True
 
     def __init__(
         self,
+        mode: str = "git",
         seed_path: str | Path | None = None,
+        seed_bundle_path: str | Path | None = None,
         default_branch: str = "main",
         max_push_bytes: int = 16 * 1024 * 1024,
         max_uncompressed_bytes: int = 0,
@@ -119,8 +138,12 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         verify_cmd: list[str] | tuple[str, ...] | None = None,
         verify_timeout: float = 60.0,
     ) -> None:
-        super().__init__(_TeamGitState)
+        if mode not in WORKSPACE_MODES:
+            raise ValueError(f"invalid workspace mode {mode!r} (expected one of {sorted(WORKSPACE_MODES)})")
+        self._teams: dict[str, _TeamGitState] = {}
+        self.mode = mode
         self.seed_path = Path(seed_path) if seed_path else None
+        self.seed_bundle_path = Path(seed_bundle_path) if seed_bundle_path else None
         self.default_branch = str(default_branch)
         self.max_push_bytes = int(max_push_bytes)
         self.max_uncompressed_bytes = int(max_uncompressed_bytes)
@@ -130,7 +153,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self.http_concurrency = max(1, int(http_concurrency))
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
-        self.actions = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
+        self.actions: dict[str, dict[str, Any]] = (
+            {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
+            if self.mode == "git" else {}
+        )
 
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -148,6 +174,57 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._sandbox_kind: str = "local"
         self._sandbox_cfg: dict[str, Any] | None = None
         self._task_dir: Path | None = None
+
+    @classmethod
+    def from_config(
+        cls,
+        config: dict[str, Any] | None,
+        *,
+        seed_path: str | Path | None = None,
+        seed_bundle_path: str | Path | None = None,
+    ) -> "Workspace":
+        """Build a `Workspace` from a loaded run config (supporting legacy `extension: [{use: 'git'}]`)."""
+        cfg = config or {}
+        ws_cfg = cfg.get("workspace")
+        if isinstance(ws_cfg, dict):
+            kw = {k: v for k, v in ws_cfg.items() if k in _WS_KWARGS and v is not None}
+            kw.setdefault("mode", "git")
+        else:
+            legacy = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "git"), None)
+            if legacy is not None and legacy.get("enabled") is not False:
+                kw = {k: v for k, v in legacy.items() if k in _WS_KWARGS and v is not None}
+                kw["mode"] = "git"
+            else:
+                kw = {"mode": "none"}
+        if seed_path is not None:
+            kw["seed_path"] = seed_path
+        elif "seed_path" not in kw and cfg.get("seed_path"):
+            kw["seed_path"] = cfg["seed_path"]
+        if seed_bundle_path is not None:
+            kw["seed_bundle_path"] = seed_bundle_path
+        elif "seed_bundle_path" not in kw and cfg.get("seed_bundle_path"):
+            kw["seed_bundle_path"] = cfg["seed_bundle_path"]
+        limits = cfg.get("limits") or {}
+        for lk in ("max_tree_files", "max_tree_bytes"):
+            if lk not in kw and lk in limits:
+                kw[lk] = limits[lk]
+        return cls(**kw)
+
+    @property
+    def is_git(self) -> bool:
+        return self.mode == "git"
+
+    def _team(self, team: str | None) -> _TeamGitState:
+        key = team or "_global"
+        if key not in self._teams:
+            self._teams[key] = _TeamGitState()
+        return self._teams[key]
+
+    def state_for(self, team: str | None) -> _TeamGitState:
+        return self._team(team)
+
+    def _team_states(self, team: str | None = None) -> list[_TeamGitState]:
+        return [self._team(team)] if team is not None else list(self._teams.values())
 
     @property
     def store_path(self) -> Path:
@@ -186,12 +263,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return self._agent_head(agent) == sha
 
     def resolve_agent_commit(
-        self,
-        agent: str,
-        raw_commit: str | None,
-        team: str | None = None,
-        *,
-        fallback_to_branch: bool = False,
+        self, agent: str, raw_commit: str | None, team: str | None = None, *, fallback_to_branch: bool = False,
     ) -> tuple[str | None, str | None]:
         """Resolve omitted/HEAD/short-SHA commit pushed by agent (or branch/seed if `fallback_to_branch`)."""
         states = self._team_states(team)
@@ -245,11 +317,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._configure_bare_repo(repo)
 
     def init_store(
-        self,
-        folder: Path,
-        *,
-        seed_path: Path | None = None,
-        bundle_path: Path | None = None,
+        self, folder: Path, *, seed_path: Path | None = None, bundle_path: Path | None = None,
         teams: list[dict[str, Any]] | tuple[str, ...] = (),
     ) -> str:
         self._folder = Path(folder)
@@ -269,7 +337,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
 
         if not self._store_path.exists():
             self._init_bare_repo(self._store_path)
-            bpath = Path(bundle_path) if bundle_path else None
+            bpath = Path(bundle_path) if bundle_path else self.seed_bundle_path
             src = seed_path or self.seed_path
             if bpath is not None and bpath.is_file():
                 run_git(self._store_path, "fetch", "-q", str(bpath.resolve()), "HEAD:refs/seed")
@@ -420,6 +488,8 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
     def apply_event(self, ev: Event) -> None:
+        if not self.is_git:
+            return
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "git.push":
             agent, sha = body.get("agent") or ev.by, body.get("sha")
@@ -449,15 +519,17 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 self._unsettled_lands[ev.seq] = ev
 
     async def on_commit(self, events: list[Event], srt: Any) -> None:
-        if self._land_queue is None:
+        if not self.is_git or self._land_queue is None:
             return
         for ev in events:
             if ev.kind == "a.git.land" and ev.seq not in self._settled_land_seqs:
                 self._land_queue.put_nowait(ev)
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
-        if act.kind != "a.git.land":
+        if not self.is_git or act.kind != "a.git.land":
             return None
+        if view.agent_info(act.by).get("workspace", "write") != "write":
+            return Refusal("unauthorized_action", f"agent {act.by!r} has read-only workspace access", 403)
         raw_commit, branch = act.body.get("commit"), act.body.get("branch")
         resolved, err = self.resolve_agent_commit(act.by, raw_commit, team=act.team)
         if err in ("bad_schema", "ambiguous"):
@@ -472,15 +544,25 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return None
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
+        if not self.is_git:
+            return None
         if ev.kind in ("git.push", "a.git.land"):
             return _SILENT
         if ev.kind in ("git.landed", "git.conflict"):
             author = ev.body.get("by")
-            team_agents = set(agents_in_team(view, ev.team))
+            target = _scope_team(view, ev.team)
+            team_agents = set(view.agents) if target is None else {a for a in view.agents if view.team(a) == target}
             return RouteDirective(wake_topics=(), wake_agents=(author,)) if (author and author in team_agents) else _SILENT
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        if self.mode == "none":
+            return ""
+        access = str(agent.get("workspace") or "write")
+        if self.mode == "shared":
+            if access == "read":
+                return "## Shared Workspace\n\n- You have read-only access to the shared working directory. Inspect files without modifying them."
+            return "## Shared Workspace\n\n- You are working directly in a shared directory with teammates. Coordinate edits in chat before touching the same file."
         name = str(agent["name"])
         team = str(agent.get("team", "default"))
         branch = str(agent.get("branch") or self.team_branch(team))
@@ -490,7 +572,12 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             "",
             "- Inspect branch tips, agent heads, and recent lands: `swarmory read git`.",
             "- The only git remote is `origin`, authenticated automatically by Swarmory's credential helper.",
-            f"- Sync before starting and before landing: `git pull --rebase origin {branch}`",
+            f"- Sync latest commits: `git pull --rebase origin {branch}`",
+        ]
+        if access != "write":
+            lines.append("- You have read-only workspace access (clone/fetch/pull only; `git push` and `git.land` are disabled).")
+            return "\n".join(lines)
+        lines += [
             "- Commit focused changes (stage files by name; never commit build caches, scratch outputs, or secrets).",
             f"- Push your work to your personal ref: `git push origin HEAD:refs/agents/{name}/head`",
         ]
@@ -503,6 +590,8 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
+        if not self.is_git:
+            return None
         tip = state.get("tip")
         br = state.get("branch") or self.default_branch
         lands = state.get("total_lands", 0)
@@ -511,12 +600,14 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return f"git: {br}@{(tip or '')[:8]} ({lands} lands)"
 
     async def on_start(self, rt: Any) -> None:
-        sync_rt = unwrap_runtime(rt)
+        if not self.is_git:
+            return
+        sync_rt = _unwrap_rt(rt)
         self._sync_rt = sync_rt
         folder = Path(getattr(rt, "folder", sync_rt.folder))
         config = getattr(rt, "config", sync_rt.config) or {}
         seed = self.seed_path or (Path(config["seed_path"]) if config.get("seed_path") else None)
-        bundle = Path(config["seed_bundle_path"]) if config.get("seed_bundle_path") else None
+        bundle = self.seed_bundle_path or (Path(config["seed_bundle_path"]) if config.get("seed_bundle_path") else None)
         teams_cfg = config.get("teams") or [{"name": t} for t in sorted(sync_rt.teams)]
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
@@ -543,12 +634,16 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 self._land_queue.task_done()
 
     async def drain(self) -> None:
+        if not self.is_git:
+            return
         if self._sync_rt is not None:
             await self._sync_rt.flush_commits()
         if self._land_queue is not None:
             await self._land_queue.join()
 
     async def on_stop(self, rt: Any, reason: str) -> None:
+        if not self.is_git:
+            return
         if self._land_queue is not None:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._land_queue.join(), timeout=10.0)
@@ -567,8 +662,14 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         dq.append(now)
         return True
 
-    def http_routes(self, rt: Any) -> list[Route]:
-        sync_rt = unwrap_runtime(rt)
+    def http_routes(self, rt: Any) -> list[Any]:
+        if not self.is_git:
+            return []
+        from starlette.requests import Request
+        from starlette.responses import FileResponse, JSONResponse, Response
+        from starlette.routing import Route
+
+        sync_rt = _unwrap_rt(rt)
 
         def _auth_git_agent(request: Request) -> dict[str, Any]:
             auth = request.headers.get("authorization") or ""
@@ -612,6 +713,9 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
             if (rest == "/info/refs" and (method != "GET" or not svc or len(svc) != 1 or svc[0] not in GIT_SERVICES)) or (rest != "/info/refs" and method != "POST"):
                 return JSONResponse({"error": "unauthorized_action", "text": "disallowed git request"}, status_code=403)
             is_push = rest == "/git-receive-pack"
+            is_receive = is_push or (rest == "/info/refs" and bool(svc) and svc[0] == "git-receive-pack")
+            if is_receive and agent_info.get("workspace", "write") != "write":
+                return JSONResponse({"error": "unauthorized_action", "text": f"agent {agent!r} has read-only workspace access"}, status_code=403)
             if is_push:
                 if not self._check_push_rate(agent):
                     return JSONResponse({"error": "rate_limited", "text": "push rate limit exceeded"}, status_code=429)
@@ -645,8 +749,10 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         return args
 
     async def _serve_git_backend(
-        self, request: Request, sync_rt: Any, agent: str, team: str, rest: str, query: str, is_push: bool,
-    ) -> Response:
+        self, request: Any, sync_rt: Any, agent: str, team: str, rest: str, query: str, is_push: bool,
+    ) -> Any:
+        from starlette.responses import JSONResponse, Response
+
         repo_dir = self.store_path
         project_root, path_info = repo_dir.parent, f"/{repo_dir.name}{rest}"
 
@@ -767,15 +873,21 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 Path(push_out_path).unlink(missing_ok=True)
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
-        target_team, teams = self._snapshot_teams(params, view)
+        if not self.is_git:
+            return {} if self.mode == "none" else {"mode": self.mode, "seed_path": str(self.seed_path) if self.seed_path else None}
+        target_team = _scope_team(view, params.get("team"))
+        teams = [] if target_team is not None else sorted((set(self._teams) | set(view.teams)) - {"_global"})
+        if target_team is None and len(teams) == 1:
+            target_team = teams[0]
         compact = bool(params.get("compact"))
         if target_team is not None:
             return self._snapshot_team(target_team, compact)
-        return {"teams": {t: self._snapshot_team(t, compact) for t in teams}}
+        return {"mode": self.mode, "teams": {t: self._snapshot_team(t, compact) for t in teams}}
 
     def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
         st, br = self._team(team), self.team_branch(team)
         out: dict[str, Any] = {
+            "mode": self.mode,
             "team": team,
             "branch": br,
             "tip": st.branch_tips.get(br) or self.branch_tip(br),

@@ -5,7 +5,7 @@ description: Set up, run, watch, steer, analyze, and extend multi-agent teams wi
 
 # Swarmory
 
-Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay. Every coordination feature (built-in Extensions: `channels`, `issues`, `git`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is an Extension.
+Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay, paired with the core Workspace service (`swarmory/workspace.py`: `git`, `shared`, or `none`). Every coordination feature (built-in Extensions: `channels`, `issues`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is a pluggable Extension with zero special cases outside `swarmory/extensions/`.
 
 - Repo: https://github.com/vtrivedy/swarmory
 - Docs: `docs/missions.md`, `docs/extensions.md`, `docs/kits.md`, `docs/recipes.md`, `docs/cloud-and-proxy.md`, `docs/cli-and-mcp.md`, `docs/DESIGN.md`
@@ -85,7 +85,7 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm on an open-ended mission (kit=message-board: channels, issues, git)
+# 1. Default swarm on an open-ended mission (kit=message-board: git workspace + channels + issues)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
@@ -156,20 +156,19 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ### Built-in kit (`swarmory/kits/message-board.toml`)
 
-- `message-board` *(default)*: `channels`, `issues` (`lease_seconds = 300`), and `git` (`default_branch = "main"`). Disable `git` with `[[extension]]`, `use = "git"`, `enabled = false` for pure chat-only runs.
+- `message-board` *(default)*: `[workspace]` with `mode = "git"` and `default_branch = "main"`, plus `channels` and `issues` (`lease_seconds = 300`). Set `[workspace]` `mode = "none"` for chat-only runs, or `mode = "shared"` to share one directory. Set `workspace = "read"` on any `[[agent]]` to block `git push` and `git.land` with HTTP 403. Legacy `[[extension]] use = "git" enabled = false` still works.
 
 Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 
 ### Built-in Extensions (`swarmory/extensions/`)
 
-| Name | Needs | Role and defaults |
+| Name | Requires | Role and defaults |
 | --- | --- | --- |
 | `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
 | `issues` | none | Shared issue board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `issues.claim_next`. |
-| `git` | none | Bare `store.git`, per-agent push refs (`refs/agents/<agent>/head`), `hideRefs` team branch scoping, and bare `git.land` merges onto `main`. |
-| `verify` | `("git",)` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks with a verifier. Default `live_feedback = false` keeps `verify.score` private and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
-| `review` | `("git",)` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
-| `sync_workdir` | `("git",)` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
+| `verify` | `[workspace] mode = "git"` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks with a verifier. Default `live_feedback = false` keeps `verify.score` private and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
+| `review` | `[workspace] mode = "git"` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
+| `sync_workdir` | `[workspace] mode = "git"` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
 
 ### Out-of-tree Extensions
 
@@ -203,5 +202,5 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - **Team branches and proof gates.** Define multiple `[[team]]` blocks (scoped chat topics and git branches via `hideRefs`) and add a `ProofGateExtension` blocking `git.land` until a passing check completes.
 - **Large swarms and equal-budget comparisons.** Run 20 to 250+ agents (started automatically in waves by `AsyncLauncher`), use separate runs for hard isolation, compare them at equal USD spend with `swarmory compare`, and export RL trajectories with `swarmory export --format trajectories`.
 - **Fork-and-Flush parallel branches.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension` with explicit `[[team]]` branches in `swarmory.toml`.
-- **Chat and voting swarms.** Use `kit = "message-board"` with `git` disabled (`enabled = false`) and a short `VotesExtension` for reactions or voting.
+- **Chat and voting swarms.** Use `kit = "message-board"` with `[workspace] mode = "none"` and a short `VotesExtension` for reactions or voting.
 - **Custom topologies and roles.** Override `route_event()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.

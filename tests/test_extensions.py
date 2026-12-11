@@ -12,9 +12,9 @@ from swarmory.core import Refusal, Runtime
 from swarmory.extensions import (
     BUILTIN_EXTENSIONS,
     ChannelsExtension,
-    GitExtension,
     IssuesExtension,
     ReviewExtension,
+    SyncWorkdirExtension,
     VerifyExtension,
 )
 from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
@@ -22,6 +22,7 @@ from swarmory.reader import fold_run_state
 from swarmory.registry import load_extensions, load_object
 from swarmory.server import create_app
 from swarmory.tools.fork import fork_run
+from swarmory.workspace import Workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 JOBS_EXT_SPEC = str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":JobsExtension"
@@ -40,8 +41,8 @@ SECRETS = {"secret": "test-hmac-secret-ext", "op": "op-tok", "view": "view-tok",
 
 
 @contextlib.contextmanager
-def open_rt(folder: Path, cfg: dict[str, Any], extensions: list[Any]) -> Iterator[Runtime]:
-    rt = Runtime(folder, cfg, SECRETS, extensions=extensions)
+def open_rt(folder: Path, cfg: dict[str, Any], extensions: list[Any], *, workspace: Workspace | None = None) -> Iterator[Runtime]:
+    rt = Runtime(folder, cfg, SECRETS, extensions=extensions, workspace=workspace)
     try:
         yield rt
     finally:
@@ -75,10 +76,10 @@ def make_commit(store: Path, parent: str, updates: dict[str, bytes], *, mode: st
     return commit_tree(store, build_tree(store, entries), [parent], "edit", author=author)
 
 
-def push_commit(rt: Runtime, git_ext: GitExtension, agent: str, sha: str) -> None:
+def push_commit(rt: Runtime, ws: Workspace, agent: str, sha: str) -> None:
     ref = f"refs/agents/{agent}/head"
-    run_git(git_ext.store_path, "update-ref", ref, sha)
-    git_ext.record_push(rt, agent, sha, ref, nbytes=128)
+    run_git(ws.store_path, "update-ref", ref, sha)
+    ws.record_push(rt, agent, sha, ref, nbytes=128)
 
 
 def make_seed(tmp_path: Path, files: dict[str, str], name: str = "seed") -> Path:
@@ -95,7 +96,7 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 
 def test_builtin_extension_registry_is_lean():
-    assert set(BUILTIN_EXTENSIONS) == {"channels", "issues", "git", "verify", "review", "sync_workdir"}
+    assert set(BUILTIN_EXTENSIONS) == {"channels", "issues", "verify", "review", "sync_workdir"}
 
 
 @pytest.mark.asyncio
@@ -248,12 +249,20 @@ def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path
 @pytest.mark.asyncio
 async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
-    design = load_design({"kit": "message-board", "extension": [{"use": "review", "require_review": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}]})
+    design = load_design({
+        "kit": "message-board",
+        "extension": [{"use": "review", "require_review": False}],
+        "team": [{"name": "default", "branch": "main"}],
+        "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "reader", "workspace": "read"}],
+    })
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
-    git_ext, review_ext = next(e for e in exts if e.name == "git"), next(e for e in exts if e.name == "review")
+    review_ext = next(e for e in exts if e.name == "review")
 
     with open_rt(tmp_path / "code-run", design, exts) as rt:
+        git_ext = rt.workspace
+        assert git_ext.mode == "git" and rt.view().workspace is git_ext
+
         async def land_new(agent: str, parent: str, updates: dict[str, bytes], key: str, *, mode: str = "100644") -> str:
             sha = make_commit(git_ext.store_path, parent, updates, mode=mode, author=agent)
             push_commit(rt, git_ext, agent, sha)
@@ -286,6 +295,25 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
                 rc = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(work), "push", "-q", "origin", ref], capture_output=True)).returncode
                 assert (rc == 0) is ok
             assert git_ext.has_push("alice", sha_a, team="default")
+
+            # Read-only agent (`workspace = "read"`) can clone/fetch, but HTTP git-receive-pack and git.land return 403 unauthorized_action.
+            ro_work = tmp_path / "reader-clone"
+            ro_url = f"http://reader:{rt.agent_token('reader')}@127.0.0.1:{port}/git"
+            assert (await asyncio.to_thread(subprocess.run, ["git", "clone", "-q", ro_url, str(ro_work)], capture_output=True)).returncode == 0
+            (ro_work / "ro.txt").write_text("nope\n", encoding="utf-8")
+            ro_cfg = ["git", "-C", str(ro_work), "-c", "user.name=reader", "-c", "user.email=reader@swarmory"]
+            subprocess.run([*ro_cfg, "add", "ro.txt"], check=True)
+            subprocess.run([*ro_cfg, "commit", "-q", "-m", "ro attempt"], check=True)
+            assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(ro_work), "push", "-q", "origin", "HEAD:refs/agents/reader/head"], capture_output=True)).returncode != 0
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as hc:
+                rh = {"Authorization": f"Bearer {rt.agent_token('reader')}"}
+                r_refs = await hc.get("/git/info/refs?service=git-receive-pack", headers=rh)
+                assert r_refs.status_code == 403 and r_refs.json()["error"] == "unauthorized_action"
+                r_push = await hc.post("/git/git-receive-pack", headers=rh, content=b"")
+                assert r_push.status_code == 403 and r_push.json()["error"] == "unauthorized_action"
+                r_up = await hc.get("/git/info/refs?service=git-upload-pack", headers=rh)
+                assert r_up.status_code == 200
+            assert_refusal(rt, "reader", "git.land", "l-ro", {"commit": sha_a}, "unauthorized_action", status=403)
 
             git_ext.max_push_bytes = 0
             (work / "zero_cap.txt").write_text("ok\n", encoding="utf-8")
@@ -350,8 +378,9 @@ async def test_git_single_store_hide_refs_team_isolation(tmp_path: Path):
         "teams": [{"name": "red", "branch": "red"}, {"name": "blue", "branch": "blue"}],
         "agents": [{"name": "r1", "team": "red", "branch": "red"}, {"name": "b1", "team": "blue", "branch": "blue"}],
     }
-    git_ext = GitExtension(seed_path=seed_dir)
-    with open_rt(tmp_path / "hide-run", cfg, [git_ext]) as rt:
+    ws = Workspace(seed_path=seed_dir)
+    with open_rt(tmp_path / "hide-run", cfg, [], workspace=ws) as rt:
+        git_ext = rt.workspace
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -421,9 +450,10 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
         return {"ok": True, "passed": 1, "total": 1}
 
     seed_dir, run_dir = make_seed(tmp_path, {"t/ver.txt": "main\n"}), tmp_path / "jobs-run"
-    cfg = base_cfg(["alice", "bob", "carol"], seed_path=str(seed_dir))
-    git1, jobs1 = GitExtension(seed_path=seed_dir), JobsExtension(max_concurrent_swarm=2, max_concurrent_per_agent=1, runner_fn=runner)
-    with open_rt(run_dir, cfg, [git1, jobs1]) as rt1:
+    cfg = base_cfg(["alice", "bob", "carol"], seed_path=str(seed_dir), workspace={"mode": "git", "seed_path": str(seed_dir)})
+    jobs1 = JobsExtension(max_concurrent_swarm=2, max_concurrent_per_agent=1, runner_fn=runner)
+    with open_rt(run_dir, cfg, [jobs1]) as rt1:
+        git1 = rt1.workspace
         app1 = create_app(rt1)
         async with app1.router.lifespan_context(app1):
             loop_ref["loop"] = asyncio.get_running_loop()
@@ -445,14 +475,14 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
     replayed: list[str] = []
     jobs2 = JobsExtension(runner_fn=lambda j, _w, _t: (replayed.append(j["id"]) or {"ok": True, "passed": 1, "total": 1}))
-    with open_rt(run_dir, cfg, [GitExtension(seed_path=seed_dir), jobs2]) as rt2:
+    with open_rt(run_dir, cfg, [jobs2], workspace=Workspace(seed_path=seed_dir)) as rt2:
         app2 = create_app(rt2)
         async with app2.router.lifespan_context(app2):
             await jobs2.drain()
             assert replayed == []
 
     jobs_c = JobsExtension(allow_cmd=True)
-    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [GitExtension(seed_path=seed_dir), jobs_c]) as rt_c:
+    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [jobs_c], workspace=Workspace(seed_path=seed_dir)) as rt_c:
         app_c = create_app(rt_c)
         async with app_c.router.lifespan_context(app_c):
             t0 = time.monotonic()
@@ -478,7 +508,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
     })
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
-    git_ext, verify_ext = (next(e for e in exts if e.name == n) for n in ("git", "verify"))
+    verify_ext = next(e for e in exts if e.name == "verify")
     assert verify_ext.live_feedback is False and verify_ext.actions == {}
 
     def fake_verify(store: Path, commit_sha: str) -> VerifyResult:
@@ -490,6 +520,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
     verify_ext.task_name = "bench-private"
     run_dir = tmp_path / "verify-priv"
     with open_rt(run_dir, design, exts) as rt:
+        git_ext = rt.workspace
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             with pytest.raises(Refusal):
@@ -548,7 +579,7 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
     })
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
-    git_ext, verify_ext = (next(e for e in exts if e.name == n) for n in ("git", "verify"))
+    verify_ext = next(e for e in exts if e.name == "verify")
     assert "verify.submit" in verify_ext.actions
 
     def fake_golf(store: Path, commit_sha: str) -> VerifyResult:
@@ -564,6 +595,7 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
     verify_ext.verify_fn = fake_golf
     run_dir = tmp_path / "eval-live"
     with open_rt(run_dir, design, exts) as rt:
+        git_ext = rt.workspace
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             rt.act("a1", act_bytes("issues.open", "oa1", {"title": "A plan"}))
@@ -861,9 +893,9 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_team_scope(tmp_p
             "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
             "agents": [{"name": "a1", "team": "t1"}, {"name": "b1", "team": "t2"}],
         }
-        git_ext = GitExtension(seed_path=seed)
+        ws = Workspace(seed_path=seed)
         jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_agent=2, harbor_url=harbor_url, poll_interval=0.05)
-        with open_rt(tmp_path / "run-hs", cfg, [git_ext, jobs_ext]) as rt:
+        with open_rt(tmp_path / "run-hs", cfg, [jobs_ext], workspace=ws) as rt:
             app = create_app(rt)
             async with app.router.lifespan_context(app):
                 rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "harbor_agent": "claude-code", "model": "claude-sonnet-5-5", "env": "modal"}))
@@ -925,19 +957,25 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_team_scope(tmp_p
         srv.server_close()
 
 
-def test_review_needs_git_global_exclusion_and_truthful_core(tmp_path: Path):
+@pytest.mark.asyncio
+async def test_review_workspace_mode_check_global_exclusion_and_truthful_core(tmp_path: Path):
     from swarmory.tools.compare import compare_runs
     from swarmory.tools.explain import explain_event
 
-    # Review declares needs=("git",) and ExtensionHost topologically sorts git before review
+    # Workspace is a core service; git-requiring extensions reject non-git workspaces cleanly in on_start.
     cfg_mt = {"teams": [{"name": "alpha"}, {"name": "beta"}], "agents": [{"name": "a1", "team": "alpha"}, {"name": "b1", "team": "beta"}]}
     rev_mt = ReviewExtension()
-    with open_rt(tmp_path / "run-rev", cfg_mt, [rev_mt, GitExtension()]) as rt_mt:
-        assert [e.name for e in rt_mt.exts.list] == ["git", "review"]
+    with open_rt(tmp_path / "run-rev", cfg_mt, [rev_mt], workspace=Workspace(mode="git")) as rt_mt:
+        assert [e.name for e in rt_mt.exts.list] == ["review"] and rt_mt.workspace.mode == "git"
         assert rt_mt.teams == {"alpha", "beta"} and "default" not in rt_mt.teams
         rev_mt._team(None)
         snap = rev_mt.read_state({}, rt_mt.view())
         assert "_global" not in snap["teams"] and {"alpha", "beta"} <= set(snap["teams"])
+
+    for ext in (ReviewExtension(), VerifyExtension(), SyncWorkdirExtension()):
+        with open_rt(tmp_path / f"no-git-{ext.name}", cfg_mt, [ext], workspace=Workspace(mode="none")) as rt_ng:
+            with pytest.raises(RuntimeError, match="workspace"):
+                await ext.on_start(rt_ng)
 
     # Global seq cursors + explain + atomic batch rollback + duplicate op.restart idempotency
     cfg = {"record_deliveries": True, "teams": [{"name": "red"}, {"name": "blue"}], "agents": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}
@@ -985,7 +1023,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
-    git_iso = GitExtension(seed_path=seed)
+    git_iso = Workspace(seed_path=seed)
     git_iso.init_store(
         tmp_path / "run_iso_bundle",
         teams=[{"name": "alpha", "branch": "alpha"}, {"name": "beta", "branch": "beta"}],
@@ -1002,16 +1040,17 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
         await gate.wait()
         return VerifyResult(ok=True, reward=453.0, rewards={"bytes": 453.0, "reward": 1.0})
 
-    git_v = GitExtension(seed_path=seed)
+    git_v = Workspace(seed_path=seed)
     ver = VerifyExtension(live_feedback=True, metric="bytes", better="lower", verify_fn=fake_verify, task_name="swarmory/golf")
     cfg = {
         "run_id": "run-ver-reg",
+        "workspace": {"mode": "git"},
         "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
         "agents": [{"name": "a1", "team": "t1"}],
-        "extension": [{"use": "git"}, {"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "task_name": "swarmory/golf"}],
+        "extension": [{"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "task_name": "swarmory/golf"}],
     }
     run_dir = tmp_path / "run_ver_reg"
-    with open_rt(run_dir, cfg, [git_v, ver]) as rt:
+    with open_rt(run_dir, cfg, [ver], workspace=git_v) as rt:
         await git_v.on_start(rt)
         await ver.on_start(rt)
         try:
@@ -1079,7 +1118,7 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
 
     monkeypatch.setattr("swarmory.extensions.verify.verify_cmd_commit", _fake_verify_cmd_commit)
     seed = make_seed(tmp_path, {"app.py": "x = 1\n"})
-    git_ext = GitExtension(seed_path=seed)
+    git_ext = Workspace(seed_path=seed)
     ver_ext = VerifyExtension(live_feedback=True, verify_cmd=["pytest", "-q"])
     cfg = {
         "teams": [{"name": "default", "branch": "main"}],
@@ -1087,7 +1126,7 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
         "sandbox_kind": "docker",
         "sandbox": {"image": "python:3.12-slim"},
     }
-    with open_rt(tmp_path / "ver-sb", cfg, [git_ext, ver_ext]) as rt:
+    with open_rt(tmp_path / "ver-sb", cfg, [ver_ext], workspace=git_ext) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             sha = make_commit(git_ext.store_path, git_ext.branch_tip("main"), {"app.py": b"x = 2\n"}, author="a1")
