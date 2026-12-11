@@ -196,20 +196,20 @@ class SwarmoryAgent(BaseAgent):
         gem_key = (self._get_env("GEMINI_API_KEY") or "").strip()
 
         default_sub = bool(
-            force_oauth
+            (self._harness == "claude-code" and (force_oauth or (oauth_tok and not anth_key)))
             or (self._harness == "codex" and codex_auth and not oai_key)
-            or (self._harness != "codex" and oauth_tok and not anth_key)
         )
         use_sub = self._subscription if self._subscription is not None else default_sub
         if use_sub and oauth_tok:
             env_out["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_tok
         elif anth_key:
             env_out["ANTHROPIC_API_KEY"] = anth_key
-            if self._harness != "codex":
+            if self._harness == "claude-code":
                 use_sub = False
         elif oauth_tok:
             env_out["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_tok
-            use_sub = True
+            if self._harness == "claude-code":
+                use_sub = True
 
         if use_sub and codex_auth:
             env_out["CODEX_AUTH_JSON"] = codex_auth
@@ -219,7 +219,8 @@ class SwarmoryAgent(BaseAgent):
                 use_sub = False
         elif codex_auth:
             env_out["CODEX_AUTH_JSON"] = codex_auth
-            use_sub = True
+            if self._harness == "codex":
+                use_sub = True
 
         if gem_key:
             env_out["GEMINI_API_KEY"] = gem_key

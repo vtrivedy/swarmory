@@ -176,10 +176,29 @@ def test_swarmory_agent_resolve_credentials_codex_and_claude(tmp_path: Path, mon
     assert '"access_token":"codex-tok"' in env_out["CODEX_AUTH_JSON"]
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    # Unrelated CODEX_AUTH_JSON on host must NOT flip claude-code into --subscription mode when ANTHROPIC_API_KEY is set.
+    ag_claude_api = SwarmoryAgent(logs_dir=tmp_path / "l1b", model_name="anthropic/claude-haiku-4-5")
+    env_api, sub_api = ag_claude_api._resolve_credentials()
+    assert sub_api is False and env_api["ANTHROPIC_API_KEY"] == "sk-ant-test"
+
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
     ag_claude_sub = SwarmoryAgent(logs_dir=tmp_path / "l2", model_name="anthropic/claude-haiku-4-5", subscription="true")
     env_sub, sub_flag = ag_claude_sub._resolve_credentials()
     assert sub_flag is True and env_sub["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test" and "ANTHROPIC_API_KEY" not in env_sub
+
+    # Unrelated CLAUDE_CODE_OAUTH_TOKEN / CODEX_AUTH_JSON must NOT flip agy + GEMINI_API_KEY into --subscription mode.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+    ag_agy = SwarmoryAgent(logs_dir=tmp_path / "l3", model_name="google/gemini-2.5-pro")
+    env_agy, sub_agy = ag_agy._resolve_credentials()
+    assert sub_agy is False and env_agy["GEMINI_API_KEY"] == "gem-test-key"
+
+    # Unrelated CLAUDE_CODE_OAUTH_TOKEN must NOT flip codex + OPENAI_API_KEY into --subscription mode.
+    monkeypatch.delenv("CODEX_AUTH_JSON", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-test")
+    ag_codex_api = SwarmoryAgent(logs_dir=tmp_path / "l4", model_name="openai/gpt-5.4")
+    env_oai, sub_oai = ag_codex_api._resolve_credentials()
+    assert sub_oai is False and env_oai["OPENAI_API_KEY"] == "sk-oai-test"
 
 
 def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):

@@ -19,10 +19,9 @@ from swarmory.extensions import (
 )
 from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.reader import fold_run_state
-from swarmory.registry import load_extension, load_extensions, load_object
+from swarmory.registry import load_extensions, load_object
 from swarmory.server import create_app
 from swarmory.tools.fork import fork_run
-from swarmory.viewer.server import ViewerState
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 JOBS_EXT_SPEC = str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":JobsExtension"
