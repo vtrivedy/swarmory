@@ -1,7 +1,6 @@
-"""Team isolation scope guards, team-scoped extension base, and async dispatch helpers."""
+"""Team isolation scope guards and team-scoped extension base."""
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Iterable
 from typing import Any, Generic, TypeVar
 
@@ -48,25 +47,6 @@ def unwrap_runtime(rt: Any) -> Any:
     return getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
 
 
-def schedule_on_loop(
-    loop: asyncio.AbstractEventLoop | None,
-    fn: Callable[..., Any],
-    *args: Any,
-) -> bool:
-    """Invoke `fn(*args)` on `loop` from either the loop thread or another thread."""
-    if loop is None or loop.is_closed():
-        return False
-    try:
-        running = asyncio.get_running_loop()
-    except RuntimeError:
-        running = None
-    if running is loop:
-        fn(*args)
-    else:
-        loop.call_soon_threadsafe(fn, *args)
-    return True
-
-
 class TeamScopedExtension(BaseExtension, Generic[T]):
     """Base class for extensions with isolated per-team state and team-scoped snapshots."""
 
@@ -100,5 +80,4 @@ __all__ = [
     "agents_in_team",
     "snapshot_teams",
     "unwrap_runtime",
-    "schedule_on_loop",
 ]

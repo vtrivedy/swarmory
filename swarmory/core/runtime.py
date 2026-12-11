@@ -20,14 +20,7 @@ from .extensions import Act, ExtensionHost, RunView
 logger = logging.getLogger(__name__)
 
 NO_REACT_KINDS = frozenset({
-    "sys.boot",
-    "sys.session",
-    "sys.end",
-    "sys.deliver",
-    "sys.heartbeat",
-    "sys.winddown",
-    "budget.charge",
-    "budget.pause",
+    "sys.boot", "sys.session", "sys.end", "sys.deliver", "sys.heartbeat", "sys.winddown", "budget.charge", "budget.pause",
 })
 
 
@@ -56,29 +49,18 @@ def _model_ok(configured: str, asked: str) -> bool:
 
 
 class _MemoryEventLog:
-    """Minimal read-only EventLog stand-in when replaying pre-fetched events (e.g. live.json)."""
+    """Minimal read-only EventLog stand-in when replaying pre-fetched events."""
 
     def __init__(self, events: list[Event]) -> None:
-        self._events = list(events)
-        self._by_seq = {e.seq: e for e in self._events}
-        self._closed = False
-        self.read_only = True
+        self._events, self._by_seq, self._closed, self.read_only = list(events), {e.seq: e for e in events}, False, True
 
-    def last_seq(self) -> int:
-        return self._events[-1].seq if self._events else 0
-
-    def has_topics(self) -> bool:
-        return False
-
-    def get(self, seq: int) -> Event | None:
-        return self._by_seq.get(seq)
-
+    def last_seq(self) -> int: return self._events[-1].seq if self._events else 0
+    def has_topics(self) -> bool: return False
+    def get(self, seq: int) -> Event | None: return self._by_seq.get(seq)
     def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
         out = [e for e in self._events if e.seq > after]
         return out[:limit] if limit is not None else out
-
-    def close(self) -> None:
-        self._closed = True
+    def close(self) -> None: self._closed = True
 
 
 class Runtime:
@@ -104,16 +86,8 @@ class Runtime:
         self.last_event_ts: float | None = None
         self.lock = threading.RLock()
         sec = secrets or {}
-        if not self.read_only:
-            self.secret = sec["secret"].encode()
-            self.op_token = sec["op"]
-            self.view_token = sec["view"]
-            self.proxy_auth = sec["proxy"]
-        else:
-            self.secret = str(sec.get("secret", "")).encode()
-            self.op_token = str(sec.get("op", ""))
-            self.view_token = str(sec.get("view", ""))
-            self.proxy_auth = str(sec.get("proxy", ""))
+        get_sec = (lambda k: sec[k]) if not self.read_only else (lambda k: str(sec.get(k, "")))
+        self.secret, self.op_token, self.view_token, self.proxy_auth = get_sec("secret").encode(), get_sec("op"), get_sec("view"), get_sec("proxy")
 
         self._on_commit = on_commit
         self._service_loop: asyncio.AbstractEventLoop | None = None
@@ -126,8 +100,8 @@ class Runtime:
         self.tick_cfg = dict(self.config.get("tick") or {"driver": "timer", "interval_seconds": 30})
         self.tick_driver = "timer"
         limits = self.config.get("limits") or {}
-        self.max_act_bytes = int(limits.get("max_act_bytes", 16384))
-        self.max_str_bytes = int(limits.get("max_str_bytes", 4096))
+        self.max_act_bytes = int(limits.get("max_act_bytes", 65536))
+        self.max_str_bytes = int(limits.get("max_str_bytes", 16384))
         self.max_emit = int(limits.get("max_emits_per_event", 64))
 
         self.tick = 0
@@ -466,57 +440,24 @@ class Runtime:
             info = self.agents[agent]
             team = info["team"]
             visible_agents = {a for a, i in self.agents.items() if i["team"] == team}
-            audiences = visible_agents | {team, "all"}
             parsed = parse_act(
-                raw,
-                agent,
-                team,
-                info.get("actions"),
-                self.exts.actions,
-                visible_agents,
-                audiences,
-                self.max_act_bytes,
-                self.max_str_bytes,
+                raw, agent, team, info.get("actions"), self.exts.actions,
+                visible_agents, visible_agents | {team, "all"}, self.max_act_bytes, self.max_str_bytes,
             )
-            prev = self.log.find_key(agent, parsed["kind"], parsed["key"])
-            if prev is not None:
+            if (prev := self.log.find_key(agent, parsed["kind"], parsed["key"])) is not None:
                 if prev[1] != payload_hash(parsed["to"], parsed["on"], parsed["body"]):
                     raise KeyMismatch("key mismatch")
                 return prev[0]
 
-            action = Act(
-                agent,
-                parsed["action"],
-                parsed["kind"],
-                parsed["key"],
-                parsed["to"],
-                parsed["on"],
-                team,
-                parsed["body"],
-                parsed["meta"],
-            )
-            refusal = self.exts.check_action(action, self.view(viewer_agent=agent))
-            if refusal is not None:
+            action = Act(agent, parsed["action"], parsed["kind"], parsed["key"], parsed["to"], parsed["on"], team, parsed["body"], parsed["meta"])
+            if (refusal := self.exts.check_action(action, self.view(viewer_agent=agent))) is not None:
                 self.append(
-                    "core",
-                    "sys.refusal",
-                    {"agent": agent, "action": parsed["action"], "kind": refusal.kind, "text": refusal.text},
-                    key=f"#refusal:{agent}:{parsed['key']}",
-                    to=agent,
-                    team=team,
+                    "core", "sys.refusal", {"agent": agent, "action": parsed["action"], "kind": refusal.kind, "text": refusal.text},
+                    key=f"#refusal:{agent}:{parsed['key']}", to=agent, team=team,
                 )
                 raise refusal
 
-            return self.append(
-                agent,
-                parsed["kind"],
-                parsed["body"],
-                key=parsed["key"],
-                on=parsed["on"],
-                to=parsed["to"],
-                team=team,
-                meta=parsed["meta"],
-            )
+            return self.append(agent, parsed["kind"], parsed["body"], key=parsed["key"], on=parsed["on"], to=parsed["to"], team=team, meta=parsed["meta"])
 
     def deliver(self, agent: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
         def _reply(status: str, cur: int = after, evs: Any = (), more: bool = False, **extra: Any) -> dict[str, Any]:
@@ -693,123 +634,106 @@ class Runtime:
 
     def internal_boot(self, req: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.lock:
-            no_web = bool(self.config.get("no_web", False))
-            out: dict[str, Any] = {
+            return {
                 "run_id": self.config.get("run_id") or self.folder.name,
                 "config_hash": self.config.get("config_hash", ""),
                 "agents": list(self.agents.values()),
                 "teams": sorted(self.teams),
                 "prices": self.config.get("prices") or {},
-                "no_web": no_web,
+                "no_web": bool(self.config.get("no_web", False)),
                 "limits": self.config.get("limits") or {},
             }
-            if no_web:
-                out["proxy_policy"] = {"no_hosted_tools": True}
-            return out
 
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
-        info, scope = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
-        agent = info["name"]
-        team = info["team"]
-        no_web = bool(self.config.get("no_web", False))
-        policy_compat = {"proxy_policy": {"no_hosted_tools": True}} if no_web else {}
-        if req.get("check_only"):
-            return {
-                "ok": True,
-                "agent": agent,
-                "team": team,
-                "model": info.get("model"),
-                "turn": self.turns[agent],
-                "no_web": no_web,
-                **policy_compat,
-            }
-
-        call_id = req.get("call_id")
-        est = req.get("est_usd", 0.0)
-        if type(call_id) is not str or not call_id or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0:
-            raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
-        if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
-            raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
-
         with self.lock:
+            info, scope = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
+            agent, team = info["name"], info["team"]
+            no_web = bool(self.config.get("no_web", False))
+            if req.get("check_only"):
+                return {
+                    "ok": True,
+                    "agent": agent,
+                    "team": team,
+                    "model": info.get("model"),
+                    "turn": self.turns[agent],
+                    "no_web": no_web,
+                }
+
+            call_id = req.get("call_id")
+            est = req.get("est_usd", 0.0)
+            if type(call_id) is not str or not call_id or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0:
+                raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
+            if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
+                raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
+
             self.budgets.place_hold(call_id, agent, team, float(est))
             if not self.ended and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "working"
                 self.active_turns[agent] = max(self.active_turns.get(agent, 0), self.turns[agent] + 1)
-        return {
-            "ok": True,
-            "call_id": call_id,
-            "agent": agent,
-            "team": team,
-            "model": info.get("model"),
-            "turn": self.turns[agent],
-            "est_usd": float(est),
-            "no_web": no_web,
-            **policy_compat,
-        }
+            return {
+                "ok": True,
+                "call_id": call_id,
+                "agent": agent,
+                "team": team,
+                "model": info.get("model"),
+                "turn": self.turns[agent],
+                "est_usd": float(est),
+                "no_web": no_web,
+            }
 
     def internal_charge(self, req: dict[str, Any]) -> dict[str, Any]:
         call_id = str(req.get("call_id") or "")
         agent = str(req.get("agent") or "")
-        if not call_id or agent not in self.agents:
-            raise Refusal("bad_schema", "charge requires call_id and valid agent")
+        with self.lock:
+            if not call_id or agent not in self.agents:
+                raise Refusal("bad_schema", "charge requires call_id and valid agent")
+            team = self.agents[agent]["team"]
+            usage = dict(req.get("usage") or {})
+            for field_name in ("input", "cached", "written", "written_1h", "output", "reasoning", "web_searches"):
+                if field_name in req:
+                    usage[field_name] = req[field_name]
+            if req.get("tokens") is not None:
+                tokens = int(req["tokens"])
+            else:
+                tokens = sum(int(usage.get(k, 0)) for k in ("input", "cached", "written", "written_1h", "output"))
 
-        team = self.agents[agent]["team"]
-        usage = dict(req.get("usage") or {})
-        for field_name in ("input", "cached", "written", "written_1h", "output", "reasoning", "web_searches"):
-            if field_name in req:
-                usage[field_name] = req[field_name]
-        if req.get("tokens") is not None:
-            tokens = int(req["tokens"])
-        else:
-            tokens = sum(int(usage.get(k, 0)) for k in ("input", "cached", "written", "written_1h", "output"))
+            unpriced = bool(req.get("unpriced") or ("usd" in req and req["usd"] is None))
+            if unpriced:
+                usd = None
+            elif req.get("usd") is not None:
+                usd = float(req["usd"])
+            else:
+                usd = float(req.get("held_usd") or 0.0)
 
-        unpriced = bool(req.get("unpriced") or ("usd" in req and req["usd"] is None))
-        if unpriced:
-            usd = None
-        elif req.get("usd") is not None:
-            usd = float(req["usd"])
-        else:
-            usd = float(req.get("held_usd") or 0.0)
-
-        body: dict[str, Any] = {
-            "call_id": call_id,
-            "agent": agent,
-            "model": req.get("model", ""),
-            "asked_model": req.get("asked_model", ""),
-            "usd": usd,
-            "unpriced": unpriced,
-            "tokens": tokens,
-            "usage": usage,
-            "scopes": list(scopes_for(agent, team)),
-            "aborted": bool(req.get("aborted", False)),
-            "incomplete": bool(req.get("incomplete", False)),
-            "ms": req.get("ms", 0),
-            "axes": dict(req.get("axes") or {}),
-        }
-        if "subscription" in req:
-            body["subscription"] = bool(req["subscription"])
-
-        ev = self.append("proxy", "budget.charge", body, key=f"#charge:{call_id}", team=team)
-        return {"ok": True, "seq": ev.seq, "call_id": call_id, "usd": usd, "unpriced": unpriced, "tokens": tokens}
+            body: dict[str, Any] = {
+                "call_id": call_id, "agent": agent, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""),
+                "usd": usd, "unpriced": unpriced, "tokens": tokens, "usage": usage, "scopes": list(scopes_for(agent, team)),
+                "aborted": bool(req.get("aborted", False)), "incomplete": bool(req.get("incomplete", False)),
+                "ms": req.get("ms", 0), "axes": dict(req.get("axes") or {}),
+            }
+            if "subscription" in req:
+                body["subscription"] = bool(req["subscription"])
+            ev = self.append("proxy", "budget.charge", body, key=f"#charge:{call_id}", team=team)
+            return {"ok": True, "seq": ev.seq, "call_id": call_id, "usd": usd, "unpriced": unpriced, "tokens": tokens}
 
     def internal_pause(self, req: dict[str, Any]) -> dict[str, Any]:
         agent = req.get("agent")
         until_wall = float(req["until_wall"]) if req.get("until_wall") is not None else time.time() + float(req.get("seconds", 30.0))
-        team = self.agents[agent]["team"] if agent in self.agents else None
-        ev = self.append(
-            "proxy",
-            "budget.pause",
-            {
-                "agent": agent,
-                "until_wall": until_wall,
-                "reason": str(req.get("reason") or "upstream_pause"),
-                "release_call_id": req.get("release_call_id"),
-            },
-            key=req.get("key"),
-            team=team,
-        )
-        return {"ok": True, "seq": ev.seq, "agent": agent, "until_wall": until_wall}
+        with self.lock:
+            team = self.agents[agent]["team"] if agent in self.agents else None
+            ev = self.append(
+                "proxy",
+                "budget.pause",
+                {
+                    "agent": agent,
+                    "until_wall": until_wall,
+                    "reason": str(req.get("reason") or "upstream_pause"),
+                    "release_call_id": req.get("release_call_id"),
+                },
+                key=req.get("key"),
+                team=team,
+            )
+            return {"ok": True, "seq": ev.seq, "agent": agent, "until_wall": until_wall}
 
     def charge_axis(
         self,
@@ -836,8 +760,8 @@ class Runtime:
     def _check_winddown(self, now: float) -> None:
         budget_cfg = self.config.get("budget") or {}
         max_secs = float(budget_cfg.get("seconds") or self.config.get("seconds") or 0.0)
-        warn_secs = float(self.config.get("winddown_seconds", 180.0))
-        if max_secs > 0 and warn_secs > 0 and "wall" not in self._winddown_emitted:
+        if max_secs > 0 and "wall" not in self._winddown_emitted:
+            warn_secs = min(180.0, max_secs * 0.2)
             rem = max_secs - max(0.0, now - self.started_at)
             if 0 < rem <= warn_secs:
                 self.append(
@@ -873,9 +797,6 @@ class Runtime:
             if self.ended:
                 return None
             return self.append("core", "sys.end", {"reason": reason, "spent": self.budgets.totals()}, key="#end")
-
-    def backup_to(self, dest_path: Path) -> Path:
-        return self.log.backup_to(dest_path)
 
     def close(self) -> None:
         self.log.close()

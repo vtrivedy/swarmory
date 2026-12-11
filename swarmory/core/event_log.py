@@ -1,4 +1,4 @@
-"""Local SQLite WAL event log with topic cursor index, read-only replay, atomic backup, and JSONL export/import."""
+"""Local SQLite WAL event log with topic cursor index, read-only replay, and JSONL export/import."""
 from __future__ import annotations
 
 import contextlib
@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -69,14 +68,15 @@ def _row_to_event(row: tuple[Any, ...]) -> Event:
     return Event(*row[:9], json.loads(row[9]), json.loads(row[10]))
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+def connect_sqlite_ro(path: Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to `immutable=1` when the parent directory is read-only (WAL -shm)."""
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=check_same_thread)
     try:
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return conn
     except sqlite3.OperationalError:
         conn.close()
-        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+        return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=check_same_thread)
 
 
 class EventLog:
@@ -93,7 +93,7 @@ class EventLog:
         if self.read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"missing {self.path}")
-            self.conn = _connect_ro(self.path)
+            self.conn = connect_sqlite_ro(self.path, check_same_thread=False)
             try:
                 self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
             except sqlite3.OperationalError:
@@ -286,19 +286,6 @@ class EventLog:
         with self.lock:
             rows = self.conn.execute(sql, params).fetchall()
         return [_row_to_event(r) for r in rows]
-
-    def backup_to(self, dest_path: Path) -> Path:
-        dest = Path(dest_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".tmp")
-        dst = sqlite3.connect(str(tmp))
-        try:
-            with self.lock:
-                self.conn.backup(dst)
-        finally:
-            dst.close()
-        os.replace(tmp, dest)
-        return dest
 
     def export_jsonl(self, dest_path: Path) -> int:
         dest = Path(dest_path)

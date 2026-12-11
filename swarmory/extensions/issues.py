@@ -116,11 +116,6 @@ class _TeamIssues:
             cands.append((-int(iss["priority"]), int(iss["seq"]), iid))
         return min(cands)[2] if cands else None
 
-    def ready_count(self, now: float | None = None) -> int:
-        if now is None:
-            return len(self.ready_set)
-        return len(self.ready_set) + sum(1 for iid in self._iter_expired_heap(now) if iid not in self.ready_set)
-
 
 class IssuesExtension(TeamScopedExtension[_TeamIssues]):
     """Leased issue tracker with pure event-sourced log-time leases, atomic claim_next, needs DAG, and tags."""
@@ -141,9 +136,6 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", RESOLUTIONS))},
             "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
         }
-
-    def ready_count(self, team: str | None, now: float | None = None) -> int:
-        return self._team(team).ready_count(now)
 
     def claimed_issue_for_seq(self, seq: int, team: str | None = None) -> str | None:
         for st in self._team_states(team):

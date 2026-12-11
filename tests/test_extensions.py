@@ -1015,3 +1015,33 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
     assert "verify" in folded["sections"] and "trunk" in folded["sections"]["verify"]
     assert any(s.get("team") == "t1" and s.get("branch") == "t1" for s in folded["scores"])
     assert any(s.get("team") is None and s.get("branch") == "main" and s.get("final") is True for s in folded["scores"])
+
+
+@pytest.mark.asyncio
+async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from swarmory.verifier import VerifyResult
+
+    seen: list[dict[str, Any]] = []
+
+    async def _fake_verify_cmd_commit(store_path, tree_sha, cmd, **kw):
+        seen.append({"cmd": cmd, **kw})
+        return VerifyResult(ok=True, reward=1.0, rewards={"reward": 1.0})
+
+    monkeypatch.setattr("swarmory.extensions.verify.verify_cmd_commit", _fake_verify_cmd_commit)
+    seed = make_seed(tmp_path, {"app.py": "x = 1\n"})
+    git_ext = GitExtension(seed_path=seed)
+    ver_ext = VerifyExtension(live_feedback=True, verify_cmd=["pytest", "-q"])
+    cfg = {
+        "teams": [{"name": "default", "branch": "main"}],
+        "agents": [{"name": "a1", "team": "default"}],
+        "sandbox_kind": "docker",
+        "sandbox": {"image": "python:3.12-slim"},
+    }
+    with open_rt(tmp_path / "ver-sb", cfg, [git_ext, ver_ext]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            sha = make_commit(git_ext.store_path, git_ext.branch_tip("main"), {"app.py": b"x = 2\n"}, author="a1")
+            push_commit(rt, git_ext, "a1", sha)
+            rt.act("a1", act_bytes("verify.submit", "s1", {"commit": sha}))
+            await ver_ext.drain()
+    assert len(seen) == 1 and seen[0]["sandbox_kind"] == "docker" and seen[0]["sandbox_cfg"] == {"image": "python:3.12-slim"}

@@ -8,6 +8,7 @@ import inspect
 import json
 from pathlib import Path
 import sys
+import textwrap
 from typing import Any
 
 EXTENSIONS: dict[str, Any] = {}
@@ -52,8 +53,8 @@ def _ast_hash_source(src: str) -> str:
 
 def _ast_hash_obj(obj: Any) -> str:
     try:
-        return _ast_hash_source(inspect.getsource(obj))
-    except (OSError, TypeError):
+        return _ast_hash_source(textwrap.dedent(inspect.getsource(obj)))
+    except (OSError, TypeError, SyntaxError):
         return hashlib.sha256(repr(obj).encode()).hexdigest()[:16]
 
 
@@ -63,7 +64,7 @@ def load_object(spec: str, base_dir: Path | None = None) -> tuple[Any, str]:
         raise ValueError(f"external spec must be 'path.py:Obj' or 'pkg.mod:Obj', got {spec!r}")
     mod_part, attr = spec.rsplit(":", 1)
     if mod_part.endswith(".py") or "/" in mod_part or mod_part.startswith("."):
-        path = Path(mod_part)
+        path = Path(mod_part).expanduser()
         if not path.is_absolute() and base_dir is not None:
             path = Path(base_dir) / path
         path = path.resolve()

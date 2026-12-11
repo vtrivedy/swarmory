@@ -5,7 +5,6 @@ import asyncio
 import base64
 from collections import defaultdict, deque
 import contextlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -16,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs
 
 from starlette.requests import Request
@@ -26,18 +25,7 @@ from starlette.routing import Route
 from swarmory.core.auth import Refusal
 from swarmory.core.extensions import Act, Event, RouteDirective, RunView
 from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
-from swarmory.gitutil import (
-    COMMIT_DATE,
-    GIT_ENV,
-    build_tree,
-    commit_tree,
-    extract_tree_to_dir,
-    git_refs_hash,
-    ls_tree_entries,
-    run_git,
-    validate_land_tree,
-    validate_tree_entries,
-)
+from swarmory.gitutil import GIT_ENV, commit_tree, run_git, validate_land_tree
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 SHORT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
@@ -130,7 +118,6 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         http_concurrency: int = 16,
         verify_cmd: list[str] | tuple[str, ...] | None = None,
         verify_timeout: float = 60.0,
-        verify_fn: Callable[[Path, str, list[str], float], Any] | None = None,
     ) -> None:
         super().__init__(_TeamGitState)
         self.seed_path = Path(seed_path) if seed_path else None
@@ -143,7 +130,6 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self.http_concurrency = max(1, int(http_concurrency))
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
-        self.verify_fn = verify_fn
         self.actions = {"git.land": {"commit": ("opt", ("str", 40)), "branch": ("opt", ("str", 64)), "message": ("opt", ("str", 512))}}
 
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
@@ -155,7 +141,6 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._http_sem: asyncio.Semaphore | None = None
         self._land_queue: asyncio.Queue[Event] | None = None
         self._land_worker_task: asyncio.Task[Any] | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._sync_rt: Any = None
         self._unsettled_lands: dict[int, Event] = {}
         self._settled_land_seqs: set[int] = set()
@@ -313,18 +298,12 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 self._team(tname).branch_tips[br] = tip
         return seed_commit
 
+    def _emit_landed(self, rt: Any, branch: str, commit: str, tip: str, old_tip: str | None, by: str, *, key: str, on: int | None = None, team: str | None = None) -> Event:
+        return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": tip, "old_tip": old_tip, "by": by}, key=key, on=on, team=team)
+
     def advance_branch(
-        self,
-        branch: str,
-        new_sha: str,
-        old_sha: str | None = None,
-        team: str | None = None,
-        *,
-        rt: Any = None,
-        by: str = "git",
-        commit: str | None = None,
-        on_seq: int | None = None,
-        key: str | None = None,
+        self, branch: str, new_sha: str, old_sha: str | None = None, team: str | None = None, *,
+        rt: Any = None, by: str = "git", commit: str | None = None, on_seq: int | None = None, key: str | None = None,
     ) -> str:
         """Advance `refs/heads/<branch>` atomically and emit `git.landed` when `rt` is provided."""
         with self._branch_locks[branch]:
@@ -333,26 +312,12 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         if team:
             self._team(team).branch_tips[branch] = new_sha
         if rt is not None:
-            rt.append(
-                "git",
-                "git.landed",
-                {"branch": branch, "commit": commit or new_sha, "tip": new_sha, "old_tip": prev_tip, "by": by},
-                key=key or f"#land-adv:{branch}:{new_sha[:12]}:{time.monotonic_ns()}",
-                on=on_seq,
-                team=team,
-            )
+            self._emit_landed(rt, branch, commit or new_sha, new_sha, prev_tip, by, key=key or f"#land-adv:{branch}:{new_sha[:12]}:{time.monotonic_ns()}", on=on_seq, team=team)
         return new_sha
 
     def set_branch_tip(
-        self,
-        branch: str,
-        new_sha: str,
-        *,
-        team: str | None = None,
-        reset_agent_heads: bool = False,
-        rt: Any = None,
-        by: str = "git",
-        key: str | None = None,
+        self, branch: str, new_sha: str, *, team: str | None = None, reset_agent_heads: bool = False,
+        rt: Any = None, by: str = "git", key: str | None = None,
     ) -> str:
         """Force-point `refs/heads/<branch>` (and optionally team agent heads) to `new_sha` under lock."""
         if not SHA_RE.match(new_sha) or self._rev_parse(new_sha) is None:
@@ -369,13 +334,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         if team:
             self._team(team).branch_tips[branch] = new_sha
         if rt is not None:
-            rt.append(
-                "git",
-                "git.landed",
-                {"branch": branch, "commit": new_sha, "tip": new_sha, "old_tip": prev_tip, "by": by},
-                key=key or f"#land-set:{branch}:{new_sha[:12]}:{time.monotonic_ns()}",
-                team=team,
-            )
+            self._emit_landed(rt, branch, new_sha, new_sha, prev_tip, by, key=key or f"#land-set:{branch}:{new_sha[:12]}:{time.monotonic_ns()}", team=team)
         return new_sha
 
     def record_push(self, rt: Any, agent: str, sha: str, ref: str, nbytes: int = 0) -> Event:
@@ -395,27 +354,6 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         if p.returncode == 0 and lines:
             return lines[0].split()[0], []
         return None, sorted({ln for ln in lines[1:] if not ln.startswith("CONFLICT")})
-
-    async def _run_verify_cmd(self, tree_sha: str) -> tuple[bool, str]:
-        assert self.verify_cmd is not None
-        if self.verify_fn is not None:
-            res = self.verify_fn(self.store_path, tree_sha, self.verify_cmd, self.verify_timeout)
-            return await res if inspect.isawaitable(res) else res
-        from swarmory.sandboxes import make_sandbox
-        from swarmory.verifier import verify_cmd_commit
-
-        kw: dict[str, Any] = {}
-        if self._sandbox_kind != "local":
-            kw["sandbox_cfg"] = self._sandbox_cfg
-            if self._task_dir is not None:
-                kw["task_dir"] = self._task_dir
-        sb = make_sandbox(self._sandbox_kind, **kw)
-        try:
-            res = await verify_cmd_commit(self.store_path, tree_sha, self.verify_cmd, sandbox=sb, timeout=self.verify_timeout)
-            return res.ok, (res.stdout or res.error or "")[-1000:]
-        finally:
-            if callable(getattr(sb, "close", None)):
-                sb.close()
 
     def _prepare_land(self, branch: str, commit: str) -> tuple[str, Any]:
         with self._branch_locks[branch]:
@@ -460,16 +398,20 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
                 tip, reason, conflicts = payload
                 return self._emit_conflict(rt, ev, branch, commit, tip, reason, conflicts)
             if status == "noop":
-                return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": payload, "old_tip": payload, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
+                return self._emit_landed(rt, branch, commit, payload, payload, ev.by, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
             old_tip, base, tree_sha = payload
             if self.verify_cmd:
-                ok, verify_out = await self._run_verify_cmd(tree_sha)
-                if not ok:
-                    return self._emit_conflict(rt, ev, branch, commit, old_tip, "verify_failed", verify_output=verify_out)
+                from swarmory.verifier import verify_cmd_commit
+                vres = await verify_cmd_commit(
+                    self.store_path, tree_sha, self.verify_cmd,
+                    sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg, task_dir=self._task_dir, timeout=self.verify_timeout,
+                )
+                if not vres.ok:
+                    return self._emit_conflict(rt, ev, branch, commit, old_tip, "verify_failed", verify_output=(vres.stdout or vres.error or "")[-1000:])
             new_sha = await asyncio.to_thread(self._finalize_land, branch, old_tip, base, tree_sha, commit, message, ev.by)
             if new_sha is None:
                 continue
-            return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": new_sha, "old_tip": old_tip, "by": ev.by}, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
+            return self._emit_landed(rt, branch, commit, new_sha, old_tip, ev.by, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
 
         return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
@@ -576,8 +518,7 @@ class GitExtension(TeamScopedExtension[_TeamGitState]):
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
         self._task_dir = Path(config["task_dir"]).resolve() if config.get("task_dir") else None
         await asyncio.to_thread(self.init_store, folder, seed_path=seed, bundle_path=bundle, teams=teams_cfg)
-        self._loop = asyncio.get_running_loop()
-        sync_rt.bind_service_loop(self._loop, rt)
+        sync_rt.bind_service_loop(asyncio.get_running_loop(), rt)
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         self._land_queue = asyncio.Queue()
         for seq in sorted(self._unsettled_lands):

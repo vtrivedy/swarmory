@@ -142,12 +142,9 @@ def test_event_log_wal_durability_backup_and_jsonl(tmp_path: Path):
         with pytest.raises(KeyMismatch):
             log.append("a-0", "a.ping.say", {"n": 999}, key="k-0-0", team="default")
 
-        bkp = tmp_path / "backups" / "events.sqlite"
-        log.backup_to(bkp)
-        assert bkp.is_file() and not bkp.with_name("events.sqlite.tmp").exists()
-        with closing(EventLog(bkp, lock_path=tmp_path / "backups" / "restore.lock")) as restored:
-            evs, cur, more = restored.query_topics(("team:default",), after=0, limit=50)
-            assert restored.last_seq() == 160 and len(evs) == 50 and cur == 50 and more is True and evs[0].meta == {"seen_cursor": 0}
+        with closing(EventLog(tmp_path / "events.sqlite", read_only=True)) as ro_log:
+            evs, cur, more = ro_log.query_topics(("team:default",), after=0, limit=50)
+            assert ro_log.last_seq() == 160 and len(evs) == 50 and cur == 50 and more is True and evs[0].meta == {"seen_cursor": 0}
 
         jl = tmp_path / "export.jsonl"
         assert log.export_jsonl(jl) == 160
@@ -215,12 +212,25 @@ def test_budgets_holds_ttl_overbudget_winddown_and_custom_axes(tmp_path: Path, o
     unp = rt.internal_charge({"call_id": "u1", "agent": "a1", "model": "claude-future", "usd": None, "unpriced": True, "tokens": 500})
     assert unp["usd"] is None and unp["unpriced"] is True and rt.status()["unpriced"] == 1
     rt.internal_charge({"call_id": "c-92", "agent": "a1", "usd": 0.92, "tokens": 100})
+    # Short run (60s): threshold is min(180, 60*0.2)=12s, so tick 1 at t=0 warns on budget only (not wall)
     rt.step_tick()
     wind = [e for e in rt.log.iter_events() if e.kind == "sys.winddown"]
-    assert {"wall", "budget"} == {e.body["reason"] for e in wind}
-    # Second tick does not re-emit winddown
+    assert {e.body["reason"] for e in wind} == {"budget"}
+    # Once 50s elapsed (10s <= 12s left), wall winddown fires once and never repeats
+    rt.started_at -= 50.0
+    rt.step_tick()
+    wind = [e for e in rt.log.iter_events() if e.kind == "sys.winddown"]
+    assert {e.body["reason"] for e in wind} == {"wall", "budget"}
     rt.step_tick()
     assert len([e for e in rt.log.iter_events() if e.kind == "sys.winddown"]) == 2
+    # Long run (1200s): threshold caps at 180s
+    rt_long = open_rt(tmp_path / "long_wd", _cfg(budget={"seconds": 1200}))
+    rt_long.started_at -= 990.0
+    rt_long.step_tick()
+    assert not any(e.kind == "sys.winddown" for e in rt_long.log.iter_events())
+    rt_long.started_at -= 40.0
+    rt_long.step_tick()
+    assert [e.body["reason"] for e in rt_long.log.iter_events() if e.kind == "sys.winddown"] == ["wall"]
 
     rt.internal_charge({"call_id": "c-cap", "agent": "a1", "usd": 0.15, "tokens": 100})
     assert rt.deliver("a1", after=0)["status"] == "budget_spent"
@@ -324,10 +334,10 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
 
 @pytest.mark.asyncio
 async def test_async_server_endpoints_longpoll_on_commit_and_auth(tmp_path: Path, open_rt):
-    svc, bkp = ServiceTestExt(fail_stop=True), tmp_path / "bkp"
+    svc = ServiceTestExt(fail_stop=True)
     cfg = _cfg(agents=[{"name": "a1", "team": "default", "model": "claude-opus-4-6"}, {"name": "a2", "team": "default", "model": "gpt-5.4"}, {"name": "a3", "team": "default"}], budget={"usd": 0.50}, no_web=True)
     rt = open_rt(tmp_path / "run", cfg, extensions=[PingExt(), svc])
-    app = create_app(rt, backup_dir=bkp, backup_interval=60.0)
+    app = create_app(rt)
     async with app.router.lifespan_context(app):
         assert svc.started is True
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
@@ -351,7 +361,7 @@ async def test_async_server_endpoints_longpoll_on_commit_and_auth(tmp_path: Path
             assert (await c.get("/state/overview", headers=h2)).json()["sections"]["ping"]["count"] == 2 and (await c.get("/state/ping", headers=h2)).json()["count"] == 2
 
             boot_resp = (await c.post("/internal/boot", headers=h_px, json={})).json()
-            assert boot_resp["run_id"] == "test-run" and boot_resp["no_web"] is True and boot_resp["proxy_policy"] == {"no_hosted_tools": True}
+            assert boot_resp["run_id"] == "test-run" and boot_resp["no_web"] is True and "proxy_policy" not in boot_resp
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c1", "est_usd": 0.2, "model": "claude-haiku-4-5"})).status_code == 200
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})).status_code == 403
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-big", "est_usd": 5.0, "model": "claude-opus-4-6"})).status_code == 402
@@ -367,7 +377,7 @@ async def test_async_server_endpoints_longpoll_on_commit_and_auth(tmp_path: Path
             assert (await c.get("/deliver?after=0", headers=_hdr("bad-token"))).status_code in (401, 403)
             for payload in ({"action": "add", "key": "op-add", "agent": {"name": "a4", "team": "default"}}, {"action": "budget", "key": "op-bg", "scope": "run", "limits": {"usd": 20.0}}, {"action": "remove", "key": "op-rm", "agent": "a4"}):
                 assert (await c.post("/op", headers=h_op, json=payload)).status_code == 200
-    assert svc.stopped_reason == "shutdown" and (bkp / "events.sqlite").is_file()
+    assert svc.stopped_reason == "shutdown"
 
 
 def test_read_only_runtime_and_replay_determinism(tmp_path: Path, open_rt):
@@ -475,3 +485,78 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
     guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension(), PingExt()])
     assert "channels.create" in guide and "focused workstream" in guide
     assert "swarmory act ping.say" in guide and "--text" in guide
+
+
+@pytest.mark.asyncio
+async def test_p0_stop_flushes_commits_multiteam_all_wakeup_meter_locks_and_transitive_needs(tmp_path: Path, open_rt, monkeypatch):
+    from swarmory.reader import fold_run_state
+
+    # 1. apply_op("stop") awaits flush_commits() before running on_stop()
+    order: list[str] = []
+
+    class SlowCommitExt(BaseExtension):
+        name = "slow"
+        async def on_commit(self, events, srt):
+            if any(e.kind == "a.ping.say" for e in events):
+                await asyncio.sleep(0.05)
+                order.append("commit_done")
+        async def on_stop(self, srt, reason):
+            order.append(f"stop:{reason}")
+
+    rt_s = open_rt(tmp_path / "stop-race", _cfg(), extensions=[PingExt(), SlowCommitExt()])
+    app_s = create_app(rt_s)
+    async with app_s.router.lifespan_context(app_s):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_s), base_url="http://test") as c:
+            assert (await c.post("/act", headers=_hdr(rt_s.agent_token("a1")), json={"action": "ping.say", "key": "k1", "body": {"text": "hi"}})).status_code == 200
+            assert (await c.post("/op", headers=_hdr(rt_s.op_token), json={"action": "stop", "key": "st1", "reason": "done"})).status_code == 200
+    assert order == ["commit_done", "stop:done"]
+
+    # 2. Multi-team long-poll wakes immediately on broadcast "all" op.steer
+    mt_cfg = _cfg(agents=[{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}], teams=[{"name": "red"}, {"name": "blue"}])
+    rt_mt = open_rt(tmp_path / "mt-wake", mt_cfg, extensions=[PingExt()])
+    app_mt = create_app(rt_mt)
+    async with app_mt.router.lifespan_context(app_mt):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_mt), base_url="http://test") as c:
+            poll = asyncio.create_task(c.get("/deliver?after=0&wait=5", headers=_hdr(rt_mt.agent_token("r1"))))
+            await asyncio.sleep(0.03)
+            t0 = time.monotonic()
+            assert (await c.post("/op", headers=_hdr(rt_mt.op_token), json={"action": "steer", "key": "st-all", "text": "wrap up"})).status_code == 200
+            resp = await poll
+            assert (time.monotonic() - t0) < 1.0 and any(e["kind"] == "op.steer" for e in resp.json()["events"])
+
+    # 3. Concurrent InProcessMeter calls under Runtime.lock alongside live op.add/turn_end
+    rt_c = open_rt(tmp_path / "meter-lock", _cfg(budget={"usd": 100.0}))
+    tok_a1 = rt_c.proxy_token("a1")
+
+    def _meter_worker(idx: int) -> None:
+        rt_c.internal_boot({})
+        rt_c.internal_hold({"token": tok_a1, "call_id": f"c-{idx}", "est_usd": 0.01})
+        rt_c.internal_charge({"call_id": f"c-{idx}", "agent": "a1", "usd": 0.005, "tokens": 10})
+        if idx % 5 == 0:
+            rt_c.internal_pause({"agent": "a2", "seconds": 0.01, "reason": "429", "key": f"p-{idx}"})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_meter_worker, i) for i in range(20)]
+        for j in range(5):
+            rt_c.op({"action": "add", "key": f"add-{j}", "agent": {"name": f"dyn-{j}", "team": "default"}})
+            rt_c.turn_end("a1", {"turn": j + 1})
+        for f in futs:
+            f.result()
+    assert rt_c.budgets.spent_of("agent/a1", "tokens") == 200
+
+    # 4. Offline replay drops transitive dependents C -> B -> A when A is untrusted
+    class ExtB(BaseExtension):
+        name, needs = "ext_b", ("ext_a",)
+    class ExtC(BaseExtension):
+        name, needs = "ext_c", ("ext_b",)
+
+    ext_a_file = tmp_path / "ext_a.py"
+    ext_a_file.write_text("from swarmory.core import BaseExtension\nclass ExtA(BaseExtension):\n    name = 'ext_a'\n", encoding="utf-8")
+    tr_dir = tmp_path / "trans-needs"
+    tr_cfg = {**_cfg(), "extension": [{"use": f"{ext_a_file}:ExtA"}, {"use": "ext_b"}, {"use": "ext_c"}]}
+    with closing(Runtime(tr_dir, tr_cfg, _secrets(), extensions=[])):
+        pass
+    (tr_dir / "config.json").write_text(json.dumps(tr_cfg), encoding="utf-8")
+    monkeypatch.setattr("swarmory.reader.get_extensions_registry", lambda: {"ext_b": ExtB, "ext_c": ExtC})
+    folded = fold_run_state(tr_dir, trust_extensions=False)
+    assert "ext_b" not in folded["sections"] and "ext_c" not in folded["sections"]

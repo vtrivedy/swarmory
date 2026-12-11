@@ -10,7 +10,6 @@ from .view import (
     RunView,
     TeamScopedExtension,
     agents_in_team,
-    schedule_on_loop,
     scope_team,
     snapshot_teams,
     unwrap_runtime,
@@ -40,5 +39,4 @@ __all__ = [
     "agents_in_team",
     "snapshot_teams",
     "unwrap_runtime",
-    "schedule_on_loop",
 ]

@@ -1,7 +1,6 @@
-"""Shared bare-git subprocess helpers (tree inspection, validation, commit creation, extraction, ref hashing)."""
+"""Shared bare-git subprocess helpers (tree inspection, validation, commit creation, extraction)."""
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -166,22 +165,6 @@ def extract_tree_to_dir(repo: Path, tree_ish: str, dest: Path) -> None:
             raise RuntimeError(f"git archive {tree_ish}: {err_f.read().decode(errors='replace').strip()}")
         if tar_exc is not None:
             raise tar_exc
-
-
-def git_refs_hash(store_git: Path) -> str | None:
-    """Return a SHA-256 hex digest over all refs in bare `store_git`, or None on error."""
-    try:
-        proc = subprocess.run(
-            ["git", "--git-dir", str(store_git), "for-each-ref"],
-            capture_output=True,
-            timeout=10.0,
-            env={**os.environ, **GIT_ENV},
-        )
-        if proc.returncode == 0:
-            return hashlib.sha256(proc.stdout).hexdigest()
-    except Exception:
-        pass
-    return None
 
 
 def read_git_blob_checked(

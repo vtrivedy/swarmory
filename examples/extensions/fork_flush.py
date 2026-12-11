@@ -459,7 +459,7 @@ class ForkFlushExtension(BaseExtension):
         )
         prompt = "\n\n".join(sections)
 
-        model = self.judge_model or _pick_judge_model(rt.agents) or "gpt-6-luna"
+        model = self.judge_model or _pick_judge_model(rt.agents) or "claude-haiku-4-5"
         try:
             if self._llm_select_fn is not None:
                 res = self._llm_select_fn(labeled, brief, self.rubric)

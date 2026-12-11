@@ -426,7 +426,6 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._explicit_attempts: dict[str, bool] = {}
         self._seq_to_job: dict[int, tuple[str, str]] = {}
-        self._pending_jobs: list[tuple[str, str]] = []
         self._harbor_proc: subprocess.Popen[Any] | None = None
         self._managed_harbor_url: str | None = None
         self._harbor_lock: asyncio.Lock | None = None

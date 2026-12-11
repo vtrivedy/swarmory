@@ -5,6 +5,7 @@ import asyncio
 from collections import defaultdict
 import contextlib
 import inspect
+import os
 from pathlib import Path
 import threading
 import time
@@ -76,11 +77,11 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._sync_rt: Any = None
         self._git_ext: Any = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[tuple[str, str]] | None = None
         self._worker_task: asyncio.Task[Any] | None = None
         self._seq_to_attempt: dict[int, tuple[str, str]] = {}
         self._sandbox_kind: str = "local"
+        self._sandbox_cfg: dict[str, Any] | None = None
         self._sha_results: dict[str, VerifyResult] = {}
         self._sha_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.actions: dict[str, dict[str, Any]] = (
@@ -145,7 +146,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                 res = await verify_commit(self.task_dir, store_path, commit_sha, env_kind=self._effective_verifier_env(), metric=self.metric, timeout=self.timeout)
             elif self.verify_cmd:
                 tree_sha = str(await asyncio.to_thread(run_git, store_path, "rev-parse", f"{commit_sha}^{{tree}}"))
-                res = await verify_cmd_commit(store_path, tree_sha, self.verify_cmd, timeout=self.timeout or 60.0)
+                res = await verify_cmd_commit(
+                    store_path, tree_sha, self.verify_cmd,
+                    sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg, task_dir=self.task_dir, timeout=self.timeout or 60.0,
+                )
             else:
                 return VerifyResult(ok=False, reward=None, rewards={}, error="no verifier configured")
             if res.error is None:
@@ -354,10 +358,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         config = getattr(rt, "config", self._sync_rt.config) or {}
         if self.task_dir is None and config.get("task_dir"):
             self.task_dir = Path(config["task_dir"]).resolve()
-        self._sandbox_kind = str(config.get("sandbox_kind") or "local")
+        self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
+        self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
         self._git_ext = self._sync_rt.exts.by_name.get("git")
-        self._loop = asyncio.get_running_loop()
-        self._sync_rt.bind_service_loop(self._loop, rt)
+        self._sync_rt.bind_service_loop(asyncio.get_running_loop(), rt)
         self._queue = asyncio.Queue()
         for team_key, st in self._teams.items():
             for aid in st.attempts:

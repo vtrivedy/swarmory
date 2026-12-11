@@ -1,7 +1,7 @@
 """Unified async Starlette/Uvicorn server shell wrapping pure sync Runtime."""
 import asyncio
 from contextlib import asynccontextmanager
-import hmac, inspect, json, logging, shutil, sqlite3, time
+import hmac, inspect, json, logging, time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -72,12 +72,10 @@ def _err(st: int, k: str, d: str) -> JSONResponse:
 class ServerRuntime:
     """Async shell context passed to ServiceExtension hooks and route handlers."""
 
-    def __init__(self, runtime: Runtime, *, backup_dir: Path | None = None, backup_interval: float = 45.0,
-                 op_callback: Callable[[Any], Any] | None = None, on_backup: Callable[[Path], Any] | None = None):
+    def __init__(self, runtime: Runtime, *, op_callback: Callable[[Any], Any] | None = None):
         self.rt = self.runtime = runtime
         self.folder, self.config, self.proxy_auth = runtime.folder, runtime.config, runtime.proxy_auth
-        self.hub, self.backup_dir, self.backup_interval = WakeupHub(), (Path(backup_dir) if backup_dir else None), float(backup_interval)
-        self.op_callback, self.on_backup = op_callback, on_backup
+        self.hub, self.op_callback = WakeupHub(), op_callback
         self.traces_dir = self.folder / "traces"
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
@@ -106,31 +104,6 @@ class ServerRuntime:
             raise Refusal("unauthorized", "missing token", 403)
         return None if (hmac.compare_digest(tok, self.rt.view_token) or hmac.compare_digest(tok, self.rt.op_token)) else self.rt.verify_agent_token(tok)
 
-    def backup_now(self) -> Path | None:
-        if not self.backup_dir:
-            return None
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
-        dest = self.rt.backup_to(self.backup_dir / "events.sqlite")
-        for fn in ("config.json", "instruction.md"):
-            if (src := self.folder / fn).is_file():
-                shutil.copy2(src, self.backup_dir / fn)
-        if not (self.backup_dir / "config.json").is_file():
-            (self.backup_dir / "config.json").write_text(json.dumps(self.config, indent=2), encoding="utf-8")
-        if self.traces_dir.is_dir():
-            dst_tr = self.backup_dir / "traces"
-            dst_tr.mkdir(parents=True, exist_ok=True)
-            for f in self.traces_dir.iterdir():
-                if f.is_file() and f.name == "traces.sqlite":
-                    tmp = dst_tr / "traces.sqlite.tmp"
-                    with sqlite3.connect(str(f)) as sc, sqlite3.connect(str(tmp)) as dc:
-                        sc.backup(dc)
-                    tmp.replace(dst_tr / "traces.sqlite")
-                elif f.is_file() and not f.name.endswith(("-wal", "-shm", ".tmp")):
-                    shutil.copy2(f, dst_tr / f.name)
-        if self.on_backup:
-            self.on_backup(self.backup_dir)
-        return dest
-
     async def apply_op(self, body: dict[str, Any]) -> Any:
         ev = self.rt.op(body)
         if self.op_callback is not None:
@@ -147,17 +120,13 @@ class ServerRuntime:
         self._stopped_exts = True
         self.hub.wake_all()
         try:
+            await self.rt.flush_commits()
             for ext in reversed(self.rt.exts.list):
                 if fn := getattr(ext, "on_stop", None):
                     try:
                         await fn(self, reason)
                     except Exception:
                         logger.exception("extension %s on_stop failed", getattr(ext, "name", ext))
-            if self.backup_dir and not self.rt.log._closed:
-                try:
-                    await asyncio.to_thread(self.backup_now)
-                except Exception:
-                    logger.exception("final backup_now failed")
         finally:
             self._stop_done = True
 
@@ -184,22 +153,10 @@ def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
 def create_app(
     runtime: Runtime,
     *,
-    backup_dir: Path | None = None,
-    backup_interval: float = 45.0,
     op_callback: Callable[[Any], Any] | None = None,
-    on_backup: Callable[[Path], Any] | None = None,
     proxy: Any | None = None,
 ) -> Starlette:
-    srt = ServerRuntime(runtime, backup_dir=backup_dir, backup_interval=backup_interval, op_callback=op_callback, on_backup=on_backup)
-
-    async def _backup_loop() -> None:
-        while not runtime.ended:
-            await asyncio.sleep(srt.backup_interval)
-            if srt.backup_dir and not runtime.log._closed:
-                try:
-                    await asyncio.to_thread(srt.backup_now)
-                except Exception:
-                    logger.exception("periodic backup_now failed")
+    srt = ServerRuntime(runtime, op_callback=op_callback)
 
     async def _tick_loop() -> None:
         interval = max(0.05, float(runtime.tick_cfg.get("interval_seconds", 30)))
@@ -220,15 +177,13 @@ def create_app(
         for ext in runtime.exts.list:
             if fn := getattr(ext, "on_start", None):
                 await fn(srt)
-        btask = asyncio.create_task(_backup_loop()) if srt.backup_dir else None
         ttask = asyncio.create_task(_tick_loop()) if runtime.tick_driver == "timer" else None
         try:
             yield
         finally:
-            for task in (ttask, btask):
-                if task is not None:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            if ttask is not None:
+                ttask.cancel()
+                await asyncio.gather(ttask, return_exceptions=True)
             if srt._stop_tasks:
                 await asyncio.gather(*srt._stop_tasks, return_exceptions=True)
             await runtime.flush_commits()
@@ -249,7 +204,7 @@ def create_app(
         info = srt.auth_agent(req)
         agent, tm = info["name"], info["team"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
-        topics, deadline, was_budget_spent, was_wait = ((f"team:{tm}", f"agent:{agent}") if runtime.isolated else ("all", f"team:{tm}", f"agent:{agent}")), time.monotonic() + wait, False, False
+        topics, deadline, was_budget_spent, was_wait = ("all", f"team:{tm}", f"agent:{agent}"), time.monotonic() + wait, False, False
         start_budget = _agent_budget_limits(agent, tm)
         while True:
             evs = srt.hub.capture(topics, agent)
@@ -313,7 +268,7 @@ def create_app(
 
     async def handle_status(req: Request) -> Response:
         ai = srt.auth_view(req)
-        if ai is not None and runtime.isolated:
+        if ai is not None and len(runtime.teams) > 1:
             tm, view = ai["team"], runtime.view(viewer_agent=ai["name"])
             return JSONResponse({
                 "run_id": runtime.config.get("run_id") or runtime.folder.name, "tick": runtime.tick, "ended": runtime.ended, "team": tm,
