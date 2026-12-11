@@ -64,6 +64,6 @@ def explain_event(run_dir: Path, agent: str, seq: int | None = None) -> dict[str
         })
 
     return {
-        "run": run.name, "agent": agent, "team": team, "teams": all_teams, "isolated": len(all_teams) > 1,
+        "run": run.name, "agent": agent, "team": team, "teams": all_teams,
         "seen_up_to": seen_up_to, "checkpoints": len(cursors), "refusals": refusals, "events": out,
     }

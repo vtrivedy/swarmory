@@ -207,7 +207,7 @@ def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):
     seed_app.mkdir()
     (seed_app / "data.txt").write_text("hello\n", encoding="utf-8")
     (seed_app / "swarmory.toml").write_text(
-        'kit = "message-board"\n\n[[extension]]\nuse = "git"\nenabled = false\n\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
+        'kit = "message-board"\n\n[workspace]\nmode = "none"\n\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
         encoding="utf-8",
     )
     parser = build_parser()
@@ -225,7 +225,7 @@ def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):
         launcher_sh = AsyncLauncher(rt_sh, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
         spec_sh = launcher_sh.build_agent_spec(shared_cfg["agents"][0])
         assert spec_sh["env"]["SWARMORY_WORKDIR"] == str(seed_app.resolve())
-        assert spec_sh["env"]["SWARMORY_WORKSPACE_MODE"] == "shared" and spec_sh["env"]["SWARMORY_HAS_GIT"] == "0"
+        assert spec_sh["env"]["SWARMORY_WORKSPACE_MODE"] == "shared" and "SWARMORY_HAS_GIT" not in spec_sh["env"]
 
 
 def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
@@ -526,36 +526,6 @@ async def test_verify_commit_prepares_verifier_dir_for_non_root_user(tmp_path: P
     assert kinds.index("ensure_dirs") < kinds.index("default_user")
     ensured_dirs, ensured_chmod = dict(events_seen)["ensure_dirs"]
     assert ensured_chmod is True and ensured_dirs == ["/logs/verifier"]
-
-    # Also verify fallback mkdir -p && chmod 777 when env has no ensure_dirs()
-    fallback_cmds: list[tuple[str, Any]] = []
-
-    class _FallbackEnv:
-        os = None
-        def __init__(self) -> None:
-            self._default_user: Any = None
-        @property
-        def default_user(self) -> Any:
-            return self._default_user
-        @default_user.setter
-        def default_user(self, val: Any) -> None:
-            self._default_user = val
-            fallback_cmds.append(("default_user", val))
-        async def start(self, force_build: bool = False) -> None:
-            pass
-        async def exec(self, cmd: str, **kw: Any) -> Any:
-            fallback_cmds.append(("exec", (cmd, kw.get("user"))))
-            return SimpleNamespace(return_code=0, stdout="/app\n", stderr="")
-        async def upload_dir(self, src: Path, dst: str) -> None:
-            pass
-        async def stop(self, delete: bool = True) -> None:
-            pass
-
-    res2 = await verify_commit(task_dir, git_ext.store_path, c1, env_factory=lambda **kw: _FallbackEnv())
-    assert res2.ok is True and res2.reward == 1.0
-    mkdir_idx = next(i for i, (k, v) in enumerate(fallback_cmds) if k == "exec" and "chmod 777" in v[0] and v[1] == "root")
-    user_idx = next(i for i, (k, _) in enumerate(fallback_cmds) if k == "default_user")
-    assert mkdir_idx < user_idx
 
 
 @pytest.mark.asyncio

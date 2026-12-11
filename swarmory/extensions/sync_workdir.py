@@ -168,7 +168,7 @@ class SyncWorkdirExtension(BaseExtension):
                 continue
             if str(ev.body.get("branch") or "main") != self.branch:
                 continue
-            if sha := str(ev.body.get("tip") or ev.body.get("commit") or ""):
+            if sha := str(ev.body.get("tip") or ""):
                 self._queue.put_nowait(sha)
 
     async def on_stop(self, rt_or_srv: Any, reason: str) -> None:

@@ -162,7 +162,7 @@ class AgentWorker:
         self.agent = getattr(self.client, "agent", "") or self.env.get("SWARMORY_AGENT") or ""
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
         raw_ws = (self.env.get("SWARMORY_WORKSPACE_MODE") or "").strip().lower()
-        self.workspace_mode = raw_ws if raw_ws in ("git", "shared", "none") else ("git" if _env_bool(self.env, "SWARMORY_HAS_GIT", False) else "none")
+        self.workspace_mode = raw_ws if raw_ws in ("git", "shared", "none") else "none"
         self.has_git = self.workspace_mode == "git"
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
         raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip()

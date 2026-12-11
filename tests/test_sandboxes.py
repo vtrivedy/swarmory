@@ -158,6 +158,9 @@ class _StubHarborEnv:
     async def empty_dirs(self, paths: list[str], chmod: bool = False) -> None:
         self.emptied_dirs.append(list(paths))
 
+    async def ensure_dirs(self, paths: list[str], chmod: bool = False) -> None:
+        pass
+
     @contextlib.contextmanager
     def scoped_output_callback(self, cb: Any):
         prev = self._output_cb
@@ -358,11 +361,9 @@ def test_harbor_sandbox_url_rewrite_extra_hosts_resources_and_dockerfile_cache(t
     df2 = (d2 / "Dockerfile").read_text(encoding="utf-8")
     assert "numpy" in df2 and "@anthropic-ai/claude-code" in df2 and "@openai/codex" in df2
 
-    # Both "antigravity" alias and "agy" install the agy CLI and share the exact same cache key
-    d_ag, n_ag, _, _ = prepare_agent_env_dir(cache, sandbox_cfg={"image": "ubuntu:24.04"}, harnesses=["antigravity"])
+    # "agy" installs the agy CLI cleanly
     d_agy, n_agy, _, _ = prepare_agent_env_dir(cache, sandbox_cfg={"image": "ubuntu:24.04"}, harnesses=["agy"])
-    assert d_ag == d_agy and n_ag == n_agy
-    assert "antigravity.google/cli/install.sh" in (d_ag / "Dockerfile").read_text(encoding="utf-8")
+    assert "antigravity.google/cli/install.sh" in (d_agy / "Dockerfile").read_text(encoding="utf-8")
 
     # Concurrent prepare_agent_env_dir promotions on a fresh cache dir are race-free
     race_cache = tmp_path / "race-cache"
@@ -1189,7 +1190,7 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     (seed_root / "config.json").write_text(json.dumps({
         "run_id": seed_run_id,
         "agents": [{"name": "a1", "team": "default", "harness": "mock"}],
-        "extension": [{"use": "git"}],
+        "workspace": {"mode": "git"},
         "seconds": 5,
     }), encoding="utf-8")
     monkeypatch.setenv("SWARMORY_RUN_ID", seed_run_id)

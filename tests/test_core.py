@@ -290,23 +290,30 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
 
     kit_cfg = load_design({
         "kit": "message-board",
+        "workspace": {"mode": "none"},
         "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
-        "extension": [{"use": "review", "require_review": True}, {"use": "git", "enabled": False}],
+        "extension": [{"use": "review", "require_review": True}],
         "limits": {"max_oauth_agents": 12},
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
     assert uses == ["channels", "issues", "review"] and kit_cfg["workspace"]["mode"] == "none" and kit_cfg["limits"]["max_oauth_agents"] == 12
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
 
-    # Legacy `use = "git"` folds kwargs into `[workspace]` and strips it from extension list; new `[workspace]` modes + agent access validate cleanly.
-    legacy_git = load_design({"extension": [{"use": "git", "default_branch": "dev", "max_push_bytes": 1024}], "agent": [{"name": "a1", "workspace": "read"}]})
-    assert legacy_git["extension"] == [] and legacy_git["workspace"] == {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}
-    assert legacy_git["agents"][0]["workspace"] == "read"
+    # `[workspace]` modes + agent access validate cleanly; legacy `use = "git"` is rejected.
+    git_cfg = load_design({"workspace": {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}, "agent": [{"name": "a1", "workspace": "read"}]})
+    assert git_cfg["extension"] == [] and git_cfg["workspace"] == {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}
+    assert git_cfg["agents"][0]["workspace"] == "read"
     shared_cfg = load_design({"kit": "message-board", "workspace": {"mode": "shared"}, "agent": [{"name": "a1"}]})
     assert shared_cfg["workspace"]["mode"] == "shared" and [e["use"] for e in shared_cfg["extension"]] == ["channels", "issues"]
     none_cfg = load_design({"agent": [{"name": "a1"}]})
     assert none_cfg["workspace"] == {"mode": "none"}
-    for bad_ws in ({"workspace": {"mode": "bogus"}}, {"workspace": "git"}, {"agent": [{"name": "a1", "workspace": "admin"}]}):
+    for bad_ws in (
+        {"workspace": {"mode": "bogus"}},
+        {"workspace": "git"},
+        {"agent": [{"name": "a1", "workspace": "admin"}]},
+        {"extension": [{"use": "git"}]},
+        {"kit": "message-board", "extension": [{"use": "git", "enabled": False}]},
+    ):
         with pytest.raises(ConfigError):
             load_design(bad_ws)
 
@@ -377,7 +384,7 @@ async def test_async_server_endpoints_longpoll_on_commit_and_auth(tmp_path: Path
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c1", "est_usd": 0.2, "model": "claude-haiku-4-5"})).status_code == 200
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-bad", "est_usd": 0.01, "model": "gpt-5.4"})).status_code == 403
             assert (await c.post("/internal/hold", headers=h_px, json={"token": rt.proxy_token("a1"), "call_id": "c-big", "est_usd": 5.0, "model": "claude-opus-4-6"})).status_code == 402
-            assert (await c.post("/internal/charge", headers=h_px, json={"call_id": "c1", "agent": "a1", "model": "claude-opus-4-6", "usd": 0.12, "input": 1000, "output": 200})).json()["tokens"] == 1200
+            assert (await c.post("/internal/charge", headers=h_px, json={"call_id": "c1", "agent": "a1", "model": "claude-opus-4-6", "usd": 0.12, "usage": {"input": 1000, "output": 200}})).json()["tokens"] == 1200
             assert (await c.post("/turn-end", headers=h1, json={"turn": 1, "check_model": True})).json()["status"] == "ok"
             assert (await c.post("/turn-end", headers=h1, json={"turn": 2, "check_model": True})).json()["status"] == "no_model_answer"
             assert (await c.post("/internal/pause", headers=h_px, json={"agent": "a1", "seconds": 0.15, "reason": "429"})).status_code == 200

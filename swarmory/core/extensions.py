@@ -274,12 +274,8 @@ class RunView:
             target = self.viewer_team if self.viewer_team is not None else team
             if self.viewer_team is not None and team is not None and team != self.viewer_team:
                 raise PermissionError(f"team scope: cross-team state read denied for {name}:{team}")
-            for attr in ("state_for", "state_for_team"):
-                fn = getattr(ext, attr, None)
-                if callable(fn):
-                    return fn(target)
-            state_map = getattr(ext, "by_team", None) or getattr(ext, "_state", {})
-            return state_map.get(target)
+            fn = getattr(ext, "state_for", None)
+            return fn(target) if callable(fn) else None
         if self.viewer_team is not None and len(self._rt.teams) > 1:
             raise PermissionError(f"team scope: non-team-scoped extension {name!r} unreadable across teams")
         return ext
@@ -361,7 +357,7 @@ class ExtensionHost:
                 continue
             ref = fn(act, view)
             if ref is not None:
-                refusals.append(ref if isinstance(ref, Refusal) else Refusal(ref[0], ref[1]))
+                refusals.append(ref)
         if not refusals:
             return None
         return min(refusals, key=lambda r: (r.kind, r.text, r.status))

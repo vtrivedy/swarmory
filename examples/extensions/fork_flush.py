@@ -105,7 +105,7 @@ async def _call_proxy_llm(rt: Any, model: str, prompt: str, *, round_num: int, t
             "messages": [{"role": "user", "content": prompt}],
         }
     elif prov == "google":
-        url = f"{proxy_url}/google/v1beta/models/{bare_model}:generateContent"
+        url = f"{proxy_url}/gemini/v1beta/models/{bare_model}:generateContent"
         headers = {"x-goog-api-key": tok, "content-type": "application/json"}
         payload = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],

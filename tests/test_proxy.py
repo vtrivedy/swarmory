@@ -307,12 +307,15 @@ async def test_colocated_inprocess_meter_and_mount_proxy(tmp_path: Path):
             assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.bad"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 403
             # Model mismatch returns 403 via InProcessMeter.
             assert (await c.post("/openai/v1/responses", headers={"authorization": f"Bearer {rt.proxy_token('a1')}"}, json={"model": "gpt-5.4", "input": "hi"})).status_code == 403
-            # Valid Anthropic, OpenAI, and Google/Gemini routes all work in-process.
+            # Valid Anthropic, OpenAI, and Gemini routes all work in-process; legacy route prefixes return 404.
             assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}], "stream": True})).status_code == 200
             assert (await c.post("/openai/v1/responses", headers={"authorization": f"Bearer {rt.proxy_token('a2')}"}, json={"model": "gpt-5.4", "input": "hi"})).status_code == 200
-            assert (await c.post("/google/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": rt.proxy_token("a4")}, json={"contents": [{"parts": [{"text": "hi"}]}]})).status_code == 200
+            assert (await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": rt.proxy_token("a4")}, json={"contents": [{"parts": [{"text": "hi"}]}]})).status_code == 200
+            assert (await c.post("/model/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "legacy"}]})).status_code == 404
+            assert (await c.post("/google/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": rt.proxy_token("a4")}, json={"contents": [{"parts": [{"text": "legacy"}]}]})).status_code == 404
+            assert (await c.post("/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "legacy"}]})).status_code == 404
             # Budget exceeded (0.0205 + 0.00055 + 0.000325 < 0.025, one more Anthropic call pushes over or triggers 402).
-            assert (await c.post("/model/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "again"}], "stream": True})).status_code == 200
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "again"}], "stream": True})).status_code == 200
             r_over = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "over"}]})
             assert r_over.status_code == 402 and r_over.headers.get("x-swarmory-reason") == "budget_exceeded"
         assert len(seen) == 4 and len(rt.budgets.holds) == 0

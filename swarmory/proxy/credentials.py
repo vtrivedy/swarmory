@@ -519,18 +519,18 @@ class Route:
 
 ROUTES: tuple[Route, ...] = (
     Route("openai", "openai", ("openai/",), ("OPENAI_API_KEY",), "SWARMORY_OPENAI_URL", "https://api.openai.com", login_var="CODEX_AUTH_JSON"),
-    Route("google", "gemini", ("gemini/", "google/"), ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "SWARMORY_GEMINI_URL", "https://generativelanguage.googleapis.com"),
-    Route("anthropic", "anthropic", ("anthropic/", ""), ("ANTHROPIC_API_KEY",), "SWARMORY_ANTHROPIC_URL", "https://api.anthropic.com", login_var="CLAUDE_CODE_OAUTH_TOKEN"),
+    Route("google", "gemini", ("gemini/",), ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "SWARMORY_GEMINI_URL", "https://generativelanguage.googleapis.com"),
+    Route("anthropic", "anthropic", ("anthropic/",), ("ANTHROPIC_API_KEY",), "SWARMORY_ANTHROPIC_URL", "https://api.anthropic.com", login_var="CLAUDE_CODE_OAUTH_TOKEN"),
 )
 
 
 def resolve_route(method: str, raw_path: str) -> tuple[Route, bool, str, str, str | None] | None:
-    p = raw_path.strip("/").removeprefix("model/")
+    p = raw_path.strip("/")
     for route in ROUTES:
         for pref in route.prefixes:
-            if pref and not p.startswith(pref):
+            if not p.startswith(pref):
                 continue
-            sub = p[len(pref):] if pref else p
+            sub = p[len(pref):]
             if matched := route.match(method, sub):
                 return route, matched[0], matched[1], sub, matched[2]
     return None

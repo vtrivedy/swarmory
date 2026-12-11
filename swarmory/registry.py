@@ -16,7 +16,7 @@ HARNESSES: dict[str, Any] = {}
 SANDBOXES: dict[str, Any] = {}
 
 _REGISTRIES: tuple[tuple[dict[str, Any], str, str, str], ...] = (
-    (EXTENSIONS, "swarmory.extensions", "EXTENSIONS", "swarmory.extensions"),
+    (EXTENSIONS, "swarmory.extensions", "BUILTIN_EXTENSIONS", "swarmory.extensions"),
     (HARNESSES, "swarmory.harnesses", "BUILTIN_HARNESSES", "swarmory.harnesses"),
     (SANDBOXES, "swarmory.sandboxes", "SANDBOXES", "swarmory.sandboxes"),
 )

@@ -223,7 +223,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
                 "content": str(p.get("body") or ""),
                 "versions": versions,
             })
-        out["_interfaces"] = full_ifaces
+        out["_pages"] = full_ifaces
         return out
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
@@ -238,7 +238,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             return {
                 "count": 0, "facts_count": 0, "attention_count": 0,
                 "pinned": None, "interfaces": [], "facts": [],
-                **({} if compact else {"_interfaces": []}),
+                **({} if compact else {"_pages": []}),
             }
         if len(populated) == 1:
             return self._snapshot_team(populated[0], compact)
@@ -262,7 +262,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
         active_key: str | None = None
         for t in populated:
             pin = by_team[t].get("pinned")
-            for entry in by_team[t].get("_interfaces", ()):
+            for entry in by_team[t].get("_pages", ()):
                 scoped = f"{t}/{entry['slug']}"
                 combined_full.append({**entry, "slug": scoped, "team": t})
                 if active_key is None and pin == entry["slug"]:
@@ -272,5 +272,5 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             "count": len(combined_meta), "facts_count": len(combined_facts), "attention_count": attention,
             "pinned": active_key or (combined_full[0]["slug"] if combined_full else None),
             "interfaces": combined_meta, "facts": combined_facts,
-            "_interfaces": combined_full, "teams": by_team,
+            "_pages": combined_full, "teams": by_team,
         }

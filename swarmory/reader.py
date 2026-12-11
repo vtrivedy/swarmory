@@ -172,7 +172,7 @@ class _MetricsFold(BaseExtension):
             if kind == "a.channels.send":
                 self.counts["messages"] += 1
                 self.speakers.add(ev.by)
-                if ev.to in (None, "all") and not b.get("to") and b.get("channel", "general") == "general":
+                if ev.to in (None, "all") and b.get("channel", "general") == "general":
                     self.counts["broadcasts"] += 1
 
         if kind.endswith(".score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
@@ -219,7 +219,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         limits = {k: dict(v) for k, v in rt.budgets.limits.items()}
         return {
             "run_id": m.run_id, "config_hash": m.config_hash, "tick": rt.tick, "ended": rt.ended, "end_reason": rt.end_reason,
-            "last_seq": last_seq, "isolated": len(rt.teams) > 1, "has_git": (run / "store.git").is_dir(),
+            "last_seq": last_seq, "teams": sorted(rt.teams), "has_git": (run / "store.git").is_dir(),
             "spent": {"usd": rt.budgets.spent_of("run", "usd"), "tokens": int(rt.budgets.spent_of("run", "tokens")), "unpriced": int(rt.budgets.unpriced.get("run", 0))},
             "token_usage": dict(m.token_usage),
             "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary, "sections": sections,

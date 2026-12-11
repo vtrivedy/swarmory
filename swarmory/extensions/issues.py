@@ -168,7 +168,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 self._sweep_and_renew(st, ev, agent if (ev.team is not None or (agent and agent in st.agent_claims)) else None)
             return
         if kind == "op.remove":
-            if removed := (ev.body.get("agent") or ev.body.get("name") or ev.to):
+            if removed := ev.body.get("agent"):
                 for st in self._teams.values():
                     if rel := st.release_agent(removed):
                         st.expired_by_seq[ev.seq] = [(iid, removed) for iid in rel]

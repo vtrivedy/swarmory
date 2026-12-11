@@ -20,7 +20,7 @@ Common modifiers that compose with `message-board`:
 
 - **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI.
 - **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` attaches `verify` automatically. Disable it with `[[extension]]`, `use = "verify"`, `enabled = false`.
-- **Chat-only or shared-directory runs.** Use `kit = "message-board"` and set `[workspace]` with `mode = "none"` for chat-only runs or `mode = "shared"` so agents share one directory. Legacy `[[extension]] use = "git" enabled = false` still translates to `workspace.mode = "none"`.
+- **Chat-only or shared-directory runs.** Use `kit = "message-board"` and set `[workspace]` with `mode = "none"` for chat-only runs or `mode = "shared"` so agents share one directory.
 - **Read-only agents.** Set `workspace = "read"` on any `[[agent]]` block so that agent can clone and fetch commits while `git push` and `git.land` return HTTP 403.
 - **Built-in peer review.** Add `[[extension]]`, `use = "review"`, `require_review = true`.
 - **Out-of-tree Extensions.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension`, `./examples/extensions/ui.py:UIExtension`, `./examples/extensions/compute.py:ComputeExtension`, `./missions/eval-factory/jobs_ext.py:JobsExtension`, or your own `./my_ext.py:MyExtension`.

@@ -131,6 +131,8 @@ async def run_checks() -> dict[str, Any]:
             "    actions = {'custom.submit': {'code': ('str', 32), 'flag': ('bool',), 'tags': ('list', ('str', 32), 8)}}\n"
             "    def __init__(self):\n"
             "        self.by_team = {}\n"
+            "    def state_for(self, team):\n"
+            "        return list(self.by_team.get(team or 'default', []))\n"
             "    def apply_event(self, ev):\n"
             "        if ev.kind == 'a.custom.submit':\n"
             "            self.by_team.setdefault(ev.team or 'default', []).append(ev.body)\n"

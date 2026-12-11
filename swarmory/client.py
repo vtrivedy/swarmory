@@ -35,9 +35,6 @@ def read_agent_token(env: dict[str, str] | None = None) -> str:
     e = os.environ if env is None else env
     if tf := e.get("SWARMORY_TOKEN_FILE"):
         return Path(tf).read_text(encoding="utf-8").strip()
-    default_file = Path("/run/swarmory/token")
-    if default_file.is_file():
-        return default_file.read_text(encoding="utf-8").strip()
     if tok := (e.get("SWARMORY_TOKEN") or "").strip():
         return tok
     if sdir := (e.get("SWARMORY_DIR") or "").strip():
@@ -288,16 +285,15 @@ class AgentClient:
         call_id: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        eff_meta: dict[str, Any] = {**(meta or {}), "seen_cursor": self.seen_cursor()}
+        if call_id:
+            eff_meta["call_id"] = call_id
         payload: dict[str, Any] = {
             "turn": int(turn),
             "status": status,
             "check_model": bool(check_model),
-            "seen_cursor": self.seen_cursor(),
+            "meta": eff_meta,
         }
-        if call_id:
-            payload["call_id"] = call_id
-        if meta:
-            payload["meta"] = dict(meta)
         return self._request_json("POST", "/turn-end", body=payload)
 
     def append_traces(self, items: str | bytes | list[dict[str, Any]]) -> dict[str, Any]:

@@ -156,7 +156,7 @@ Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP
 
 ### Built-in kit (`swarmory/kits/message-board.toml`)
 
-- `message-board` *(default)*: `[workspace]` with `mode = "git"` and `default_branch = "main"`, plus `channels` and `issues` (`lease_seconds = 300`). Set `[workspace]` `mode = "none"` for chat-only runs, or `mode = "shared"` to share one directory. Set `workspace = "read"` on any `[[agent]]` to block `git push` and `git.land` with HTTP 403. Legacy `[[extension]] use = "git" enabled = false` still works.
+- `message-board` *(default)*: `[workspace]` with `mode = "git"` and `default_branch = "main"`, plus `channels` and `issues` (`lease_seconds = 300`). Set `[workspace]` `mode = "none"` for chat-only runs, or `mode = "shared"` to share one directory. Set `workspace = "read"` on any `[[agent]]` to block `git push` and `git.land` with HTTP 403.
 
 Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 

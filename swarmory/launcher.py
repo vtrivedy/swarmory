@@ -85,12 +85,7 @@ def merge_agent_resources(agent: dict[str, Any], overrides: dict[str, Any] | Non
 
 def _config_workspace_mode(cfg: dict[str, Any]) -> str:
     ws = cfg.get("workspace")
-    if isinstance(ws, dict) and ws.get("mode"):
-        return str(ws["mode"])
-    for e in cfg.get("extension") or ():
-        if isinstance(e, dict) and e.get("use") == "git":
-            return "none" if e.get("enabled") is False else "git"
-    return "none"
+    return str(ws["mode"]) if isinstance(ws, dict) and ws.get("mode") else "none"
 
 
 def build_agent_env(
@@ -103,19 +98,17 @@ def build_agent_env(
     proxy_token: str,
     deadline: float,
     workspace_mode: str | None = None,
-    has_git: bool | None = None,
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, str]:
-    ws_mode = workspace_mode if workspace_mode is not None else (("git" if has_git else "none") if has_git is not None else _config_workspace_mode(cfg))
-    git_on = ws_mode == "git"
+    ws_mode = workspace_mode if workspace_mode is not None else _config_workspace_mode(cfg)
     env: dict[str, str] = {
         "SWARMORY_SERVER_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
         "SWARMORY_TOKEN": agent_token, "SWARMORY_PROXY_TOKEN": proxy_token,
         "SWARMORY_AGENT": agent["name"], "SWARMORY_TEAM": agent.get("team", "default"),
         "SWARMORY_BRANCH": agent.get("branch", "main"),
         "SWARMORY_HARNESS": str(agent.get("harness") or ""), "SWARMORY_MODEL": str(agent.get("model") or ""),
-        "SWARMORY_WORKSPACE_MODE": ws_mode, "SWARMORY_HAS_GIT": "1" if git_on else "0",
+        "SWARMORY_WORKSPACE_MODE": ws_mode,
         "SWARMORY_GUIDE": f"{server_url}/guide",
         "SWARMORY_ARGS": json.dumps(agent.get("args") or {}),
         "SWARMORY_RESUME": "0" if agent.get("resume") is False else "1",
@@ -142,7 +135,6 @@ def build_container_agent_spec(
     proxy_token: str,
     deadline: float,
     workspace_mode: str | None = None,
-    has_git: bool | None = None,
     compute_overrides: dict[str, Any] | None = None,
     log_path: Path | None = None,
     reset_to: str | None = None,
@@ -151,7 +143,7 @@ def build_container_agent_spec(
     """Build a container agent spec for HarborSandbox backends."""
     container_env = build_agent_env(
         agent, cfg, server_url=server_url, proxy_url=proxy_url, agent_token=agent_token, proxy_token=proxy_token,
-        deadline=deadline, workspace_mode=workspace_mode, has_git=has_git, reset_to=reset_to, fresh_session=fresh_session,
+        deadline=deadline, workspace_mode=workspace_mode, reset_to=reset_to, fresh_session=fresh_session,
     )
     check_agent_env(container_env)
     spec: dict[str, Any] = {
@@ -358,7 +350,7 @@ class AsyncLauncher:
         self.rt = runtime
         self.sandbox = sandbox
         self.server_url = server_url.rstrip("/")
-        self.proxy_url = (proxy_url or f"{self.server_url}/model").rstrip("/")
+        self.proxy_url = (proxy_url or self.server_url).rstrip("/")
         self.agents_root = Path(agents_root) if agents_root else (self.rt.folder / "agents")
         self.wave_size = max(1, int(wave_size))
         self.wave_concurrency = max(1, int(wave_concurrency))

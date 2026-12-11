@@ -160,11 +160,6 @@ class Runtime:
         if not self.read_only and self.log.last_seq() == 0:
             self._boot()
 
-    @property
-    def isolated(self) -> bool:
-        """True when multiple teams are active (team-scoped views and status)."""
-        return len(self.teams) > 1
-
     def all_actions(self) -> dict[str, dict[str, Any]]:
         """Return combined action specs for workspace and all registered extensions."""
         ws_actions = getattr(self.workspace, "actions", None) or {}
@@ -565,9 +560,6 @@ class Runtime:
                 return {"status": status, "wait_s": 0}
             turn_num = int(req.get("turn", self.turns[agent] + 1))
             meta = dict(req.get("meta") or {})
-            for extra_key in ("seen_cursor", "call_id"):
-                if extra_key in req:
-                    meta[extra_key] = req[extra_key]
             self.append(
                 "core",
                 "sys.turn.end",
@@ -668,7 +660,7 @@ class Runtime:
 
     def internal_hold(self, req: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            info, scope = self._verify_hold_token(str(req.get("token") or req.get("proxy_token") or ""))
+            info, scope = self._verify_hold_token(str(req.get("token") or ""))
             agent, team = info["name"], info["team"]
             no_web = bool(self.config.get("no_web", False))
             if req.get("check_only"):
@@ -711,9 +703,6 @@ class Runtime:
                 raise Refusal("bad_schema", "charge requires call_id and valid agent")
             team = self.agents[agent]["team"]
             usage = dict(req.get("usage") or {})
-            for field_name in ("input", "cached", "written", "written_1h", "output", "reasoning", "web_searches"):
-                if field_name in req:
-                    usage[field_name] = req[field_name]
             if req.get("tokens") is not None:
                 tokens = int(req["tokens"])
             else:
@@ -725,7 +714,7 @@ class Runtime:
             elif req.get("usd") is not None:
                 usd = float(req["usd"])
             else:
-                usd = float(req.get("held_usd") or 0.0)
+                usd = 0.0
 
             body: dict[str, Any] = {
                 "call_id": call_id, "agent": agent, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""),

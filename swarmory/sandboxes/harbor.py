@@ -169,7 +169,7 @@ def _load_env_source(task_dir: Path | None) -> tuple[Path | None, Any, str | Non
         from harbor.models.task.task import Task
 
         task = Task(tdir, disable_verification=True)
-        return task.paths.environment_dir, task.config.environment.model_copy(deep=True), task.config.environment.workdir, getattr(task.config.agent, "user", None)
+        return task.paths.environment_dir, task.config.environment.model_copy(deep=True), task.config.environment.workdir, task.config.agent.user
     env_dir = tdir / "environment"
     if (env_dir / "Dockerfile").is_file() or (env_dir / "docker-compose.yaml").is_file():
         return env_dir, EnvironmentConfig(), None, None
@@ -247,7 +247,7 @@ def prepare_agent_env_dir(
     """Build a content-addressed Harbor environment dir and EnvironmentConfig. Returns (env_dir, env_name, env_cfg, task_workdir)."""
     sb = dict(sandbox_cfg or {})
     needed = tuple(sorted({
-        str(getattr(cls, "name", "") or h)
+        str(h)
         for h in harnesses
         if h and (cls := BUILTIN_HARNESSES.get(str(h))) is not None and (getattr(cls, "install_snippet", "") or "").strip()
     }))

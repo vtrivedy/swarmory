@@ -90,7 +90,7 @@ These live outside `swarmory/extensions/` and load via `<path>:<ClassName>` in `
   - Operator (`op` token): `POST /op`.
   - Viewer (`view` or `op` token, strictly read-only so writes return `403`, blocking git and SQLite calls offloaded via `asyncio.to_thread`): `GET /`, `GET /api/meta`, `GET /api/brief`, `GET /api/summary`, `GET /api/status`, `GET /api/events`, `GET /api/commits`, `GET /api/commit?sha=`, `GET /api/file`, `GET /api/traces`, `GET /api/agent/{agent}/trace`, `GET /api/state/overview`, `GET /api/state/{ext}`.
   - Internal (`proxy_auth` only): `GET|POST /internal/boot`, `POST /internal/hold`, `POST /internal/charge`, `POST /internal/pause`.
-  - Co-located proxy (when mounted locally): `/anthropic/{path:path}`, `/openai/{path:path}`, `/gemini/{path:path}`, `/google/{path:path}`, `/model/{path:path}`, `/v1/{path:path}`.
+  - Co-located proxy (when mounted locally): `/anthropic/{path:path}`, `/openai/{path:path}`, `/gemini/{path:path}`.
 - **`swarmory/traces.py`.** Local JSONL and SQLite full-text trace store (`traces.sqlite`) with transactional append, per-agent quota cache, true `read_only=True` mode for offline viewers, strict path-traversal guard, cross-agent `search()`, chronological `agent_trace()`, and `export_trajectories()`.
 - **`swarmory/reader.py` and `swarmory/viewer/`.** Unified offline state folder (`fold_run_state(run_dir, max_usd=..., trust_extensions=False)`) built directly on `Runtime(..., read_only=True)`. Built-in extensions replay automatically; external extensions replay only when `trust_extensions=True` (otherwise falling back to generic namespace counts). `ViewerState` adds a locked 2.5 s TTL cache, UTF-8-safe patch truncation, and serves `view.html` (or `--ui <html_path>`).
 
@@ -107,8 +107,8 @@ These live outside `swarmory/extensions/` and load via `<path>:<ClassName>` in `
 ## 6. Agent adapters, sandboxes, verifier, CLI, and MCP
 
 - **`swarmory/config.py`, `harnesses/`, `worker.py`, `workspace_client.py`, `client.py`, `gitutil.py`.**
-  - `config.py`: strict TOML loader (`load_design`, `load_workspace`, `load_limits`, `load_sandbox`, `expand_kits`, `expand_agents`, `parse_agents_spec`), 96-name pool (`NAMES`), timer-only `[tick]`, `[workspace]`, and `[prices]` support, plus backwards-compatible translation of legacy `[[extension]] use = "git"`.
-  - `harnesses/`: `claude-code`, `codex`, `agy` (alias `antigravity`), and `mock` adapters. Each adapter owns its container `install_snippet` and respects explicit `home=` in `setup()` without modifying global `Path.home()`.
+  - `config.py`: strict TOML loader (`load_design`, `load_workspace`, `load_limits`, `load_sandbox`, `expand_kits`, `expand_agents`, `parse_agents_spec`), 96-name pool (`NAMES`), and timer-only `[tick]`, `[workspace]`, and `[prices]` support.
+  - `harnesses/`: `claude-code`, `codex`, `agy`, and `mock` adapters. Each adapter owns its container `install_snippet` and respects explicit `home=` in `setup()` without modifying global `Path.home()`.
   - `worker.py`, `workspace_client.py`, and `client.py`: stdlib-only `AgentClient` (including `schemas()` for `GET /schemas`). `AgentWorker` delegates git setup to `workspace_client.py` only when `SWARMORY_WORKSPACE_MODE == "git"`, keeps `SWARMORY_TOKEN` out of subprocess env when `SWARMORY_TOKEN_FILE` is set, stores `instruction.md` at `$SWARMORY_DIR/instruction.md`, renders generic extension overview lines from `ext.format_overview()`, streams trace JSONL every 2 s, and preserves sessions across real upstream outages.
   - `gitutil.py`: shared git subprocess helpers (`run_git`, `build_tree`, `commit_tree`, `extract_tree_to_dir`, `validate_land_tree`, `read_git_blob_checked`).
 - **`swarmory/sandboxes/` and `swarmory/verifier.py`.**

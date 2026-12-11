@@ -31,8 +31,6 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
 def _bake_image(modal_mod: Any, apt: tuple[str, ...], pip: Iterable[str], package_dir: Path | None = None) -> Any:
     m, pkg = (modal_mod if modal_mod is not None else __import__("modal")), (Path(package_dir) if package_dir else PACKAGE_DIR)
     img = m.Image.debian_slim(python_version="3.12").apt_install(*apt).pip_install(*pip).add_local_dir(str(pkg), f"{CODE_DIR}/swarmory", copy=True, ignore=["**/__pycache__", "**/*.pyc", "**/*.pyo"])
-    if kits := next((p for p in (pkg.parent / "kits", pkg / "kits") if p.is_dir()), None):
-        img = img.add_local_dir(str(kits), f"{CODE_DIR}/kits", copy=True)
     return img.run_commands(CLI_SHIM_CMD).env({"PYTHONPATH": CODE_DIR})
 
 
@@ -135,7 +133,6 @@ async def _pull_tar(sb: Any, remote_tar: str, out_dir: Path, run_id: str) -> dic
 async def run_coordinator_main() -> None:
     """In-sandbox entrypoint for the ephemeral Modal coordinator + AsyncLauncher."""
     import uvicorn
-    from swarmory.config import normalize_workspace_config
     from swarmory.core import Runtime
     from swarmory.launcher import AsyncLauncher
     from swarmory.registry import load_extensions
@@ -144,7 +141,7 @@ async def run_coordinator_main() -> None:
 
     run_id = os.environ.get("SWARMORY_RUN_ID", "default")
     work_run = Path(os.environ.get("SWARMORY_WORK_DIR", WORK_DIR)) / "runs" / run_id
-    config: dict[str, Any] = normalize_workspace_config({**json.loads((work_run / "config.json").read_text(encoding="utf-8")), "run_id": run_id})
+    config: dict[str, Any] = {**json.loads((work_run / "config.json").read_text(encoding="utf-8")), "run_id": run_id}
     if (work_run / "seed").is_dir(): config["seed_path"] = str(work_run / "seed")
     if (work_run / "task").is_dir():
         config["task_dir"] = str(work_run / "task")

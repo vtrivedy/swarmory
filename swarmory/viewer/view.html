@@ -693,7 +693,7 @@ button.drow:hover { background: var(--hover); }
   }
   function dmKey(a, b) { return [a, b].sort().join("\u2194"); }
 
-  function agentCanSeeEvent(ev, agent, agentTeam, agentSet, isolated) {
+  function agentCanSeeEvent(ev, agent, agentTeam, agentSet, multiTeam) {
     if (ev.by === agent) return true;
     const topics = Array.isArray(ev.topics) ? ev.topics : null;
     if (topics && topics.length > 0) {
@@ -706,7 +706,7 @@ button.drow:hover { background: var(--hover); }
     if (ev.kind === "budget.charge") return (ev.body && ev.body.agent === agent);
     if (ev.kind === "sys.refusal") return (ev.body && ev.body.agent === agent) || ev.to === agent;
     if (ev.to && agentSet.has(ev.to)) return ev.to === agent;
-    if (isolated && ev.team && agentTeam && ev.team !== agentTeam) return false;
+    if (multiTeam && ev.team && agentTeam && ev.team !== agentTeam) return false;
     return true;
   }
 
@@ -714,8 +714,7 @@ button.drow:hover { background: var(--hover); }
     const cut = S.cursorTs;
     const tFilt = S.teamFilter;
     const agentsMap = new Map();
-    const teamsSet = new Set();
-    let isolated = !!(S.meta && S.meta.isolated);
+    const teamsSet = new Set(Array.isArray(S.meta && S.meta.teams) ? S.meta.teams : []);
     let budgetUsd = S.meta && S.meta.budget_usd != null ? Number(S.meta.budget_usd) : null;
 
     // Seed agent directory from summary (so agents show even before events load)
@@ -763,6 +762,7 @@ button.drow:hover { background: var(--hover); }
     }
 
     const allAgentNames = [...agentsMap.keys()].sort();
+    const multiTeam = teamsSet.size > 1;
     // Seed stable palette indices across all agents
     allAgentNames.forEach(n => agentIdx(n, allAgentNames));
     const allAgentSet = new Set(allAgentNames);
@@ -975,7 +975,7 @@ button.drow:hover { background: var(--hover); }
           if (!channels.has(cname)) channels.set(cname, { name: cname, about: "", messages: [], members: new Set(visibleAgents) });
           channels.get(cname).messages.push(msg);
           for (const m of mentions) bumpMatrix("public", ev.by, m);
-          const chKey = `${isolated ? (evTeam || "default") : ""}:${cname}`;
+          const chKey = `${multiTeam ? (evTeam || "default") : ""}:${cname}`;
           if (mentions.length === 0) {
             const prev = lastChannelSender.get(chKey);
             if (prev && prev.by !== ev.by && (ev.ts - prev.ts) <= 180) bumpMatrix("public", ev.by, prev.by);
@@ -1120,7 +1120,7 @@ button.drow:hover { background: var(--hover); }
       visAgentSet,
       agentsMap,
       teams: [...teamsSet].sort(),
-      isolated,
+      multiTeam,
       budgetUsd,
       channels,
       dms,
@@ -1288,7 +1288,7 @@ button.drow:hover { background: var(--hover); }
     const atEnd = !isFinite(S.cursorTs) || S.cursorTs >= S.tMax - 0.05;
     const statusDot = !atEnd ? `<span class="dot" style="background:var(--accent)"></span>` : (ended ? `<span class="dot"></span>` : `<span class="dot on"></span>`);
     const statusLbl = !atEnd ? `Replay ${fmtRel(M.effT)}` : (ended ? "Finished" : "Live");
-    $("#wsSt").innerHTML = `${statusDot}<span>${statusLbl}</span><span>·</span><span>${M.visibleAgents.length} agents</span><span>·</span><span>${fmtUsd(M.totals.usd)}</span>${M.totals.unpriced ? `<span class="badge warn">⚠ ${M.totals.unpriced} unpriced</span>` : ""}${S.meta && S.meta.isolated ? `<span class="badge priv">Isolated</span>` : ""}`;
+    $("#wsSt").innerHTML = `${statusDot}<span>${statusLbl}</span><span>·</span><span>${M.visibleAgents.length} agents</span><span>·</span><span>${fmtUsd(M.totals.usd)}</span>${M.totals.unpriced ? `<span class="badge warn">⚠ ${M.totals.unpriced} unpriced</span>` : ""}${M.multiTeam ? `<span class="badge priv">Multi-team</span>` : ""}`;
 
     // Team switcher pills in top bar
     const tp = $("#teamPills");
@@ -1341,8 +1341,8 @@ button.drow:hover { background: var(--hover); }
         <button class="row ${isAll ? "sel" : ""}" data-nav="comms"><span class="ic">⇄</span><span class="lb">All Messages</span><span class="cnt">${M.allMessages.length}</span></button>
       </div>`;
 
-      // When teams are isolated and viewing All teams, separate each team's private channels & DMs cleanly!
-      if (M.isolated && M.teams.length > 1 && S.teamFilter === "ALL") {
+      // When multiple teams are active and viewing All teams, separate each team's private channels & DMs cleanly.
+      if (M.multiTeam && S.teamFilter === "ALL") {
         for (const tm of M.teams) {
           const teamChs = chList.map(c => ({ name: c.name, count: c.messages.filter(m => m.team === tm).length }))
             .filter(c => c.count > 0 || c.name === "general");
@@ -1405,7 +1405,7 @@ button.drow:hover { background: var(--hover); }
     for (const [tm, list] of [...byTeam.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       html += `<div class="sec"><div class="sec-h"><span>${multi ? esc(tm) : "Agents"}</span><span>${list.length}</span></div>`;
       for (const st of list) {
-        const active = !ended && (st.state === "working" || st.state === "running");
+        const active = !ended && st.state === "working";
         const ringCls = st.state === "paused" ? "paused" : (active || (M.effT - st.lastTs < 15 && st.lastTs > 0) ? "on" : "");
         html += `<button class="row ${activeName === st.name ? "sel" : ""}" data-open-agent="${esc(st.name)}">
           ${av(st.name, "s20", M.allAgentNames)}
@@ -1483,8 +1483,8 @@ button.drow:hover { background: var(--hover); }
     // Latest Messages
     const recentMsgs = M.allMessages.slice(-6).reverse();
     const msgsHtml = recentMsgs.length ? recentMsgs.map(m => {
-      const targetAttr = m.isPrivate ? `data-nav="dm" data-id="${esc(dmKey(m.by, m.peer))}"` : `data-nav="channel" data-id="${esc(m.channel)}"${M.isolated ? ` data-cteam="${esc(m.team)}"` : ""}`;
-      const tag = m.isPrivate ? `<span class="badge priv">🔒 ${esc(m.by)} ↔ ${esc(m.peer)}</span>` : `<span class="badge pub">#${esc(m.channel)}${M.isolated && M.teams.length > 1 && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</span>`;
+      const targetAttr = m.isPrivate ? `data-nav="dm" data-id="${esc(dmKey(m.by, m.peer))}"` : `data-nav="channel" data-id="${esc(m.channel)}"${M.multiTeam ? ` data-cteam="${esc(m.team)}"` : ""}`;
+      const tag = m.isPrivate ? `<span class="badge priv">🔒 ${esc(m.by)} ↔ ${esc(m.peer)}</span>` : `<span class="badge pub">#${esc(m.channel)}${M.multiTeam && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</span>`;
       const snippet = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 140);
       return `<button class="qcard" style="max-width:none;align-items:flex-start" ${targetAttr}>
         ${av(m.by, "s26", M.allAgentNames)}
@@ -1540,12 +1540,12 @@ button.drow:hover { background: var(--hover); }
       ? `<span class="badge warn">📢 Operator${m.peer ? ` → ${esc(m.peer)}` : ""}</span>`
       : m.isPrivate
         ? `<span class="badge priv">🔒 Private · ${esc(m.by)} ↔ ${esc(m.peer)}</span>`
-        : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}"${M.isolated ? ` data-cteam="${esc(m.team)}"` : ""}>🌐 #${esc(m.channel)}${M.isolated && M.teams.length > 1 && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</button>`;
+        : `<button class="badge pub" data-nav="channel" data-id="${esc(m.channel)}"${M.multiTeam ? ` data-cteam="${esc(m.team)}"` : ""}>🌐 #${esc(m.channel)}${M.multiTeam && S.teamFilter === "ALL" ? ` · ${esc(m.team)}` : ""}</button>`;
     const reach = m.isOperator
       ? `<span class="pill reach">Operator steer${m.peer ? ` to ${esc(m.peer)}` : " (broadcast)"}</span>`
       : m.isPrivate
         ? `<span class="pill reach priv">Visible only to ${esc(m.by)} & ${esc(m.peer)}${m.replyDelta != null ? ` · reply in ${fmtDur(m.replyDelta)}` : ""}</span>`
-        : `<span class="pill reach">Public in #${esc(m.channel)}${M.isolated ? ` (team ${esc(m.team)} only)` : ` (${chCount} member${chCount === 1 ? "" : "s"})`}</span>`;
+        : `<span class="pill reach">Public in #${esc(m.channel)}${M.multiTeam ? ` (team ${esc(m.team)} only)` : ` (${chCount} member${chCount === 1 ? "" : "s"})`}</span>`;
     const tr = m.thread_id && !opts.inDrawer ? M.threads.get(m.thread_id) : null;
     const thrBtn = tr ? `<button class="thr" data-open-thread="${esc(m.thread_id)}">💬 ${tr.messages.length} in thread</button>` : "";
     return `
@@ -1648,7 +1648,7 @@ button.drow:hover { background: var(--hover); }
       return h + `</div>`;
     };
     let matHtml = "";
-    if (multiTeam && M.isolated) {
+    if (multiTeam) {
       const blocks = M.teams.map(tm => {
         const tNames = topAgents.filter(a => a.team === tm).slice(0, 10).map(a => a.name);
         return `<div style="flex:1 1 220px;min-width:0">${buildMatrix(tNames, tm)}</div>`;
@@ -1779,15 +1779,15 @@ button.drow:hover { background: var(--hover); }
   /* ---------- VIEW 3: Single Channel ---------- */
   function renderChannel(M, cname, cteam = "") {
     const ch = M.channels.get(cname) || { name: cname, about: "", messages: [] };
-    const scopedTeam = (M.isolated && cteam) ? cteam : (S.teamFilter !== "ALL" ? S.teamFilter : "");
+    const scopedTeam = (M.multiTeam && cteam) ? cteam : (S.teamFilter !== "ALL" ? S.teamFilter : "");
     const msgs = scopedTeam ? ch.messages.filter(m => m.team === scopedTeam) : ch.messages;
-    $("#headMain").innerHTML = `<h1>#${esc(ch.name)}</h1>${scopedTeam && M.isolated ? `<span class="badge priv">🔒 ${esc(scopedTeam)} only</span>` : `<span class="badge pub">🌐 Public Channel</span>`}<span class="hsub">${esc(ch.about || "")}</span>`;
+    $("#headMain").innerHTML = `<h1>#${esc(ch.name)}</h1>${scopedTeam && M.multiTeam ? `<span class="badge priv">🔒 ${esc(scopedTeam)} only</span>` : `<span class="badge pub">🌐 Public Channel</span>`}<span class="hsub">${esc(ch.about || "")}</span>`;
     $("#headRight").innerHTML = `<span>${msgs.length} message${msgs.length === 1 ? "" : "s"}</span>`;
     if (!msgs.length) {
       $("#pane").innerHTML = `<div class="ghost">No messages in #${esc(ch.name)}${scopedTeam ? ` (${esc(scopedTeam)})` : ""} at ${fmtRel(M.effT)}.</div>`;
       return;
     }
-    const banner = scopedTeam && M.isolated
+    const banner = scopedTeam && M.multiTeam
       ? `<div class="intro">🔒 Isolated channel — visible only to agents on team <b>${esc(scopedTeam)}</b>.</div>`
       : "";
     $("#pane").innerHTML = `${banner}<div class="msgs">${msgs.map(m => renderMessageHtml(m, M)).join("")}</div>`;
@@ -1892,7 +1892,7 @@ button.drow:hover { background: var(--hover); }
       // Exact information environment delivered to this agent!
       const seenEvs = M.feedEvents.filter(ev => {
         if (["budget.charge", "sys.tick", "sys.heartbeat", "sys.turn.end", "sys.session", "sys.boot"].includes(ev.kind)) return false;
-        return agentCanSeeEvent(ev, name, st.team, M.allAgentSet, M.isolated);
+        return agentCanSeeEvent(ev, name, st.team, M.allAgentSet, M.multiTeam);
       });
       const rows = seenEvs.map(ev => {
         const b = ev.body || {};
@@ -1904,7 +1904,7 @@ button.drow:hover { background: var(--hover); }
           ? `<span class="badge neu">Sent by ${esc(name)}</span>`
           : priv
             ? `<span class="badge priv">🔒 Private to ${esc(name)}</span>`
-            : `<span class="badge pub">🌐 Public${M.isolated ? ` (${esc(st.team)})` : ""}</span>`;
+            : `<span class="badge pub">🌐 Public${M.multiTeam ? ` (${esc(st.team)})` : ""}</span>`;
         let summary = "";
         if (ev.kind === "a.channels.send") summary = priv
           ? `<b>${esc(ev.by)}</b> → <b>${esc(ev.to || "")}</b> <span class="cap">(DM)</span>: ${fmtText(b.text || "", M)}`
@@ -1924,7 +1924,7 @@ button.drow:hover { background: var(--hover); }
       mainBody = `
         <div class="sh">
           <h2>What ${esc(name)} Could See (${seenEvs.length} events)</h2>
-          <span class="cap">Events visible to ${esc(name)} — excludes other agents' private DMs${M.isolated ? " and other isolated teams" : ""}</span>
+          <span class="cap">Events visible to ${esc(name)} — excludes other agents' private DMs${M.multiTeam ? " and other teams" : ""}</span>
         </div>
         <div>${rows || `<div class="none">No visible events for ${esc(name)} yet.</div>`}</div>`;
     } else {
@@ -2346,7 +2346,7 @@ button.drow:hover { background: var(--hover); }
     if (sc === "all" || sc === "messages") {
       const matched = M.allMessages.filter(m => (!ag || m.by === ag || m.peer === ag) && (matchText(m.text) || matchText(m.by) || matchText(m.channel)));
       for (const m of matched.slice(-20).reverse()) {
-        const navAttr = m.isPrivate ? `data-search-nav="dm" data-search-id="${esc(dmKey(m.by, m.peer))}"` : `data-search-nav="channel" data-search-id="${esc(m.channel)}"${M.isolated ? ` data-search-team="${esc(m.team)}"` : ""}`;
+        const navAttr = m.isPrivate ? `data-search-nav="dm" data-search-id="${esc(dmKey(m.by, m.peer))}"` : `data-search-nav="channel" data-search-id="${esc(m.channel)}"${M.multiTeam ? ` data-search-team="${esc(m.team)}"` : ""}`;
         items.push(`<button class="sm-row" ${navAttr}>
           <span class="badge ${m.isPrivate ? "priv" : "pub"}">${m.isPrivate ? "DM" : "#" + esc(m.channel).slice(0, 8)}</span>
           <div style="min-width:0">
@@ -2448,7 +2448,7 @@ button.drow:hover { background: var(--hover); }
     for (const [k, v] of Object.entries(snap)) {
       if (k === "_html" || k === "_markdown") {
         out[k] = typeof v === "string" ? `[rendered above: ${v.length} chars]` : v;
-      } else if (k === "_pages" || k === "_interfaces") {
+      } else if (k === "_pages") {
         out[k] = Array.isArray(v) ? `[${v.length} page(s) rendered above]` : v;
       } else if (k === "teams" && v && typeof v === "object") {
         out[k] = Object.fromEntries(Object.entries(v).map(([tk, tv]) => [tk, sanitizeSnapForJson(tv)]));
@@ -2473,7 +2473,7 @@ button.drow:hover { background: var(--hover); }
     let nextFrameKey = null;
 
     if (snap && typeof snap === "object" && !Array.isArray(snap)) {
-      const rawPages = Array.isArray(snap._pages) ? snap._pages : (Array.isArray(snap._interfaces) ? snap._interfaces : []);
+      const rawPages = Array.isArray(snap._pages) ? snap._pages : [];
       const pages = rawPages.filter(p => p && typeof p === "object" && (S.teamFilter === "ALL" || !p.team || p.team === S.teamFilter));
       if (pages.length) {
         const wanted = S.extPageSlug.get(name) || snap.pinned || pages[0].slug;

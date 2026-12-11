@@ -115,7 +115,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             await asyncio.sleep(0)
             return {"async": True, "item": params.get("item"), "agents": list(view.agents)}
 
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(AsyncSnapExt())
     with closing(Runtime(tmp_path / "run", {**design, "run_id": "agent-cli", "config_hash": compute_config_hash(design, hashes), "brief": "# Live Brief\nCheck."}, _secrets(), extensions=exts)) as rt:
@@ -186,7 +186,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
 
 @pytest.mark.asyncio
 async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}, {"use": "channels", "allow_dms": True}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "extension": [{"use": "channels", "allow_dms": True}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(VotesExtension())
     run_dir = tmp_path / "run"
@@ -243,7 +243,7 @@ async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
     with closing(Runtime(ro_dir, {**iso, "run_id": "ro-isolate"}, _secrets())) as rt_ro:
         rt_ro.append("sys", "sys.refusal", {"agent": "r1", "action": "issues.claim_next", "kind": "no_ready_issue", "text": "none"}, key="ref1", to="r1", team="red")
         rt_ro.append("sys", "sys.turn.end", {"agent": "r1", "turn": 1, "status": "ok"}, key="te1", team="red")
-        rt_ro.append("proxy", "budget.charge", {"call_id": "u1", "agent": "r1", "usd": None, "unpriced": True, "tokens": 200}, key="u1", team="red")
+        rt_ro.internal_charge({"call_id": "u1", "agent": "r1", "usd": None, "unpriced": True, "tokens": 200})
         rt_ro.append("git", "git.landed", {"branch": "red", "tip": "a1b2c3d4" * 5, "by": "r1"}, key="gl1", team="red")
         rt_ro.append("verify", "verify.score", {"target": "t1", "branch": "red", "score": 0.95, "by": "r1", "landed": True, "tip": "a1b2c3d4" * 5}, key="vs1", team="red")
     (ro_dir / "config.json").write_text(json.dumps({**iso, "run_id": "ro-isolate"}), encoding="utf-8")
@@ -255,10 +255,10 @@ async def test_traces_fts5_and_viewer_custom_ext_and_readonly(tmp_path: Path):
         with closing(ViewerState(run_dir=ro_dir)) as vs_ro:
             assert not (ro_dir / "traces").exists() and vs_ro.traces.search(q="anything")["items"] == []
             sm_ro = vs_ro.summary(force=True)
-            assert sm_ro["isolated"] is True and sm_ro["git_summary"]["tips"]["red"] == "a1b2c3d4" * 5
+            assert sm_ro["teams"] == ["blue", "red"] and "isolated" not in sm_ro and sm_ro["git_summary"]["tips"]["red"] == "a1b2c3d4" * 5
         st = build_status_report(ro_dir)
         assert st["status"] == "healthy" and st["agents"]["r1"]["last_error"] is None and st["agents"]["r1"]["unpriced"] == 1
-        assert explain_event(ro_dir, "r1")["isolated"] is True
+        assert explain_event(ro_dir, "r1")["teams"] == ["blue", "red"]
         assert "events.sqlite" in export_run_bundle(ro_dir, tmp_path / "ro_bundle", fmt="bundle")["files"]
         assert export_run_bundle(ro_dir, tmp_path / "ro_traj.jsonl", fmt="trajectories")["trajectories"] >= 0
         assert (fork_run(ro_dir, 1, tmp_path / "ro_forks") / "events.sqlite").is_file()
@@ -305,7 +305,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
             tip1, fork_seq = git_ext.branch_tip("main"), rt.log.last_seq()
             assert tip1 == sha1
 
-            rt.turn_end("dev2", {"seen_cursor": rt.deliver("dev2", after=0)["cursor"], "call_id": "c2"})
+            rt.turn_end("dev2", {"meta": {"seen_cursor": rt.deliver("dev2", after=0)["cursor"], "call_id": "c2"}})
             rt.append("ext:bench", "bench.score", {"target": "calc", "score": 0.92, "by": "dev1"}, key="#score:1", team="default")
             rt.internal_pause({"agent": "dev2", "seconds": 30.0, "reason": "upstream_429"})
 
@@ -365,7 +365,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
 
 def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
     design_file = tmp_path / "swarmory.toml"
-    design_file.write_text('kit = "message-board"\n[[extension]]\nuse = "git"\nenabled = false\n[budget]\nusd = 12.5\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
+    design_file.write_text('kit = "message-board"\n[workspace]\nmode = "none"\n[budget]\nusd = 12.5\n[[agent]]\nname = "ada"\nharness = "mock"\nmodel = "mock"\n', encoding="utf-8")
     p = build_parser()
     assert prepare_run_config(p.parse_args(["run", "--config", str(design_file), "--out", str(tmp_path / "r1")]))[0]["budget"]["usd"] == pytest.approx(12.5)
     assert "usd" not in (prepare_run_config(p.parse_args(["run", "--config", str(design_file), "--budget", "none", "--out", str(tmp_path / "r2")]))[0].get("budget") or {})
@@ -547,7 +547,7 @@ def test_cli_config_budget_harbor_autodetect_and_seed_stripping(tmp_path: Path):
 
 def test_mcp_stdio_end_to_end(tmp_path: Path):
     runs_dir, run_dir = tmp_path / "runs", tmp_path / "runs" / "mcp-run"
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "team": [{"name": "default"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     with closing(Runtime(run_dir, {**design, "run_id": "mcp-run", "config_hash": compute_config_hash(design, hashes), "brief": "Build MCP test"}, _secrets(), extensions=exts)) as rt:
         _act(rt, "alice", "channels.send", "m1", {"channel": "general", "text": "hello mcp"})
@@ -864,7 +864,7 @@ async def test_regressions_shutdown_order_act_coercion_mcp_jsonl_and_view_workin
     jsonl_run = tmp_path / "jsonl_only"
     jsonl_run.mkdir()
     src_run = tmp_path / "src_for_jsonl"
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "agent": [{"name": "alice"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "agent": [{"name": "alice"}]}, kits_dir=KITS_DIR)
     exts, _ = load_extensions(design["extension"])
     with closing(Runtime(src_run, {**design, "run_id": "jsonl-only"}, _secrets(), extensions=exts)) as rt_src:
         _act(rt_src, "alice", "channels.send", "k1", {"channel": "general", "text": "from jsonl"})

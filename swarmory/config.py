@@ -11,7 +11,7 @@ from swarmory.sandboxes.base import SANDBOX_FORBIDDEN_ENV, check_agent_env, pars
 
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 EXT_SPEC_RE = re.compile(r"^([a-z][a-z0-9_]{0,23}|.+:[A-Za-z_][A-Za-z0-9_]*)\Z")
-RESERVED_EXTS = frozenset({"core", "sys", "budget", "op"})
+RESERVED_EXTS = frozenset({"core", "sys", "budget", "op", "git"})
 RESERVED_AGENT_NAMES = frozenset({
     "all", "channel", "here", "general", "me", "operator", "sys", "judge", "verify", "core", "proxy",
 })
@@ -29,9 +29,7 @@ NAMES: tuple[str, ...] = (
     "bryn", "cleo", "dante", "evie", "felix", "greta", "hadi", "isla",
     "jasmin", "kenji", "lyra", "marco", "neve", "otto", "paloma", "ren",
 )
-_PKG_KITS_DIR = Path(__file__).resolve().parent / "kits"
-_REPO_KITS_DIR = Path(__file__).resolve().parents[1] / "kits"
-KITS_DIR = _PKG_KITS_DIR if _PKG_KITS_DIR.is_dir() else _REPO_KITS_DIR
+KITS_DIR = Path(__file__).resolve().parent / "kits"
 
 
 class ConfigError(ValueError):
@@ -134,27 +132,6 @@ def load_workspace(raw: dict[str, Any] | None = None, *, default_mode: str = "gi
     return out
 
 
-def normalize_workspace_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Fold any legacy `[[extension]] use = 'git'` entries into `cfg['workspace']` in place and return `cfg`."""
-    raw_exts = list(cfg.get("extension") or ())
-    ws = dict(cfg["workspace"]) if isinstance(cfg.get("workspace"), dict) else None
-    clean_exts: list[dict[str, Any]] = []
-    for ex in raw_exts:
-        if isinstance(ex, dict) and ex.get("use") == "git":
-            if ex.get("enabled") is False:
-                ws = {**(ws or {}), "mode": "none"}
-            else:
-                folded = {k: v for k, v in ex.items() if k not in ("use", "enabled")}
-                ws = {"mode": "git", **folded, **(ws or {})}
-            continue
-        clean_exts.append(ex)
-    if "extension" in cfg or clean_exts:
-        cfg["extension"] = clean_exts
-    if ws is not None:
-        cfg["workspace"] = ws
-    return cfg
-
-
 def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate optional `[sandbox]` table and return a canonical dict omitting unset keys."""
     if raw is None:
@@ -246,15 +223,9 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
             merged.append(ex)
     final: list[dict[str, Any]] = []
     disabled_exts: list[str] = []
-    legacy_ws: dict[str, Any] | None = None
     for ex in merged:
-        if isinstance(ex, dict) and ex.get("use") == "git":
-            if ex.get("enabled") is False:
-                legacy_ws = {"mode": "none"}
-                disabled_exts.append("git")
-            else:
-                legacy_ws = {"mode": "git", **{k: v for k, v in ex.items() if k not in ("use", "enabled")}}
-            continue
+        if isinstance(ex, dict) and ex.get("use") in RESERVED_EXTS:
+            raise ConfigError(f"design.extension.use: invalid extension spec {ex.get('use')!r}")
         if isinstance(ex, dict) and ex.get("enabled") is False:
             if isinstance(ex.get("use"), str):
                 disabled_exts.append(ex["use"])
@@ -262,8 +233,6 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         if isinstance(ex, dict) and "enabled" in ex:
             ex = {k: v for k, v in ex.items() if k != "enabled"}
         final.append(ex)
-    if legacy_ws is not None:
-        defaults["legacy_workspace"] = legacy_ws
     if disabled_exts:
         defaults["disabled_extensions"] = sorted(set(disabled_exts))
     return final, defaults
@@ -379,8 +348,6 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     ws_base: dict[str, Any] = {}
     if kit_defaults.get("workspace"):
         ws_base.update(kit_defaults["workspace"])
-    if kit_defaults.get("legacy_workspace"):
-        ws_base.update(kit_defaults["legacy_workspace"])
     if "workspace" in data:
         if not isinstance(data["workspace"], dict):
             raise ConfigError("design.workspace: expected table")

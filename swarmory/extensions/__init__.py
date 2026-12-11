@@ -23,11 +23,8 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
     "sync_workdir": SyncWorkdirExtension,
 }
 
-EXTENSIONS = BUILTIN_EXTENSIONS
-
 __all__ = [
     "BUILTIN_EXTENSIONS",
-    "EXTENSIONS",
     "ChannelsExtension",
     "IssuesExtension",
     "VerifyExtension",

@@ -101,7 +101,7 @@ def test_builtin_extension_registry_is_lean():
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "message-board", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
@@ -693,10 +693,10 @@ def test_ui_example_extension_inline_and_untrusted_fallback(tmp_path: Path):
     (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     # Default trust_extensions=False falls back cleanly to generic namespace stats without executing external .py
     untrusted = fold_run_state(run_dir)["sections"]["ui"]
-    assert untrusted["count"] > 0 and "kinds" in untrusted and "_interfaces" not in untrusted
+    assert untrusted["count"] > 0 and "kinds" in untrusted and "_pages" not in untrusted
     # trust_extensions=True loads the external UIExtension and folds rich state
     trusted = fold_run_state(run_dir, trust_extensions=True)["sections"]["ui"]
-    assert len(trusted["_interfaces"]) == 3 and trusted["facts_count"] == 3 and trusted["attention_count"] == 2
+    assert len(trusted["_pages"]) == 3 and trusted["facts_count"] == 3 and trusted["attention_count"] == 2
 
 
 @pytest.mark.parametrize(("cfg_kw", "body", "expected_kind", "expected_status"), [

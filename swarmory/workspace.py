@@ -105,7 +105,7 @@ _WS_KWARGS = frozenset({
 
 
 def _unwrap_rt(rt: Any) -> Any:
-    return getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+    return getattr(rt, "rt", rt)
 
 
 def _scope_team(view: RunView, requested: str | None = None) -> str | None:
@@ -183,19 +183,14 @@ class Workspace:
         seed_path: str | Path | None = None,
         seed_bundle_path: str | Path | None = None,
     ) -> "Workspace":
-        """Build a `Workspace` from a loaded run config (supporting legacy `extension: [{use: 'git'}]`)."""
+        """Build a `Workspace` from a loaded run config."""
         cfg = config or {}
         ws_cfg = cfg.get("workspace")
         if isinstance(ws_cfg, dict):
             kw = {k: v for k, v in ws_cfg.items() if k in _WS_KWARGS and v is not None}
             kw.setdefault("mode", "git")
         else:
-            legacy = next((e for e in (cfg.get("extension") or ()) if isinstance(e, dict) and e.get("use") == "git"), None)
-            if legacy is not None and legacy.get("enabled") is not False:
-                kw = {k: v for k, v in legacy.items() if k in _WS_KWARGS and v is not None}
-                kw["mode"] = "git"
-            else:
-                kw = {"mode": "none"}
+            kw = {"mode": "none"}
         if seed_path is not None:
             kw["seed_path"] = seed_path
         elif "seed_path" not in kw and cfg.get("seed_path"):

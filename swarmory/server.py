@@ -72,7 +72,7 @@ class ServerRuntime:
     """Async shell context passed to ServiceExtension hooks and route handlers."""
 
     def __init__(self, runtime: Runtime, *, op_callback: Callable[[Any], Any] | None = None):
-        self.rt = self.runtime = runtime
+        self.rt = runtime
         self.folder, self.config, self.proxy_auth = runtime.folder, runtime.config, runtime.proxy_auth
         self.hub, self.op_callback = WakeupHub(), op_callback
         self.traces_dir = self.folder / "traces"

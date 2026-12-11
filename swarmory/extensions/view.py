@@ -44,7 +44,7 @@ def snapshot_teams(
 
 def unwrap_runtime(rt: Any) -> Any:
     """Return the underlying synchronous Runtime from a ServerRuntime or Runtime."""
-    return getattr(rt, "rt", None) or getattr(rt, "runtime", rt)
+    return getattr(rt, "rt", rt)
 
 
 class TeamScopedExtension(BaseExtension, Generic[T]):

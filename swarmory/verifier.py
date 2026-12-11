@@ -77,13 +77,9 @@ def read_harbor_instruction(task_dir: Path | str) -> str:
     p = Path(task_dir).resolve() / "instruction.md"
     if not p.is_file():
         return ""
-    raw = p.read_text(encoding="utf-8", errors="replace")
-    try:
-        from harbor.models.task.task import strip_canary
+    from harbor.models.task.task import strip_canary
 
-        return strip_canary(raw)
-    except ImportError:
-        return raw
+    return strip_canary(p.read_text(encoding="utf-8", errors="replace"))
 
 
 def read_swarmory_metadata(task_dir: Path | str) -> dict[str, Any]:
@@ -165,11 +161,7 @@ def _verifier_network_policy(task_cfg: Any) -> Any:
 
 
 async def _empty_dir(env: Any, target: str) -> None:
-    if hasattr(env, "empty_dirs"):
-        await env.empty_dirs([target], chmod=True)
-    else:
-        q = shlex.quote(target)
-        await env.exec(f"rm -rf -- {q} && mkdir -p -- {q}", user="root", timeout_sec=30)
+    await env.empty_dirs([target], chmod=True)
 
 
 async def _apply_delta_sync(env: Any, store_path: Path, commit_sha: str, workdir: str, remove_paths: list[str], upload_paths: list[str], tmp_root: Path) -> None:
@@ -200,7 +192,7 @@ async def _sync_verifier_workspace(
             await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, full_dir)
         return full_dir
 
-    artifacts = list(getattr(task.config, "artifacts", None) or ()) if is_separate else []
+    artifacts = list(task.config.artifacts or ()) if is_separate else []
     if not is_separate or not artifacts:
         if has_base and (not is_separate or same_base):
             await _apply_delta_sync(env, store_path, commit_sha, wd_clean, remove_paths, upload_paths, tmp_root)
@@ -234,10 +226,7 @@ async def _sync_verifier_workspace(
             else:
                 parent = os.path.dirname(src_clean.rstrip("/"))
                 if parent and parent != src_clean:
-                    if hasattr(env, "ensure_dirs"):
-                        await env.ensure_dirs([parent], chmod=True)
-                    else:
-                        await env.exec(f"mkdir -p -- {shlex.quote(parent)}", user="root", timeout_sec=15)
+                    await env.ensure_dirs([parent], chmod=True)
                 await env.upload_file(cand_path, src_clean)
 
 
@@ -294,7 +283,7 @@ async def verify_commit(
     env_dir = definition.directory if is_separate else task.paths.environment_dir
     env_cfg = (definition.config if is_separate else task.config.environment).model_copy(deep=True)
     skip_tests_upload = bool(definition.bundled_tests) if is_separate else False
-    step_name = task.config.steps[-1].name if (task.paths.discovered_test_path is None and getattr(task.config, "steps", None)) else None
+    step_name = task.config.steps[-1].name if (task.paths.discovered_test_path is None and task.config.steps) else None
     if not skip_tests_upload and task.paths.discovered_test_path is None and step_name is None:
         return VerifyResult(ok=False, reward=None, rewards={}, error="task has no tests/test.sh", seconds=round(time.monotonic() - started, 3))
     workdir = env_cfg.workdir
@@ -323,10 +312,7 @@ async def verify_commit(
         from harbor.models.trial.paths import EnvironmentPaths
 
         ver_dir = str(EnvironmentPaths.for_os(getattr(env, "os", None)).verifier_dir)
-        if hasattr(env, "ensure_dirs"):
-            await env.ensure_dirs([ver_dir], chmod=True)
-        else:
-            await env.exec(f"mkdir -p -- {shlex.quote(ver_dir)} && chmod 777 -- {shlex.quote(ver_dir)}", user="root", timeout_sec=15)
+        await env.ensure_dirs([ver_dir], chmod=True)
         if task.config.verifier.user is not None:
             env.default_user = task.config.verifier.user
         workdir = await _resolve_container_workdir(env, env_dir, workdir)

@@ -28,7 +28,7 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 SAFE_AGENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 DAY_S, MAX_BODY_BYTES, ERROR_SNIPPET_BYTES = 24 * 3600, 32 << 20, 4096
 MAX_CACHED_RUNS, MAX_STREAK_AGENTS, MAX_RECORD_LOCKS = 64, 1024, 256
-PROXY_ROUTE_PREFIXES: tuple[str, ...] = ("/anthropic", "/openai", "/gemini", "/google", "/model", "/v1")
+PROXY_ROUTE_PREFIXES: tuple[str, ...] = ("/anthropic", "/openai", "/gemini")
 
 STRIP_REQ_HEADERS = frozenset({
     "authorization", "x-api-key", "x-goog-api-key", "cookie", "x-swarmory-run", "host",
@@ -336,7 +336,7 @@ class ProxyServer:
     async def _post_charge(self, meter: Meter, payload: dict[str, Any], *, run_id: str | None = None) -> bool:
         if (resp := await self._retry_meter(meter.charge, payload, self.charge_retries)) is None:
             return False
-        usd = resp.get("usd") if resp.get("usd") is not None else (resp.get("body") or {}).get("usd")
+        usd = resp.get("usd")
         if run_id and isinstance(usd, (int, float)) and usd > 0 and (st := self._get_run_state(run_id)):
             u, n = st.avg_usd
             st.avg_usd = (u + float(usd), n + 1)

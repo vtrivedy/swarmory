@@ -118,13 +118,7 @@ class Budgets:
             if body.get("aborted"):
                 return
 
-            raw_scopes = body.get("scopes")
-            if raw_scopes:
-                scopes = tuple(raw_scopes)
-            elif body.get("agent") and ev.team:
-                scopes = scopes_for(body["agent"], ev.team)
-            else:
-                scopes = ()
+            scopes = tuple(body.get("scopes") or ())
 
             is_unpriced = bool(body.get("unpriced") or ("usd" in body and body["usd"] is None))
             if is_unpriced:
@@ -134,7 +128,7 @@ class Budgets:
             elif "usd" in body:
                 usd = float(body["usd"])
             else:
-                usd = float(body.get("held_usd") or 0.0)
+                usd = 0.0
 
             amounts: dict[str, float] = {
                 "usd": usd,

@@ -14,7 +14,6 @@ BUILTIN_HARNESSES: dict[str, type] = {
     "claude-code": ClaudeCodeHarness,
     "codex": CodexHarness,
     "agy": AgyHarness,
-    "antigravity": AgyHarness,
     "mock": MockHarness,
 }
 
@@ -28,7 +27,7 @@ def get_harness(name: str) -> Harness:
 
 
 def harness_install_commands(names: Iterable[str]) -> list[str]:
-    """Return deduplicated container install commands for the given harness names or aliases."""
+    """Return deduplicated container install commands for the given harness names."""
     cmds: list[str] = []
     for name in names:
         cls = BUILTIN_HARNESSES.get(str(name))

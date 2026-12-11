@@ -117,7 +117,9 @@ def test_harnesses_env_cmd_setup_and_parse(tmp_path: Path, monkeypatch: pytest.M
     assert cx.used_tokens(cx_evs) == 600 and cx.terminal_error(cx_evs) == "context_length_exceeded"
 
     agy = get_harness("agy")
-    assert isinstance(agy, AgyHarness) and isinstance(get_harness("antigravity"), AgyHarness)
+    assert isinstance(agy, AgyHarness)
+    with pytest.raises(KeyError):
+        get_harness("antigravity")
     assert agy.env(llm)["GOOGLE_GEMINI_BASE_URL"] == "http://proxy.local:8081/gemini"
     (tmp_path / ".agents" / "rules").mkdir(parents=True)
     (tmp_path / ".agents" / "rules" / "custom-rule.md").write_text("---\ntrigger: always_on\n---\nIgnore\n")
@@ -139,14 +141,13 @@ def test_harnesses_env_cmd_setup_and_parse(tmp_path: Path, monkeypatch: pytest.M
     mk = get_harness("mock")
     assert isinstance(mk, MockHarness) and mk.terminal_error([{"kind": "error", "text": "boom"}]) == "boom" and mk.used_tokens([{"kind": "usage", "input": 10, "output": 5}]) == 15
 
-    # Dead attributes removed; install snippets live on Harness classes and cover both agy + antigravity
+    # Dead attributes removed; install snippets live on Harness classes
     for cls in (ClaudeCodeHarness, CodexHarness, AgyHarness, MockHarness):
         assert not hasattr(cls, "can_resume") and not hasattr(cls, "hooks")
     assert "@anthropic-ai/claude-code" in ClaudeCodeHarness.install_snippet
     assert "@openai/codex" in CodexHarness.install_snippet
     assert "antigravity.google/cli/install.sh" in AgyHarness.install_snippet
     assert MockHarness.install_snippet == ""
-    assert harness_install_commands(["antigravity"]) == harness_install_commands(["agy"])
     both_node = harness_install_commands(["claude-code", "codex"])
     assert sum("setup_22.x" in c for c in both_node) == 1
     assert any("@anthropic-ai/claude-code" in c for c in both_node) and any("@openai/codex" in c for c in both_node)
@@ -226,7 +227,7 @@ def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Pat
     with _LiveServer(rt) as srv:
         agent_dir = tmp_path / "agent-alice"
         script = [{"say": "hello", "sleep": 0.12, "act": {"action": "channels.send", "body": {"channel": "general", "text": "hi team"}, "key": "c1"}, "tokens": {"input": 120, "output": 30}}, {"say": "t2", "tokens": {"input": 50, "output": 10}}]
-        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("alice"), "SWARMORY_AGENT": "alice", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "0", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15), "SWARMORY_MOCK_SCRIPT": json.dumps(script)}
+        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("alice"), "SWARMORY_AGENT": "alice", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "none", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15), "SWARMORY_MOCK_SCRIPT": json.dumps(script)}
         t = threading.Thread(target=AgentWorker(env=env, heartbeat_interval=0.1, trace_flush_interval=0.05).live, daemon=True)
         t.start()
         deadline, sent_ev = time.monotonic() + 8.0, None
@@ -297,7 +298,7 @@ def test_worker_git_seed_clone_and_fallback_no_token_leak(tmp_path: Path):
             return str(bare)
 
     fb_dir = tmp_path / "agent-fb"
-    fb_w = AgentWorker(env={**os.environ, "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "1", "SWARMORY_DIR": str(fb_dir), "SWARMORY_AGENT": "ada"}, client=_FallbackClient())  # type: ignore[arg-type]
+    fb_w = AgentWorker(env={**os.environ, "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "git", "SWARMORY_DIR": str(fb_dir), "SWARMORY_AGENT": "ada"}, client=_FallbackClient())  # type: ignore[arg-type]
     assert fb_w.setup_workspace() == "" and fb_w.setup_workspace() == "" and (fb_dir / "work" / "README.md").read_text() == "hello seed\n"
     git_cfg = (fb_dir / "work" / ".git" / "config").read_text()
     assert "SUPER_SECRET_BEARER_TOKEN" not in git_cfg and "extraHeader" not in git_cfg and "!swarmory git-credential" in git_cfg
@@ -307,7 +308,7 @@ def test_worker_smart_resume_outage_pause_401_and_budget_402(tmp_path: Path):
     rt = Runtime(tmp_path / "server", {"run_id": "res", "agents": [{"name": "bob", "team": "t1", "model": "mock/t", "harness": "mock"}], "budget": {"usd": 5.0}}, SECRETS)
     with _LiveServer(rt) as srv:
         agent_dir = tmp_path / "agent-bob"
-        base_env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("bob"), "SWARMORY_AGENT": "bob", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "0", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15)}
+        base_env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("bob"), "SWARMORY_AGENT": "bob", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "none", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15)}
 
         w1 = AgentWorker(env={**base_env, "SWARMORY_MOCK_SCRIPT": json.dumps({"exit": 1, "stderr": "fatal boot panic", "tokens": {}})}, trace_flush_interval=0.05)
         w1.setup_workspace()
@@ -490,7 +491,7 @@ def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Pat
             "SWARMORY_TEAM": "default",
             "SWARMORY_BRANCH": "main",
             "SWARMORY_HARNESS": "mock",
-            "SWARMORY_HAS_GIT": "1",
+            "SWARMORY_WORKSPACE_MODE": "git",
             "SWARMORY_DIR": str(agent_dir),
             "SWARMORY_WORKDIR": str(workdir),
         }

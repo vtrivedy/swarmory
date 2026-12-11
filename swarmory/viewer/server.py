@@ -165,7 +165,7 @@ class ViewerState:
             "mode": "live", "run_id": st["run_id"], "config_hash": rt.config.get("config_hash", ""), "tick": st["tick"],
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
-            "teams": teams, "isolated": bool(getattr(rt, "isolated", False)),
+            "teams": teams,
             "has_git": self._store_path().is_dir(),
             "git_summary": {
                 "tips": tips,
@@ -179,7 +179,7 @@ class ViewerState:
     def _build_offline_summary(self) -> dict[str, Any]:
         if not has_event_source(self.run_dir):
             return {"mode": "offline", "run_id": self.run_dir.name, "config_hash": "", "tick": 0, "ended": False, "last_seq": 0,
-                    "spent": {"usd": 0.0, "tokens": 0, "unpriced": 0}, "budget_usd": None, "teams": ["default"], "isolated": False,
+                    "spent": {"usd": 0.0, "tokens": 0, "unpriced": 0}, "budget_usd": None, "teams": ["default"],
                     "has_git": (self.run_dir / "store.git").is_dir(),
                     "git_summary": {"tips": {}, "lands": 0, "pushes": 0, "conflicts": 0}, "agents": [], "sections": {}}
         f, now = fold_run_state(self.run_dir, trust_extensions=self.trust_extensions), time.time()
@@ -195,7 +195,7 @@ class ViewerState:
         return {
             "mode": "offline", "run_id": f["run_id"], "config_hash": f["config_hash"], "tick": f["tick"], "ended": f["ended"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
-            "teams": teams, "isolated": f["isolated"], "has_git": f["has_git"],
+            "teams": teams, "has_git": f["has_git"],
             "git_summary": f["git_summary"], "agents": agents_out, "sections": f["sections"],
         }
 
@@ -206,7 +206,7 @@ class ViewerState:
         return {
             "mode": s["mode"], "run_id": s["run_id"], "config_hash": s.get("config_hash", ""), "can_steer": can_steer,
             "ended": s["ended"], "tick": s["tick"], "agents": len(s["agents"]),
-            "teams": s.get("teams", ["default"]), "isolated": bool(s.get("isolated", False)),
+            "teams": s.get("teams", ["default"]),
             "has_git": bool(s.get("has_git", False)), "budget_usd": s.get("budget_usd"),
             "brief_title": _brief_title(self.brief_text()),
         }
