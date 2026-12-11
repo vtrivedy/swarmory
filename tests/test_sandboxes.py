@@ -52,7 +52,6 @@ from swarmory.verifier import (
     read_harbor_instruction,
     read_swarmory_metadata,
     verify_cmd_commit,
-    verify_cmd_commit_sync,
     verify_commit,
 )
 
@@ -577,9 +576,7 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
     to_res = await verify_cmd_commit(git_ext.store_path, f"{cand_sha}^{{tree}}", [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.15)
     assert to_res.ok is False and to_res.reward is None and to_res.error is not None
 
-    # Sync wrapper and consistent custom metric ok thresholds
-    sync_res = await asyncio.to_thread(verify_cmd_commit_sync, git_ext.store_path, f"{cand_sha}^{{tree}}", [sys.executable, "-c", "import keep; assert keep.x == 2"])
-    assert sync_res.ok is True and sync_res.reward == 1.0
+    # Consistent custom metric ok thresholds
     assert evaluate_rewards({"reward": 1.0, "bytes": 42}, metric="bytes") == (True, 42.0, {"reward": 1.0, "bytes": 42.0})
     assert evaluate_rewards({"reward": 0.0, "bytes": 42}, metric="bytes") == (False, 42.0, {"reward": 0.0, "bytes": 42.0})
     assert evaluate_rewards({"reward": 1.0}, metric="bytes") == (False, None, {"reward": 1.0})
@@ -639,9 +636,24 @@ def test_split_disjoint_env_and_preflight(tmp_path: Path):
     assert preflight({"agents": [{"name": "a1", "harness": "claude-code", "model": "claude-haiku-4-5"}]}, env={"ANTHROPIC_API_KEY": "sk-ok"})["agent_count"] == 1
     assert preflight({"agents": [{"name": "v1", "harness": "codex", "model": "vllm/Qwen/Qwen3-Coder-30B", "provider": "vllm"}]}, env={}, upstream_proxy="http://127.0.0.1:8000")["ok"] is True
     assert preflight({"agents": [{"name": "g1", "harness": "agy", "model": "gemini-2.5-pro"}]}, env={"GOOGLE_API_KEY": "goog-key"})["ok"] is True
-    assert preflight({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, env={"CODEX_AUTH_JSON": '{"tokens":{"access_token":"x"}}'}, subscription=True)["ok"] is True
+    assert preflight({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, env={"CODEX_AUTH_JSON": '{"tokens":{"access_token":"x","account_id":"acct-1"}}'}, subscription=True)["ok"] is True
     ten = [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(10)]
-    assert preflight({"agents": ten}, env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok"}, subscription=True, max_containers_proxy=1)["oauth_agents"] == 10
+    assert preflight({"agents": ten}, env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok"}, subscription=True)["oauth_agents"] == 10
+    # Mixed-provider --subscription counts OAuth agents per provider (8 Claude + 4 Gemini, and 8 Claude + 4 Codex both pass).
+    mixed_cg = [
+        *[{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(8)],
+        *[{"name": f"g{i}", "harness": "agy", "model": "gemini-2.5-pro"} for i in range(4)],
+    ]
+    assert preflight({"agents": mixed_cg}, env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok", "GEMINI_API_KEY": "gem-ok"}, subscription=True)["oauth_agents"] == 8
+    mixed_cx = [
+        *[{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(8)],
+        *[{"name": f"x{i}", "harness": "codex", "model": "gpt-5.4"} for i in range(4)],
+    ]
+    assert preflight(
+        {"agents": mixed_cx},
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "oauth-ok", "CODEX_AUTH_JSON": '{"tokens":{"access_token":"x","account_id":"acct-1"}}'},
+        subscription=True,
+    )["oauth_agents"] == 12
     assert preflight({"agents": [{"name": "m1", "harness": "mock"}]}, env={}, sandbox_kind="docker")["sandbox_kind"] == "docker"
 
     # Local sandbox warns on container-only keys and forwards [sandbox].env
@@ -666,8 +678,8 @@ def test_split_disjoint_env_and_preflight(tmp_path: Path):
         ({"agents": [{"name": "a1", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {}}, "ANTHROPIC_API_KEY"),
         ({"agents": [{"name": "a1", "harness": "claude-code", "model": "gpt-5.4"}]}, {"env": {"OPENAI_API_KEY": "sk"}}, "does not support provider"),
         ({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, {"env": {"CODEX_AUTH_JSON": "not-json"}, "subscription": True}, "not valid JSON"),
-        ({"agents": [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(11)]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 1}, "at most 10 agents"),
-        ({"agents": [{"name": "c0", "harness": "claude-code", "model": "claude-sonnet-4-5"}]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True, "max_containers_proxy": 4}, "max_containers=1"),
+        ({"agents": [{"name": "o1", "harness": "codex", "model": "gpt-5.4"}]}, {"env": {"CODEX_AUTH_JSON": '{"OPENAI_API_KEY":"sk-only"}'}, "subscription": True}, "missing tokens.access_token"),
+        ({"agents": [{"name": f"c{i}", "harness": "claude-code", "model": "claude-sonnet-4-5"} for i in range(11)]}, {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "ok"}, "subscription": True}, "at most 10 agents"),
         ({"agents": [{"name": "m1", "harness": "mock"}]}, {"agent_env": {"OPENAI_API_KEY": "sk-leak"}}, "forbidden"),
         ({"agents": [{"name": "../evil", "harness": "mock"}]}, {}, "invalid agent name"),
         ({"agents": [{"name": "m1", "harness": "mock"}]}, {"sandbox_kind": "unknown-backend"}, "unknown sandbox kind"),
@@ -847,11 +859,16 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
         def run_commands(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
         def env(self, *_a: Any, **_kw: Any) -> "_FakeImg": return self
 
+    order_log: list[str] = []
+
     class _FakeProc:
-        def __init__(self, rc: int = 0) -> None:
+        def __init__(self, rc: int = 0, *, label: str | None = None) -> None:
             self._rc = rc
+            self._label = label
             self.stderr = SimpleNamespace(read=lambda: b"")
         def wait(self) -> int:
+            if self._label:
+                order_log.append(f"wait:{self._label}")
             return self._rc
 
     class _FakeSandbox:
@@ -892,7 +909,10 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
                 work.mkdir(parents=True, exist_ok=True)
                 with tarfile.open(in_tar, "r:gz") as tf:
                     tf.extractall(work, filter="data")
+            elif cmd[:3] == ("python3", "-m", "swarmory.sandboxes.modal_cloud") and cmd[3:4] == ("server",):
+                return _FakeProc(0, label="coord_server")
             elif cmd[:3] == ("tar", "-czf", "/tmp/swarmory-export.tar.gz"):
+                order_log.append("exec:tar")
                 work = self.remote_root / "run"
                 (work / "events.sqlite").write_bytes(b"SQLITE_DATA")
                 (work / "traces").mkdir(exist_ok=True)
@@ -950,6 +970,8 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
 
         async def post(self, url: str, **kw: Any) -> Any:
             self.posts.append((url, kw.get("json") or {}))
+            if url.endswith("/op"):
+                order_log.append("post:/op")
             self.stopped = True
             return SimpleNamespace(status_code=200, json=lambda: {"seq": 1}, text="ok")
 
@@ -980,11 +1002,12 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
         env={
             "ANTHROPIC_API_KEY": "sk-ant-1",
             "CLAUDE_CODE_OAUTH_TOKEN": "oauth-claude",
-            "CODEX_AUTH_JSON": '{"tokens":{"access_token":"oauth-codex"}}',
+            "CODEX_AUTH_JSON": '{"tokens":{"access_token":"oauth-codex","account_id":"acct-codex"}}',
             "MODAL_TOKEN_ID": "ak-modal",
             "MODAL_TOKEN_SECRET": "as-modal",
         },
         subscription=True,
+        record_llm=True,
         seconds=30.0,
         poll_interval=0.01,
         modal_mod=_FakeModal,
@@ -1018,22 +1041,87 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
     assert (run_dir / "traces" / "a1.jsonl").is_file()
     assert not (run_dir / "seed").exists() and not (run_dir / "task").exists()
     assert not (run_dir / "live.json").exists()
+    # Coordinator process must cleanly exit (wait) BEFORE tar -czf exports SQLite; record_llm wired to proxy.
+    assert order_log == ["post:/op", "wait:coord_server", "exec:tar"]
+    assert proxy_sec["SWARMORY_RECORD_LLM_DIR"] == "/tmp/swarmory-llm-calls"
     assert coord_sb.terminated is True and proxy_sb.terminated is True
 
-    # Single-sandbox mode (split_proxy=False) creates 1 sandbox exposing ports 8000 and 8001
+    # Single-sandbox mode (split_proxy=False) mounts proxy in-process on single port 8000 (no port 8001).
     created_sandboxes.clear()
     res_single = await run_modal_swarm(
         {"run_id": "modal-single", "agents": [{"name": "a1", "harness": "mock"}]},
         run_dir=tmp_path / "out-single",
         env={"ANTHROPIC_API_KEY": "sk-1"},
         split_proxy=False,
+        record_llm=True,
         seconds=10.0,
         poll_interval=0.01,
         modal_mod=_FakeModal,
         http_client=_FakeHTTP(),
     )
     assert len(created_sandboxes) == 1
-    assert created_sandboxes[0].kw["encrypted_ports"] == [8000, 8001]
+    assert created_sandboxes[0].kw["encrypted_ports"] == [8000]
     assert created_sandboxes[0].kw["secrets"][0]["SWARMORY_EMBED_PROXY"] == "1"
-    assert res_single["proxy_url"].endswith("-8001.modal.test")
+    assert created_sandboxes[0].kw["secrets"][0]["SWARMORY_RECORD_LLM"] == "1"
+    assert res_single["proxy_url"] == res_single["server_url"]
     assert created_sandboxes[0].terminated is True
+
+
+@pytest.mark.asyncio
+async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import uvicorn
+    from swarmory.sandboxes import modal_cloud
+
+    work_dir = tmp_path / "work"
+    run_id = "coord-clean"
+    run_root = work_dir / "runs" / run_id
+    run_root.mkdir(parents=True)
+    (run_root / "config.json").write_text(json.dumps({
+        "run_id": run_id,
+        "agents": [{"name": "a1", "team": "default", "harness": "mock"}],
+        "seconds": 5,
+    }), encoding="utf-8")
+    for k, v in (
+        ("SWARMORY_RUN_ID", run_id), ("SWARMORY_WORK_DIR", str(work_dir)),
+        ("SWARMORY_SECRET", "s"), ("SWARMORY_OP_TOKEN", "op"),
+        ("SWARMORY_VIEW_TOKEN", "v"), ("SWARMORY_PROXY_AUTH", "px"),
+        ("SWARMORY_EMBED_PROXY", "1"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    events_order: list[str] = []
+
+    class _FakeServer:
+        def __init__(self, cfg: Any) -> None:
+            self.cfg = cfg
+            self.started = False
+            self.should_exit = False
+
+        async def serve(self) -> None:
+            app = self.cfg.app
+            async with app.router.lifespan_context(app):
+                assert getattr(app.state, "proxy", None) is not None
+                self.started = True
+                while not self.should_exit:
+                    await asyncio.sleep(0.01)
+                events_order.append("uvicorn_exiting")
+            events_order.append("lifespan_done")
+
+    orig_run = AsyncLauncher.run
+
+    async def _fast_run(self: Any, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        orig_close = self.rt.close
+
+        def _wrapped_close() -> None:
+            events_order.append("rt_close")
+            orig_close()
+
+        self.rt.close = _wrapped_close
+        events_order.append("launcher_done")
+        return {"run_id": run_id, "ended": True, "tick": 0, "exited_clean": [], "restarts": {}}
+
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    monkeypatch.setattr(AsyncLauncher, "run", _fast_run)
+    await modal_cloud.run_coordinator_main()
+    assert events_order == ["launcher_done", "uvicorn_exiting", "lifespan_done", "rt_close"]
+    assert not (run_root / "events.sqlite-wal").exists() or (run_root / "events.sqlite-wal").stat().st_size == 0

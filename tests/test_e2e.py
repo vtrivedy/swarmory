@@ -690,7 +690,10 @@ async def test_e2e_single_server_local_run_custom_ext_coercion_and_offline_repla
         "assert r3['kind'] == 'a.issues.claim_next'\n"
         "r4 = run('act', 'my.record', '--code', '123', '--flag', 'true', '--tags', 'a,b')\n"
         "assert r4['body'] == {'code': '123', 'flag': True, 'tags': ['a', 'b']}\n"
-        "assert (Path(os.environ['SWARMORY_DIR']) / 'schemas.json').is_file()\n",
+        "schemas_file = Path(os.environ['SWARMORY_DIR']) / 'schemas.json'\n"
+        "assert schemas_file.is_file()\n"
+        "cached_schemas = json.loads(schemas_file.read_text(encoding='utf-8'))\n"
+        "assert 'my.record' in cached_schemas and 'channels.send' in cached_schemas\n",
         encoding="utf-8",
     )
     (proj / "swarmory.toml").write_text(
@@ -711,7 +714,7 @@ async def test_e2e_single_server_local_run_custom_ext_coercion_and_offline_repla
     assert len(run_dirs) == 1
     rdir = run_dirs[0]
     cfg_saved = json.loads((rdir / "config.json").read_text(encoding="utf-8"))
-    assert "my.record" in cfg_saved["action_schemas"] and "channels.send" in cfg_saved["action_schemas"]
+    assert "action_schemas" not in cfg_saved
     assert not (rdir / "live.json").exists()
 
     # Offline untrusted replay falls back to generic activity counts; trusted replay restores full custom extension state (Bug 1)
@@ -879,3 +882,36 @@ async def test_regressions_shutdown_order_act_coercion_mcp_jsonl_and_view_workin
 
     # 4. Viewer active ring checks "working" state
     assert 'st.state === "working"' in VIEW_HTML_PATH.read_text(encoding="utf-8")
+
+    # 5. CLI --max-oauth-agents invalid value raises SystemExit (not ValueError), and `read` help lists `review` (not `jobs`)
+    with pytest.raises(SystemExit, match="invalid --max-oauth-agents"):
+        prepare_run_config(build_parser().parse_args(["run", "--agents", "mock:mock=1", "--max-oauth-agents", "abc", "--out", str(tmp_path / "mo-err")]))
+    read_help = build_parser()._subparsers._group_actions[0].choices["read"].format_help()
+    assert "review" in read_help and "jobs" not in read_help
+
+    # 6. MCP swarmory_run schema supports budget="none", max_oauth_agents, strip_agent_docs, and auto-discovers <path>/swarmory.toml
+    run_props = next(t for t in TOOLS if t["name"] == "swarmory_run")["inputSchema"]["properties"]
+    assert run_props["budget"]["type"] == ["number", "string"]
+    assert "max_oauth_agents" in run_props and "strip_agent_docs" in run_props
+    mission = tmp_path / "auto_mission"
+    mission.mkdir()
+    (mission / "swarmory.toml").write_text('kit = "message-board"\n[[agent]]\nname = "a1"\nharness = "mock"\n', encoding="utf-8")
+    captured_cmds: list[list[str]] = []
+
+    class _DoneProc:
+        pid = 4242
+        def poll(self) -> int: return 0
+
+    from unittest.mock import patch
+    with patch("swarmory.mcp.subprocess.Popen", side_effect=lambda cmd, **_kw: (captured_cmds.append(cmd) or _DoneProc())):
+        res = mcp.call_tool("swarmory_run", {
+            "path": str(mission), "budget": "none", "max_oauth_agents": 0,
+            "strip_agent_docs": True, "out": str(tmp_path / "mcp_runs"), "wait_ready_seconds": 0.2,
+        })
+    assert res["pid"] == 4242 and len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert str(mission) in cmd and "--budget" in cmd and cmd[cmd.index("--budget") + 1] == "none"
+    assert "--max-oauth-agents" in cmd and cmd[cmd.index("--max-oauth-agents") + 1] == "0"
+    assert "--strip-agent-docs" in cmd
+    with pytest.raises(ValueError, match="swarmory.toml"):
+        mcp.call_tool("swarmory_run", {"path": str(tmp_path)})

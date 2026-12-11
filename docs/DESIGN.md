@@ -15,7 +15,7 @@ This document specifies the Swarmory architecture (`swarmory`, package version `
 
 | File | Responsibility |
 | --- | --- |
-| `__init__.py` | Re-exports public core symbols (`Runtime`, `BaseExtension`, `Extension`, `ServiceExtension`, `Act`, `EmittedEvent`, `RouteDirective`, `RunView`, `Refusal`, `Event`, `EventLog`, `BudgetLedger`, `OverBudget`). |
+| `__init__.py` | Re-exports public core symbols (`Runtime`, `BaseExtension`, `Extension`, `ServiceExtension`, `Act`, `EmittedEvent`, `RouteDirective`, `RunView`, `Refusal`, `Event`, `EventLog`, `Budgets`, `OverBudget`). |
 | `event_log.py` | Local SQLite WAL (`journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `temp_store=MEMORY`), `RLock`, and OS `fcntl.flock` on `server.lock`. Stores `events(seq, ts, tick, by, kind, key, on_seq, to_agent, team, body_json, meta_json, payload_hash)` with `UNIQUE(by, kind, key)` (`KeyMismatch` on payload hash conflict) and `event_topics(topic, event_seq) WITHOUT ROWID` using global `seq` cursors. Supports `read_only=True` (no lock mutation, `immutable=1` fallback on read-only directories), atomic `backup_to()`, `export_jsonl()`, and `import_jsonl()`. |
 | `auth.py` | Session-fenced HMAC-SHA256 tokens (`agent.session.sig` with domain `"agent"` or `"proxy"`), scoped proxy tokens (`scoped_proxy_token`), strict `AGENT_NAME_RE` (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z`, no `..`), and generic action schema validation (`str`, `int`, `float`, `bool`, `enum`, `agent`, `opt`, `list<=256`, bounded `meta <= 2048 B`). Reserves `sys.`, `budget.`, and `op.`. |
 | `budgets.py` | Constant-time incremental per-call holds (`300 s` TTL sweep), durable `budget.charge` on `usd`, `tokens`, and extension-registered numeric axes (`register_axis`, `check`, `charge`), and outage pauses (`budget.pause`). Hierarchy scopes: `run`, `team/<t>`, and `agent/<a>`. |
@@ -68,7 +68,7 @@ All Extensions maintain incremental state in pure `apply_event()` with zero full
 
 These live outside `swarmory/extensions/` and load via `<path>:<ClassName>` in `swarmory.toml`:
 
-- **`missions/eval-factory/jobs_ext.py:JobsExtension`** (`ServiceExtension`): async commit-pinned `harbor serve` trial runner (`jobs.run`, `jobs.cancel`, `jobs.read`) with swarm, per-agent, and model-job caps.
+- **`missions/eval-factory/jobs_ext.py:JobsExtension`** (`ServiceExtension`): async commit-pinned `harbor serve` trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`) with swarm, per-agent, and model-job caps.
 - **`examples/extensions/fork_flush.py:ForkFlushExtension`** (`ServiceExtension`): scheduled Fork-and-Flush (`arXiv:2610.07447v1`) with `selector="auto"|"verify"|"llm"`, monotonic trunk promotion, and `op.restart(reset_to, fresh_session)`.
 - **`examples/extensions/ui.py:UIExtension`** (`team_scoped=True`): grounded swarm facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish`, stored inline in SQLite with zero git I/O).
 - **`examples/extensions/compute.py:ComputeExtension`** (`ServiceExtension`): opt-in live hardware resizes (`compute.resize`) within `cpu`, `memory`, and `gpu` ceilings, exposing `resources_for(agent)` to `AsyncLauncher`.

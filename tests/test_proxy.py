@@ -14,7 +14,7 @@ from swarmory.core import OverBudget, Refusal, Runtime
 from swarmory.proxy import (
     FALLBACK_PRICES, HttpMeter, InProcessMeter, OAuthError, OAuthManager,
     OAuthNonRefreshableError, OAuthRefreshError, ProxyServer, UsageExtractor,
-    create_app, create_proxy_app, estimate_usd, load_pricing_catalog,
+    create_app, estimate_usd, load_pricing_catalog,
     model_provider, mount_proxy, price_usage, resolve_codex_auth,
     resolve_max_oauth_agents, split_model, strip_provider,
 )
@@ -66,7 +66,6 @@ class FakeInternal:
         proxy_auth: str = "px-secret",
         agents: list[dict[str, Any]] | None = None,
         no_web: bool = False,
-        proxy_policy: dict[str, Any] | None = None,
         prices: dict[str, dict[str, Any]] | None = None,
         limits: dict[str, Any] | None = None,
     ):
@@ -78,7 +77,6 @@ class FakeInternal:
             {"name": "a5", "team": "t1", "model": "openai/Qwen/Qwen3-Coder-30B-A3B-Instruct", "harness": "codex"},
         ]
         self.no_web = no_web
-        self.proxy_policy = proxy_policy or {}
         self.prices = TEST_PRICES if prices is None else prices
         self.limits = limits or {}
         self.holds: dict[str, dict[str, Any]] = {}
@@ -95,7 +93,7 @@ class FakeInternal:
             self.boot_calls += 1
             return httpx.Response(200, json={
                 "run_id": self.run_id, "config_hash": "cfg", "agents": self.agents, "teams": ["t1"],
-                "prices": self.prices, "no_web": self.no_web, "proxy_policy": self.proxy_policy, "limits": self.limits,
+                "prices": self.prices, "no_web": self.no_web, "limits": self.limits,
             })
         b = json.loads(req.content)
         if req.url.path == "/internal/hold":
@@ -256,14 +254,6 @@ async def test_passthrough_zero_mutations_and_no_web_stripping():
         assert captured[-1]["body"]["tools"] == [{"functionDeclarations": [{"name": "edit_file"}]}] and captured[-1]["headers"]["x-goog-api-key"] == "gem-real"
     await p2.aclose()
 
-    # Backwards-compat: proxy_policy.no_hosted_tools=True also activates hosted tool stripping.
-    p3, app3 = _make_proxy(FakeInternal(no_web=False, proxy_policy={"no_hosted_tools": True}), upstream)
-    async with _client(app3) as c:
-        assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,web-search-2025-03-05"}, json=req_ant)).status_code == 200
-        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["Bash", "edit_file"]
-        assert captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
-    await p3.aclose()
-
     # Anthropic OAuth under no_web=True MUST preserve oauth-2025-04-20 beta header.
     p4, app4 = _make_proxy(FakeInternal(no_web=True), upstream, env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-live"}, subscription=True)
     async with _client(app4) as c:
@@ -332,7 +322,7 @@ async def test_colocated_inprocess_meter_and_mount_proxy(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_http_meter_standalone_create_proxy_app(tmp_path: Path):
+async def test_http_meter_standalone_create_app(tmp_path: Path):
     rt = Runtime(
         tmp_path / "run-http",
         {"run_id": "cloud-run", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 1.0}, "prices": TEST_PRICES},
@@ -347,7 +337,7 @@ async def test_http_meter_standalone_create_proxy_app(tmp_path: Path):
             upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 500, "output_tokens": 100}})),
         )
         try:
-            async with _client(create_proxy_app(proxy)) as c:
+            async with _client(create_app(proxy)) as c:
                 r = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
                 assert r.status_code == 200
             assert rt.view().spent("agent/a1", "tokens") == 600
@@ -765,3 +755,82 @@ def test_configurable_max_oauth_agents_and_sentinel_fix():
         preflight({"agents": agents}, env=env, subscription=True, check_cli=False, verify_keys=False)
     assert preflight({"agents": agents, "limits": {"max_oauth_agents": 0}}, env=env, subscription=True, check_cli=False, verify_keys=False)["oauth_agents"] == 13
     assert preflight({"agents": agents}, env={**env, "SWARMORY_MAX_OAUTH_AGENTS": "20"}, subscription=True, check_cli=False, verify_keys=False)["oauth_agents"] == 13
+
+
+@pytest.mark.asyncio
+async def test_mixed_provider_subscription_oauth_and_inprocess_meter_sqlite_retry(tmp_path: Path):
+    import sqlite3
+
+    # 1. Mixed-provider --subscription: 8 Claude + 4 Gemini (total 12) and 8 Claude + 4 Codex (total 12) both succeed under default cap 10.
+    mixed_agents = [
+        *[{"name": f"c{i}", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(8)],
+        *[{"name": f"g{i}", "team": "t1", "model": "google/gemini-2.5-pro", "harness": "agy"} for i in range(4)],
+        *[{"name": f"x{i}", "team": "t1", "model": "openai/gpt-5.4", "harness": "codex"} for i in range(4)],
+    ]
+    codex_json = json.dumps({"tokens": {"access_token": _jwt(time.time() + 3600), "refresh_token": "rt", "account_id": "acct-mix"}})
+
+    def mixed_up(req: httpx.Request) -> httpx.Response:
+        if "googleapis" in str(req.url):
+            return httpx.Response(200, json={"modelVersion": "gemini-2.5-pro", "candidates": [{"finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5}})
+        if "chatgpt.com" in str(req.url):
+            return httpx.Response(200, json={"model": "gpt-5.4", "status": "completed", "usage": {"input_tokens": 20, "output_tokens": 5}})
+        return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 5}})
+
+    p_mix, app_mix = _make_proxy(
+        FakeInternal(agents=mixed_agents),
+        mixed_up,
+        env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-mix", "CODEX_AUTH_JSON": codex_json, "GEMINI_API_KEY": "gem-mix"},
+        subscription=True,
+    )
+    try:
+        async with _client(app_mix) as c:
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "c0.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+            assert (await c.post("/openai/v1/responses", headers={"authorization": "Bearer x0.s1.sig"}, json={"model": "gpt-5.4", "input": "hi"})).status_code == 200
+            assert (await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": "g0.s1.sig"}, json={"contents": [{"parts": [{"text": "hi"}]}]})).status_code == 200
+    finally:
+        await p_mix.aclose()
+
+    # 2. InProcessMeter catches transient sqlite3.OperationalError so _post_charge & _post_pause retry cleanly without aborting _stream_body.
+    rt = Runtime(
+        tmp_path / "run-busy",
+        {"run_id": "busy-run", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 5.0}, "prices": TEST_PRICES},
+        {"secret": "s", "op": "op", "view": "v", "proxy": "px"},
+    )
+    orig_charge, orig_pause = rt.internal_charge, rt.internal_pause
+    charge_calls, pause_calls = 0, 0
+
+    def flaky_charge(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal charge_calls
+        charge_calls += 1
+        if charge_calls <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_charge(payload)
+
+    def flaky_pause(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal pause_calls
+        pause_calls += 1
+        if pause_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_pause(payload)
+
+    rt.internal_charge, rt.internal_pause = flaky_charge, flaky_pause  # type: ignore[method-assign]
+    mode = {"code": 200}
+
+    def busy_up(_req: httpx.Request) -> httpx.Response:
+        if mode["code"] == 429:
+            return httpx.Response(429, headers={"retry-after": "3"}, json={"error": "rate limit"})
+        return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 100, "output_tokens": 50}})
+
+    p_busy = ProxyServer(env={"ANTHROPIC_API_KEY": "sk-ant"}, meter=InProcessMeter(rt), charge_retries=5, pause_retries=4, upstream_transport=httpx.MockTransport(busy_up))
+    try:
+        async with _client(create_app(p_busy)) as c:
+            r_ok = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r_ok.status_code == 200 and charge_calls == 3 and len(rt.budgets.holds) == 0
+            assert rt.view().spent("agent/a1", "tokens") == 150
+
+            mode["code"] = 429
+            r_429 = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r_429.status_code == 429 and pause_calls == 2 and len(rt.budgets.holds) == 0 and rt.budgets.paused_wait("a1") > 0
+    finally:
+        await p_busy.aclose()
+        rt.close()

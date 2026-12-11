@@ -12,7 +12,7 @@ _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
 _HARBOR_TOP_SKIP = frozenset({"environment", "tests", "solution", "steps", "task.toml", "instruction.md", "swarmory.toml"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
-_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path", "action_schemas"})
+_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path"})
 _VERIFY_META_KEYS = frozenset({"live_feedback", "metric", "better", "min_improvement", "frozen", "timeout", "verifier_env", "task_name"})
 
 
@@ -236,7 +236,10 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds}
     if (raw_mo := getattr(args, "max_oauth_agents", None)) is not None:
         s_mo = str(raw_mo).strip().lower()
-        mo_val = 0 if s_mo in ("none", "unlimited", "off", "inf") else int(s_mo)
+        try:
+            mo_val = 0 if s_mo in ("none", "unlimited", "off", "inf") else int(s_mo)
+        except ValueError:
+            raise SystemExit("invalid --max-oauth-agents: expected non-negative int or 'none'") from None
         if mo_val < 0:
             raise SystemExit("invalid --max-oauth-agents: expected non-negative int or 'none'")
         cfg["limits"] = {**(cfg.get("limits") or {}), "max_oauth_agents": mo_val}
@@ -257,8 +260,8 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     return cfg, run_dir, eff_seed, task_dir, brief_text, staged_seed
 
 
-def _bundle_local_extensions(run_dir: Path, entries: list[dict[str, Any]], base_dir: Path | None) -> list[dict[str, Any]]:
-    """Copy external .py extension files into `<run_dir>/ext/` so offline `--trust-extensions` replay is self-contained."""
+def _bundle_local_extensions(run_dir: Path, entries: list[dict[str, Any]], base_dir: Path | None, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Copy external .py extension files into `<run_dir>/ext/` so offline replay and Modal uploads are self-contained."""
     import shutil
 
     out: list[dict[str, Any]] = []
@@ -268,7 +271,10 @@ def _bundle_local_extensions(run_dir: Path, entries: list[dict[str, Any]], base_
             if mod_part.endswith(".py") or "/" in mod_part or mod_part.startswith("."):
                 src = Path(mod_part).expanduser()
                 src = (base_dir / src).resolve() if (not src.is_absolute() and base_dir is not None) else src.resolve()
-                if src.is_file():
+                if not src.is_file():
+                    if strict:
+                        raise FileNotFoundError(f"external extension file not found: {src}")
+                else:
                     dst_dir = run_dir / "ext"
                     dst_dir.mkdir(parents=True, exist_ok=True)
                     dst_name = f"{idx}_{src.name}"
@@ -295,7 +301,6 @@ async def _start_local_uvicorn(app: Any, *, host: str = "127.0.0.1") -> tuple[An
 async def _run_swarm_async(args: argparse.Namespace) -> int:
     import asyncio, importlib.util, secrets, shutil
     from swarmory.core import Runtime
-    from swarmory.core.extensions import ExtensionHost
     from swarmory.launcher import AsyncLauncher, PreflightError, preflight
     from swarmory.proxy.server import InProcessMeter, ProxyServer
     from swarmory.reader import fold_run_state
@@ -333,7 +338,6 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             base_dir=ext_base,
         )
         cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
-        cfg["action_schemas"] = ExtensionHost(exts).action_schemas()
 
         if use_modal_cloud:
             (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -341,7 +345,8 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
 
             res = await run_modal_swarm(
                 cfg, run_dir=run_dir, seed_path=seed_path, task_dir=task_dir, brief_text=brief_text,
-                ext_base_dir=ext_base, subscription=args.subscription, upstream_proxy=args.upstream_proxy, seconds=eff_seconds,
+                ext_base_dir=ext_base, subscription=args.subscription, upstream_proxy=args.upstream_proxy,
+                record_llm=bool(getattr(args, "record_llm", False)), seconds=eff_seconds,
             )
             st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
@@ -814,7 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.set_defaults(fn=_cmd_act, accept_extra=True)
 
     prd = sub.add_parser("read", help="Agent CLI: read extension state (GET /state/<ext> or /state/overview)")
-    prd.add_argument("ext", help="Extension name (issues, channels, jobs, git, verify, overview, or custom)")
+    prd.add_argument("ext", help="Extension name (issues, channels, review, git, verify, overview, or custom)")
     prd.set_defaults(fn=_cmd_read, accept_extra=True)
 
     pgc = sub.add_parser("git-credential", help="Agent CLI: git credential helper")

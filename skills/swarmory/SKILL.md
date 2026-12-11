@@ -170,7 +170,7 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeu
 
 Load these with `[[extension]] use = "<path>:<ClassName>"` in `swarmory.toml`:
 
-- `./missions/eval-factory/jobs_ext.py:JobsExtension`: async commit-pinned `harbor serve` trial runner (`jobs.run`, `jobs.cancel`, `jobs.read`).
+- `./missions/eval-factory/jobs_ext.py:JobsExtension`: async commit-pinned `harbor serve` trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`).
 - `./examples/extensions/fork_flush.py:ForkFlushExtension`: scheduled parallel branch fan-out, `verify` or comparative `llm` selection, monotonic trunk promotion, and workspace fork plus context flush (`arXiv:2610.07447v1`).
 - `./examples/extensions/ui.py:UIExtension`: grounded facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish`, stored inline in SQLite with zero git I/O).
 - `./examples/extensions/compute.py:ComputeExtension`: opt-in live hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`).

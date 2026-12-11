@@ -33,7 +33,12 @@ _RUN_VALUE_FLAGS = (
     ("proxy_url", "--proxy-url"),
     ("upstream_proxy", "--upstream-proxy"),
 )
-_RUN_BOOL_FLAGS = (("record_llm", "--record-llm"), ("subscription", "--subscription"), ("no_web", "--no-web"))
+_RUN_BOOL_FLAGS = (
+    ("record_llm", "--record-llm"),
+    ("subscription", "--subscription"),
+    ("no_web", "--no-web"),
+    ("strip_agent_docs", "--strip-agent-docs"),
+)
 
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
@@ -55,11 +60,13 @@ TOOLS: list[dict[str, Any]] = [
             "sandbox": {"type": "string", "default": "local", "description": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)."},
             "server_url": {"type": "string", "description": "Optional externally reachable server URL for remote Harbor backends."},
             "proxy_url": {"type": "string", "description": "Optional externally reachable proxy URL for remote Harbor backends."},
-            "budget": {"type": "number", "description": "Optional USD spend cap."},
+            "budget": {"type": ["number", "string"], "description": "Optional USD spend cap (number, or 'none' for uncapped)."},
             "seconds": {"type": "number", "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},
             "record_llm": {"type": "boolean", "default": False},
             "subscription": {"type": "boolean", "default": False},
+            "max_oauth_agents": {"type": ["integer", "string"], "description": "Max agents under subscription OAuth (int, or 0/'none' for unlimited)."},
+            "strip_agent_docs": {"type": "boolean", "default": False, "description": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy."},
             "upstream_proxy": {"type": "string"},
             "wait_ready_seconds": {"type": "number", "default": 4.0, "description": "Max seconds to wait for run folder and live.json."},
         }),
@@ -179,7 +186,10 @@ class SwarmoryMCPServer:
 
     def _run(self, a: dict[str, Any]) -> dict[str, Any]:
         if not a.get("agents") and not a.get("config"):
-            raise ValueError("specify either 'agents' or 'config'")
+            cand = Path(str(a["path"])).expanduser().resolve() if a.get("path") else None
+            cand_dir = (cand if cand.is_dir() else cand.parent) if cand is not None else None
+            if cand_dir is None or not (cand_dir / "swarmory.toml").is_file():
+                raise ValueError("specify 'agents', 'config', or a 'path' containing swarmory.toml")
         self._reap_finished()
         out_dir = Path(a.get("out") or "./runs").expanduser().resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -194,6 +204,8 @@ class SwarmoryMCPServer:
             cmd += ["--budget", str(a["budget"])]
         if a.get("seconds") is not None:
             cmd += ["--seconds", str(int(round(float(a["seconds"]))))]
+        if a.get("max_oauth_agents") is not None:
+            cmd += ["--max-oauth-agents", str(a["max_oauth_agents"])]
         for key, flag in _RUN_BOOL_FLAGS:
             if a.get(key):
                 cmd.append(flag)

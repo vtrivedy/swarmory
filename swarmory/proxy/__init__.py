@@ -18,7 +18,6 @@ from swarmory.proxy.server import (
     Meter,
     ProxyServer,
     create_app,
-    create_proxy_app,
     mount_proxy,
 )
 from swarmory.proxy.usage import (
@@ -54,7 +53,6 @@ __all__ = [
     "UsageExtractor",
     "UsageSummary",
     "create_app",
-    "create_proxy_app",
     "estimate_usd",
     "is_model_snapshot",
     "load_pricing_catalog",
