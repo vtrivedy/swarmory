@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 from typing import Any
 
 from swarmory.harnesses.base import (
+    NODE22_INSTALL,
     POST_TOOL_HOOK,
     BaseHarness,
     Endpoint,
     cut,
     other_event,
+    resolve_home,
     short,
     text_of,
     write_json,
@@ -26,7 +29,10 @@ class ClaudeCodeHarness(BaseHarness):
     providers = ("anthropic",)
     home = ".claude"
     conversations = "projects"
-    hooks = True
+    install_snippet = (
+        f"{NODE22_INSTALL}\n"
+        "command -v claude >/dev/null 2>&1 || npm install -g @anthropic-ai/claude-code@2.1.312"
+    )
     sandbox_env = {
         "IS_SANDBOX": "1",
         "DISABLE_TELEMETRY": "1",
@@ -48,11 +54,13 @@ class ClaudeCodeHarness(BaseHarness):
         model: str | None = None,
         midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
+        home: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         payload: dict[str, Any] = dict(config) if isinstance(config, dict) else {}
         if midturn_inbox:
             payload["hooks"] = {**(payload.get("hooks") or {}), **POST_TOOL_HOOK}
-        write_json(Path.home() / self.home / "settings.json", payload)
+        write_json(resolve_home(home=home, env=env) / self.home / "settings.json", payload)
 
     def cmd(
         self,

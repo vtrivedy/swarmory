@@ -1,4 +1,4 @@
-"""Provider routes, upstream credential signing, and Volume-free single-flight OAuth refresh."""
+"""Provider routes, upstream credential signing, and single-flight OAuth refresh."""
 
 from __future__ import annotations
 
@@ -19,24 +19,27 @@ MAX_OAUTH_AGENTS = 10
 
 
 def resolve_max_oauth_agents(env: dict[str, str] | None = None, *, limit: int | None = None) -> int | None:
-    """Resolve effective OAuth agent limit (`None` means unlimited). Env overrides default; explicit non-default config overrides."""
-    raw_env = ((env if env is not None else os.environ).get("SWARMORY_MAX_OAUTH_AGENTS") or "").strip().lower()
-    env_val: int | None = None
-    env_set = False
-    if raw_env:
-        env_set = True
-        if raw_env in ("none", "unlimited", "inf", "off", "0"):
-            env_val = None
-        else:
-            try:
-                parsed = int(raw_env)
-                env_val = None if parsed <= 0 else parsed
-            except ValueError as exc:
-                raise OAuthError(f"invalid SWARMORY_MAX_OAUTH_AGENTS={raw_env!r}: expected int or 'none'") from exc
+    """Resolve effective OAuth agent limit (`None` means unlimited).
+
+    Precedence: explicit `limit` > `SWARMORY_MAX_OAUTH_AGENTS` env var > `MAX_OAUTH_AGENTS` default.
+    """
     if limit is not None:
-        if int(limit) != MAX_OAUTH_AGENTS or not env_set:
-            return None if int(limit) <= 0 else int(limit)
-    return env_val if env_set else MAX_OAUTH_AGENTS
+        if isinstance(limit, bool):
+            raise OAuthError(f"invalid max_oauth_agents={limit!r}: expected int or None")
+        val = int(limit)
+        return None if val <= 0 else val
+    raw_env = ((env if env is not None else os.environ).get("SWARMORY_MAX_OAUTH_AGENTS") or "").strip().lower()
+    if not raw_env:
+        return MAX_OAUTH_AGENTS
+    if raw_env in ("none", "unlimited", "inf", "off", "0"):
+        return None
+    try:
+        parsed = int(raw_env)
+    except ValueError as exc:
+        raise OAuthError(f"invalid SWARMORY_MAX_OAUTH_AGENTS={raw_env!r}: expected int or 'none'") from exc
+    return None if parsed <= 0 else parsed
+
+
 DEFAULT_REFRESH_MARGIN_S = 300.0
 _OAUTH_SPECS = {
     "anthropic": {
@@ -229,7 +232,7 @@ def _safe_oauth_err_detail(resp: httpx.Response) -> str:
 
 
 class OAuthManager:
-    """Single-flight OAuth token holder & refresher (strictly <= 10 agents, Volume-free)."""
+    """Single-flight OAuth token holder & refresher."""
 
     def __init__(
         self,
@@ -237,14 +240,17 @@ class OAuthManager:
         *,
         http_client: httpx.AsyncClient | None = None,
         refresh_margin_s: float = DEFAULT_REFRESH_MARGIN_S,
+        oauth_dir: Path | str | None = None,
         local_auth_files: dict[str, Path] | None = None,
-        modal: bool | None = None,
+        clock: Callable[[], float] = time.time,
     ):
         self.env = env
         self._http_client = http_client
         self.refresh_margin_s = refresh_margin_s
-        self.modal = bool(env.get("MODAL_TASK_ID") or env.get("MODAL_IS_REMOTE")) if modal is None else modal
+        raw_dir = oauth_dir if oauth_dir is not None else (env.get("SWARMORY_OAUTH_DIR") or "").strip() or None
+        self.oauth_dir = Path(raw_dir).expanduser() if raw_dir is not None else None
         self.local_auth_files = dict(local_auth_files or {})
+        self._clock = clock
         self._locks: dict[str, asyncio.Lock] = {}
         self._states: dict[str, _OAuthState] = {}
 
@@ -257,12 +263,13 @@ class OAuthManager:
             )
 
     def persist_path_for(self, provider: str) -> Path | None:
-        if self.modal:
-            return Path("/tmp/swarmory-oauth") / f"{provider}.json"
         if provider in self.local_auth_files:
             return self.local_auth_files[provider]
-        val = self.env.get(f"SWARMORY_{provider.upper()}_AUTH_FILE")
-        return Path(val).expanduser() if val else None
+        if val := (self.env.get(f"SWARMORY_{provider.upper()}_AUTH_FILE") or "").strip():
+            return Path(val).expanduser()
+        if self.oauth_dir is not None:
+            return self.oauth_dir / f"{provider}.json"
+        return None
 
     def _load_state(self, provider: str) -> _OAuthState | None:
         if provider in self._states:
@@ -277,11 +284,10 @@ class OAuthManager:
         if not raw and provider == "anthropic":
             raw = (self.env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
         elif not raw and provider == "openai":
-            src_env = {"CODEX_AUTH_JSON": self.env.get("CODEX_AUTH_JSON", "")} if self.modal else self.env
-            resolved, _err = resolve_codex_auth(src_env, allow_default_home=False, require_tokens=True)
+            resolved, _err = resolve_codex_auth(self.env, allow_default_home=False, require_tokens=True)
             if resolved:
                 raw = resolved
-                if not self.modal and not (self.env.get("CODEX_AUTH_JSON") or "").strip() and persist is None:
+                if not (self.env.get("CODEX_AUTH_JSON") or "").strip() and persist is None:
                     persist = _codex_auth_path(self.env, allow_default_home=False)
         if not raw:
             return None
@@ -314,10 +320,10 @@ class OAuthManager:
             return None
 
     def _needs_refresh(self, state: _OAuthState) -> bool:
-        return state.expires_at is not None and state.expires_at <= time.time() + self.refresh_margin_s
+        return state.expires_at is not None and state.expires_at <= self._clock() + self.refresh_margin_s
 
     def _is_expired(self, state: _OAuthState) -> bool:
-        return state.expires_at is not None and state.expires_at <= time.time()
+        return state.expires_at is not None and state.expires_at <= self._clock()
 
     async def get_signed(
         self,
@@ -386,7 +392,7 @@ class OAuthManager:
         refresh = str(data.get("refresh_token") or data.get("refreshToken") or state.refresh_token or "")
         exp_in = data.get("expires_in")
         exp = (
-            time.time() + float(exp_in)
+            self._clock() + float(exp_in)
             if isinstance(exp_in, (int, float)) and not isinstance(exp_in, bool)
             else (_norm_exp(data.get("expires_at") or data.get("expiresAt")) or _jwt_exp(access))
         )

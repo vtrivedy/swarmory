@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from swarmory.harnesses.base import (
+    NODE22_INSTALL,
     POST_TOOL_HOOK,
     BaseHarness,
     Endpoint,
     cut,
     other_event,
+    resolve_home,
     short,
     text_of,
     write_json,
 )
+
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 
 
 class CodexHarness(BaseHarness):
@@ -24,7 +30,10 @@ class CodexHarness(BaseHarness):
     providers = ("openai",)
     home = ".codex"
     conversations = "sessions"
-    hooks = True
+    install_snippet = (
+        f"{NODE22_INSTALL}\n"
+        "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex@0.166.0"
+    )
 
     def env(self, llm: Endpoint) -> dict[str, str]:
         return {"SWARMORY_PROXY_TOKEN": llm.token}
@@ -37,13 +46,15 @@ class CodexHarness(BaseHarness):
         model: str | None = None,
         midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
+        home: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
-        home = Path.home() / self.home
-        home.mkdir(parents=True, exist_ok=True)
+        codex_home = resolve_home(home=home, env=env) / self.home
+        codex_home.mkdir(parents=True, exist_ok=True)
         cfg = dict(config) if isinstance(config, dict) else {}
         cfg.setdefault("shell_environment_policy", {"ignore_default_excludes": True})
         extra_top, extra_tables = _format_codex_toml(cfg)
-        (home / "config.toml").write_text(
+        (codex_home / "config.toml").write_text(
             'model_provider = "swarmory"\n'
             "project_doc_max_bytes = 0\n"
             f"{extra_top}"
@@ -56,7 +67,7 @@ class CodexHarness(BaseHarness):
             f"{extra_tables}",
             encoding="utf-8",
         )
-        write_json(home / "hooks.json", {"hooks": POST_TOOL_HOOK} if midturn_inbox else {})
+        write_json(codex_home / "hooks.json", {"hooks": POST_TOOL_HOOK} if midturn_inbox else {})
 
     def cmd(
         self,
@@ -144,21 +155,41 @@ class CodexHarness(BaseHarness):
             out.append(other_event(e))
 
 
+def _toml_key(key: str) -> str:
+    return key if _TOML_BARE_KEY_RE.match(key) else json.dumps(key)
+
+
 def _toml_val(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, (int, float)):
         return str(val)
+    if isinstance(val, dict):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_val(v)}" for k, v in val.items() if v is not None)
+        return "{ " + items + " }" if items else "{}"
     if isinstance(val, list):
-        return "[" + ", ".join(_toml_val(x) for x in val) + "]"
+        return "[" + ", ".join(_toml_val(x) for x in val if x is not None) + "]"
     return json.dumps(str(val))
 
 
+def _emit_toml_table(prefix: list[str], tbl: dict[str, Any], out: list[str]) -> None:
+    scalars = [(str(k), v) for k, v in tbl.items() if not isinstance(v, dict) and v is not None]
+    subtables = [(str(k), v) for k, v in tbl.items() if isinstance(v, dict)]
+    if scalars or not subtables:
+        header = ".".join(_toml_key(p) for p in prefix)
+        out.append(f"\n[{header}]\n" + "".join(f"{_toml_key(k)} = {_toml_val(v)}\n" for k, v in scalars))
+    for k, sub in subtables:
+        _emit_toml_table([*prefix, k], sub, out)
+
+
 def _format_codex_toml(config: dict[str, Any]) -> tuple[str, str]:
-    top_lines, table_lines = [], []
+    top_lines: list[str] = []
+    table_lines: list[str] = []
     for k, v in config.items():
+        if v is None:
+            continue
         if isinstance(v, dict):
-            table_lines.append(f"\n[{k}]\n" + "".join(f"{tk} = {_toml_val(tv)}\n" for tk, tv in v.items()))
+            _emit_toml_table([str(k)], v, table_lines)
         else:
-            top_lines.append(f"{k} = {_toml_val(v)}\n")
+            top_lines.append(f"{_toml_key(str(k))} = {_toml_val(v)}\n")
     return "".join(top_lines), "".join(table_lines)

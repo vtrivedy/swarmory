@@ -1,34 +1,19 @@
-"""Incremental streaming usage extraction, safe provider splitting, and async LiteLLM pricing."""
+"""Incremental streaming usage extraction, safe provider splitting, and offline pricing."""
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import re
-import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-import httpx
-
 KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini"})
-PRIMARY_LITELLM_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "gemini")
-ALLOWED_LITELLM_PROVIDERS: frozenset[str] = frozenset((*PRIMARY_LITELLM_PROVIDERS, "vertex_ai-language-models"))
 
 TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens\Z")
-PRICE_KEY_RE = re.compile(
-    r"^(?:input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
-    r"|cache_creation_input_token_cost|cache_creation_input_token_cost_above_1hr)"
-    r"(?:_above_\d+k_tokens)?\Z"
-)
 SNAPSHOT_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{3})\Z")
 _JSON_STRUCT_RE = re.compile(rb'["{}\[\]]')
 _JSON_STR_RE = re.compile(rb'["\\]')
 
-LITELLM_PRICES_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-DEFAULT_CACHE_TTL_S = 86400.0
 MAX_EVENT_BYTES = 4 << 20
 MAX_RECORD_TEXT_CHARS = 256_000
 
@@ -62,8 +47,8 @@ def _price_entry(
     return e
 
 
-# Compact embedded offline fallback (~19 active models across Anthropic, OpenAI, Gemini).
-# Live pricing is refreshed asynchronously from LiteLLM's model_prices_and_context_window.json.
+# Embedded static pricing table (~19 active models across Anthropic, OpenAI, Gemini).
+# Per-run overrides can be supplied via `[prices]` in design TOML.
 FALLBACK_PRICES: dict[str, dict[str, float]] = {
     "claude-opus-4-6": _price_entry(5.0, 25.0, anthropic=True),
     "claude-opus-4-5": _price_entry(5.0, 25.0, anthropic=True),
@@ -120,69 +105,8 @@ def is_model_snapshot(observed: str, configured: str) -> bool:
     return bool(cb) and (ob == cb or (ob.startswith(cb + "-") and bool(SNAPSHOT_RE.fullmatch(ob[len(cb):]))))
 
 
-def _default_pricing_cache_path() -> Path:
-    if p := os.environ.get("SWARMORY_PRICING_CACHE"):
-        return Path(p).expanduser()
-    xdg = os.environ.get("XDG_CACHE_HOME")
-    return (Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "swarmory" / "pricing_cache.json"
-
-
 def _num(val: Any) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
-
-
-def parse_litellm(data: dict[str, Any]) -> dict[str, dict[str, float]]:
-    """Filter & normalize LiteLLM model_prices_and_context_window.json to native providers only."""
-    out: dict[str, dict[str, float]] = {}
-    if not isinstance(data, dict):
-        return out
-    primary: list[tuple[int, str, str, dict[str, float]]] = []
-    vertex: list[tuple[str, dict[str, float]]] = []
-    for mid, mobj in data.items():
-        if mid == "sample_spec" or not isinstance(mobj, dict):
-            continue
-        prov = mobj.get("litellm_provider")
-        if prov not in ALLOWED_LITELLM_PROVIDERS:
-            continue
-        if mid.startswith(f"{prov}/"):
-            bare = mid[len(prov) + 1 :]
-        elif prov == "vertex_ai-language-models" and mid.startswith("vertex_ai/"):
-            bare = mid[len("vertex_ai/") :]
-        else:
-            bare = strip_provider(mid)
-        if not bare or "/" in bare or bare.startswith("ft:") or ":" in bare:
-            continue
-        entry = {
-            k: num
-            for k, v in mobj.items()
-            if (k == "web_search_cost_per_request" or PRICE_KEY_RE.match(k)) and (num := _num(v)) is not None
-        }
-        if "input_cost_per_token" not in entry or "output_cost_per_token" not in entry:
-            continue
-        if prov in PRIMARY_LITELLM_PROVIDERS:
-            rank = 0 if mid == bare else (1 if mid == f"{prov}/{bare}" else 2)
-            primary.append((rank, bare, mid, entry))
-        else:
-            vertex.append((bare, entry))
-    for _rank, bare, _mid, entry in sorted(primary, key=lambda item: (item[0], item[2])):
-        out.setdefault(bare, entry)
-    for bare, entry in vertex:
-        out.setdefault(bare, entry)
-    return out
-
-
-def load_cached_pricing(cache_path: Path | None = None) -> tuple[dict[str, dict[str, float]], float]:
-    """Read local pricing cache from disk without any network I/O."""
-    cpath = cache_path or _default_pricing_cache_path()
-    if not cpath.is_file():
-        return {}, 0.0
-    try:
-        cached = json.loads(cpath.read_text(encoding="utf-8"))
-        if isinstance(cached, dict) and isinstance(cached.get("models"), dict):
-            return {k: dict(v) for k, v in cached["models"].items() if isinstance(v, dict)}, float(cached.get("fetched_at", 0.0))
-    except Exception:
-        pass
-    return {}, 0.0
 
 
 def merge_pricing_tables(
@@ -202,76 +126,9 @@ def merge_pricing_tables(
     return out
 
 
-async def refresh_pricing_cache(
-    *,
-    client: httpx.AsyncClient | None = None,
-    cache_path: Path | None = None,
-    url: str | None = None,
-    ttl_seconds: float = DEFAULT_CACHE_TTL_S,
-    timeout: float = 10.0,
-    force: bool = False,
-) -> dict[str, dict[str, float]]:
-    """Asynchronously fetch LiteLLM pricing via httpx (or local file via SWARMORY_PRICING_URL) & cache on disk."""
-    cpath = cache_path or _default_pricing_cache_path()
-    env_override = (os.environ.get("SWARMORY_PRICING_URL") or "").strip()
-    src = (url or env_override or LITELLM_PRICES_URL).strip()
-    stale, fetched_at = load_cached_pricing(cpath)
-    if not force and not url and not env_override and stale and (time.time() - fetched_at) < ttl_seconds:
-        return stale
-
-    raw_data: dict[str, Any] | None = None
-    try:
-        if src.startswith(("http://", "https://")):
-            own = client is None
-            http = client or httpx.AsyncClient(http2=False, timeout=timeout, follow_redirects=True)
-            try:
-                resp = await http.get(src, headers={"User-Agent": "swarmory/0.5"})
-                obj = resp.json() if resp.status_code == 200 else None
-            finally:
-                if own:
-                    await http.aclose()
-        else:
-            path = Path(src.removeprefix("file://")).expanduser()
-            obj = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
-        if isinstance(obj, dict):
-            raw_data = obj
-    except Exception:
-        raw_data = None
-
-    if raw_data is not None and (parsed := parse_litellm(raw_data)):
-        payload = json.dumps({"fetched_at": time.time(), "source": src, "models": parsed}, separators=(",", ":"))
-
-        def _write_cache() -> None:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cpath.with_suffix(".tmp")
-            tmp.write_text(payload, encoding="utf-8")
-            tmp.replace(cpath)
-
-        try:
-            await asyncio.to_thread(_write_cache)
-        except OSError:
-            pass
-        return parsed
-    return stale
-
-
-def load_pricing_catalog(
-    overrides: dict[str, dict[str, Any]] | None = None,
-    *,
-    cache_path: Path | None = None,
-    include_disk_cache: bool | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Load embedded fallback prices merged with local disk cache (strictly zero network I/O)."""
+def load_pricing_catalog(overrides: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Load embedded fallback prices merged with optional per-run `[prices]` overrides."""
     base: dict[str, dict[str, Any]] = {k: dict(v) for k, v in FALLBACK_PRICES.items()}
-    use_disk = (
-        bool(include_disk_cache)
-        if include_disk_cache is not None
-        else (os.environ.get("SWARMORY_PRICING_OFFLINE", "").lower() not in ("1", "true") and "PYTEST_CURRENT_TEST" not in os.environ)
-    )
-    if use_disk:
-        cached, _ = load_cached_pricing(cache_path)
-        if cached:
-            base = merge_pricing_tables(base, cached)
     return merge_pricing_tables(base, overrides) if overrides else base
 
 

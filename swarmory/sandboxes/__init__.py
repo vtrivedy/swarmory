@@ -10,12 +10,12 @@ from .base import (
 from .harbor import (
     HarborSandbox, bootstrap_task_seed, extra_hosts_compose, harbor_env_names,
     network_policy_for, prepare_agent_env_dir, resource_overrides,
-    rewrite_agent_env_urls, rewrite_loopback_url,
+    rewrite_agent_env_urls, rewrite_loopback_url, stage_container_package,
 )
 from .local import LocalSandbox, extract_tree
 from .modal_cloud import (
-    DEFAULT_APP_NAME, DEFAULT_VOLUME_NAME, create_modal_app, export_run,
-    proxy_asgi_app, proxy_image, run_modal_swarm, server_asgi_app, server_image, split_disjoint_env,
+    DEFAULT_APP_NAME, proxy_image, run_coordinator_main, run_modal_swarm,
+    run_proxy_main, server_image, split_disjoint_env,
 )
 
 SANDBOXES: dict[str, type] = {"local": LocalSandbox, "harbor": HarborSandbox}

@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Protocol, Sequence
+from typing import Any, Callable, Protocol
 
 MAX_TEXT_CHARS = 6000
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+NODE22_INSTALL = (
+    "command -v node >/dev/null 2>&1 || "
+    "(curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && "
+    "apt-get install -y --no-install-recommends nodejs)"
+)
 POST_TOOL_HOOK = {
     "PostToolUse": [
         {
@@ -34,8 +41,7 @@ class Harness(Protocol):
     providers: tuple[str, ...]
     home: str
     conversations: str | None
-    can_resume: bool
-    hooks: bool
+    install_snippet: str
     sandbox_env: dict[str, str]
 
     def setup(
@@ -46,6 +52,8 @@ class Harness(Protocol):
         model: str | None = None,
         midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
+        home: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None: ...
 
     def env(self, llm: Endpoint) -> dict[str, str]: ...
@@ -78,8 +86,7 @@ class BaseHarness:
     providers: tuple[str, ...] = ()
     home: str = ""
     conversations: str | None = None
-    can_resume: bool = True
-    hooks: bool = False
+    install_snippet: str = ""
     sandbox_env: dict[str, str] = {}
 
     def setup(
@@ -90,6 +97,8 @@ class BaseHarness:
         model: str | None = None,
         midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
+        home: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         return None
 
@@ -137,6 +146,17 @@ class BaseHarness:
             for key in ("input", "cached", "written", "written_1h", "output")
             if isinstance(val := ev.get(key), int) and not isinstance(val, bool) and val > 0
         )
+
+
+def resolve_home(home: Path | str | None = None, env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the worker's HOME directory without clobbering the host user's Path.home()."""
+    if home is not None:
+        return Path(home)
+    if env is not None and (raw := (env.get("HOME") or "").strip()):
+        return Path(raw)
+    if raw := (os.environ.get("HOME") or "").strip():
+        return Path(raw)
+    return Path.home()
 
 
 def write_json(path: Path, payload: Any) -> None:

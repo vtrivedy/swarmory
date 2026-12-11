@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 from typing import Any
 
-from swarmory.harnesses.base import BaseHarness, Endpoint, cut, other_event, short, write_json
+from swarmory.harnesses.base import BaseHarness, Endpoint, cut, other_event, resolve_home, short, write_json
 
 
 class AgyHarness(BaseHarness):
@@ -15,7 +16,10 @@ class AgyHarness(BaseHarness):
     providers = ("google",)
     home = ".gemini"
     conversations = "antigravity-cli/conversations"
-    hooks = True
+    install_snippet = (
+        "command -v agy >/dev/null 2>&1 || "
+        "curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin"
+    )
 
     def env(self, llm: Endpoint) -> dict[str, str]:
         return {
@@ -32,8 +36,10 @@ class AgyHarness(BaseHarness):
         model: str | None = None,
         midturn_inbox: bool = False,
         config: dict[str, Any] | None = None,
+        home: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
-        home, work_path = Path.home() / self.home, Path(work)
+        agy_home, work_path = resolve_home(home=home, env=env) / self.home, Path(work)
         hooks = (
             {"swarmory": {"PreInvocation": [{"type": "command", "command": "swarmory inbox --hook", "timeout": 15}]}}
             if midturn_inbox
@@ -52,7 +58,7 @@ class AgyHarness(BaseHarness):
             ("config/hooks.json", hooks),
             ("config/rules.json", {"exclude": exclude}),
         ):
-            write_json(home / rel, val)
+            write_json(agy_home / rel, val)
 
     def cmd(
         self,
