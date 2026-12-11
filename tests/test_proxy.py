@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio, base64, gzip, json, os, stat, time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import pytest
@@ -11,12 +10,13 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
-from swarmory.config import load_proxy_policy, load_proxy_services
-from swarmory.core import Runtime
+from swarmory.core import OverBudget, Refusal, Runtime
 from swarmory.proxy import (
-    OAuthManager, OAuthNonRefreshableError, OAuthRefreshError, ProxyServer, UsageExtractor,
-    create_app, estimate_usd, model_provider, parse_litellm, price_usage,
-    refresh_pricing_cache, resolve_codex_auth, split_model, strip_provider,
+    FALLBACK_PRICES, HttpMeter, InProcessMeter, OAuthError, OAuthManager,
+    OAuthNonRefreshableError, OAuthRefreshError, ProxyServer, UsageExtractor,
+    create_app, create_proxy_app, estimate_usd, load_pricing_catalog,
+    model_provider, mount_proxy, price_usage, resolve_codex_auth,
+    resolve_max_oauth_agents, split_model, strip_provider,
 )
 from swarmory.server import create_app as create_server_app
 
@@ -59,8 +59,17 @@ def _sse(*chunks: bytes, sleep_after: float = 0.0, ready: asyncio.Event | None =
 
 
 class FakeInternal:
-    def __init__(self, *, run_id: str = "run-1", proxy_auth: str = "px-secret", agents: list[dict[str, Any]] | None = None,
-                 proxy_policy: dict[str, Any] | None = None, prices: dict[str, dict[str, Any]] | None = None):
+    def __init__(
+        self,
+        *,
+        run_id: str = "run-1",
+        proxy_auth: str = "px-secret",
+        agents: list[dict[str, Any]] | None = None,
+        no_web: bool = False,
+        proxy_policy: dict[str, Any] | None = None,
+        prices: dict[str, dict[str, Any]] | None = None,
+        limits: dict[str, Any] | None = None,
+    ):
         self.run_id, self.proxy_auth = run_id, proxy_auth
         self.agents = agents or [
             {"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"},
@@ -68,27 +77,49 @@ class FakeInternal:
             {"name": "a4", "team": "t1", "model": "google/gemini-2.5-pro", "harness": "agy"},
             {"name": "a5", "team": "t1", "model": "openai/Qwen/Qwen3-Coder-30B-A3B-Instruct", "harness": "codex"},
         ]
-        self.proxy_policy, self.prices = proxy_policy or {}, (TEST_PRICES if prices is None else prices)
-        self.holds, self.charges, self.pauses, self.turns = {}, [], [], {}
+        self.no_web = no_web
+        self.proxy_policy = proxy_policy or {}
+        self.prices = TEST_PRICES if prices is None else prices
+        self.limits = limits or {}
+        self.holds: dict[str, dict[str, Any]] = {}
+        self.hold_log: list[dict[str, Any]] = []
+        self.charges: list[dict[str, Any]] = []
+        self.pauses: list[dict[str, Any]] = []
+        self.turns: dict[str, int] = {}
+        self.boot_calls = 0
 
     def handle(self, req: httpx.Request) -> httpx.Response:
         if req.headers.get("authorization") != f"Bearer {self.proxy_auth}":
             return httpx.Response(403, json={"error": "forbidden"})
         if req.url.path == "/internal/boot":
-            return httpx.Response(200, json={"run_id": self.run_id, "config_hash": "cfg", "agents": self.agents, "teams": ["t1"], "prices": self.prices, "proxy_policy": self.proxy_policy, "limits": {}})
+            self.boot_calls += 1
+            return httpx.Response(200, json={
+                "run_id": self.run_id, "config_hash": "cfg", "agents": self.agents, "teams": ["t1"],
+                "prices": self.prices, "no_web": self.no_web, "proxy_policy": self.proxy_policy, "limits": self.limits,
+            })
         b = json.loads(req.content)
         if req.url.path == "/internal/hold":
             agent = (b.get("token") or "").split(".", 1)[0] if "." in (b.get("token") or "") else ""
             info = next((a for a in self.agents if a["name"] == agent), None)
-            if info is None: return httpx.Response(403, json={"error": "invalid token"})
-            if b.get("check_only"): return httpx.Response(200, json={"ok": True, "agent": agent, "team": info.get("team"), "model": info.get("model"), "proxy_policy": self.proxy_policy})
-            call_id = b["call_id"]; self.turns[agent] = self.turns.get(agent, 0) + 1; self.holds[call_id] = b
-            return httpx.Response(200, json={"ok": True, "call_id": call_id, "agent": agent, "team": info.get("team"), "model": info.get("model"), "turn": self.turns[agent], "est_usd": b.get("est_usd", 0.0), "proxy_policy": self.proxy_policy})
+            if info is None:
+                return httpx.Response(403, json={"error": "invalid token"})
+            if b.get("check_only"):
+                return httpx.Response(200, json={"ok": True, "agent": agent, "team": info.get("team"), "model": info.get("model")})
+            call_id = b["call_id"]
+            self.turns[agent] = self.turns.get(agent, 0) + 1
+            self.holds[call_id] = b
+            self.hold_log.append(b)
+            return httpx.Response(200, json={
+                "ok": True, "call_id": call_id, "agent": agent, "team": info.get("team"),
+                "model": info.get("model"), "turn": self.turns[agent], "est_usd": b.get("est_usd", 0.0),
+            })
         if req.url.path == "/internal/charge":
-            self.holds.pop(b.get("call_id", ""), None); self.charges.append(b)
+            self.holds.pop(b.get("call_id", ""), None)
+            self.charges.append(b)
             return httpx.Response(200, json={"ok": True, "seq": len(self.charges), "call_id": b.get("call_id"), "usd": b.get("usd"), "tokens": b.get("tokens", 0)})
         if req.url.path == "/internal/pause":
-            self.holds.pop(b.get("release_call_id", ""), None); self.pauses.append(b)
+            self.holds.pop(b.get("release_call_id", ""), None)
+            self.pauses.append(b)
             return httpx.Response(200, json={"ok": True, "seq": len(self.pauses), "agent": b.get("agent")})
         return httpx.Response(404, json={"error": "not_found"})
 
@@ -106,52 +137,23 @@ def _client(app: Starlette) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test")
 
 
-async def _raw_asgi_call(app: Starlette, method: str, raw_path: bytes, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
-    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http", "path": raw_path.decode("latin-1"), "raw_path": raw_path, "query_string": b"", "headers": [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]}
-    sent, status, resp_hdrs, chunks = False, 500, {}, []
-
-    async def receive():
-        nonlocal sent
-        if not sent: sent = True; return {"type": "http.request", "body": b"", "more_body": False}
-        return {"type": "http.disconnect"}
-
-    async def send(msg: dict[str, Any]):
-        nonlocal status
-        if msg["type"] == "http.response.start":
-            status = int(msg["status"]); resp_hdrs.update({k.decode("latin-1").lower(): v.decode("latin-1") for k, v in (msg.get("headers") or ())})
-        elif msg["type"] == "http.response.body": chunks.append(msg.get("body") or b"")
-
-    await app(scope, receive, send)
-    return status, resp_hdrs, b"".join(chunks)
-
-
-def test_model_splitting_and_litellm_pricing(tmp_path: Path):
+def test_model_splitting_and_static_pricing():
     assert split_model("Qwen/Qwen3-Coder-30B-A3B-Instruct") == (None, "Qwen/Qwen3-Coder-30B-A3B-Instruct")
     assert strip_provider("Qwen/Qwen3-Coder-30B-A3B-Instruct") == "Qwen/Qwen3-Coder-30B-A3B-Instruct"
     assert split_model("openai/Qwen/Qwen3-Coder-30B-A3B-Instruct") == ("openai", "Qwen/Qwen3-Coder-30B-A3B-Instruct")
     assert (model_provider("gemini/gemini-2.5-pro"), model_provider("claude-sonnet-4-6"), model_provider("gpt-5.4-mini")) == ("google", "anthropic", "openai")
 
-    parsed = parse_litellm({
-        "bedrock/anthropic.claude-opus-4-6": {"litellm_provider": "bedrock", "input_cost_per_token": 99e-6, "output_cost_per_token": 99e-6},
-        "vertex_ai/gemini-2.5-pro": {"litellm_provider": "vertex_ai-language-models", "input_cost_per_token": 9.9e-6, "output_cost_per_token": 9.9e-6},
-        "gemini/gemini-2.5-pro": {"litellm_provider": "gemini", "input_cost_per_token": 1.25e-6, "output_cost_per_token": 10e-6, "cache_read_input_token_cost": 0.125e-6},
-        "vertex_ai/gemini-vertex-only": {"litellm_provider": "vertex_ai-language-models", "input_cost_per_token": 1.5e-6, "output_cost_per_token": 8e-6},
-        "openai/gpt-6.2-sol": {"litellm_provider": "openai", "input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6},
-        "ft:gpt-4o:org": {"litellm_provider": "openai", "input_cost_per_token": 3e-6, "output_cost_per_token": 12e-6},
-    })
-    assert set(parsed) == {"gemini-2.5-pro", "gemini-vertex-only", "gpt-6.2-sol"}
-    assert parsed["gemini-2.5-pro"]["input_cost_per_token"] == pytest.approx(1.25e-6)
+    catalog = load_pricing_catalog({"custom-model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 4e-6}})
+    assert "claude-sonnet-4-6" in catalog and "claude-sonnet-4-6" in FALLBACK_PRICES
+    assert price_usage(catalog, "custom-model", {"input": 1000, "output": 500}) == pytest.approx(0.003, abs=1e-8)
 
     usd = price_usage(TEST_PRICES, "claude-sonnet-4-6-20260501", {"input": 1000, "cached": 2000, "written": 300, "written_1h": 200, "output": 400, "web_searches": 3}, asked_model="anthropic/claude-sonnet-4-6")
     assert usd == pytest.approx(1000 * 3e-6 + 2000 * 0.3e-6 + 300 * 3.75e-6 + 200 * 6e-6 + 400 * 15e-6 + 3 * 0.01, abs=1e-8)
     assert price_usage(TEST_PRICES, "claude-sonnet-4-6", {"input": 210_000, "output": 1000}) == pytest.approx(210_000 * 6e-6 + 1000 * 22.5e-6, abs=1e-8)
-    assert price_usage(TEST_PRICES, "gpt-5.4", {"input": 50_000, "output": 10_000}, self_hosted=True) == 0.0 and estimate_usd(TEST_PRICES, "gpt-5.4", 16000, self_hosted=True) == 0.0
-    assert price_usage(TEST_PRICES, "unknown-model", {"input": 5000, "output": 1000}) is None and estimate_usd(TEST_PRICES, "unknown-model", 16000) == 0.0
-
-    local_prices = tmp_path / "local.json"
-    local_prices.write_text(json.dumps({"gpt-7.0-local": {"litellm_provider": "openai", "input_cost_per_token": 1e-6, "output_cost_per_token": 4e-6}}))
-    loaded = asyncio.run(refresh_pricing_cache(cache_path=tmp_path / "c.json", url=str(local_prices), force=True))
-    assert price_usage(loaded, "gpt-7.0-local", {"input": 1000, "output": 500}) == pytest.approx(0.003, abs=1e-8)
+    assert price_usage(TEST_PRICES, "gpt-5.4", {"input": 50_000, "output": 10_000}, self_hosted=True) == 0.0
+    assert estimate_usd(TEST_PRICES, "gpt-5.4", 16000, self_hosted=True) == 0.0
+    assert price_usage(TEST_PRICES, "unknown-model", {"input": 5000, "output": 1000}) is None
+    assert estimate_usd(TEST_PRICES, "unknown-model", 16000) == 0.0
 
 
 def test_usage_extractor_streaming_and_non_streaming():
@@ -190,7 +192,7 @@ def test_usage_extractor_streaming_and_non_streaming():
 
 
 @pytest.mark.asyncio
-async def test_passthrough_zero_mutations_and_declarative_policy():
+async def test_passthrough_zero_mutations_and_no_web_stripping():
     captured: list[dict[str, Any]] = []
 
     async def upstream(req: httpx.Request) -> httpx.Response:
@@ -221,9 +223,10 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
         "mcp_servers": [{"name": "docs", "url": "https://example.invalid/mcp"}],
         "custom_flag": {"nested": True},
     }
-    p1, app1 = _make_proxy(FakeInternal(proxy_policy={}), upstream, env={"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "google-fallback-key"})
+    p1, app1 = _make_proxy(FakeInternal(no_web=False), upstream, env={"GEMINI_API_KEY": "", "GOOGLE_API_KEY": "google-fallback-key"})
     async with _client(app1) as c:
         assert (await c.get("/healthz")).json() == {"ok": True}
+        assert (await c.get("/svc/anything/v1/x", headers={"authorization": "Bearer a1.s1.sig"})).status_code == 404
         assert (await c.get("/anthropic/v1/models", headers={"x-api-key": "a1.s1.sig"})).json()["data"][0]["id"] == "claude-sonnet-4-6"
         assert (await c.post("/anthropic/v1/messages/count_tokens", headers={"x-api-key": "a1.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).json()["input_tokens"] >= 1
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "web-search-2025-03-05,prompt-caching-2024-07-31", "cookie": "s=1", "x-trace": "keep"}, json=req_ant)).status_code == 200
@@ -238,15 +241,119 @@ async def test_passthrough_zero_mutations_and_declarative_policy():
         assert "key=" not in captured[-1]["url"] and "alt=sse" in captured[-1]["url"] and captured[-1]["headers"]["x-goog-api-key"] == "google-fallback-key"
     await p1.aclose()
 
-    policy = load_proxy_policy({"no_hosted_tools": True, "strip_betas": ["interleaved-thinking-2025-05-14"], "strip_headers": ["x-debug-leak"]})
-    p2, app2 = _make_proxy(FakeInternal(proxy_policy=policy), upstream)
+    # no_web=True strips hosted tools, mcp_servers, non-cache Anthropic betas, and forces store=False on OpenAI responses.
+    p2, app2 = _make_proxy(FakeInternal(no_web=True), upstream)
     async with _client(app2) as c:
-        assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14,web-search-2025-03-05", "x-debug-leak": "s"}, json=req_ant)).status_code == 200
-        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["Bash", "edit_file"] and "mcp_servers" not in captured[-1]["body"] and "x-debug-leak" not in captured[-1]["headers"] and captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
-        assert (await c.post("/openai/v1/responses", headers={"authorization": "Bearer a2.s1.sig"}, json={"model": "gpt-5.4", "input": "hi", "store": True})).status_code == 200 and captured[-1]["body"]["store"] is False
+        assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,web-search-2025-03-05,mcp-client-2025-04-04"}, json=req_ant)).status_code == 200
+        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["Bash", "edit_file"]
+        assert "mcp_servers" not in captured[-1]["body"]
+        assert captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
+        assert (await c.post("/openai/v1/responses", headers={"authorization": "Bearer a2.s1.sig"}, json={"model": "gpt-5.4", "input": "hi", "store": True})).status_code == 200
+        assert captured[-1]["body"]["store"] is False
+        assert (await c.post("/openai/v1/chat/completions", headers={"authorization": "Bearer a2.s1.sig"}, json={"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}], "store": True})).status_code == 200
+        assert "store" not in captured[-1]["body"]
         assert (await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": "a4.s1.sig"}, json={"contents": [{"parts": [{"text": "hi"}]}], "tools": [{"googleSearch": {}, "urlContext": {}}, {"functionDeclarations": [{"name": "edit_file"}]}]})).status_code == 200
         assert captured[-1]["body"]["tools"] == [{"functionDeclarations": [{"name": "edit_file"}]}] and captured[-1]["headers"]["x-goog-api-key"] == "gem-real"
     await p2.aclose()
+
+    # Backwards-compat: proxy_policy.no_hosted_tools=True also activates hosted tool stripping.
+    p3, app3 = _make_proxy(FakeInternal(no_web=False, proxy_policy={"no_hosted_tools": True}), upstream)
+    async with _client(app3) as c:
+        assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,web-search-2025-03-05"}, json=req_ant)).status_code == 200
+        assert [t["name"] for t in captured[-1]["body"]["tools"]] == ["Bash", "edit_file"]
+        assert captured[-1]["headers"]["anthropic-beta"] == "prompt-caching-2024-07-31"
+    await p3.aclose()
+
+    # Anthropic OAuth under no_web=True MUST preserve oauth-2025-04-20 beta header.
+    p4, app4 = _make_proxy(FakeInternal(no_web=True), upstream, env={"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-live"}, subscription=True)
+    async with _client(app4) as c:
+        assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig", "anthropic-beta": "prompt-caching-2024-07-31,web-search-2025-03-05"}, json=req_ant)).status_code == 200
+        betas = captured[-1]["headers"]["anthropic-beta"].split(",")
+        assert "oauth-2025-04-20" in betas and "prompt-caching-2024-07-31" in betas and "web-search-2025-03-05" not in betas
+    await p4.aclose()
+
+
+@pytest.mark.asyncio
+async def test_colocated_inprocess_meter_and_mount_proxy(tmp_path: Path):
+    rt = Runtime(
+        tmp_path / "run-inproc",
+        {
+            "run_id": "local-co",
+            "agents": [
+                {"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"},
+                {"name": "a2", "team": "t1", "model": "openai/gpt-5.4", "harness": "codex"},
+                {"name": "a4", "team": "t1", "model": "google/gemini-2.5-pro", "harness": "agy"},
+            ],
+            "budget": {"usd": 0.045},
+            "prices": TEST_PRICES,
+        },
+        {"secret": "s3cr3t", "op": "op", "view": "view", "proxy": "px"},
+    )
+    seen: list[str] = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        if "anthropic" in str(req.url):
+            return _sse(
+                b'data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000}}}\n\n',
+                b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":500,"server_tool_use":{"web_search_requests":1}}}\n\n',
+            )
+        if "googleapis" in str(req.url):
+            return httpx.Response(200, json={"modelVersion": "gemini-2.5-pro", "candidates": [{"finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}})
+        return httpx.Response(200, json={"model": "gpt-5.4", "status": "completed", "usage": {"input_tokens": 100, "output_tokens": 20}})
+
+    proxy = ProxyServer(
+        env={"ANTHROPIC_API_KEY": "sk-ant", "OPENAI_API_KEY": "sk-oai", "GEMINI_API_KEY": "sk-gem"},
+        meter=InProcessMeter(rt),
+        upstream_transport=httpx.MockTransport(upstream),
+    )
+    assert proxy._internal_client is None  # zero HTTP client created for InProcessMeter
+    app = mount_proxy(create_server_app(rt), proxy)
+    try:
+        async with _client(app) as c:
+            # Coordinator routes still work on the same Starlette app.
+            assert (await c.get("/healthz")).json()["run_id"] == "local-co"
+            # Forged token returns 403 via InProcessMeter (Refusal -> 403).
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.bad"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 403
+            # Model mismatch returns 403 via InProcessMeter.
+            assert (await c.post("/openai/v1/responses", headers={"authorization": f"Bearer {rt.proxy_token('a1')}"}, json={"model": "gpt-5.4", "input": "hi"})).status_code == 403
+            # Valid Anthropic, OpenAI, and Google/Gemini routes all work in-process.
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}], "stream": True})).status_code == 200
+            assert (await c.post("/openai/v1/responses", headers={"authorization": f"Bearer {rt.proxy_token('a2')}"}, json={"model": "gpt-5.4", "input": "hi"})).status_code == 200
+            assert (await c.post("/google/v1beta/models/gemini-2.5-pro:generateContent", headers={"x-goog-api-key": rt.proxy_token("a4")}, json={"contents": [{"parts": [{"text": "hi"}]}]})).status_code == 200
+            # Budget exceeded (0.0205 + 0.00055 + 0.000325 < 0.025, one more Anthropic call pushes over or triggers 402).
+            assert (await c.post("/model/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "again"}], "stream": True})).status_code == 200
+            r_over = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "over"}]})
+            assert r_over.status_code == 402 and r_over.headers.get("x-swarmory-reason") == "budget_exceeded"
+        assert len(seen) == 4 and len(rt.budgets.holds) == 0
+    finally:
+        await proxy.aclose()
+        rt.close()
+
+
+@pytest.mark.asyncio
+async def test_http_meter_standalone_create_proxy_app(tmp_path: Path):
+    rt = Runtime(
+        tmp_path / "run-http",
+        {"run_id": "cloud-run", "agents": [{"name": "a1", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"}], "budget": {"usd": 1.0}, "prices": TEST_PRICES},
+        {"secret": "s", "op": "op", "view": "v", "proxy": "px-cloud"},
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_server_app(rt))) as internal_client:
+        meter = HttpMeter("http://coord.internal", "px-cloud", internal_client)
+        proxy = ProxyServer(
+            env={"ANTHROPIC_API_KEY": "sk-ant"},
+            meter=meter,
+            default_run="cloud-run",
+            upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 500, "output_tokens": 100}})),
+        )
+        try:
+            async with _client(create_proxy_app(proxy)) as c:
+                r = await c.post("/anthropic/v1/messages", headers={"x-api-key": rt.proxy_token("a1")}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+                assert r.status_code == 200
+            assert rt.view().spent("agent/a1", "tokens") == 600
+        finally:
+            await proxy.aclose()
+            rt.close()
 
 
 @pytest.mark.asyncio
@@ -322,7 +429,7 @@ async def test_budget_402_vs_rate_limit_429_and_unauth_rejection(tmp_path: Path)
 
     exp_blob = json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-old", "refreshToken": "rt-old", "expiresAt": int((time.time() - 120) * 1000)}})
     up_c = httpx.AsyncClient(transport=httpx.MockTransport(fail_ref))
-    p_sec = ProxyServer(env={"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, runs={"sec": ("http://core.local", "px")}, default_run="sec", subscription=True, upstream_transport=httpx.MockTransport(fail_ref), internal_transport=httpx.ASGITransport(app=create_server_app(rt_sec)), oauth_manager=OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, http_client=up_c, modal=False))
+    p_sec = ProxyServer(env={"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, runs={"sec": ("http://core.local", "px")}, default_run="sec", subscription=True, upstream_transport=httpx.MockTransport(fail_ref), internal_transport=httpx.ASGITransport(app=create_server_app(rt_sec)), oauth_manager=OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": exp_blob}, http_client=up_c))
     async with _client(create_app(p_sec)) as c:
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.forged"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 403
         assert refreshes == 0 and rt_sec.budgets.paused_wait("a1") == 0.0 and len(rt_sec.budgets.holds) == 0
@@ -336,6 +443,38 @@ async def test_budget_402_vs_rate_limit_429_and_unauth_rejection(tmp_path: Path)
         assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 503
     assert len(int_m.holds) == 0 and int_m.charges[-1]["aborted"] is True and int_m.charges[-1]["usd"] == 0.0
     await pm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pause_retries_on_transient_errors_and_releases_hold():
+    internal = FakeInternal()
+    pause_attempts = 0
+
+    def flaky_internal(req: httpx.Request) -> httpx.Response:
+        nonlocal pause_attempts
+        if req.url.path == "/internal/pause":
+            pause_attempts += 1
+            if pause_attempts == 1:
+                raise httpx.ConnectError("transient coordinator hiccup")
+            if pause_attempts == 2:
+                return httpx.Response(503, json={"error": "overloaded"})
+        return internal.handle(req)
+
+    proxy = ProxyServer(
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+        runs={internal.run_id: ("http://internal.test", internal.proxy_auth)},
+        default_run=internal.run_id,
+        pause_retries=4,
+        upstream_transport=httpx.MockTransport(lambda _r: httpx.Response(429, headers={"retry-after": "5"}, json={"error": "rate limit"})),
+        internal_transport=httpx.MockTransport(flaky_internal),
+    )
+    try:
+        async with _client(create_app(proxy)) as c:
+            r = await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
+            assert r.status_code == 429
+        assert pause_attempts == 3 and len(internal.pauses) == 1 and len(internal.holds) == 0
+    finally:
+        await proxy.aclose()
 
 
 @pytest.mark.asyncio
@@ -397,14 +536,15 @@ async def test_oauth_agent_cap_single_flight_401_refresh_and_non_refreshable(tmp
         assert req.headers["authorization"] == "Bearer sk-ant-oat01-fresh"
         return httpx.Response(200, json={"model": "claude-sonnet-4-6", "usage": {"input_tokens": 10, "output_tokens": 5}})
 
-    auth_file = tmp_path / "claude-creds.json"
+    oauth_dir = tmp_path / "oauth-store"
     stale_blob = json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-stale", "refreshToken": "rt-1", "expiresAt": int((time.time() + 3600) * 1000)}})
     ten = [{"name": f"a{i}", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"} for i in range(10)]
     up_c = httpx.AsyncClient(transport=httpx.MockTransport(up_401))
-    mgr = OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, http_client=up_c, local_auth_files={"anthropic": auth_file}, modal=False)
+    mgr = OAuthManager({"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, http_client=up_c, oauth_dir=oauth_dir)
     p10, app10 = _make_proxy(FakeInternal(agents=ten), up_401, env={"CLAUDE_CODE_OAUTH_TOKEN": stale_blob}, subscription=True, oauth_manager=mgr)
     async with _client(app10) as c:
         resps = await asyncio.gather(*(c.post("/anthropic/v1/messages", headers={"x-api-key": f"a{i}.s1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": f"hi {i}"}]}) for i in range(10)))
+    auth_file = oauth_dir / "anthropic.json"
     assert all(r.status_code == 200 for r in resps) and refreshes == 1 and stat.S_IMODE(os.stat(auth_file).st_mode) == 0o600
     assert json.loads(auth_file.read_text())["claudeAiOauth"]["accessToken"] == "sk-ant-oat01-fresh"
     await up_c.aclose(); await p10.aclose()
@@ -467,94 +607,15 @@ async def test_concurrent_sse_streams_exact_usd():
     await proxy.aclose()
 
 
-def _make_svc_stack(tmp_path: Path, services: list[dict[str, Any]], upstream_handler, *, env: dict[str, str] | None = None):
-    rt = Runtime(tmp_path / "svc-run", {"run_id": "svc-run", "agents": [{"name": "a1", "team": "t1"}, {"name": "a2", "team": "t1"}], "proxy_service": load_proxy_services(services)}, {"secret": "svc-hmac", "op": "op", "view": "v", "proxy": "px"})
-    proxy = ProxyServer(env=env or {}, runs={"svc-run": ("http://core.local", "px")}, default_run="svc-run", upstream_transport=httpx.MockTransport(upstream_handler), internal_transport=httpx.ASGITransport(app=create_server_app(rt)))
-    return rt, proxy, create_app(proxy)
-
-
-@pytest.mark.asyncio
-async def test_proxy_services_auth_modes_and_sse_streaming(tmp_path: Path):
-    seen: list[dict[str, Any]] = []
-
-    def upstream(req: httpx.Request) -> httpx.Response:
-        seen.append({"url": str(req.url), "headers": dict(req.headers)})
-        if req.url.path.endswith("/sse"):
-            return _sse(b"event: endpoint\ndata: /messages\n\n", b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n')
-        return httpx.Response(200, json={"ok": True})
-
-    services = [
-        {"name": "bearer-svc", "upstream": "https://api.bearer.test", "secret_env": "SVC_B", "auth": "bearer", "allow_methods": ["POST"], "allow_paths": ["/v1/*"]},
-        {"name": "hdr-svc", "upstream": "https://api.hdr.test", "secret_env": "SVC_H", "auth": "header:X-Service-Key", "allow_methods": ["GET"], "allow_paths": ["/items/*"]},
-        {"name": "qry-svc", "upstream": "https://api.qry.test", "secret_env": "SVC_Q", "auth": "query:api_key", "allow_methods": ["GET"], "allow_paths": ["/search"]},
-        {"name": "pub-mcp", "upstream": "https://mcp.public.test", "auth": "none", "allow_methods": ["GET"], "allow_paths": ["/sse"]},
-    ]
-    rt, proxy, app = _make_svc_stack(tmp_path, services, upstream, env={"SVC_B": "tok-b", "SVC_H": "tok-h", "SVC_Q": "tok-q"})
-    tok = rt.proxy_token("a1")
-    try:
-        async with _client(app) as c:
-            assert (await c.post("/svc/bearer-svc/v1/run", headers={"authorization": f"Bearer {tok}", "x-api-key": tok, "cookie": "c=1"}, json={"q": 1})).status_code == 200
-            assert seen[-1]["headers"]["authorization"] == "Bearer tok-b" and "x-api-key" not in seen[-1]["headers"] and "cookie" not in seen[-1]["headers"]
-            assert (await c.get("/svc/hdr-svc/items/42", headers={"authorization": f"Bearer {tok}"})).status_code == 200
-            assert seen[-1]["headers"]["x-service-key"] == "tok-h" and "authorization" not in seen[-1]["headers"]
-            assert (await c.get(f"/svc/qry-svc/search?key={tok}&q=hello&api_key=spoofed")).status_code == 200
-            assert dict(parse_qsl(urlsplit(seen[-1]["url"]).query)) == {"q": "hello", "api_key": "tok-q"}
-            async with c.stream("GET", "/svc/pub-mcp/sse", headers={"authorization": f"Bearer {tok}"}) as r4:
-                assert r4.status_code == 200 and "text/event-stream" in r4.headers["content-type"]
-                body = b"".join([ch async for ch in r4.aiter_bytes()])
-            assert b"event: endpoint" in body and b'"ok":true' in body and "authorization" not in seen[-1]["headers"]
-    finally:
-        await proxy.aclose(); rt.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("case", "method", "raw_path", "token_kind", "want_status"),
-    [
-        ("unknown_service", "GET", b"/svc/nope/v1/x", "a1", 404),
-        ("missing_token", "GET", b"/svc/no-secret/v1/x", "none", 401),
-        ("bad_token", "GET", b"/svc/no-secret/v1/x", "bad", 403),
-        ("stale_token", "GET", b"/svc/no-secret/v1/x", "stale", 403),
-        ("disallowed_method", "DELETE", b"/svc/docs/v1/x", "a1", 405),
-        ("disallowed_path", "GET", b"/svc/docs/admin/secret", "a1", 403),
-        ("traversal_dotdot", "GET", b"/svc/docs/v1/../admin", "a1", 400),
-        ("traversal_pct_dot", "GET", b"/svc/docs/v1/%2e%2e/admin", "a1", 400),
-        ("traversal_pct_slash", "GET", b"/svc/docs/v1%2fsecret", "a1", 400),
-        ("traversal_backslash", "GET", b"/svc/docs/v1\\secret", "a1", 400),
-        ("agent_not_allowed", "GET", b"/svc/docs/v1/x", "a2", 403),
-        ("missing_secret_env", "GET", b"/svc/no-secret/v1/x", "a1", 503),
-        ("redirect_not_followed", "GET", b"/svc/docs/v1/redir", "a1", 302),
-    ],
-)
-async def test_proxy_services_fail_closed_matrix(tmp_path: Path, case: str, method: str, raw_path: bytes, token_kind: str, want_status: int):
-    calls: list[str] = []
-    services = [
-        {"name": "docs", "upstream": "https://docs.test", "secret_env": "DOCS_KEY", "auth": "bearer", "allow_methods": ["GET"], "allow_paths": ["/v1/*"], "agents": ["a1"]},
-        {"name": "no-secret", "upstream": "https://nos.test", "secret_env": "UNSET_SVC_KEY", "auth": "bearer", "allow_methods": ["GET"], "allow_paths": ["/v1/*"]},
-    ]
-    rt, proxy, app = _make_svc_stack(tmp_path, services, lambda req: (calls.append(str(req.url)) or (httpx.Response(302, headers={"location": "https://evil.example/steal"}) if req.url.path.endswith("/redir") else httpx.Response(200, json={"ok": True}))), env={"DOCS_KEY": "real-docs-secret"})
-    try:
-        stale_tok = rt.proxy_token("a1")
-        if token_kind == "stale": rt.op({"action": "restart", "key": "k-rst", "agent": "a1"})
-        tok = {"a1": rt.proxy_token("a1"), "a2": rt.proxy_token("a2"), "bad": "a1.1.forged", "stale": stale_tok, "none": ""}[token_kind]
-        status, hdrs, _ = await _raw_asgi_call(app, method, raw_path, headers=({"authorization": f"Bearer {tok}"} if tok else {}))
-        assert status == want_status
-        assert (hdrs.get("location") == "https://evil.example/steal" and len(calls) == 1) if case == "redirect_not_followed" else (calls == [])
-    finally:
-        await proxy.aclose(); rt.close()
-
-
 @pytest.mark.asyncio
 async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_path: Path):
-    from swarmory.core import OverBudget, Refusal, Runtime
-
     seen: list[str] = []
     internal = FakeInternal(
         agents=[{"name": "a2", "team": "t1", "model": "openai/gpt-6.2-astra", "harness": "codex"}, {"name": "a4", "team": "t1", "model": "google/gemini-4-neon", "harness": "agy"}],
         prices={"gpt-6.2-astra": {"input_cost_per_token": 2e-6, "output_cost_per_token": 10e-6}},
     )
     proxy, app = _make_proxy(internal, lambda req: (seen.append(str(req.url)) or httpx.Response(200, json={"model": "gpt-6.2-astra", "status": "completed", "usage": {"input_tokens": 200, "output_tokens": 50}})))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy.test") as c:
+    async with _client(app) as c:
         rc = await c.post("/openai/v1/responses/compact", headers={"authorization": "Bearer a2.1.sig"}, json={"model": "gpt-6.2-astra", "input": "compact"})
         assert rc.status_code == 200 and seen[-1].endswith("/v1/responses/compact") and internal.charges[-1]["usd"] > 0
         rg = await c.get("/gemini/v1beta/models/gemini-4-neon", headers={"x-goog-api-key": "a4.1.sig"})
@@ -579,7 +640,7 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
 
 
 @pytest.mark.asyncio
-async def test_dynamic_op_add_refreshes_boot_cache_and_blocks_non_oauth_harness():
+async def test_dynamic_op_add_refreshes_boot_before_hold_and_enforces_oauth_cap():
     seen_hdrs: list[dict[str, str]] = []
 
     def upstream(req: httpx.Request) -> httpx.Response:
@@ -593,17 +654,58 @@ async def test_dynamic_op_add_refreshes_boot_cache_and_blocks_non_oauth_harness(
         async with _client(app) as c:
             r0 = await c.post("/anthropic/v1/messages", headers={"x-api-key": "a0.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r0.status_code == 200 and seen_hdrs[-1]["authorization"] == "Bearer sk-ant-oat01-live" and internal.charges[-1]["subscription"] is True
+            assert internal.boot_calls == 1
 
-            # Dynamically add an 11th agent with harness=None: boot_cache must refresh and harness=None must NOT get OAuth.
+            # Dynamically add an 11th agent with harness=None: boot_cache MUST refresh BEFORE hold
+            # so hold receives the canonical model ("anthropic/claude-sonnet-4-6") and harness=None uses API key.
             internal.agents.append({"name": "dyn-raw", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": None})
             r_raw = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-raw.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_raw.status_code == 200 and seen_hdrs[-1].get("x-api-key") == "sk-ant-api" and "authorization" not in seen_hdrs[-1]
+            assert internal.boot_calls == 2
+            assert internal.hold_log[-1]["model"] == "anthropic/claude-sonnet-4-6"
             assert internal.charges[-1]["subscription"] is False and internal.charges[-1]["asked_model"] == "anthropic/claude-sonnet-4-6"
 
-            # Dynamically add an OAuth agent pushing agent_count > 10: refreshed boot_cache must enforce MAX_OAUTH_AGENTS.
+            # Dynamically add an OAuth agent pushing agent_count > 10: refreshed boot_cache enforces MAX_OAUTH_AGENTS.
             internal.agents.append({"name": "dyn-cc", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"})
             r_cap = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-cc.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_cap.status_code == 403 and "<= 10" in r_cap.text
+            assert internal.boot_calls == 3 and internal.hold_log[-1]["model"] == "anthropic/claude-sonnet-4-6"
+    finally:
+        await proxy.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bounded_run_cache_eviction_and_streak_reset():
+    internals = {f"run-{i}": FakeInternal(run_id=f"run-{i}") for i in range(4)}
+    fail_once = {"flag": True}
+
+    def upstream(_req: httpx.Request) -> httpx.Response:
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            return httpx.Response(503, json={"error": "boom"})
+        return httpx.Response(200, json={"model": "claude-sonnet-4-6", "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+    proxy = ProxyServer(
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+        runs={rid: (f"http://{rid}.test", it.proxy_auth) for rid, it in internals.items()},
+        max_cached_runs=2,
+        upstream_transport=httpx.MockTransport(upstream),
+        internal_transport=httpx.MockTransport(lambda req: internals[req.url.host.split(".")[0]].handle(req)),
+    )
+    try:
+        async with _client(create_app(proxy)) as c:
+            # First call on run-0 hits 503 (bumps streak), second succeeds (resets/pops streak).
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.sig", "x-swarmory-run": "run-0"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 503
+            assert proxy._run_states["run-0"].streaks.get("a1") == 1
+            assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.sig", "x-swarmory-run": "run-0"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+            assert "a1" not in proxy._run_states["run-0"].streaks
+
+            # Accessing run-1, run-2, run-3 evicts older runs keeping cache <= max_cached_runs=2.
+            for rid in ("run-1", "run-2", "run-3"):
+                assert (await c.post("/anthropic/v1/messages", headers={"x-api-key": "a1.1.sig", "x-swarmory-run": rid}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})).status_code == 200
+            assert list(proxy._run_states) == ["run-2", "run-3"]
+            proxy.evict_run("run-2")
+            assert list(proxy._run_states) == ["run-3"]
     finally:
         await proxy.aclose()
 
@@ -634,17 +736,19 @@ def test_resolve_codex_auth_sources_and_validation(tmp_path: Path):
     assert resolve_codex_auth({}, allow_default_home=False)[0] is None
 
 
-def test_configurable_max_oauth_agents():
+def test_configurable_max_oauth_agents_and_sentinel_fix():
     from swarmory.launcher import PreflightError, preflight
-    from swarmory.proxy.credentials import OAuthError, OAuthManager, resolve_max_oauth_agents
 
     assert resolve_max_oauth_agents({}) == 10
     assert resolve_max_oauth_agents({}, limit=25) == 25
     assert resolve_max_oauth_agents({}, limit=0) is None
     assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "none"}) is None
     assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}) == 20
-    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}, limit=10) == 20
+    # Sentinel bug fix: explicit limit=10 MUST NOT be silently overridden by SWARMORY_MAX_OAUTH_AGENTS!
+    assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}, limit=10) == 10
     assert resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "20"}, limit=0) is None
+    with pytest.raises(OAuthError):
+        resolve_max_oauth_agents({"SWARMORY_MAX_OAUTH_AGENTS": "bogus"})
 
     mgr = OAuthManager({"SWARMORY_MAX_OAUTH_AGENTS": "0"})
     mgr.check_agent_limit(50)  # unlimited
