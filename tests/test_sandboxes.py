@@ -7,12 +7,10 @@ import contextlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tarfile
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -1183,7 +1181,7 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     assert events_order == ["launcher_done", "uvicorn_exiting", "lifespan_done", "rt_close"]
     assert not (run_root / "events.sqlite-wal").exists() or (run_root / "events.sqlite-wal").stat().st_size == 0
 
-    # Bootstrapped task seed (.seed-boot) must remain intact until GitExtension.on_start() seeds store.git, then clean up.
+    # Bootstrapped task seed (.seed-boot) must remain intact until Workspace.on_start() seeds store.git, then clean up.
     seed_run_id = "coord-seed-boot"
     seed_root = work_dir / "runs" / seed_run_id
     (seed_root / "task" / "environment").mkdir(parents=True)
