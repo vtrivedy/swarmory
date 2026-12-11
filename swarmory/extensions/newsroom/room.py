@@ -101,7 +101,7 @@ def _git_room_state(
             if allowed_agents is None or ag in allowed_agents:
                 agent_refs[ag] = info
 
-    trunk_branch = default_branch if default_branch in heads else next(iter(heads), default_branch)
+    trunk_branch = default_branch if (allowed_agents is not None or default_branch in heads) else next(iter(heads), default_branch)
     trunk_sha = (heads.get(trunk_branch) or {}).get("sha") or ""
     trunk_files, recent_commits, branches = [], [], []
     if trunk_sha:

@@ -639,6 +639,17 @@ async def test_newsroom_isolation_and_async_inbox_context(tmp_path: Path):
         assert "TEAM_A_WORK" in md_a
         for forbidden in ("TEAM_B_SECRET_WORK", "Team B", "teamB_secret.py", "wB"):
             assert forbidden not in md_a
+
+        # Even if refs/heads/teamA does not exist while refs/heads/teamB has secret commits,
+        # _git_room_state must never fall back to Team B's trunk branch when allowed_agents is scoped.
+        run_git(store, "update-ref", "refs/heads/teamB", sha_b)
+        run_git(store, "update-ref", "-d", "refs/heads/teamA")
+        _GIT_ROOM_CACHE.clear()
+        scoped_git = _git_room_state(store, default_branch="teamA", allowed_agents=frozenset({"edA", "wA"}))
+        assert scoped_git["trunk"]["branch"] == "teamA"
+        assert scoped_git["trunk"]["files"] == []
+        assert scoped_git["trunk"]["recent_commits"] == []
+        assert scoped_git["branches"] == []
         await git_ext.on_stop(rt, "completed")
 
 
