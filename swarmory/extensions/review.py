@@ -116,19 +116,12 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
         return reviews.get(view.viewer_agent, {}).get("seq", 0) < ev.seq
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
-        has = lambda v: allowed is None or v in allowed
-        lines = [
-            "## Peer Review",
-            "",
-            "- Inspect review requests and verdicts: `swarmory read review`.",
-            "- Fetch teammate commits before reviewing: `git fetch origin` (`origin/agents/<name>/head`).",
-        ]
-        if has("review.ask"):
-            lines.append('- Request review: `swarmory act review.ask --commit <40-char-sha> [--branch main] [--note "What to check"]`')
-        if has("review.submit"):
-            lines.append('- Submit verdict: `swarmory act review.submit --commit <40-char-sha> --verdict approve|request_changes|comment --text "Review notes"`')
-        return "\n".join(lines)
+        lines = ["## Peer review", ""]
+        if self.require_review:
+            lines.append(f"- Landing requires {self.min_approvals} peer approval(s) on the exact SHA and no open change requests.")
+        if agent.get("actions") is None or "review.submit" in agent["actions"]:
+            lines.append("- Fetch with `git fetch origin` and inspect the requested SHA before giving a verdict. Authors cannot self-review.")
+        return "\n".join(lines) if len(lines) > 2 else ""
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         items = state.get("items") or []

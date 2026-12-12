@@ -275,26 +275,11 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         return out
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
-        has = lambda v: allowed is None or v in allowed
-        lines = [
-            "## Issues",
-            "",
-            "- Inspect open, claimed, blocked, and closed issues: `swarmory read issues`.",
-        ]
-        if has("issues.claim") or has("issues.claim_next"):
-            lines.append("- Claim overlapping work before editing the same files. Leases renew as you act or finish turns.")
-        if has("issues.open"):
-            lines.append('- Open: `swarmory act issues.open --title "Short title" --body "Scope and files" [--tags tag1,tag2] [--needs i1] [--priority 10]`')
-        if claim_parts := [p for v, p in (("issues.claim", "`swarmory act issues.claim --id i1`"), ("issues.claim_next", "`swarmory act issues.claim_next [--tags tag1]`")) if has(v)]:
-            lines.append(f"- Claim: {' or '.join(claim_parts)}. Use result.id and result.lease_until from the receipt.")
-        if has("issues.comment"):
-            lines.append('- Comment: `swarmory act issues.comment --id i1 --text "Update or commit SHA"`')
-        if has("issues.close"):
-            lines.append('- Close: `swarmory act issues.close --id i1 [--resolution done|wontfix|duplicate] [--note "Summary"]`')
-        if handoff_parts := [p for v, p in (("issues.release", '`swarmory act issues.release --id i1 [--note "Reason"]`'), ("issues.reopen", '`swarmory act issues.reopen --id i1 [--note "Reason"]`')) if has(v)]:
-            lines.append(f"- Handoff or reopen: {', '.join(handoff_parts)}")
-        return "\n".join(lines)
+        allowed = agent.get("actions")
+        if allowed is not None and not {"issues.claim", "issues.claim_next"}.intersection(allowed):
+            return ""
+        return ("## Issues\n\n- Reserve overlapping work before editing. Read `result.id` and `result.lease_until`. "
+                "Leases renew on actions and turn completion. Dependencies must close before work becomes ready.")
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         c = state.get("counts") or {}

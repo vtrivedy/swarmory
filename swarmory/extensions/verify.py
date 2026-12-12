@@ -302,18 +302,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        if not self.live_feedback:
+        if not self.live_feedback or (agent.get("actions") is not None and "verify.submit" not in agent["actions"]):
             return ""
-        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
-        if allowed is not None and "verify.submit" not in allowed:
-            return ""
-        return "\n".join([
-            "## Verification Submission",
-            "",
-            "- Inspect scores and best commit: `swarmory read verify`.",
-            '- Submit a pushed commit for scoring: `swarmory act verify.submit [--commit <sha|HEAD>] [--note "Summary"]`',
-            "- Submissions are graded in an isolated verifier. An improved score proposes the commit for landing. Review and workspace checks still apply to the merge. Check verify.score and git.landed.",
-        ])
+        return ("## Verification\n\n- Use `verify.submit` on a pushed commit. A better score proposes a land. "
+                "Review and merge checks still apply. Check `verify.score` and `git.landed`.")
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         if state.get("mode") == "private":

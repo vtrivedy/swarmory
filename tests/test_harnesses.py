@@ -419,20 +419,25 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues], workspace=Workspace(mode="none"), actions={**channels.actions, "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}, agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("## Git", "git.land", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "--to <teammate>"))
-    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "No private DMs", "swarmory read issues", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
+    assert all(x not in chat_guide for x in ("## Git", "git.land", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`"))
+    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "No private DMs", "swarmory_read", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
     dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["channels"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
-    assert "--to <teammate>" in dm_guide
+    assert "top-level `to`" in dm_guide
 
     multi = generate_guide(
         agent, extensions=[channels, ui_ext, compute], workspace=ws_git,
         agents=[agent, {"name": "grace", "team": "alpha"}, {"name": "other-team-agent", "team": "beta"}],
     )
     assert "- Team: `alpha`" in multi and "other-team-agent" not in multi
-    assert all(x in multi for x in ("refs/agents/researcher-1/head", "swarmory act git.land", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute"))
+    assert all(x in multi for x in ("refs/agents/researcher-1/head", "`git.land` commit?, branch?, message?", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute"))
 
     ro_guide = generate_guide({**agent, "workspace": "read"}, extensions=[channels], workspace=ws_git)
-    assert "read-only workspace access" in ro_guide and "git push origin" not in ro_guide and "swarmory act git.land" not in ro_guide
+    assert "read-only workspace access" in ro_guide and "git push origin" not in ro_guide and "git.land" not in ro_guide
+    scoped = generate_guide({**agent, "workspace": "read", "actions": ["channels.send"]},
+                            extensions=[channels, issues], workspace=ws_git)
+    assert "`channels.send` channel?, text, thread_id?" in scoped
+    assert all(x not in scoped for x in ("issues.claim", "channels.invite", "git.land", "git push origin"))
+    assert "swarmory_act" in scoped and "swarmory_inbox" in scoped
     sh_guide = generate_guide(agent, extensions=[channels], workspace=Workspace(mode="shared"))
     assert "## Shared Workspace" in sh_guide and "git.land" not in sh_guide
 

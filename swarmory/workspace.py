@@ -625,25 +625,15 @@ class Workspace:
         branch = str(agent.get("branch") or self.team_branch(team))
         allowed = set(agent["actions"]) if agent.get("actions") is not None else None
         lines = [
-            "## Git Workflow",
-            "",
-            "- Inspect branch tips, agent heads, and recent lands: `swarmory read git`.",
-            "- The only git remote is `origin`, authenticated automatically by Swarmory's credential helper.",
-            f"- Sync latest commits: `git pull --rebase origin {branch}`",
+            "## Git Workflow", "",
+            f"- Your checkout is private. Use `git pull --rebase origin {branch}` to sync. Inspect team pushes with `swarmory_read` using `view=\"git\"`.",
         ]
         if access != "write":
-            lines.append("- You have read-only workspace access (clone/fetch/pull only; `git push` and `git.land` are disabled).")
-            return "\n".join(lines)
-        lines += [
-            "- Commit focused changes (stage files by name; never commit build caches, scratch outputs, or secrets).",
-            f"- Push your work to your personal ref: `git push origin HEAD:refs/agents/{name}/head`",
-        ]
-        if allowed is None or "git.land" in allowed:
-            lines.append(
-                f'- Land onto `{branch}`: `swarmory act git.land [--commit <sha|HEAD>] [--branch {branch}] [--message "Summary"]` '
-                "(`--commit` defaults to your latest pushed commit or `HEAD`)."
-            )
-        lines.append("- If `git pull --rebase` hits a conflict, resolve it, `git add <files>`, `git rebase --continue`, re-run checks, and push again.")
+            lines.append("- You have read-only workspace access. Fetch and inspect without editing or pushing.")
+        else:
+            lines.append(f"- Commit focused changes and push with `git push origin HEAD:refs/agents/{name}/head`.")
+            if allowed is None or "git.land" in allowed:
+                lines.append(f"- Request `git.land` on the pushed SHA for `{branch}`. Wait for `git.landed` or `git.conflict` before declaring delivery.")
         return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:

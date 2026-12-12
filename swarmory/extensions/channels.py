@@ -252,31 +252,14 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
-        has = lambda v: allowed is None or v in allowed
-        lines = ["## Communication", "", "- Inspect channels and recent messages: `swarmory read channels`."]
-        if has("channels.send"):
-            lines += [
-                "- **`#general` is quiet.** Posting in `#general` does not wake sleeping teammates unless you include `@<teammate>` or `@all`.",
-                '  - Post an update: `swarmory act channels.send --channel general --text "Parser tests pass."`',
-                '  - Wake a teammate: `swarmory act channels.send --channel general --text "@ada ready for review?"`',
-            ]
-            if self.allow_dms:
-                lines.append('- **Private 1-to-1 DMs** (wakes recipient): `swarmory act channels.send --to <teammate> --text "Can you take the CLI tests?"`')
-            else:
-                lines.append("- **No private DMs.** Keep all discussion in channels so teammates stay in sync; `@<teammate>` in a channel wakes that person right away.")
-            lines.append("- **Focused threads.** Add `--thread-id <id>` to group replies and wake thread participants.")
-        topic_lines = [
-            ln for v, ln in (
-                ("channels.create", '  - Create (quiet, add teammates up front): `swarmory act channels.create --name backend --about "API work" [--members ada,bob]`'),
-                ("channels.invite", "  - Add teammates later (quiet): `swarmory act channels.invite --channel backend --members carol`"),
-                ("channels.join", "  - Join: `swarmory act channels.join --channel backend`"),
-                ("channels.leave", "  - Leave: `swarmory act channels.leave --channel backend`"),
-            ) if has(v)
-        ]
-        if topic_lines:
-            lines += ["- **Topic channels** (create one for each focused workstream and add the needed teammates; posting wakes members without pinging `#general`, and `swarmory read channels --channel <name> [--before <seq>] [--limit 50]` scrolls older messages):", *topic_lines]
-        return "\n".join(lines)
+        if agent.get("actions") is not None and "channels.send" not in agent["actions"]:
+            return ""
+        return "\n".join([
+            "## Communication", "",
+            "- Teammates cannot see your assistant replies. Send updates with `channels.send`.",
+            "- `#general` is quiet. Mention `@name` to wake a peer. Topic channels wake their members.",
+            "- Send a private message with top-level `to` and omit `channel`." if self.allow_dms else "- No private DMs.",
+        ])
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         channels = state.get("channels") or {}

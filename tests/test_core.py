@@ -507,8 +507,8 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
         rt.close()
 
     guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension(), PingExt()])
-    assert "channels.create" in guide and "focused workstream" in guide
-    assert "swarmory act ping.say" in guide and "--text" in guide
+    assert "`channels.create` name, about?, members?[]" in guide and "Topic channels wake" in guide
+    assert "`ping.say` text" in guide and "swarmory_act" in guide
 
 
 @pytest.mark.asyncio
