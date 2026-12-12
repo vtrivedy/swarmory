@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 from swarmory.core.auth import AGENT_NAME_RE
 from swarmory.harnesses import BUILTIN_HARNESSES
 from swarmory.proxy.credentials import OAUTH_HARNESSES, ROUTES, resolve_codex_auth, resolve_max_oauth_agents
-from swarmory.proxy.usage import model_provider
+from swarmory.models import model_provider, strip_provider
+from swarmory.proxy.usage import load_pricing_catalog, lookup_price
 from swarmory.sandboxes.base import check_agent_env, filter_sandbox_env
 
 SAFE_LOCAL_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
@@ -106,7 +107,7 @@ def build_agent_env(
         "SWARMORY_TOKEN": agent_token, "SWARMORY_PROXY_TOKEN": proxy_token,
         "SWARMORY_AGENT": agent["name"], "SWARMORY_TEAM": agent.get("team", "default"),
         "SWARMORY_BRANCH": agent.get("branch", "main"),
-        "SWARMORY_HARNESS": str(agent.get("harness") or ""), "SWARMORY_MODEL": str(agent.get("model") or ""),
+        "SWARMORY_HARNESS": str(agent.get("harness") or ""), "SWARMORY_MODEL": strip_provider(agent.get("model")),
         "SWARMORY_WORKSPACE_MODE": ws_mode,
         "SWARMORY_GUIDE": f"{server_url}/guide",
         "SWARMORY_ARGS": json.dumps(agent.get("args") or {}),
@@ -221,9 +222,14 @@ def preflight(
         if not has_modal_env and not (modal_toml is not None and modal_toml.is_file()):
             raise PreflightError("Modal sandbox requires MODAL_TOKEN_ID/MODAL_TOKEN_SECRET or ~/.modal.toml")
 
+    try:
+        prices = load_pricing_catalog(design.get("prices"))
+    except ValueError as exc:
+        raise PreflightError(str(exc)) from None
+    team_caps = {t["name"] for t in design.get("teams", []) if "usd" in t.get("budget", {})}
     oauth_by_prov: dict[str, int] = {}
     seen_names: set[str] = set()
-    pinged: set[str] = set()
+    checked_providers: set[str] = set()
 
     for agent in agents:
         aname = agent.get("name", "")
@@ -247,19 +253,24 @@ def preflight(
             continue
 
         model = agent.get("model") or ""
-        prov = agent.get("provider") or (model_provider(model) if model else None)
+        prov = agent.get("provider") or model_provider(model) or h.providers[0]
         if prov == "gemini":
             prov = "google"
-        route = _route_for_provider(prov) if prov else None
-        if prov:
-            if route is None and not upstream_proxy:
-                raise PreflightError(f"agent {aname!r}: unsupported model provider {prov!r} for model {model!r}")
-            provs = frozenset(getattr(h, "providers", ()) or ())
-            if provs and prov not in provs and not (upstream_proxy and "openai" in provs):
-                raise PreflightError(f"agent {aname!r}: harness {hname!r} does not support provider {prov!r} (model {model!r})")
-
-        if upstream_proxy or route is None:
+        if upstream_proxy and "openai" in h.providers:
+            if subscription:
+                raise PreflightError("Codex cannot use --upstream-proxy and --subscription together")
             continue
+        route = _route_for_provider(prov)
+        if route is None:
+            raise PreflightError(f"agent {aname!r}: unsupported model provider {prov!r} for model {model!r}")
+        if prov not in h.providers or (model_provider(model) and model_provider(model) != prov):
+            raise PreflightError(f"agent {aname!r}: harness {hname!r} does not support provider {prov!r} (model {model!r})")
+        if lookup_price(prices, model) is None:
+            msg = f"agent {aname!r}: model {model or '(harness default)'!r} has no known price"
+            if ("usd" in design.get("budget", {}) or "usd" in agent.get("budget", {})
+                    or agent.get("team", "default") in team_caps):
+                raise PreflightError(f"{msg}. A USD limit requires a priced model or a [prices] entry")
+            warnings.append(f"{msg}. Token usage will still be tracked")
 
         login_var = getattr(route, "login_var", None)
         if subscription and login_var and hname in OAUTH_HARNESSES:
@@ -269,14 +280,16 @@ def preflight(
                     raise PreflightError(f"agent {aname!r}: {err}")
             elif not (host_env.get(login_var) or "").strip():
                 raise PreflightError(f"agent {aname!r}: OAuth subscription mode requires {login_var} in proxy environment")
-        elif getattr(route, "require_key", True):
+        elif route.require_key:
+            if subscription and prov not in checked_providers:
+                warnings.append(f"{hname} uses {prov} API credentials even with --subscription")
             env_keys = route.env_keys
             found = next(((host_env.get(k) or "").strip() for k in env_keys if (host_env.get(k) or "").strip()), "")
             if not found:
                 raise PreflightError(f"agent {aname!r}: missing API key for provider {prov!r} (set {' or '.join(env_keys)})")
-            if verify_keys and prov not in pinged:
-                pinged.add(prov)
+            if verify_keys and prov not in checked_providers:
                 _ping_provider_key(prov, found, env=host_env)
+            checked_providers.add(prov)
 
     oauth_agents = sum(oauth_by_prov.values())
     if subscription:

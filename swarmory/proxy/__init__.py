@@ -1,5 +1,6 @@
 """Stateless async minimal-mutation LLM proxy for Swarmory."""
 
+from swarmory.models import KNOWN_PROVIDERS, is_model_snapshot, model_provider, split_model, strip_provider
 from swarmory.proxy.credentials import (
     MAX_OAUTH_AGENTS,
     OAuthError,
@@ -22,18 +23,13 @@ from swarmory.proxy.server import (
 )
 from swarmory.proxy.usage import (
     FALLBACK_PRICES,
-    KNOWN_PROVIDERS,
     UsageExtractor,
     UsageSummary,
     estimate_usd,
-    is_model_snapshot,
     load_pricing_catalog,
     lookup_price,
     merge_pricing_tables,
-    model_provider,
     price_usage,
-    split_model,
-    strip_provider,
 )
 
 __all__ = [

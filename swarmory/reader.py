@@ -278,7 +278,7 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
         "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],
         "end_reason": f["end_reason"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
         "worker_exits": f["worker_exits"], "finalized": f["finalized"], "failed": f["failed"],
-        "subscription_usage": f["subscription_usage"],
+        "subscription_usage": f["subscription_usage"], "over_budget": f["over_budget"],
         "incomplete": f["incomplete"], "service_errors": f["service_errors"], "unsettled_calls": f["unsettled_calls"],
         "git_summary": gs, "scores": f.get("scores") or [], "best_score": f.get("best_score") or {},
         "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
@@ -295,6 +295,8 @@ def format_usage(status: dict[str, Any]) -> str:
     fields = [f"estimated_usd=${spent.get('usd', 0):.4f}", f"tokens={int(spent.get('tokens', 0))}"]
     if sub.get("calls"):
         fields.append(f"subscription_calls={sub['calls']} (included at ${sub['estimated_usd']:.4f} equivalent)")
+    if status.get("over_budget"):
+        fields.append(f"over_budget={json.dumps(status['over_budget'], sort_keys=True)}")
     for field in ("unpriced", "incomplete", "unsettled_calls"):
         if count := status.get(field, spent.get(field)):
             fields.append(f"{field}={count}")

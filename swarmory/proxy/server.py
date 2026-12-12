@@ -19,9 +19,10 @@ from swarmory.proxy.credentials import (
     OAUTH_HARNESS_PROVIDER, OAUTH_HARNESSES, OAuthError, OAuthManager,
     OAuthNonRefreshableError, OAuthRefreshError, Route, SignedRequest, resolve_route,
 )
+from swarmory.models import is_model_snapshot, strip_provider
 from swarmory.proxy.usage import (
-    UsageExtractor, estimate_usd, is_model_snapshot, load_pricing_catalog,
-    lookup_price, merge_pricing_tables, price_usage, strip_provider,
+    UsageExtractor, estimate_usd, load_pricing_catalog,
+    lookup_price, merge_pricing_tables, price_usage,
 )
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
@@ -484,11 +485,16 @@ class ProxyServer:
         boot, prices, hint_info = await self._refresh_agent_boot(run_id, agent_hint, boot, prices)
         hold_model, call_id = self._canonical_model(boot, agent_hint, route.name, asked), f"c-{secrets.token_hex(8)}"
         u, n = st.avg_usd
-        est = estimate_usd(prices, hold_model, len(body), (u / n) if n else 0.0, self_hosted=self._is_self_hosted(route, use_sub=self._uses_sub(hint_info)))
+        self_hosted = self._is_self_hosted(route, use_sub=self._uses_sub(hint_info))
+        est = estimate_usd(prices, hold_model, len(body), (u / n) if n else 0.0, self_hosted=self_hosted)
 
         # Authenticate token & reserve hold BEFORE touching OAuth or pausing agents.
         try:
-            code, hold = await meter.hold({"token": token, "call_id": call_id, "est_usd": est, "model": hold_model})
+            code, hold = await meter.hold({
+                "token": token, "call_id": call_id, "est_usd": est, "model": hold_model,
+                "priced": self_hosted or lookup_price(prices, hold_model) is not None,
+                "provider": route.name,
+            })
         except (httpx.HTTPError, OSError, sqlite3.Error) as exc:
             return JSONResponse(route.error_body(503, f"server hold failed: {exc}"), status_code=503)
         if code != 200:

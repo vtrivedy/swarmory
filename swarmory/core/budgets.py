@@ -88,6 +88,7 @@ class Budgets:
         now: float | None = None,
         session: int = 1,
         turn: int = 1,
+        priced: bool = True,
     ) -> Hold:
         t = time.monotonic() if now is None else now
         self.sweep_holds(t)
@@ -97,6 +98,8 @@ class Budgets:
             if old != Hold(agent, scopes, est_usd, old.expires, session, turn):
                 raise Refusal("hold_mismatch", "call_id already reserved for another request", 409)
             return old
+        if not priced and any("usd" in self.limits.get(scope, {}) for scope in scopes):
+            raise Refusal("unpriced", "USD limit requires known model rates. Supply a [prices] entry.", 403)
         if self.inflight_by_agent[agent] >= self.max_inflight:
             raise Refusal("too_many_inflight", f"{agent} has too many concurrent calls", 429)
         try:
@@ -221,7 +224,13 @@ class Budgets:
 
     def accounting(self) -> dict[str, Any]:
         """USD is a budget valuation. Subscription charges count at equivalent token prices."""
+        over: dict[str, dict[str, float]] = {}
+        for scope, limits in self.limits.items():
+            for axis, cap in limits.items():
+                if (excess := round(self.spent.get(scope, {}).get(axis, 0.0) - cap, 6)) > 0:
+                    over.setdefault(scope, {})[axis] = excess
         return {
+            "over_budget": over,
             "spent": self.totals(), "incomplete": self.incomplete, "unpriced": self.unpriced["run"],
             "subscription_usage": {"calls": self.subscription_calls, "estimated_usd": round(self.subscription_usd, 6)},
         }

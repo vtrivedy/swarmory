@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from swarmory.models import model_provider
+
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
@@ -22,30 +24,6 @@ logger = logging.getLogger(__name__)
 NO_REACT_KINDS = frozenset({
     "sys.boot", "sys.session", "sys.worker_exit", "sys.stopping", "sys.end", "sys.deliver", "sys.heartbeat", "sys.winddown", "budget.charge", "budget.pause",
 })
-
-
-def _model_provider(model: str) -> str:
-    s = model.lower().strip()
-    prefix = s.split("/", 1)[0] if "/" in s else ""
-    if prefix in ("anthropic", "openai", "google", "gemini"):
-        return "google" if prefix == "gemini" else prefix
-    if s.startswith("claude"):
-        return "anthropic"
-    if s.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex")):
-        return "openai"
-    if s.startswith("gemini"):
-        return "google"
-    return ""
-
-
-def _model_ok(configured: str, asked: str) -> bool:
-    if configured == asked:
-        return True
-    bare_cfg = configured.split("/", 1)[-1]
-    if bare_cfg in (asked, asked.split("/", 1)[-1]):
-        return True
-    prov = _model_provider(configured)
-    return bool(prov) and prov == _model_provider(asked)
 
 
 class _MemoryEventLog:
@@ -241,6 +219,7 @@ class Runtime:
                 "rng_seed": self.config.get("rng_seed", "0"),
                 "agents": agents,
                 "teams": all_teams,
+                "budgets": self.budgets.limits,
                 "limits": self.config.get("limits") or {},
                 "tick": self.tick_cfg,
                 "no_web": bool(self.config.get("no_web", False)),
@@ -329,6 +308,8 @@ class Runtime:
         if kind == "sys.boot":
             self.config["run_id"] = body["run_id"]
             self.started_at = ev.ts
+            if "budgets" in body:
+                self.budgets.limits = {scope: dict(caps) for scope, caps in body["budgets"].items()}
             self.teams.update(body.get("teams") or ())
             for agent in body.get("agents") or ():
                 self._register_agent(agent)
@@ -733,13 +714,17 @@ class Runtime:
             est = req.get("est_usd", 0.0)
             if type(call_id) is not str or not call_id or type(est) is bool or not isinstance(est, (int, float)) or not math.isfinite(est) or est < 0:
                 raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
-            if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
-                raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
+            if scope is None and (model := info.get("model")) and (asked := req.get("model")):
+                provider = model_provider(model)
+                if ((model != asked and (not provider or model_provider(asked) != provider))
+                        or (provider and req.get("provider", provider) != provider)):
+                    raise Refusal("model_mismatch", f"agent {agent} may only call the provider for {model}", 403)
 
             if (self.log.find_key("proxy", "budget.charge", f"#charge:{call_id}")
                     or self.log.find_key("proxy", "budget.pause", f"#pause:{call_id}")):
                 raise Refusal("already_charged", "call_id already settled", 409)
-            self.budgets.place_hold(call_id, agent, team, float(est), session=result["session"], turn=result["turn"])
+            self.budgets.place_hold(call_id, agent, team, float(est), session=result["session"], turn=result["turn"],
+                                    priced=req.get("priced", True))
             self.agent_states[agent] = "working"
             self.active_turns[agent] = result["turn"]
             return {**result, "call_id": call_id, "est_usd": float(est)}

@@ -125,3 +125,63 @@ def test_subscription_usage_is_a_budget_estimate_in_live_and_offline_reports(tmp
         assert status["spent"]["usd"] == 0.3 and status["spent"]["tokens"] == 14
         assert "subscription_calls=1" in format_usage(status)
     assert "unavailable" in format_usage({})
+
+
+@pytest.mark.parametrize("scope", ["run", "team", "agent"])
+def test_usd_limits_require_rates_but_token_only_runs_can_report_unknown_usage(scope):
+    from swarmory.launcher import PreflightError, preflight
+
+    agent = {"name": "a", "harness": "codex", "model": "openai/gpt-future"}
+    team = {"name": "default"}
+    design = {"agents": [agent], "teams": [team], "budget": {"tokens": 400}}
+    opts = {"env": {"OPENAI_API_KEY": "local-test"}}
+    assert "no known price" in preflight(design, **opts)["warnings"][0]
+    ({"run": design, "team": team, "agent": agent}[scope])["budget"] = {"usd": 3}
+    with pytest.raises(PreflightError, match="known price"):
+        preflight(design, **opts)
+    rates = {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}
+    for invalid in ({}, {**rates, "output_cost_per_token": -1}, {**rates, "input_cost_per_token": float("nan")}):
+        with pytest.raises(PreflightError, match="rates"):
+            preflight({**design, "prices": {"gpt-future": invalid}}, **opts)
+    assert preflight({**design, "prices": {"gpt-future": rates}}, **opts)["ok"]
+
+
+@pytest.mark.asyncio
+async def test_live_usd_cap_rejects_unknown_model_before_upstream(tmp_path):
+    from swarmory.proxy import InProcessMeter, ProxyServer, create_app as proxy_app
+
+    agent = {"name": "alice", "harness": "codex", "model": "openai/gpt-future"}
+    sent = []
+    def upstream(req):
+        sent.append(req.url.path)
+        return httpx.Response(200, json={"model": "gpt-future", "status": "completed",
+                                         "usage": {"input_tokens": 6, "output_tokens": 2}})
+    with Runtime(tmp_path, {"run_id": "smoke", "agents": [agent]}, SEC) as rt:
+        proxy = ProxyServer(meter=InProcessMeter(rt), default_run="smoke", env={"OPENAI_API_KEY": "test"},
+                            upstream_transport=httpx.MockTransport(upstream))
+        app = proxy_app(proxy)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy",
+            headers={"authorization": "Bearer " + rt.proxy_token("alice")}
+        ) as http:
+            req = {"model": "gpt-future", "input": "test"}
+            assert (await http.post("/openai/v1/responses", json=req)).status_code == 200
+            assert rt.budgets.unpriced["run"] == 1
+            rt.op({"action": "budget", "key": "cap", "scope": "agent/alice", "limits": {"usd": 1}})
+            reply = await http.post("/openai/v1/responses", json=req)
+            assert reply.status_code == 403 and "[prices]" in reply.text
+            assert len(sent) == 1 and not rt.budgets.holds
+            with pytest.raises(Refusal, match="provider"):
+                rt.internal_hold({"token": rt.proxy_token("alice"), "call_id": "misrouted", "model": agent["model"],
+                                  "provider": "anthropic"})
+
+
+def test_final_accounting_includes_actual_overruns(tmp_path):
+    from swarmory.reader import build_status_report
+
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        reserve(rt, "alice", "expensive", 0.5)
+        rt.internal_charge({"call_id": "expensive", "agent": "alice", "usd": 1.2, "tokens": 90})
+        expected = {"run": {"usd": 0.2, "tokens": 40}}
+        assert rt.status()["over_budget"] == rt.end().body["over_budget"] == expected
+    assert build_status_report(tmp_path)["over_budget"] == expected

@@ -22,6 +22,7 @@ from typing import Any
 from harbor.agents.base import AgentCapabilities, AgentContext, BaseAgent
 from harbor.environments.base import BaseEnvironment
 
+from swarmory.models import model_provider, strip_provider
 from swarmory.reader import fold_run_state
 from swarmory.run import RunOptions, new_run_id
 from swarmory.sandboxes.harbor import CODE_DIR, PACKAGE_DIR, container_bootstrap_cmd
@@ -53,24 +54,6 @@ def _parse_budget(val: Any, default: float | None = 10.0) -> float | None:
     if s in ("none", "null", "off", "uncapped", "unlimited", ""):
         return None
     return float(s)
-
-
-def _strip_provider(model_name: str | None) -> str:
-    raw = (model_name or "").strip()
-    if "/" in raw:
-        prov, _, rest = raw.partition("/")
-        if prov.lower() in ("anthropic", "openai", "google", "gemini"):
-            return rest
-    return raw or "claude-haiku-4-5"
-
-
-def _infer_harness(model_name: str | None) -> str:
-    raw = (model_name or "").strip().lower()
-    if any(k in raw for k in ("gpt-", "o1", "o3", "o4", "codex")):
-        return "codex"
-    if "gemini" in raw:
-        return "agy"
-    return "claude-code"
 
 
 def _stage_swarmory_package(dest_root: Path) -> Path:
@@ -169,8 +152,9 @@ class SwarmoryAgent(BaseAgent):
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
         self._count = max(1, int(count))
-        self._model = _strip_provider(model_name)
-        self._harness = (harness or _infer_harness(model_name)).strip()
+        self._model = strip_provider(model_name) or "claude-haiku-4-5"
+        default = {"openai": "codex", "google": "agy"}.get(model_provider(model_name), "claude-code")
+        self._harness = (harness or default).strip()
         self._kit = str(kit or "message-board")
         self._use_git = _parse_bool(git, True)
         self._allow_dms = _parse_bool(allow_dms, False)

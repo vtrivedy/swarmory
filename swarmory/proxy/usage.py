@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-KNOWN_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google", "gemini"})
+from swarmory.models import SNAPSHOT_RE, is_model_snapshot, strip_provider
 
 TIER_RE = re.compile(r"^input_cost_per_token_above_(\d+)k_tokens\Z")
-SNAPSHOT_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{3})\Z")
 _JSON_STRUCT_RE = re.compile(rb'["{}\[\]]')
 _JSON_STR_RE = re.compile(rb'["\\]')
 
@@ -83,39 +83,6 @@ FALLBACK_PRICES: dict[str, dict[str, float]] = {
 }
 
 
-def split_model(model: str | None) -> tuple[str | None, str]:
-    """Split `<provider>/<model>` ONLY when `<provider>` is in KNOWN_PROVIDERS."""
-    raw = (model or "").strip()
-    if not raw:
-        return None, ""
-    if "/" in raw:
-        head, tail = raw.split("/", 1)
-        if head.lower() in KNOWN_PROVIDERS:
-            return head.lower(), tail
-    low = raw.lower()
-    if low.startswith("claude"):
-        return "anthropic", raw
-    if low.startswith(("gpt-", "o1", "o3", "o4", "chatgpt", "codex")):
-        return "openai", raw
-    if low.startswith("gemini"):
-        return "google", raw
-    return None, raw
-
-
-def model_provider(model: str | None) -> str | None:
-    prov, _ = split_model(model)
-    return "google" if prov == "gemini" else prov
-
-
-def strip_provider(model: str | None) -> str:
-    return split_model(model)[1]
-
-
-def is_model_snapshot(observed: str, configured: str) -> bool:
-    ob, cb = strip_provider(observed), strip_provider(configured)
-    return bool(cb) and (ob == cb or (ob.startswith(cb + "-") and bool(SNAPSHOT_RE.fullmatch(ob[len(cb):]))))
-
-
 def _num(val: Any) -> float | None:
     return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
 
@@ -127,8 +94,9 @@ def merge_pricing_tables(
     """Replace per-model pricing entries atomically (never partial-merging stale token/cache rates)."""
     out = {k: dict(v) for k, v in base.items() if isinstance(v, dict)}
     for k, v in (updates or {}).items():
-        if not isinstance(v, dict):
-            continue
+        if (not isinstance(v, dict) or not {"input_cost_per_token", "output_cost_per_token"} <= v.keys()
+                or any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in v.values())):
+            raise ValueError(f"prices.{k} needs finite non-negative input_cost_per_token and output_cost_per_token rates")
         entry = dict(v)
         if "web_search_cost_per_request" not in entry and isinstance(prev := out.get(k), dict):
             if (ws := _num(prev.get("web_search_cost_per_request"))) is not None:
