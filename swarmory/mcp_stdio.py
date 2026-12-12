@@ -21,6 +21,35 @@ MAX_STREAMS = 16
 Send = Callable[[dict[str, Any]], None]
 
 
+class ToolFailure(ValueError):
+    """A failed operation with useful output, such as an exited child's log path."""
+
+    def __init__(self, message: str, data: dict[str, Any]):
+        super().__init__(message)
+        self.data = data
+
+
+def _check_arguments(tools: list[dict[str, Any]], name: str, args: dict[str, Any]) -> None:
+    """Check top-level arguments before dispatch. Never coerce 'false' to permission."""
+    schema = next((tool["inputSchema"] for tool in tools if tool["name"] == name), None)
+    if schema is None:
+        raise ValueError(f"unknown tool: {name!r}")
+    props = schema["properties"]
+    if missing := set(schema.get("required", ())) - args.keys():
+        raise ValueError(f"missing arguments: {sorted(missing)}")
+    if unknown := args.keys() - props.keys():
+        raise ValueError(f"unknown arguments: {sorted(unknown)}")
+    types = {"boolean": (bool,), "number": (int, float), "integer": (int,), "object": (dict,),
+             "array": (list,), "string": (str,)}
+    for field, value in args.items():
+        spec = props[field]
+        expected = spec["type"]
+        if not any(type(value) in types[t] for t in ([expected] if isinstance(expected, str) else expected)):
+            raise ValueError(f"argument {field} must have type {expected}")
+        if "enum" in spec and value not in spec["enum"]:
+            raise ValueError(f"invalid argument {field}, expected one of {spec['enum']}")
+
+
 class MCPServer:
     """Tools work with both protocol generations. Events are negotiated by server/discover."""
 
@@ -82,15 +111,19 @@ class MCPServer:
                 if not isinstance(name, str) or not isinstance(args, dict):
                     return error(-32602, "Expected a tool name and an arguments object")
                 try:
+                    _check_arguments(self.tools, name, args)
                     out = self.call_tool(name, args)
-                    result = {"isError": False, "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
-                    if isinstance(out, dict):
-                        result["structuredContent"] = out
+                    failed = False
                 except Exception as exc:
-                    detail = {"error": type(exc).__name__, "detail": str(exc)}
+                    failed = True
+                    out = {"error": type(exc).__name__, "detail": str(exc)}
                     if isinstance(exc, Refused):
-                        detail.update(error=exc.error, status=exc.status)
-                    result = {"isError": True, "content": [{"type": "text", "text": json.dumps(detail)}]}
+                        out.update(error=exc.error, status=exc.status)
+                    if isinstance(exc, ToolFailure):
+                        out.update(exc.data)
+                result = {"isError": failed, "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
+                if isinstance(out, dict):
+                    result["structuredContent"] = out
             elif method == "events/list":
                 result = {"events": [descriptor(self.event_name, operator=self.event_name == "swarmory.run")]}
             elif method in ("events/poll", "events/stream"):

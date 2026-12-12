@@ -83,6 +83,33 @@ def test_invalid_launch_has_no_side_effects(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_invalid_mcp_arguments_and_launch_failures_are_actionable(tmp_path):
+    server = SwarmoryMCPServer()
+
+    def call(name, **args):
+        return server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                     "params": {"name": name, "arguments": args}})["result"]
+
+    launch = dict(agents="mock:mock", out=str(tmp_path), seconds=5)
+    try:
+        for extra in ({"subscription": "false"}, {"no_web": 0}, {"detach": True}, {"out": ""}):
+            assert call("swarmory_run", **{**launch, **extra})["isError"]
+        # A mistyped option must never become permission to write or import code.
+        for name, extra in (("swarmory_apply", {"to": ".", "check_ony": True}),
+                            ("swarmory_status", {"trust_extensions": "false"})):
+            result = call(name, run=str(tmp_path), **extra)
+            assert result["isError"] and "argument" in result["structuredContent"]["detail"]
+        assert not list(tmp_path.iterdir())
+        result = call("swarmory_run", **launch, path=str(tmp_path / "missing"))
+        failure = result["structuredContent"]
+        assert result["isError"] and failure["returncode"] != 0
+        assert not failure["running"] and not failure["ready"]
+        assert Path(failure["log_path"]).stem == failure["run_id"]
+        assert "path not found" in Path(failure["log_path"]).read_text()
+    finally:
+        server.shutdown()
+
+
 def test_cli_and_mcp_share_keys_and_respect_explicit_targets(tmp_path, monkeypatch):
     from swarmory.client import Refused
 

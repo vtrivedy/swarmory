@@ -19,14 +19,14 @@ from swarmory.reader import (
     iter_sqlite_events, load_run_config, read_event_topics,
 )
 from swarmory.mcp_events import Feed, FILTERS, integer
-from swarmory.mcp_stdio import MCPServer
+from swarmory.mcp_stdio import MCPServer, ToolFailure
 from swarmory.selftest import run_checks
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.viewer.server import ViewerState
 
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
-    return {"type": "object", "properties": props, "required": list(required)}
+    return {"type": "object", "properties": props, "required": list(required), "additionalProperties": False}
 
 
 def _op_schema(props: dict[str, Any], *required: str) -> dict[str, Any]:
@@ -222,11 +222,14 @@ class SwarmoryMCPServer(MCPServer):
                     pass
             time.sleep(0.05)
         code = proc.poll()
-        return {
+        info = {
             "pid": proc.pid, "running": code is None, "ready": bool(url) and code is None,
             "returncode": code, "detached": detached, "run_id": run_id, "run_dir": str(folder),
             "server_url": url, "log_path": str(log),
         }
+        if code:
+            raise ToolFailure(f"Run exited with code {code}. See {log}", info)
+        return info
 
     def _list_runs(self, out_dir: Path, limit: int) -> dict[str, Any]:
         root = out_dir.expanduser().resolve()

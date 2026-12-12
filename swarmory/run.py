@@ -35,6 +35,11 @@ class RunOptions:
         return cls(**{f.name: getattr(args, f.name) for f in fields(cls)})
 
     def __post_init__(self) -> None:
+        for option in ("no_web", "record_llm", "subscription", "strip_agent_docs"):
+            if type(getattr(self, option)) is not bool:
+                raise ValueError(f"{option} must be a boolean")
+        if not isinstance(self.out, str) or not self.out.strip():
+            raise ValueError("out must be a directory path")
         if self.config and self.agents:
             raise ValueError("error: specify only one roster, --config or --agents")
         if not self.config and not self.agents:
