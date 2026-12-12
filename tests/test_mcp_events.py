@@ -2,12 +2,12 @@
 
 from contextlib import contextmanager
 import json
+from pathlib import Path
 from queue import Queue
 import subprocess
 import sys
 import threading
 import time
-
 
 from swarmory.core import Runtime
 from swarmory.extensions import IssuesExtension
@@ -20,7 +20,7 @@ SEC = {k: f"test-{k}" for k in ("secret", "proxy", "op", "view")}
 
 
 @contextmanager
-def pipe(*arguments, env=None):
+def pipe(*arguments, env=None, timeout=5):
     with subprocess.Popen([sys.executable, "-m", "swarmory.cli", "mcp", *arguments], env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         incoming = Queue()
@@ -39,7 +39,7 @@ def pipe(*arguments, env=None):
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
         try:
-            yield send, lambda: incoming.get(timeout=5)
+            yield send, lambda: incoming.get(timeout=timeout)
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
@@ -246,3 +246,80 @@ def test_stream_keeps_the_age_floor_across_internal_pages(tmp_path):
         assert receive()["params"]["truncated"]
         assert receive()["params"]["data"]["seq"] == recent.seq
         send("notifications/cancelled", requestId=2)
+
+
+def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
+    config = tmp_path / "swarmory.toml"
+    cmd = json.dumps(["{python}", str(Path(__file__).resolve())])
+    config.write_text('kit = "message-board"\n[workspace]\nmode = "none"\n' + "".join(
+        f'[[agent]]\nname="{name}"\nharness="mock"\ncmd={cmd}\n' for name in ("ada", "bea")
+    ))
+    with pipe(timeout=15) as (send, recv):
+        def tool(name, **arguments):
+            send("tools/call", name, name=name, arguments=arguments)
+            reply = recv()["result"]
+            assert not reply["isError"], reply
+            return reply["structuredContent"]
+
+        launch = tool("swarmory_run", config=str(config), out=str(tmp_path), goal="Wait for work", seconds=30)
+        run = launch["run_dir"]
+        kinds = ["a.issues.open", "a.issues.claim_next", "issues.claimed", "a.issues.close", "sys.end"]
+        sub = {"name": "swarmory.run", "arguments": {"run": run, "kinds": kinds}}
+        send("events/poll", "start", **sub)
+        checkpoint = recv()["result"]["cursor"]
+        steer = dict(run=run, to="ada", key="go", text="Hand off the parser")
+        assert tool("swarmory_steer", **steer) == tool("swarmory_steer", **steer)
+        with pipe(timeout=10) as (listen, read):
+            listen("events/stream", "first", cursor=checkpoint, **sub)
+            assert read()["method"] == "notifications/events/active"
+            first = read()["params"]
+            assert first["data"]["kind"] == "a.issues.open" and first["data"]["by"] == "ada"
+
+        # The observer went away. A new process can resume even if the claim is already committed.
+        with pipe(timeout=10) as (listen, read):
+            listen("events/stream", "second", cursor=first["cursor"], **sub)
+            assert read()["method"] == "notifications/events/active"
+            claim, receipt, close = [read()["params"]["data"] for _ in range(3)]
+            assert [claim["kind"], receipt["kind"], close["kind"]] == kinds[1:4]
+            assert claim["by"] == close["by"] == "bea" and receipt["on"] == claim["seq"]
+            assert first["data"]["result"]["id"] == claim["result"]["id"] == close["body"]["id"]
+            # A committed close is not proof that the worker completed its turn.
+            after = close["seq"]
+            while True:
+                page = tool("swarmory_inspect", run=run, what="events", after=after, wait_seconds=5,
+                            kinds=["sys.turn.end", "sys.worker_exit"])
+                assert page["events"] and all(ev["kind"] == "sys.turn.end" for ev in page["events"]), page
+                if any(ev["body"]["agent"] == "bea" and ev["body"]["status"] == "ok" for ev in page["events"]):
+                    break
+                after = page["cursor"]
+            tool("swarmory_stop", run=run, reason="handoff_verified")
+            end = read()["params"]["data"]
+            assert end["kind"] == "sys.end" and end["body"]["reason"] == "handoff_verified"
+
+        send("events/poll", "replay", cursor=checkpoint, **sub)
+        events = recv()["result"]["events"]
+        assert [ev["data"] for ev in events] == [first["data"], claim, receipt, close, end]
+
+
+if __name__ == "__main__":
+    # A deterministic replacement for model inference. Each worker has its own real MCP subprocess.
+    from swarmory.worker import AgentWorker
+
+    worker = AgentWorker()
+    with pipe() as (send, recv):
+        def act(action, **body):
+            send("tools/call", action, name="swarmory_act", arguments={"action": action, "key": action, "body": body})
+            reply = recv()["result"]
+            assert not reply["isError"], reply
+            return reply["structuredContent"]
+
+        def session(turn, prompt):
+            if worker.agent == "ada" and "Hand off the parser" in prompt:
+                act("issues.open", title="Parse a record")
+            if worker.agent == "bea" and "ada a.issues.open]" in prompt:
+                issue = act("issues.claim_next")["result"]
+                act("issues.close", id=issue["id"])
+            return 0, [], None, ""
+
+        worker.run_session = session
+        worker.live()
