@@ -221,9 +221,60 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
             "worker_exits": rt.worker_exits, "finalized": rt.finalized, "failed": rt.failed,
             "service_errors": rt.service_errors, "unsettled_calls": rt.unsettled_calls,
             "last_seq": last_seq, "teams": sorted(rt.teams), "has_git": (run / "store.git").is_dir(),
+            "incomplete": rt.budgets.incomplete,
             "spent": {"usd": rt.budgets.spent_of("run", "usd"), "tokens": int(rt.budgets.spent_of("run", "tokens")), "unpriced": int(rt.budgets.unpriced.get("run", 0))},
             "token_usage": dict(m.token_usage),
             "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary, "sections": sections,
             "turns": m.counts["turns"], "messages": m.counts["messages"], "broadcasts": m.counts["broadcasts"], "active_speakers": m.speakers,
             "scores": m.scores, "best_score": m.best_score, "cutoff_seq": rt.cutoff_seq,
         }
+
+
+def _coordinator_present(run_dir: Path) -> bool:
+    # The writer lock also covers an embedded Runtime with no HTTP endpoint.
+    import fcntl
+
+    try:
+        with (run_dir / "server.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+    except OSError:
+        return bool(read_live_meta(run_dir))
+
+
+def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
+    f, now = fold_run_state(run_dir, trust_extensions=trust_extensions), time.time()
+    agents, gs = f["agents"], f["git_summary"]
+    agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
+    paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
+    errs = [a for a, (i, st, _w) in agent_views.items() if i["last_error"] and st != "removed"]
+    if not f["finalized"] and not _coordinator_present(run_dir):
+        status, summary = "offline", ["no live coordinator or final run record"]
+    elif f["ended"] and not f["finalized"]:
+        status, summary = "stopping", [f"stopping ({f['end_reason']})"]
+    elif f["ended"]: status, summary = ("failed" if f["failed"] else "ended"), [f"run ended ({f['end_reason']})"]
+    elif paused: status, summary = "paused", [f"{len(paused)} agent(s) paused on upstream backoff"]
+    elif errs: status, summary = "degraded", [f"{len(errs)} agent(s) reported refusals/errors"]
+    else: status, summary = "healthy", [f"{sum(st != 'removed' for _i, st, _w in agent_views.values())} active agent(s)"]
+    for name, ev in f["worker_exits"].items():
+        if ev["exit_code"] != 0 and not ev["retry"]:
+            summary.append(f"{name} exited {ev['exit_code']} after {ev['attempt']} attempt(s)")
+    summary.extend(f["service_errors"])
+    if f["incomplete"]: summary.append(f"{f['incomplete']} incomplete call(s)")
+    if f["unsettled_calls"]: summary.append(f"{f['unsettled_calls']} unsettled call(s)")
+    if gs["lands"]: summary.append(f"{gs['lands']} landed commit(s)")
+    if gs["conflicts"]: summary.append(f"{gs['conflicts']} merge conflict(s)")
+    if f.get("best_score"): summary.append("scores: " + ", ".join(f"{k}={v}" for k, v in sorted(f["best_score"].items())))
+    return {
+        "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],
+        "end_reason": f["end_reason"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
+        "worker_exits": f["worker_exits"], "finalized": f["finalized"], "failed": f["failed"],
+        "incomplete": f["incomplete"], "service_errors": f["service_errors"], "unsettled_calls": f["unsettled_calls"],
+        "git_summary": gs, "scores": f.get("scores") or [], "best_score": f.get("best_score") or {},
+        "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
+                       "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
+                   for a, (i, st, wait_s) in agent_views.items()},
+    }

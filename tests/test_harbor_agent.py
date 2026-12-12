@@ -13,7 +13,8 @@ from typing import Any
 
 import pytest
 
-from swarmory.cli import build_parser, prepare_run_config
+from swarmory.cli import build_parser
+from swarmory.run import RunOptions, prepare_run_config
 from swarmory.config import KITS_DIR, load_design
 from swarmory.core import Runtime
 from swarmory.core.event_log import Event
@@ -212,7 +213,7 @@ def test_only_explicit_shared_mode_exposes_local_workdir(tmp_path: Path):
         encoding="utf-8",
     )
     parser = build_parser()
-    cfg, *_ = prepare_run_config(parser.parse_args(["run", str(seed_app), "--out", str(tmp_path / "runs")]))
+    cfg, *_ = prepare_run_config(RunOptions.from_cli(parser.parse_args(["run", str(seed_app), "--out", str(tmp_path / "runs")])))
     assert cfg["seed_path"] == str(seed_app.resolve())
 
     with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[])) as rt:

@@ -195,3 +195,24 @@ def read_git_blob_checked(
         return raw.decode("utf-8"), None
     except UnicodeDecodeError:
         return None, Refusal("bad_schema", f"file {path!r} must be valid UTF-8")
+
+
+def git_diff_bytes(run_dir: Path, *, branch: str = "main", stat: bool = False) -> bytes:
+    store = Path(run_dir).resolve() / "store.git"
+    if not store.is_dir():
+        raise FileNotFoundError(f"no git store in {run_dir}")
+    flags = ["--stat"] if stat else ["--full-index", "--binary"]
+    return subprocess.run(["git", "--git-dir", str(store), "diff", "--no-ext-diff", "--no-textconv",
+                           *flags, f"refs/seed..refs/heads/{branch}", "--"], capture_output=True, check=True).stdout
+
+
+def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> str:
+    """Text preview only. Preserve the original bytes for export and apply."""
+    return git_diff_bytes(run_dir, branch=branch, stat=stat).decode("utf-8", errors="replace")
+
+
+def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> bytes:
+    if not (patch := git_diff_bytes(run_dir, branch=branch)):
+        return b""
+    subprocess.run(["git", "-C", str(Path(target_repo).resolve()), "apply", *(["--check"] if check_only else [])], input=patch, check=True)
+    return patch

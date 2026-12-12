@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from swarmory.cli import build_status_report
+from swarmory.reader import build_status_report
 from swarmory.config import ConfigError, load_design
 from swarmory.core import BaseExtension, Refusal, Runtime
 from swarmory.extensions import ChannelsExtension

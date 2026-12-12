@@ -1182,7 +1182,7 @@ async def test_score_is_evidence_and_cannot_bypass_acceptance_or_sync(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_score_checks_the_merged_tip_and_replay_needs_no_checkout(tmp_path: Path):
-    from swarmory.cli import git_apply_run, git_diff_bytes
+    from swarmory.gitutil import git_apply_run, git_diff_bytes
     from swarmory.verifier import VerifyResult
 
     checked = []

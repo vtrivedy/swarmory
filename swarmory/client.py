@@ -367,8 +367,17 @@ def read_live_meta(run_dir: Path | str) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(lf.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            return {}
+        if type(pid := data.get("pid")) is int and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return {}
+            except PermissionError:
+                pass
+        return data
+    except (OSError, ValueError, OverflowError):
         return {}
 
 

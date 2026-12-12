@@ -75,7 +75,7 @@ async def _sb_exec(sb: Any, *cmd: str, wait: bool = True) -> Any:
 
 
 def _pack_inputs(dest_tar: Path, cfg: dict[str, Any], seed_path: Path | None, task_dir: Path | None, brief_text: str | None, ext_base_dir: Path | None = None) -> None:
-    from swarmory.cli import _bundle_local_extensions
+    from swarmory.run import _bundle_local_extensions
     with tempfile.TemporaryDirectory(prefix="sw-modal-in-") as td, tarfile.open(dest_tar, "w:gz") as tf:
         tmp = Path(td)
         rewritten = _bundle_local_extensions(tmp, list(cfg.get("extension") or ()), ext_base_dir, strict=True)

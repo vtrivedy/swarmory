@@ -6,40 +6,24 @@ import atexit
 import json
 import os
 from pathlib import Path
-import secrets
+from dataclasses import asdict
+import tempfile
 import signal
 import subprocess
 import sys
 import time
 from typing import Any
 
-from swarmory.cli import build_status_report, git_apply_run, git_diff_run
+from swarmory.gitutil import git_apply_run, git_diff_run
+from swarmory.run import RunOptions, new_run_id
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
-from swarmory.reader import has_event_source, has_local_events
+from swarmory.reader import build_status_report, has_event_source, has_local_events
 from swarmory.selftest import run_checks
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.viewer.server import ViewerState
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "swarmory", "version": "0.5.0"}
-
-_RUN_VALUE_FLAGS = (
-    ("config", "--config"),
-    ("agents", "--agents"),
-    ("kit", "--kit"),
-    ("goal", "--goal"),
-    ("sandbox", "--sandbox"),
-    ("server_url", "--server-url"),
-    ("proxy_url", "--proxy-url"),
-    ("upstream_proxy", "--upstream-proxy"),
-)
-_RUN_BOOL_FLAGS = (
-    ("record_llm", "--record-llm"),
-    ("subscription", "--subscription"),
-    ("no_web", "--no-web"),
-    ("strip_agent_docs", "--strip-agent-docs"),
-)
-
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
     return {"type": "object", "properties": props, "required": list(required)}
@@ -61,13 +45,14 @@ TOOLS: list[dict[str, Any]] = [
             "server_url": {"type": "string", "description": "Optional externally reachable server URL for remote Harbor backends."},
             "proxy_url": {"type": "string", "description": "Optional externally reachable proxy URL for remote Harbor backends."},
             "budget": {"type": ["number", "string"], "description": "Optional USD spend cap (number, or 'none' for uncapped)."},
-            "seconds": {"type": "number", "description": "Optional wall-clock timeout seconds."},
+            "seconds": {"type": "integer", "minimum": 1, "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},
             "record_llm": {"type": "boolean", "default": False},
             "subscription": {"type": "boolean", "default": False},
             "max_oauth_agents": {"type": ["integer", "string"], "description": "Max agents under subscription OAuth (int, or 0/'none' for unlimited)."},
             "strip_agent_docs": {"type": "boolean", "default": False, "description": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy."},
             "upstream_proxy": {"type": "string"},
+            "detached": {"type": "boolean", "default": False, "description": "Keep running across MCP disconnects. Reconnect by run directory and stop explicitly or set seconds."},
             "wait_ready_seconds": {"type": "number", "default": 4.0, "description": "Max seconds to wait for run folder and live.json."},
         }),
     },
@@ -103,33 +88,34 @@ TOOLS: list[dict[str, Any]] = [
 
 
 class SwarmoryMCPServer:
-    """Stateless-plus-process-table MCP server wrapping Swarmory CLI & read-only ViewerState."""
+    """Operator tools. Runs belong to the connection unless explicitly detached."""
 
     def __init__(self) -> None:
-        self._procs: list[subprocess.Popen[Any]] = []
+        self._owned: dict[Path, subprocess.Popen[Any]] = {}
 
-    def _reap_finished(self) -> None:
-        self._procs = [p for p in self._procs if p.poll() is None]
-
-    def shutdown(self, timeout: float = 2.5) -> None:
-        """Terminate and reap all child subprocesses launched by this MCP server."""
-        procs, self._procs = list(self._procs), []
-        running = [p for p in procs if p.poll() is None]
-        for p in running:
+    def shutdown(self, timeout: float = 10.0) -> None:
+        owned, self._owned = self._owned, {}
+        deadline = time.monotonic() + timeout
+        for folder, proc in owned.items():
+            if proc.poll() is not None:
+                continue
             try:
-                p.terminate()
-            except OSError:
-                pass
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        for p in running:
+                url, token = resolve_op_target(run=folder)
+                post_op(url, token, build_op_payload("stop", reason="mcp_disconnect"), timeout=1.0)
+            except (ValueError, ConnectionError, Refused, OSError):
+                # The process may still be booting or already draining.
+                if proc.poll() is None and not has_local_events(folder):
+                    proc.terminate()
+        for proc in owned.values():
             try:
-                p.wait(timeout=max(0.0, deadline - time.monotonic()))
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
+                proc.terminate()
                 try:
-                    p.kill()
-                    p.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
     def _post_live_op(self, run: str, action: str, **kwargs: Any) -> dict[str, Any]:
         url, tok = resolve_op_target(run=run)
@@ -185,68 +171,44 @@ class SwarmoryMCPServer:
         raise KeyError(f"unknown tool: {name!r}")
 
     def _run(self, a: dict[str, Any]) -> dict[str, Any]:
-        if not a.get("agents") and not a.get("config"):
-            cand = Path(str(a["path"])).expanduser().resolve() if a.get("path") else None
-            cand_dir = (cand if cand.is_dir() else cand.parent) if cand is not None else None
-            if cand_dir is None or not (cand_dir / "swarmory.toml").is_file():
-                raise ValueError("specify 'agents', 'config', or a 'path' containing swarmory.toml")
-        self._reap_finished()
-        out_dir = Path(a.get("out") or "./runs").expanduser().resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        before = {p.name for p in out_dir.iterdir() if p.is_dir()}
-        cmd = [sys.executable, "-m", "swarmory.cli", "run"]
-        if a.get("path"):
-            cmd.append(str(a["path"]))
-        for key, flag in _RUN_VALUE_FLAGS:
-            if a.get(key):
-                cmd += [flag, str(a[key])]
-        if a.get("budget") is not None:
-            cmd += ["--budget", str(a["budget"])]
-        if a.get("seconds") is not None:
-            cmd += ["--seconds", str(int(round(float(a["seconds"]))))]
-        if a.get("max_oauth_agents") is not None:
-            cmd += ["--max-oauth-agents", str(a["max_oauth_agents"])]
-        for key, flag in _RUN_BOOL_FLAGS:
-            if a.get(key):
-                cmd.append(flag)
-        cmd += ["--out", str(out_dir)]
+        wait_s = max(0.0, min(30.0, float(a.pop("wait_ready_seconds", 4.0))))
+        detached = a.pop("detached", False)
+        if type(detached) is not bool:
+            raise ValueError("detached must be a boolean")
+        options, run_id = RunOptions(**a), new_run_id()
+        folder = Path(options.out).expanduser().resolve() / run_id
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        log = folder.with_suffix(".log")
+        self._owned = {d: p for d, p in self._owned.items() if p.poll() is None}
+        with tempfile.TemporaryFile(mode="w+") as payload, log.open("x") as output:
+            json.dump(asdict(options), payload, allow_nan=False)
+            payload.seek(0)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "swarmory.run", run_id],
+                stdin=payload, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        if not detached:
+            self._owned[folder] = proc
 
-        log_path = out_dir / f"mcp-run-{secrets.token_hex(4)}.log"
-        with log_path.open("w", encoding="utf-8") as log_fh:
-            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=dict(os.environ))
-        self._procs.append(proc)
-
-        wait_s = max(0.2, min(30.0, float(a.get("wait_ready_seconds", 4.0))))
         deadline = time.monotonic() + wait_s
-        run_dir: Path | None = None
-        server_url: str | None = None
-        while time.monotonic() < deadline:
-            if run_dir is None:
-                added = sorted(
-                    (p for p in out_dir.iterdir() if p.is_dir() and p.name not in before and p.name.startswith("run-")),
-                    key=lambda p: p.stat().st_mtime,
-                )
-                if added:
-                    run_dir = added[-1]
-            if run_dir is not None and (u := read_live_meta(run_dir).get("server_url")):
-                server_url = str(u)
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.1)
-
-        out: dict[str, Any] = {
-            "pid": proc.pid,
-            "running": proc.poll() is None,
-            "returncode": proc.poll(),
-            "run_id": run_dir.name if run_dir else None,
-            "run_dir": str(run_dir) if run_dir else None,
-            "server_url": server_url,
-            "log_path": str(log_path),
+        url = None
+        while proc.poll() is None and time.monotonic() < deadline:
+            live = read_live_meta(folder)
+            if live.get("run_id") == run_id and live.get("server_url"):
+                try:
+                    client = AgentClient(live["server_url"], live["view_token"], "mcp", timeout=0.5, max_retries=0)
+                    if client.status().get("run_id") == run_id:
+                        url = live["server_url"]
+                        break
+                except (ConnectionError, OSError, Refused):
+                    pass
+            time.sleep(0.05)
+        code = proc.poll()
+        return {
+            "pid": proc.pid, "running": code is None, "ready": bool(url) and code is None,
+            "returncode": code, "detached": detached, "run_id": run_id, "run_dir": str(folder),
+            "server_url": url, "log_path": str(log),
         }
-        if proc.poll() not in (None, 0):
-            out["log_tail"] = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
-        return out
 
     def _list_runs(self, out_dir: Path, limit: int) -> dict[str, Any]:
         root = out_dir.expanduser().resolve()
