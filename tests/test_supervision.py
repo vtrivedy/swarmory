@@ -194,3 +194,73 @@ def test_real_worker_exit_outcomes(tmp_path, codes, reason, rc):
         if code is not None:
             exit_info = report["worker_exits"][f"dev{i}"]
             assert exit_info["exit_code"] == code and exit_info["attempt"] == (6 if code else 1)
+
+
+def test_relaunch_redelivers_only_the_unfinished_turn(tmp_path):
+    import time
+    from pathlib import Path
+    from swarmory.mcp import SwarmoryMCPServer
+
+    script = tmp_path / "crash.py"
+    script.write_text("""
+import os
+from swarmory.worker import AgentWorker
+worker = AgentWorker()
+original = worker.run_session
+def run(turn, prompt):
+    path = worker.dir / f"prompt-{turn}"
+    if turn == 3 and not (worker.dir / "crash").exists():
+        (worker.dir / "crash").write_text(prompt)
+        os._exit(7)
+    path.write_text(prompt)
+    return original(turn, prompt)
+worker.run_session = run
+worker.live()
+""")
+    config = tmp_path / "swarmory.toml"
+    config.write_text('[[agent]]\nname="dev"\nharness="mock"\ncmd=' + json.dumps(["{python}", str(script)]))
+    server = SwarmoryMCPServer()
+    try:
+        launch = server.call_tool("swarmory_run", {"config": str(config), "out": str(tmp_path), "seconds": 30})
+        run = Path(launch["run_dir"])
+        agent = run / "agents" / "dev"
+        def wait_for_turn(turn):
+            end = time.monotonic() + 12
+            while time.monotonic() < end:
+                events, _ = iter_sqlite_events(run)
+                if any(e.kind == "sys.turn.end" and e.body["turn"] == turn for e in events):
+                    return
+                time.sleep(0.05)
+            pytest.fail(f"turn {turn} did not finish: {build_status_report(run)}")
+        wait_for_turn(1)
+        first = server.call_tool("swarmory_steer", {"run": str(run), "text": "already acknowledged"})
+        wait_for_turn(2)
+        second = server.call_tool("swarmory_steer", {"run": str(run), "text": "pending on restart"})
+        wait_for_turn(3)
+        recovered = (agent / "prompt-3").read_text()
+        assert "pending on restart" in recovered and "pending on restart" in (agent / "crash").read_text()
+        assert "already acknowledged" not in recovered
+    finally:
+        server.shutdown()
+    events, _ = iter_sqlite_events(run)
+    [exit_] = [e for e in events if e.kind == "sys.worker_exit"]
+    assert exit_.body["exit_code"] == 7 and exit_.body["retry"]
+    turns = [e for e in events if e.kind == "sys.turn.end"]
+    assert [e.meta["seen_cursor"] for e in turns] == [0, first["seq"], second["seq"]]
+    assert [e.body["session"] for e in turns] == [1, 1, 2]
+
+
+def test_nontransient_harness_errors_exhaust_the_supervisors_retry_limit(tmp_path):
+    command = ["{python}", "-c", """import os
+os.environ["SWARMORY_MOCK_SCRIPT"] = '{"exit":7,"tokens":{},"stderr":"broken harness"}'
+from swarmory.worker import main
+main()
+"""]
+    config = tmp_path / "swarmory.toml"
+    config.write_text('[[agent]]\nname="dev"\nharness="mock"\ncmd=' + json.dumps(command))
+    proc = subprocess.run([sys.executable, "-m", "swarmory.cli", "run", "--config", str(config),
+                           "--out", str(tmp_path), "--seconds", "20"], timeout=30, text=True, capture_output=True)
+    [folder] = tmp_path.glob("run-*")
+    report = build_status_report(folder)
+    assert proc.returncode == 1 and report["end_reason"] == "failed"
+    assert report["worker_exits"]["dev"]["attempt"] == 6

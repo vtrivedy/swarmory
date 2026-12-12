@@ -454,6 +454,7 @@ class AsyncLauncher:
                     return None
                 spec = self.build_agent_spec(agent, **self.rt.session_options[name])
                 spec["env"]["SWARMORY_LAST_TURN"] = str(self.rt.turns.get(name, 0))
+                spec["env"]["SWARMORY_LAST_CURSOR"] = str(self.rt.turn_cursors.get(name, 0))
                 sid = await self.sandbox.start(spec)
                 self._running[name] = (generation, sid)
                 if generation == self.rt.sessions[name] and not self.rt.ended and not self._stop_event.is_set():

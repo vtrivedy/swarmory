@@ -447,10 +447,13 @@ class AgentWorker:
         return code, all_events, term_err, err_tail
 
     def live(self) -> None:
+        if "SWARMORY_LAST_CURSOR" in self.env:
+            self.client.restore_cursor(int(self.env["SWARMORY_LAST_CURSOR"]))
         failed_setup = self.setup_workspace()
         fresh_note = self.set_aside("restart requested fresh session") if self.fresh_on_start else ""
         extra = "\n\n".join(x for x in (failed_setup, fresh_note) if x)
-        fails = pauses = 0
+        pauses = 0
+        initial = not self.started() or self._turn_counter == 0
         pending_turn: int | None = None
         pending_prompt = ""
         budget_blocked = False
@@ -473,7 +476,7 @@ class AgentWorker:
                 self.client.heartbeat({"turn": 0})
             while self.left() > 0:
                 if pending_turn is None:
-                    poll_wait = 0.0 if ((budget_blocked or not self.started()) and not wait_poll) else min(25.0, max(0.1, self.left()))
+                    poll_wait = 0.0 if ((budget_blocked or initial) and not wait_poll) else min(25.0, max(0.1, self.left()))
                     res = self.client.deliver(wait=poll_wait)
                     st = res.get("status")
                     if st in ("ended", "removed"):
@@ -490,7 +493,7 @@ class AgentWorker:
                         continue
                     resumed_from_budget, budget_blocked, wait_poll = budget_blocked, False, False
                     evs = list(res.get("events") or [])
-                    if not self.started():
+                    if initial:
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)
                     elif resumed_from_budget:
                         ev_text = format_events(deferred_events + evs)
@@ -506,6 +509,8 @@ class AgentWorker:
                         deliver_evs, deferred_events = deferred_events + non_self, []
                         ev_text = format_events(deliver_evs)
                         pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
+                        if not self.started() or not self.allow_resume:
+                            pending_prompt = self._build_first_prompt(pending_prompt, "")
                     self._turn_counter += 1
                     pending_turn = self._turn_counter
                     extra = ""
@@ -531,10 +536,9 @@ class AgentWorker:
 
                 if est in ("ended", "removed"):
                     break
-                if est == "budget_spent" or budget_hit:
+                if est == "budget_spent":
                     self._log_diag(f"turn={pending_turn} waiting for available budget")
-                    if est == "budget_spent":
-                        self._turn_counter -= 1  # No turn was committed. Resume with the same number.
+                    self._turn_counter -= 1  # No turn was committed. Resume with the same number.
                     budget_blocked, pending_turn = True, None
                     continue
                 if est == "paused" or transient:
@@ -544,20 +548,13 @@ class AgentWorker:
                         pending_prompt = "Provider outage/rate-limit has passed. Continue your turn."
                     continue
                 if est == "ok" and code == 0 and term_err is None:
-                    fails = pauses = 0
+                    pauses = 0
+                    initial = False
                     pending_turn = None
                     continue
 
-                if est == "ok":
-                    self._turn_counter += 1
-                    pending_turn = self._turn_counter
-                fails += 1
-                self.nap(min(self.retry_base_s, self.left()))
-                if fails >= 2:
-                    extra = self.set_aside(f"{fails} consecutive failures ({est}, exit={code}, err={term_err})")
-                    fails, pending_prompt = 0, self._build_first_prompt("", extra)
-                elif self.started():
-                    pending_prompt = f"Previous session failed ({est}, exit={code}{f', {term_err}' if term_err else ''}). Retry."
+                # Only the supervisor owns crash retries and the next session.
+                raise RuntimeError(f"turn {pending_turn} failed (status={est}, harness exit={code})")
         finally:
             stop_hb.set()
             hb_t.join(timeout=2.0)

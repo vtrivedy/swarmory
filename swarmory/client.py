@@ -70,15 +70,15 @@ class CursorStore:
             finally:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
-    def advance(self, seq: int) -> int:
+    def advance(self, seq: int, *, reset: bool = False) -> int:
         target = max(0, int(seq))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("a+", encoding="utf-8") as lock_f:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
                 cur = self._read_unlocked()
-                nxt = max(cur, target)
-                if nxt > cur or not self.path.is_file():
+                nxt = target if reset else max(cur, target)
+                if nxt != cur or not self.path.is_file():
                     fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=str(self.path.parent))
                     try:
                         os.write(fd, f"{nxt}\n".encode("ascii"))
@@ -137,6 +137,10 @@ class AgentClient:
         if self._cursor_store is not None:
             self._seen_cursor = max(self._seen_cursor, self._cursor_store.read())
         return self._seen_cursor
+
+    def restore_cursor(self, seq: int) -> None:
+        """Only a new worker may rewind the session's speculative reads to a committed turn."""
+        self._seen_cursor = self._cursor_store.advance(seq, reset=True) if self._cursor_store else seq
 
     def record_cursor(self, seq: int) -> int:
         if self._cursor_store is not None:

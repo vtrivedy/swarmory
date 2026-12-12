@@ -59,7 +59,7 @@ class _FakeClient:
         return self.responses.pop(0) if self.responses else {"status": "ended"}
 
     def turn_end(self, _turn: int, **_kw: Any) -> dict[str, Any]:
-        return {"status": "ok"}
+        return {"status": _kw.get("status", "ok")}
 
 
 def _init_git_seed(tmp_path: Path, files: dict[str, str]) -> Path:

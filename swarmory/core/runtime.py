@@ -106,6 +106,7 @@ class Runtime:
         self._fault: Exception | None = None
         self._winddown_emitted: set[str] = set()
         self.turns: dict[str, int] = defaultdict(int)
+        self.turn_cursors: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
         self.last_turn_tick: dict[str, int] = {}
 
@@ -320,7 +321,7 @@ class Runtime:
             self.worker_exits[name] = body
             self.active_turns.pop(name, None)
             if body["retry"]:
-                self._set_session(name, body["session"] + 1)
+                self._set_session(name, body["session"] + 1, fresh_session=True)
             else:
                 self.agent_states[name] = "exited" if body["exit_code"] == 0 else "failed"
         elif kind == "sys.tick":
@@ -331,6 +332,9 @@ class Runtime:
         elif kind == "sys.turn.end":
             agent = body["agent"]
             self.turns[agent] = max(self.turns[agent] + 1, int(body.get("turn", self.turns[agent] + 1)))
+            seen = ev.meta.get("seen_cursor")
+            if body.get("status", "ok") == "ok" and type(seen) is int and self.turn_cursors[agent] < seen < ev.seq:
+                self.turn_cursors[agent] = seen
             self.active_turns.pop(agent, None)
             self.last_turn_tick[agent] = ev.tick
             self.budgets.answered.discard(agent)
@@ -594,7 +598,10 @@ class Runtime:
             if req.get("status") == "paused" or self.budgets.paused_wait(agent) > 0:
                 return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(agent)), 3)}
             if req.get("status") == "budget_spent":
-                return {"status": "budget_spent", "reason": self.budgets.blocked(agent, team)}
+                reason = self.budgets.blocked(agent, team)
+                if not reason and agent not in self.budgets.declined:
+                    return {"status": "upstream_payment_required"}
+                return {"status": "budget_spent", "reason": reason or "released"}
             if req.get("check_model") and agent not in self.budgets.answered:
                 if reason := self.budgets.blocked(agent, team):
                     return {"status": "budget_spent", "reason": reason}
