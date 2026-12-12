@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from swarmory.harnesses.base import BaseHarness, Endpoint, cut, other_event, resolve_home, short, write_json
+from swarmory.harnesses.base import MCP_WORKER, BaseHarness, Endpoint, cut, other_event, resolve_home, short, write_json
 
 
 class AgyHarness(BaseHarness):
@@ -56,6 +56,7 @@ class AgyHarness(BaseHarness):
         for rel, val in (
             ("antigravity-cli/settings.json", settings),
             ("config/hooks.json", hooks),
+            ("config/mcp_config.json", {"mcpServers": {"swarmory": MCP_WORKER}}),
             ("config/rules.json", {"exclude": exclude}),
         ):
             write_json(agy_home / rel, val)

@@ -113,7 +113,7 @@ def test_topo_sort_needs_cycle_and_action_schemas():
 
     host = ExtensionHost([ExtA(), ExtB()])
     assert [e.name for e in host.list] == ["b", "a"]
-    schemas = host.action_schemas()
+    schemas = host.actions
     assert json.loads(json.dumps(schemas)) == {"a.go": {"x": ["int", 1, 10], "tags": ["opt", ["list", ["str", 16], 4]]}}
     with pytest.raises(ValueError, match="cyclic"):
         ExtensionHost([ExtC1(), ExtC2()])

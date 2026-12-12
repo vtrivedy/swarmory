@@ -19,6 +19,11 @@ NODE22_INSTALL = (
     "elif command -v apk >/dev/null 2>&1; then apk add --no-cache nodejs npm; "
     "else echo 'Cannot install nodejs: unsupported package manager' >&2; exit 1; fi)"
 )
+# Use only the worker identity. Never persist token contents in harness configuration.
+MCP_WORKER = {"command": "swarmory", "args": ["mcp", "--agent"]}
+MCP_ENV = ("SWARMORY_SERVER_URL", "SWARMORY_TOKEN_FILE", "SWARMORY_AGENT",
+           "SWARMORY_TEAM", "SWARMORY_DIR", "SWARMORY_TURN")
+
 POST_TOOL_HOOK = {
     "PostToolUse": [
         {

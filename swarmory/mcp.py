@@ -2,13 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
 import json
-import os
 from pathlib import Path
 from dataclasses import asdict
 import tempfile
-import signal
 import subprocess
 import sys
 import time
@@ -17,13 +14,13 @@ from typing import Any
 from swarmory.gitutil import git_apply_run, git_diff_run
 from swarmory.run import RunOptions, new_run_id
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
-from swarmory.reader import build_status_report, has_event_source, has_local_events
+from swarmory.reader import build_status_report, has_event_source, has_local_events, iter_sqlite_events, load_run_config
+from swarmory.mcp_events import Feed, FILTERS, integer
+from swarmory.mcp_stdio import MCPServer
 from swarmory.selftest import run_checks
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.viewer.server import ViewerState
 
-PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "swarmory", "version": "0.5.0"}
 
 def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
     return {"type": "object", "properties": props, "required": list(required)}
@@ -60,11 +57,13 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "swarmory_status", "description": "Get self-explaining status, spend, git summary, and per-agent state for a run.", "inputSchema": _schema({"run": {"type": "string"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run"])},
     {
         "name": "swarmory_inspect",
-        "description": "Read-only inspection of a run: summary, events (with routing topics), commits, commit diff, trace search, chronological agent_trace, brief, or extension state.",
+        "description": "Read-only inspection of a run: summary, events (filter by kinds or on and follow cursor), commits, commit diff, trace search, chronological agent_trace, brief, or extension state.",
         "inputSchema": _schema({
             "run": {"type": "string"},
             "what": {"type": "string", "enum": ["summary", "events", "commits", "commit", "traces", "agent_trace", "brief", "ext"], "default": "summary"},
-            "after": {"type": "integer", "default": 0},
+            "after": {"type": "integer", "default": 0, "description": "Use the previous page cursor. last_seq is the log head."},
+            "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "description": "Wait for matching events."},
+            **FILTERS,
             "limit": {"type": "integer", "default": 100},
             "sha": {"type": "string"},
             "q": {"type": "string"},
@@ -87,13 +86,18 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-class SwarmoryMCPServer:
+class SwarmoryMCPServer(MCPServer):
     """Operator tools. Runs belong to the connection unless explicitly detached."""
 
+    tools = TOOLS
+    event_name = "swarmory.run"
+
     def __init__(self) -> None:
+        super().__init__()
         self._owned: dict[Path, subprocess.Popen[Any]] = {}
 
     def shutdown(self, timeout: float = 10.0) -> None:
+        super().shutdown()
         owned, self._owned = self._owned, {}
         deadline = time.monotonic() + timeout
         for folder, proc in owned.items():
@@ -231,9 +235,32 @@ class SwarmoryMCPServer:
                 items.append({"run_id": d.name, "run_dir": str(d), "error": str(exc)})
         return {"out": str(root), "runs": items}
 
+    def feed(self, arguments: dict[str, Any]) -> Feed:
+        run = Path(arguments["run"]).expanduser().resolve()
+        run_id = load_run_config(run).get("run_id") or read_live_meta(run).get("run_id") or run.name
+
+        def read(after: int, limit: int) -> tuple[list[dict[str, Any]], int]:
+            events, head = iter_sqlite_events(run, after=after, limit=limit)
+            return [e.to_dict(include_meta=False) for e in events], head
+
+        return Feed(self.event_name, run_id, read, **{k: v for k, v in arguments.items() if k != "run"})
+
     def _inspect(self, a: dict[str, Any]) -> dict[str, Any]:
         run_path = Path(a["run"])
         what = str(a.get("what") or "summary")
+        if what == "events":
+            feed = self.feed({key: a[key] for key in ("run", *FILTERS) if key in a})
+            after = integer(a.get("after", 0), "after")
+            limit = integer(a.get("limit", 100), "limit", 1)
+            deadline = time.monotonic() + min(25, float(a.get("wait_seconds", 0)))
+            while True:
+                page = feed.page(after, limit, quiet=False)
+                if page.events or page.truncated or page.more or time.monotonic() >= deadline:
+                    break
+                after = page.cursor
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            return {"events": page.events, "last_seq": page.head, "cursor": page.cursor,
+                    "has_more": page.more, "truncated": page.truncated}
         if what == "ext":
             ext_name = str(a.get("ext") or "")
             raw_params = a.get("params")
@@ -255,8 +282,6 @@ class SwarmoryMCPServer:
                 return vs.summary(force=True)
             if what == "brief":
                 return {"text": vs.brief_text()}
-            if what == "events":
-                return vs.events_page(after=int(a.get("after") or 0), limit=int(a.get("limit") or 100))
             if what == "commits":
                 return vs.commits(limit=int(a.get("limit") or 200))
             if what == "commit":
@@ -281,126 +306,3 @@ class SwarmoryMCPServer:
             raise ValueError(f"unsupported inspect mode: {what!r}")
         finally:
             vs.close()
-
-    def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
-        method = req.get("method")
-        rid = req.get("id")
-        if rid is None:
-            return None
-        try:
-            if method == "initialize":
-                cver = (req.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION
-                res = {"protocolVersion": cver, "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO}
-            elif method == "ping":
-                res = {}
-            elif method == "tools/list":
-                res = {"tools": TOOLS}
-            elif method == "tools/call":
-                params = req.get("params") or {}
-                tname = str(params.get("name") or "")
-                targs = params.get("arguments") or {}
-                try:
-                    out = self.call_tool(tname, targs)
-                    res = {"content": [{"type": "text", "text": json.dumps(out, separators=(",", ":"), ensure_ascii=False)}], "isError": False}
-                except Exception as exc:
-                    res = {"content": [{"type": "text", "text": json.dumps({"error": type(exc).__name__, "detail": str(exc)})}], "isError": True}
-            else:
-                return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
-            return {"jsonrpc": "2.0", "id": rid, "result": res}
-        except Exception as exc:
-            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
-
-
-def _read_exact(stream: Any, n: int) -> bytes:
-    chunks: list[bytes] = []
-    rem = n
-    while rem > 0:
-        chunk = stream.read(rem)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        rem -= len(chunk)
-    return b"".join(chunks)
-
-
-def _read_message(stream: Any) -> tuple[dict[str, Any] | None, str]:
-    """Read either newline-delimited JSON or Content-Length framed JSON-RPC from stdin."""
-    while True:
-        line = stream.readline()
-        if not line:
-            return None, "jsonl"
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith((b"{", b"[")):
-            return json.loads(stripped.decode("utf-8")), "jsonl"
-        headers: dict[str, str] = {}
-        cur = stripped
-        while True:
-            if b":" not in cur:
-                raise ValueError(f"malformed header line: {cur!r}")
-            k, v = cur.split(b":", 1)
-            headers[k.strip().lower().decode("ascii", errors="replace")] = v.strip().decode("ascii", errors="replace")
-            nxt = stream.readline()
-            if not nxt or nxt in (b"\r\n", b"\n"):
-                break
-            cur = nxt.strip()
-            if not cur:
-                break
-        if "content-length" not in headers:
-            raise ValueError("missing Content-Length header")
-        length = int(headers["content-length"])
-        if length < 0:
-            raise ValueError(f"invalid Content-Length: {length}")
-        body = _read_exact(stream, length)
-        if len(body) < length:
-            return None, "lsp"
-        return json.loads(body.decode("utf-8")), "lsp"
-
-
-def _write_message(stream: Any, msg: dict[str, Any], mode: str) -> None:
-    payload = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    if mode == "lsp":
-        stream.write(f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
-    else:
-        stream.write(payload + b"\n")
-    stream.flush()
-
-
-def serve_stdio() -> int:
-    srv = SwarmoryMCPServer()
-    atexit.register(srv.shutdown)
-    prev_handlers: dict[int, Any] = {}
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        srv.shutdown()
-        raise SystemExit(0)
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            prev_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _on_signal)
-        except (ValueError, OSError):
-            pass
-
-    inp, out = sys.stdin.buffer, sys.stdout.buffer
-    try:
-        while True:
-            try:
-                req, mode = _read_message(inp)
-            except Exception as exc:
-                _write_message(out, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, "jsonl")
-                continue
-            if req is None:
-                return 0
-            resp = srv.handle_request(req)
-            if resp is not None:
-                _write_message(out, resp, mode)
-    finally:
-        srv.shutdown()
-        atexit.unregister(srv.shutdown)
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except (ValueError, OSError):
-                pass

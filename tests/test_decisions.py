@@ -133,3 +133,21 @@ def test_quiet_delivery_and_targeted_wake_survive_reopen(tmp_path):
         assert rt.deliver("bea", after=quiet.seq)["wake"]
         assert rt.woke_count(quiet.seq) == 0 and rt.woke_count(mention.seq) == 1
         assert rt.deliver("ada")["wake"] is False
+
+
+def test_ready_work_wakes_only_agents_that_can_claim(tmp_path):
+    cfg = {"agents": [{"name": "ada"}, {"name": "bea", "actions": ["issues.claim_next"]},
+                      {"name": "reviewer", "actions": ["review.submit"]}]}
+    with Runtime(tmp_path, cfg, SECRETS, [IssuesExtension()]) as rt:
+        parent = act(rt, "issues.open", "open", title="ready")
+        assert rt.deliver("bea")["wake"]
+        quiet = rt.deliver("reviewer")
+        assert not quiet["wake"] and quiet["events"][-1]["seq"] == parent.seq
+        child = act(rt, "issues.open", "blocked", title="wait", needs=["i1"])
+        assert rt.woke_count(child.seq) == 0
+        act(rt, "issues.close", "done", id="i1")
+        assert rt.deliver("bea", after=child.seq)["wake"]
+        assert not rt.deliver("reviewer", after=child.seq)["wake"]
+        act(rt, "issues.claim_next", "pick")
+        release = act(rt, "issues.release", "handoff", id="i2")
+        assert rt.woke_count(release.seq) == 1

@@ -15,7 +15,7 @@ from typing import Any, Callable
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
-from .extensions import Act, ExtensionHost, RunView, _serialize_spec
+from .extensions import Act, ExtensionHost, RunView, actions_for
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,7 @@ class Runtime:
             self.workspace: Any = Workspace.from_config(self.config)
         else:
             self.workspace = workspace
-        self.exts = ExtensionHost(extensions or [])
+        self.exts = ExtensionHost(extensions or [], workspace=self.workspace)
         self.record_deliveries = bool(self.config.get("record_deliveries", False))
 
         self.tick_cfg = dict(self.config.get("tick") or {"driver": "timer", "interval_seconds": 30})
@@ -169,17 +169,15 @@ class Runtime:
             self._apply(ev)
             self.last_event_ts = ev.ts
 
-    def all_actions(self) -> dict[str, dict[str, Any]]:
-        """Return combined action specs for workspace and all registered extensions."""
-        ws_actions = getattr(self.workspace, "actions", None) or {}
-        return {**ws_actions, **self.exts.actions}
+    def state_target(self, name: str) -> Any:
+        if name == "workspace" or (name == "git" and self.workspace.mode == "git"):
+            return self.workspace
+        return self.exts.by_name.get(name)
 
-    def action_schemas(self) -> dict[str, dict[str, Any]]:
-        """Return JSON-serializable schemas for workspace and all registered extension actions."""
-        return {
-            verb: {k: _serialize_spec(sp) for k, sp in schema.items()}
-            for verb, schema in sorted(self.all_actions().items())
-        }
+    def action_schemas(self, agent: str | None = None) -> dict[str, dict[str, Any]]:
+        if agent is None:
+            return self.exts.actions
+        return actions_for(self.agents[agent], self.exts.actions)
 
     def bind_service_loop(self, loop: asyncio.AbstractEventLoop | None, srt: Any = None) -> None:
         """Bind an asyncio loop so `ServiceExtension.on_commit(events, srt)` runs asynchronously after commits."""
@@ -397,7 +395,7 @@ class Runtime:
         topics, wake_topics, wake_agents = self.exts.route_event(
             ev, self.view(now=ev.ts), self.agents, self.teams, extra_routers=extra
         )
-        active = {a for a in self.agents if self.agent_states.get(a) != "removed" and a != ev.by}
+        active = {a for a in self.agents if self.agent_states.get(a) in ("waiting", "working") and a != ev.by}
         if "all" in wake_topics:
             woken = active
         else:
@@ -490,7 +488,7 @@ class Runtime:
             team = info["team"]
             visible_agents = {a for a, i in self.agents.items() if i["team"] == team}
             parsed = parse_act(
-                raw, agent, team, info.get("actions"), self.all_actions(),
+                raw, agent, team, info.get("actions"), self.exts.actions,
                 visible_agents, visible_agents | {team, "all"}, self.max_act_bytes, self.max_str_bytes,
             )
             if (prev := self.log.find_key(agent, parsed["kind"], parsed["key"])) is not None:
@@ -516,6 +514,17 @@ class Runtime:
             return self.append(agent, action.kind, action.body, key=action.key, on=action.on, to=action.to,
                                team=team, meta=meta, ts=act_view.now)
 
+    def inbox_topics(self, agent: str) -> tuple[str, ...]:
+        return ("all", f"team:{self.agents[agent]['team']}", f"agent:{agent}")
+
+    def peek(self, agent: str, after: int, limit: int) -> dict[str, Any]:
+        """Read an independent MCP subscription without scheduling or acknowledging worker turns."""
+        with self.lock:
+            topics = self.inbox_topics(agent)
+            events, cursor, more = self.log.query_topics(topics, after=after, limit=limit)
+            return {"events": [e.to_dict(include_meta=False) for e in events], "cursor": cursor,
+                    "has_more": more, "last_seq": self.log.topic_head(topics), "run_id": self.config["run_id"]}
+
     def deliver(self, agent: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
         def _reply(status: str, cur: int = after, evs: Any = (), more: bool = False, **extra: Any) -> dict[str, Any]:
             return {"status": status, "tick": self.tick, "cursor": cur, "events": list(evs), "has_more": more, **extra}
@@ -531,8 +540,7 @@ class Runtime:
             if reason := self.budgets.blocked(agent, team):
                 return _reply("budget_spent", reason=reason)
 
-            topics = ("all", f"team:{team}", f"agent:{agent}")
-            events, cursor, has_more = self.log.query_topics(topics, after=after, limit=limit)
+            events, cursor, has_more = self.log.query_topics(self.inbox_topics(agent), after=after, limit=limit)
 
             wake_tick = self.exts.wake_at(agent, len(events), self.view(viewer_agent=agent))
             if wake_tick is None or wake_tick > self.tick:

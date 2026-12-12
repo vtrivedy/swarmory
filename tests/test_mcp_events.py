@@ -1,0 +1,208 @@
+"""MCP Events over a real stdio pipe and a live SQLite log."""
+
+from contextlib import contextmanager
+import json
+from queue import Queue
+import subprocess
+import sys
+import threading
+import time
+
+
+from swarmory.core import Runtime
+from swarmory.extensions import IssuesExtension
+from swarmory.mcp import SwarmoryMCPServer
+from swarmory.mcp_events import EXTENSION, SUBSCRIPTION
+from swarmory.mcp_stdio import PROTOCOL, VERSION
+
+CFG = {"agents": [{"name": "ada"}]}
+SEC = {k: f"test-{k}" for k in ("secret", "proxy", "op", "view")}
+
+
+@contextmanager
+def pipe(*arguments, env=None):
+    with subprocess.Popen([sys.executable, "-m", "swarmory.cli", "mcp", *arguments], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        incoming = Queue()
+
+        def reader():
+            for line in proc.stdout:
+                incoming.put(json.loads(line))
+
+        def send(method, rid=None, **params):
+            req = {"jsonrpc": "2.0", "method": method, "params": params}
+            if rid is not None:
+                req["id"] = rid
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            yield send, lambda: incoming.get(timeout=5)
+        finally:
+            proc.stdin.close()
+            assert proc.wait(timeout=10) == 0
+            thread.join(timeout=1)
+
+
+def test_push_is_multiplexed_quiet_resumable_and_cancellable(tmp_path):
+    with Runtime(tmp_path, CFG, SEC) as rt, pipe() as (send, recv):
+        meta = {PROTOCOL: VERSION, "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {"extensions": {EXTENSION: {}}}}
+        send("server/discover", 1, _meta=meta)
+        reply = recv()["result"]
+        assert reply["supportedVersions"] == [VERSION]
+        assert reply["capabilities"]["extensions"] == {EXTENSION: {}}
+        assert reply["resultType"] == "complete"
+        send("events/list", 2, _meta=meta)
+        [desc] = recv()["result"]["events"]
+        assert desc["name"] == "swarmory.run" and desc["delivery"] == ["poll", "push"]
+        assert desc["inputSchema"]["required"] == ["run"]
+        args = {"run": str(tmp_path), "kinds": ["op.steer"]}
+        sub = {"name": desc["name"], "arguments": args, "_meta": meta}
+        send("events/stream", "s", **sub, heartbeatMs=300)
+        active = recv()
+        assert active["method"] == "notifications/events/active"
+        assert active["params"]["_meta"][SUBSCRIPTION] == "s"
+        rt.step_tick()
+        quiet = recv()
+        assert quiet["method"] == "notifications/events/heartbeat"
+        assert quiet["params"]["cursor"] != active["params"]["cursor"]
+        send("events/stream", "another", **{**sub, "arguments": {"run": str(tmp_path)}})
+        assert recv()["params"]["_meta"][SUBSCRIPTION] == "another"
+        send("notifications/cancelled", requestId="s")
+        send("tools/call", 3, name="swarmory_status", arguments={"run": str(tmp_path)}, _meta=meta)
+        assert recv()["result"]["structuredContent"]["tick"] == 1
+        one = rt.op({"action": "steer", "key": "test", "text": "sync"})
+        msg = recv()
+        assert msg["method"] == "notifications/events/event"
+        assert msg["params"]["data"]["seq"] == one.seq
+        assert msg["params"]["_meta"][SUBSCRIPTION] == "another"
+        send("notifications/cancelled", requestId="another")
+        send("events/stream", 4, **sub, cursor=quiet["params"]["cursor"])
+        assert recv()["method"] == "notifications/events/active"
+        replay = recv()["params"]
+        assert replay["eventId"] == msg["params"]["eventId"]
+        assert replay["_meta"][SUBSCRIPTION] == 4
+        send("notifications/cancelled", requestId=4)
+        rt.op({"action": "steer", "key": "next", "text": "one more"})
+        send("events/poll", 5, **sub, cursor=replay["cursor"])
+        [event] = recv()["result"]["events"]
+        assert event["data"]["body"]["text"] == "one more" and "cursor" not in event
+
+
+def rpc(server, method, **params):
+    return server.handle_request({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+
+
+def test_correlation_and_pagination_use_the_consumed_position(tmp_path):
+    with Runtime(tmp_path, CFG, SEC, [IssuesExtension()]) as rt:
+        server = SwarmoryMCPServer()
+        args = {"run": str(tmp_path)}
+        sub = {"name": "swarmory.run", "arguments": args}
+        def poll(**params):
+            return rpc(server, "events/poll", **sub, **params)["result"]
+        rt.step_tick()
+        start = poll()
+        assert start == poll(cursor=None) and start["events"] == []
+        rt.act("ada", b'{"action":"issues.open","key":"a","body":{"title":"delivery"}}')
+        start = poll()
+        issue = rt.act("ada", b'{"action":"issues.claim_next","key":"claim","body":{}}')
+        first = poll(cursor=start["cursor"], maxEvents=1)
+        assert first["hasMore"] and first["events"][0]["data"]["result"]["id"] == issue.result["id"]
+        second = poll(cursor=first["cursor"], maxEvents=1)
+        assert second["events"][0]["data"]["on"] == issue.seq
+        assert not second["hasMore"]
+        reply = server.call_tool("swarmory_inspect", {**args, "what": "events", "after": issue.seq, "on": issue.seq})
+        assert [e["seq"] for e in reply["events"]] == [second["events"][0]["data"]["seq"]]
+        page = server.call_tool("swarmory_inspect", {**args, "what": "events", "limit": 1})
+        assert page["has_more"] and page["cursor"] == 1 < page["last_seq"]
+        rt.step_tick()
+        empty = poll(cursor=second["cursor"])
+        assert not empty["events"] and empty["cursor"] != second["cursor"]
+        rt.append("core", "notice", {"value": "old"}, ts=time.time() - 60)
+        rt.append("core", "notice", {"value": "new"}, meta={"private": "hidden"})
+        fresh = poll(cursor=empty["cursor"], maxAgeMs=5000)
+        assert fresh["truncated"]
+        [current] = fresh["events"]
+        assert current["data"]["body"] == {"value": "new"} and "meta" not in current["data"]
+        assert current["timestamp"].endswith("Z")
+
+
+def test_cursor_is_bound_to_run_and_filters_and_errors_are_explicit(tmp_path):
+    server = SwarmoryMCPServer()
+    assert "extensions" not in rpc(server, "initialize", protocolVersion="2025-11-25")["result"]["capabilities"]
+    assert rpc(server, "server/discover", _meta={PROTOCOL: "invalid"})["error"]["code"] == -32022
+    assert rpc(server, "events/poll", name="unknown")["error"]["code"] == -32023
+    with Runtime(tmp_path / "a", CFG, SEC), Runtime(tmp_path / "b", CFG, SEC):
+        def poll(folder="a", kinds=None, **params):
+            args = {"run": str(tmp_path / folder)}
+            if kinds is not None:
+                args["kinds"] = kinds
+            return rpc(server, "events/poll", name="swarmory.run", arguments=args, **params)
+        cursor = poll()["result"]["cursor"]
+        for response in [poll("b", cursor=cursor), poll(kinds=["sys.end"], cursor=cursor),
+                         poll(maxEvents=0), poll(maxEvents=True), poll(kinds=[]), poll(cursor="bad")]:
+            assert response["error"]["code"] == -32602
+        assert poll("missing")["error"]["code"] == -32023
+
+
+def test_more_than_one_scan_of_filtered_rows(tmp_path):
+    server = SwarmoryMCPServer()
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        def poll(**params):
+            return rpc(server, "events/poll", name="swarmory.run",
+                       arguments={"run": str(tmp_path), "kinds": ["op.steer"]}, **params)["result"]
+        start = poll()
+        for idx in range(525):
+            rt.append("core", "noise", {"i": idx})
+        target = rt.op({"action": "steer", "key": "final", "text": "done"})
+        middle = poll(cursor=start["cursor"])
+        assert not middle["events"] and middle["hasMore"]
+        end = poll(cursor=middle["cursor"])
+        assert end["events"][0]["data"]["seq"] == target.seq and not end["hasMore"]
+
+
+def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
+    import os
+    from test_harnesses import _LiveServer
+
+    cfg = {"agents": [{"name": "ada", "team": "red", "workspace": "read", "actions": ["issues.claim_next"]},
+                      {"name": "bea", "team": "red"}, {"name": "cam", "team": "blue"}],
+           "teams": [{"name": "red"}, {"name": "blue"}]}
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, [IssuesExtension()])) as live:
+        rt = live.rt
+        env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("ada"),
+               "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "worker")}
+        with pipe(env=env) as (send, recv):
+            def call(tool, **kwargs):
+                send("tools/call", 1, name=tool, arguments=kwargs)
+                return recv()["result"]
+            send("tools/list", 0)
+            assert {t["name"] for t in recv()["result"]["tools"]} == {"swarmory_act", "swarmory_read", "swarmory_inbox"}
+            assert call("swarmory_stop")["isError"]
+            assert set(call("swarmory_read", view="actions")["structuredContent"]) == {"issues.claim_next"}
+            assert call("swarmory_act", action="issues.open", key="nope", body={"title": "no"})["isError"]
+            sub = {"name": "swarmory.inbox", "arguments": {}}
+            send("events/poll", 2, **sub)
+            cursor = recv()["result"]["cursor"]
+            rt.op({"action": "steer", "key": "other", "to": "blue", "text": "private"})
+            rt.op({"action": "steer", "key": "us", "to": "red", "text": "visible"})
+            send("events/poll", 3, **sub, cursor=cursor)
+            page = recv()["result"]
+            assert [e["data"]["body"]["text"] for e in page["events"]] == ["visible"]
+            assert not (tmp_path / "worker" / ".seen_cursor").exists()
+            assert "private" not in json.dumps(call("swarmory_inbox", after=0))
+            assert not (tmp_path / "worker" / ".seen_cursor").exists()
+            assert "visible" in json.dumps(call("swarmory_inbox"))
+            assert (tmp_path / "worker" / ".seen_cursor").exists()
+            rt.act("bea", b'{"action":"issues.open","key":"item","body":{"title":"Task"}}')
+            req = {"action": "issues.claim_next", "key": "claim"}
+            result = call("swarmory_act", **req)["structuredContent"]
+            assert result["result"]["id"] == "i1"
+            assert result == call("swarmory_act", **req)["structuredContent"]
+            rt.op({"action": "restart", "agent": "ada", "key": "restart"})
+            assert call("swarmory_read")["isError"]
+            send("events/poll", 4, **sub, cursor=page["cursor"])
+            assert recv()["error"]["code"] == -32024

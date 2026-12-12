@@ -75,9 +75,14 @@ def _cmd_view(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_mcp(_args: argparse.Namespace) -> int:
-    from swarmory.mcp import serve_stdio
-    return serve_stdio()
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from swarmory.mcp_stdio import serve_stdio
+
+    if args.agent or any(os.getenv(k) for k in ("SWARMORY_TOKEN_FILE", "SWARMORY_TOKEN", "SWARMORY_AGENT")):
+        from swarmory.agent_mcp import AgentMCPServer
+        return serve_stdio(AgentMCPServer(AgentClient.from_env()))
+    from swarmory.mcp import SwarmoryMCPServer
+    return serve_stdio(SwarmoryMCPServer())
 
 
 def _cmd_op_simple(args: argparse.Namespace) -> int:
@@ -381,7 +386,9 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
     pv.set_defaults(fn=_cmd_view)
 
-    sub.add_parser("mcp", help="Run stdlib stdio MCP server for launching, steering, and inspecting runs").set_defaults(fn=_cmd_mcp)
+    mcp = sub.add_parser("mcp", help="Serve MCP tools and events over stdio")
+    mcp.add_argument("--agent", action="store_true", help="Use only this worker's scoped tools and inbox")
+    mcp.set_defaults(fn=_cmd_mcp)
 
     pst = sub.add_parser("steer", help="Send operator steer")
     pst.add_argument("text", help="Steer message text")

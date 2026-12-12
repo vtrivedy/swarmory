@@ -22,6 +22,7 @@ from swarmory.reader import (
     has_event_source,
     iter_sqlite_events,
     load_run_config,
+    replay,
 )
 from swarmory.traces import TraceStore
 
@@ -222,29 +223,29 @@ class ViewerState:
                 "worker_exits": s.get("worker_exits", {}), "finalized": s.get("finalized", False),
                 "agents": {x["name"]: {"team": x["team"], "state": x["state"], "turn": x["turn"], "heartbeat": None} for x in s["agents"]}}
 
-    def _live_state_target(self, name: str) -> Any:
-        ext = self.runtime.exts.by_name.get(name)
-        if ext is None and (ws := getattr(self.runtime, "workspace", None)) is not None:
-            if name == "workspace" or (name == "git" and getattr(ws, "mode", "none") == "git"):
-                return ws
-        return ext
-
     def state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self._live_state_target(name)
+            ext = self.runtime.state_target(name)
             return None if ext is None else (ext.read_state(params, self.runtime.view()) if hasattr(ext, "read_state") else {})
-        return self.summary()["sections"].get(name)
+        if not params:
+            return self.summary()["sections"].get(name)
+        with replay(self.run_dir, trust_extensions=self.trust_extensions) as (rt, _, _):
+            ext = rt.state_target(name)
+            if ext is None:
+                return None
+            view = rt.view(now=rt.last_event_ts)
+            return ext.read_state(params, view) if hasattr(ext, "read_state") else {}
 
     async def async_state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self._live_state_target(name)
+            ext = self.runtime.state_target(name)
             if ext is None:
                 return None
             view = self.runtime.view()
             if fn := getattr(ext, "async_read_state", None):
                 return await fn(params, view)
             return await asyncio.to_thread(ext.read_state, params, view) if hasattr(ext, "read_state") else {}
-        return (await asyncio.to_thread(self.summary))["sections"].get(name)
+        return await asyncio.to_thread(self.state_ext, name, params)
 
     def _topics_for_range(self, min_seq: int, max_seq: int) -> dict[int, list[str]]:
         bounds = (int(min_seq), int(max_seq))
@@ -271,7 +272,7 @@ class ViewerState:
             last_seq = self.runtime.log.last_seq()
         else:
             if not has_event_source(self.run_dir):
-                return {"events": [], "last_seq": 0}
+                return {"events": [], "last_seq": 0, "cursor": after, "has_more": False}
             evs, last_seq = iter_sqlite_events(self.run_dir, after=after, limit=lim)
         topics_map = self._topics_for_range(evs[0].seq, evs[-1].seq) if evs else {}
         items = []
@@ -280,7 +281,8 @@ class ViewerState:
             if tlist := topics_map.get(e.seq):
                 d["topics"] = tlist
             items.append(d)
-        return {"events": items, "last_seq": last_seq}
+        cursor = evs[-1].seq if evs else after
+        return {"events": items, "last_seq": last_seq, "cursor": cursor, "has_more": cursor < last_seq}
 
     def commits(self, *, branch: str | None = None, limit: int = 500) -> dict[str, Any]:
         store = self._store_path()

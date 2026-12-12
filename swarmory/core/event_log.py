@@ -290,6 +290,13 @@ class EventLog:
         with self.lock:
             return {seq: set(json.loads(names)) for seq, names in self.conn.execute(sql, seqs)}
 
+    def topic_head(self, topics: tuple[str, ...]) -> int:
+        """Last visible sequence. Use one indexed seek per delivery topic."""
+        with self.lock:
+            return max((int(self.conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) FROM event_topics WHERE topic=?", (topic,)
+            ).fetchone()[0]) for topic in topics), default=0)
+
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
         """Return `(events, next_cursor, has_more)` across the given topics strictly after global `after`."""
         if not topics or limit <= 0:

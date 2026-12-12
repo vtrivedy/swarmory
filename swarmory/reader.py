@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import time
@@ -65,8 +65,8 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
     if not db.is_file():
         if (jl := run / "events.jsonl").is_file():
             out, last = [], 0
-            for line in jl.read_text(encoding="utf-8", errors="replace").splitlines():
-                if s := line.strip():
+            with jl.open(encoding="utf-8", errors="replace") as stream:
+                for s in filter(str.strip, stream):
                     ev = _event_from_dict(json.loads(s))
                     last = max(last, ev.seq)
                     if ev.seq > after and (limit is None or len(out) < int(limit)):
@@ -76,6 +76,7 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
             return _fetch_live_events(run, after=after, limit=limit)
         raise FileNotFoundError(f"missing {db}")
     with closing(connect_sqlite_ro(db)) as conn:
+        conn.execute("BEGIN")  # Page and head must describe the same SQLite snapshot.
         sql = "SELECT seq,ts,tick,by,kind,key,on_seq,to_agent,team,body_json,meta_json FROM events WHERE seq>? ORDER BY seq ASC" + ("" if limit is None else " LIMIT ?")
         rows = conn.execute(sql, (int(after),) if limit is None else (int(after), int(limit))).fetchall()
         last = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
@@ -190,13 +191,20 @@ class _MetricsFold(BaseExtension):
             rec["recent"] = (rec["recent"] + [{"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": ev.by, "to": ev.to, "kind": kind, "body": b}])[-50:]
 
 
-def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False) -> dict[str, Any]:
-    """Single-pass offline replay via `Runtime(..., read_only=True, events=events)`."""
+@contextmanager
+def replay(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False):
+    """Reconstruct a view without starting services or importing untrusted code."""
     run, cfg = Path(run_dir).resolve(), load_run_config(run_dir)
     events, last_seq = iter_sqlite_events(run)
     valid_exts = _load_offline_extensions(run, cfg, events, trust_extensions=trust_extensions)
     m = _MetricsFold(cfg.get("run_id") or run.name, cfg.get("config_hash", ""), {getattr(e, "name", "") for e in valid_exts})
     with Runtime(run, cfg, extensions=[*valid_exts, m], read_only=True, max_usd=max_usd, events=events) as rt:
+        yield rt, m, last_seq
+
+
+def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False) -> dict[str, Any]:
+    with replay(run_dir, max_usd=max_usd, trust_extensions=trust_extensions) as (rt, m, last_seq):
+        run = rt.folder
         agents_out = {
             an: {
                 "name": an, "team": info.get("team", "default"), "model": info.get("model", ""), "harness": info.get("harness", ""),

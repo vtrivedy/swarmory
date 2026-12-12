@@ -9,6 +9,8 @@ import re
 from typing import Any
 
 from swarmory.harnesses.base import (
+    MCP_ENV,
+    MCP_WORKER,
     NODE22_INSTALL,
     POST_TOOL_HOOK,
     BaseHarness,
@@ -53,6 +55,10 @@ class CodexHarness(BaseHarness):
         codex_home.mkdir(parents=True, exist_ok=True)
         cfg = dict(config) if isinstance(config, dict) else {}
         cfg.setdefault("shell_environment_policy", {"ignore_default_excludes": True})
+        cfg["mcp_servers"] = {
+            **(cfg.get("mcp_servers") or {}),
+            "swarmory": {**MCP_WORKER, "env_vars": list(MCP_ENV)},
+        }
         extra_top, extra_tables = _format_codex_toml(cfg)
         (codex_home / "config.toml").write_text(
             'model_provider = "swarmory"\n'
@@ -143,10 +149,15 @@ class CodexHarness(BaseHarness):
                 out.append({"kind": "tool", "id": iid, "name": "edit", "input": {"changes": changes}})
                 out.append({"kind": "result", "id": iid, "text": item.get("status") or "", "error": item.get("status") == "failed"})
             elif kind == "mcp_tool_call":
-                out.append({"kind": "tool", "id": iid, "name": f"{item.get('server')}.{item.get('tool')}", "input": short(item.get("arguments") or {})})
-                err = item.get("error")
-                txt = text_of(err.get("message") if isinstance(err, dict) else err) if err else text_of((item.get("result") or {}).get("content"))
-                out.append({"kind": "result", "id": iid, "error": bool(err) or item.get("status") == "failed", "text": cut(txt)})
+                if iid not in seen:
+                    seen.add(iid)
+                    out.append({"kind": "tool", "id": iid, "name": f"{item.get('server')}.{item.get('tool')}",
+                                "input": short(item.get("arguments") or {})})
+                if t == "item.completed":
+                    err, result = item.get("error"), item.get("result") or {}
+                    txt = text_of(err.get("message") if isinstance(err, dict) else err) if err else text_of(result.get("content"))
+                    failed = bool(err) or item.get("status") == "failed" or bool(result.get("isError"))
+                    out.append({"kind": "result", "id": iid, "error": failed, "text": cut(txt)})
             elif kind == "error":
                 out.append({"kind": "warn", "text": cut(item.get("message") or "")})
             else:

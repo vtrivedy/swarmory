@@ -14,8 +14,6 @@ _QUIET_ISSUE_KINDS = frozenset({
     "a.issues.claim",
     "a.issues.claim_next",
     "a.issues.close",
-    "a.issues.release",
-    "a.issues.reopen",
 })
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
@@ -220,8 +218,15 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         kind, team = ev.kind, ev.team
         if kind in _QUIET_ISSUE_KINDS:
             return _SILENT
-        if kind in ("issues.unblocked", "issues.lease_expired"):
-            return RouteDirective(wake_topics=(f"team:{team}",) if team else ("all",))
+        if kind in ("a.issues.open", "a.issues.release", "a.issues.reopen", "issues.unblocked", "issues.lease_expired"):
+            st = self._team(team)
+            if kind == "a.issues.open" and any(st.issues[dep]["status"] == "open" for dep in (ev.body.get("needs") or ())):
+                return _SILENT
+            if kind in ("a.issues.release", "a.issues.reopen") and st.unmet_count.get(ev.body["id"], 0):
+                return _SILENT
+            eligible = tuple(a for a in agents_in_team(view, team)
+                             if view.can_act(a, "issues.claim") or view.can_act(a, "issues.claim_next"))
+            return RouteDirective(wake_topics=(), wake_agents=eligible)
         if kind == "a.issues.comment":
             st = self._team(team)
             if iss := st.issues.get(ev.body.get("id", "")):
@@ -263,8 +268,9 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             "## Issues",
             "",
             "- Inspect open, claimed, blocked, and closed issues: `swarmory read issues`.",
-            "- Claim an issue before editing shared files so teammates do not duplicate work. Leases renew automatically as you act or finish turns.",
         ]
+        if has("issues.claim") or has("issues.claim_next"):
+            lines.append("- Claim overlapping work before editing the same files. Leases renew as you act or finish turns.")
         if has("issues.open"):
             lines.append('- Open: `swarmory act issues.open --title "Short title" --body "Scope and files" [--tags tag1,tag2] [--needs i1] [--priority 10]`')
         if claim_parts := [p for v, p in (("issues.claim", "`swarmory act issues.claim --id i1`"), ("issues.claim_next", "`swarmory act issues.claim_next [--tags tag1]`")) if has(v)]:

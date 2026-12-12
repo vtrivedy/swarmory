@@ -837,3 +837,17 @@ async def test_mixed_provider_subscription_oauth_and_inprocess_meter_sqlite_retr
     finally:
         await p_busy.aclose()
         rt.close()
+
+
+def test_no_web_keeps_local_mcp_functions_and_strips_all_hosted_connectors():
+    from swarmory.proxy.server import _strip_hosted_tools
+
+    local = {"type": "namespace", "name": "mcp__swarmory", "tools": [{"type": "function", "name": "swarmory_act"}]}
+    body = {"input": [], "container": {}, "mcp_servers": [], "context_management": {},
+            "tools": [local, {"type": "mcp", "server_label": "remote"}, {"type": "web_search"}]}
+    assert _strip_hosted_tools("openai", body, {})
+    assert body == {"input": [], "tools": [local], "store": False}
+    fn = {"name": "mcp__swarmory__swarmory_read", "input_schema": {"type": "object"}}
+    anthropic = {"tools": [fn, {"type": "mcp_toolset", "mcp_server_name": "remote"}]}
+    assert _strip_hosted_tools("anthropic", anthropic, {})
+    assert anthropic["tools"] == [fn]

@@ -612,7 +612,7 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
 
 
 def test_mcp_read_message_multi_header_and_short_reads():
-    from swarmory.mcp import _read_message
+    from swarmory.mcp_stdio import _read_message
 
     class _ChunkedStream:
         def __init__(self, data: bytes, step: int = 3) -> None:

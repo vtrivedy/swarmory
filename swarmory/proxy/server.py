@@ -36,7 +36,7 @@ STRIP_REQ_HEADERS = frozenset({
 })
 STRIP_RESP_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "upgrade"})
 _HOSTED_STRIP_FIELDS = ("mcp_servers", "container", "context_management")
-_HOSTED_TOOL_PREFIXES = ("web_search", "websearch", "web_fetch", "webfetch", "mcp", "computer_", "bash_", "code_execution")
+_HOSTED_TOOL_PREFIXES = ("web_search", "websearch", "web_fetch", "webfetch", "computer_", "bash_", "code_execution")
 _GEMINI_HOSTED_KEYS = frozenset({"googleSearch", "google_search", "googleSearchRetrieval", "urlContext", "url_context", "codeExecution", "code_execution"})
 _ALLOWED_ANTHROPIC_BETAS = frozenset({"prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "interleaved-thinking-2025-05-14"})
 
@@ -160,7 +160,11 @@ def _extract_client_token(request: Request) -> str:
 
 def _strip_hosted_tools(protocol: str, body: dict[str, Any], headers: dict[str, str], *, route_key: str = "") -> bool:
     """Strip provider-hosted web/execution tools and non-cache Anthropic betas when `no_web` is enabled."""
-    mutated = any(body.pop(f, None) is not None for f in _HOSTED_STRIP_FIELDS if f in body)
+    mutated = False
+    for field in _HOSTED_STRIP_FIELDS:
+        if field in body:
+            del body[field]
+            mutated = True
     if protocol == "openai":
         is_resp = route_key.endswith("responses") or (not route_key and "input" in body)
         if is_resp and body.get("store") is not False:
@@ -180,7 +184,9 @@ def _strip_hosted_tools(protocol: str, body: dict[str, Any], headers: dict[str, 
             else:
                 fn = t.get("function") if isinstance(t.get("function"), dict) else {}
                 vals = (str(t.get("type") or "").lower(), str(t.get("name") or "").lower(), str(fn.get("name") or "").lower())
-                if any(v.startswith(_HOSTED_TOOL_PREFIXES) for v in vals):
+                # Provider MCP connectors are tool types. Local MCP functions and
+                # namespaces merely have names such as mcp__swarmory.
+                if vals[0].startswith("mcp") or any(v.startswith(_HOSTED_TOOL_PREFIXES) for v in vals):
                     mutated = True
                 else:
                     kept.append(t)

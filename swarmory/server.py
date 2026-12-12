@@ -216,9 +216,11 @@ def create_app(
 
     async def handle_deliver(req: Request) -> Response:
         info = srt.auth_agent(req)
-        agent, tm = info["name"], info["team"]
+        agent = info["name"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
-        topics = ("all", f"team:{tm}", f"agent:{agent}")
+        if req.query_params.get("peek") == "1":
+            return JSONResponse(runtime.peek(agent, after, limit))
+        topics = runtime.inbox_topics(agent)
         deadline, blocked = time.monotonic() + wait, False
         while True:
             evs = srt.hub.capture(topics, agent)
@@ -248,10 +250,7 @@ def create_app(
     async def handle_state_ext(req: Request) -> Response:
         ai = srt.auth_view(req)
         name = req.path_params["ext"]
-        ext = runtime.exts.by_name.get(name)
-        if ext is None and (ws := getattr(runtime, "workspace", None)) is not None:
-            if name == "workspace" or (name == "git" and getattr(ws, "mode", "none") == "git"):
-                ext = ws
+        ext = runtime.state_target(name)
         if ext is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
         view = runtime.view(viewer_agent=ai["name"] if ai else None)
@@ -266,13 +265,13 @@ def create_app(
         vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
         text = generate_guide(
             ai, extensions=runtime.exts.list, workspace=runtime.workspace,
-            actions=runtime.all_actions(), design=runtime.config, agents=vis_agents, view=v,
+            actions=runtime.exts.actions, design=runtime.config, agents=vis_agents, view=v,
         )
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_schemas(req: Request) -> Response:
-        srt.auth_view(req)
-        return JSONResponse(runtime.action_schemas())
+        info = srt.auth_view(req)
+        return JSONResponse(runtime.action_schemas(info["name"] if info else None))
 
     async def handle_brief_md(req: Request) -> Response:
         srt.auth_view(req)

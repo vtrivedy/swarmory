@@ -97,7 +97,9 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind == "a.review.ask":
-            peers = tuple(a for a in agents_in_team(view, ev.team) if a != ev.by)
+            author = view.workspace.author_of_commit(ev.body["commit"], ev.team)
+            peers = tuple(a for a in agents_in_team(view, ev.team)
+                          if a != author and a != ev.by and view.can_act(a, "review.submit"))
             return RouteDirective(wake_topics=(), wake_agents=peers) if peers else _SILENT
         if ev.kind == "a.review.submit":
             author = view.workspace.author_of_commit(ev.body["commit"], ev.team)

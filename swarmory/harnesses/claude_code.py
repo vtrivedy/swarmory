@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from swarmory.harnesses.base import (
+    MCP_WORKER,
     NODE22_INSTALL,
     POST_TOOL_HOOK,
     BaseHarness,
@@ -79,6 +80,7 @@ class ClaudeCodeHarness(BaseHarness):
             "stream-json",
             "--verbose",
             "--dangerously-skip-permissions",
+            "--mcp-config", json.dumps({"mcpServers": {"swarmory": MCP_WORKER}}),
             "--setting-sources",
             "user",
             "--disallowedTools",

@@ -48,10 +48,25 @@ INTERNAL_KINDS = frozenset({
 })
 
 
-def _serialize_spec(spec: Any) -> Any:
-    if isinstance(spec, (tuple, list)):
-        return [_serialize_spec(x) for x in spec]
-    return spec
+def action_catalog(extensions: list[Any], workspace: Any = None) -> dict[str, dict[str, FieldSpec]]:
+    """Build one verb table shared by validation, discovery and the agent guide."""
+    catalog: dict[str, dict[str, FieldSpec]] = {}
+    for provider in (workspace, *extensions):
+        for name, fields in (getattr(provider, "actions", None) or {}).items():
+            verb = name if "." in name else f"{provider.name}.{name}"
+            if verb.startswith(RESERVED_NS) or verb in catalog:
+                raise ValueError(f"reserved or duplicate action: {verb!r}")
+            catalog[verb] = dict(fields)
+    return catalog
+
+
+def permits(agent: dict[str, Any], action: str) -> bool:
+    allowed = agent.get("actions")
+    return (allowed is None or action in allowed) and (action != "git.land" or agent.get("workspace", "write") == "write")
+
+
+def actions_for(agent: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    return {name: spec for name, spec in catalog.items() if permits(agent, name)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +247,10 @@ class RunView:
     def agent_info(self, agent: str) -> dict[str, Any]:
         return dict(self._check_agent(agent))
 
+    def can_act(self, agent: str, action: str) -> bool:
+        """Static capability for routing. State-dependent policy is checked on submission."""
+        return action in self._rt.exts.actions and permits(self._check_agent(agent), action)
+
     def agent_state(self, agent: str) -> str:
         return self._rt.agent_states.get(self._check_agent(agent)["name"], "waiting")
 
@@ -322,10 +341,9 @@ def _topo_sort(extensions: list[Any], by_name: dict[str, Any]) -> list[Any]:
 class ExtensionHost:
     """Registers extensions, topologically sorts dependencies, validates actions, and dispatches hooks."""
 
-    def __init__(self, extensions: list[Any]):
+    def __init__(self, extensions: list[Any], *, workspace: Any = None):
         raw_list = list(extensions)
         self.by_name: dict[str, Any] = {}
-        self.actions: dict[str, dict[str, FieldSpec]] = {}
 
         for ext in raw_list:
             name = getattr(ext, "name", "")
@@ -334,19 +352,7 @@ class ExtensionHost:
             self.by_name[name] = ext
 
         self.list: list[Any] = _topo_sort(raw_list, self.by_name)
-        for ext in self.list:
-            for raw_verb, fields in (getattr(ext, "actions", None) or {}).items():
-                verb = raw_verb if "." in raw_verb else f"{ext.name}.{raw_verb}"
-                if verb.startswith(RESERVED_NS) or verb in self.actions:
-                    raise ValueError(f"reserved or duplicate action: {verb!r}")
-                self.actions[verb] = dict(fields)
-
-    def action_schemas(self) -> dict[str, dict[str, Any]]:
-        """Return JSON-serializable action schemas `{verb: {field: [tag, ...]}}`."""
-        return {
-            verb: {k: _serialize_spec(sp) for k, sp in schema.items()}
-            for verb, schema in sorted(self.actions.items())
-        }
+        self.actions = action_catalog(self.list, workspace)
 
     def apply_event(self, ev: Event) -> None:
         for ext in self.list:

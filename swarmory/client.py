@@ -258,6 +258,10 @@ class AgentClient:
             payload["on"] = on
         return self._request_json("POST", "/act", body=payload)
 
+    def peek(self, after: int, limit: int) -> dict[str, Any]:
+        """Read routed history without moving the worker's delivery cursor."""
+        return self._request_json("GET", f"/deliver?peek=1&after={int(after)}&limit={int(limit)}")
+
     def deliver(
         self,
         *,

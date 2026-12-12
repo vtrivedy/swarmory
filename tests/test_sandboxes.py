@@ -447,7 +447,7 @@ async def test_harbor_sandbox_runtime_lifecycle_and_bootstrap_seed(tmp_path: Pat
     staged_parent = tmp_path / "slim-check"
     stage_container_package(Path(__file__).resolve().parents[1] / "swarmory", staged_parent / "swarmory")
     imp_res = subprocess.run(
-        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import swarmory.worker, swarmory.cli, swarmory.harnesses; print('SLIM_OK')", str(staged_parent)],
+        [sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import swarmory.worker, swarmory.cli, swarmory.harnesses, swarmory.agent_mcp; print('SLIM_OK')", str(staged_parent)],
         capture_output=True, text=True, check=False,
     )
     assert imp_res.returncode == 0 and "SLIM_OK" in imp_res.stdout, imp_res.stderr
