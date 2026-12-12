@@ -338,10 +338,14 @@ main()
 
 
 @pytest.mark.asyncio
-async def test_worker_exit_releases_its_process_group(tmp_path):
+@pytest.mark.parametrize("without_waitid", [False, True] if sys.platform == "darwin" else [False])
+async def test_worker_exit_releases_its_process_group(tmp_path, monkeypatch, without_waitid):
     import fcntl
+    import os
     from swarmory.sandboxes import LocalSandbox
 
+    if without_waitid:
+        monkeypatch.delattr(os, "waitid", raising=False)
     # A crashed worker leaves a child holding a file lock. Keep the child bounded even on regression.
     program = """
 import fcntl, os, subprocess, sys

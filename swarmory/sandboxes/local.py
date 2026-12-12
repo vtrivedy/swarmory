@@ -48,12 +48,21 @@ def _kill_pg(proc: subprocess.Popen[Any]) -> None:
 
 def _poll_worker(proc: subprocess.Popen[Any]) -> int | None:
     """Clean the private group before reaping the leader, while its ID cannot be reused."""
-    if proc.returncode is None:
+    if proc.returncode is not None:
+        return proc.returncode
+    if hasattr(os, "waitid"):
         if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
             return None
-        _kill_pg(proc)
-        return proc.wait()
-    return proc.returncode
+    elif sys.platform == "darwin":
+        # Some macOS Python builds omit waitid. Darwin stops resolving
+        # the group of a zombie leader before its parent reaps it.
+        with contextlib.suppress(ProcessLookupError):
+            os.getpgid(proc.pid)
+            return None
+    else:
+        return proc.poll()
+    _kill_pg(proc)
+    return proc.wait()
 
 
 def build_seatbelt_profile(writable_paths: Iterable[str | Path], *, net: str | list[str] = "none") -> str:
