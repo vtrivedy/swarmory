@@ -451,17 +451,26 @@ class ExtensionHost:
 
     def react(self, ev: Event, view: RunView, max_emit: int) -> list[tuple[str, EmittedEvent]]:
         emitted: list[tuple[str, EmittedEvent]] = []
+        # A single clock tick services every board. Charge team notices to
+        # that team's allowance, and global reactions to every allowance.
+        teams = set(view.teams) if ev.kind == "sys.tick" else set()
+        per_team: dict[str, int] = {}
+        shared = largest = 0
         for ext in self.list:
             fn = getattr(ext, "react", None)
             if fn is None:
                 continue
             for item in fn(ev, view) or ():
+                if not isinstance(item, EmittedEvent) or item.kind.startswith(FORBIDDEN_EMIT):
+                    raise ValueError("invalid emitted event")
+                if item.team in teams and item.team == item.to:
+                    per_team[item.team] = per_team.get(item.team, 0) + 1
+                    largest = max(largest, per_team[item.team])
+                else:
+                    shared += 1
+                if shared + largest > max_emit:
+                    raise ValueError("excessive emitted events")
                 emitted.append((ext.name, item))
-        if len(emitted) > max_emit or any(
-            not isinstance(item, EmittedEvent) or item.kind.startswith(FORBIDDEN_EMIT)
-            for _, item in emitted
-        ):
-            raise ValueError("invalid or excessive emitted events")
         return emitted
 
     def wake_at(self, agent: str, pending_count: int, view: RunView) -> int | None:

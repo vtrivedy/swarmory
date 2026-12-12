@@ -103,7 +103,8 @@ def test_claim_receipt_survives_reclaim_retry_replay_and_fork(tmp_path):
 
 
 def test_team_lease_expiry_is_batched_and_isolated(tmp_path):
-    cfg = {"agents": [{"name": "ada", "team": "cyan"}, {"name": "bea", "team": "gold"}]}
+    cfg = {"agents": [{"name": "ada", "team": "cyan"}, {"name": "bea", "team": "gold"}],
+           "limits": {"max_emits_per_event": 1}}
     with Runtime(tmp_path, cfg, SECRETS, [IssuesExtension(lease_seconds=10)]) as rt:
         with patch("time.time", return_value=rt.started_at + 1):
             for by in rt.agents:
@@ -120,6 +121,23 @@ def test_team_lease_expiry_is_batched_and_isolated(tmp_path):
                 assert len(notice["body"]["expired"]) == 65
                 assert {e["previous_assignee"] for e in notice["body"]["expired"]} == {by}
                 assert act(rt, "issues.claim_next", "again", by).result["id"] == "i1"
+
+
+@pytest.mark.parametrize("target", ["cyan", "unknown", None])
+def test_tick_still_bounds_per_team_and_global_reactions(tmp_path, target):
+    class TooMany(BaseExtension):
+        name = "many"
+
+        def react(self, ev, view):
+            if ev.kind == "sys.tick":
+                return [EmittedEvent("many.notice", {}, to=t, team=t) for t in ("cyan", target)]
+
+    cfg = {"agents": [{"name": "ada", "team": "cyan"}, {"name": "bea", "team": "gold"}],
+           "limits": {"max_emits_per_event": 1}}
+    with Runtime(tmp_path, cfg, SECRETS, [TooMany()]) as rt:
+        with pytest.raises(ValueError, match="excessive"):
+            rt.step_tick()
+        assert rt.tick == 0
 
 
 def test_quiet_delivery_and_targeted_wake_survive_reopen(tmp_path):
