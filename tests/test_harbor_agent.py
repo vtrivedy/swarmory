@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from types import SimpleNamespace
 import time
 from typing import Any
 
@@ -383,8 +385,7 @@ async def test_sync_workdir_on_stop_drains_inflight_git_land(tmp_path: Path):
     assert (live_dir / "late.txt").read_text(encoding="utf-8") == "landed-during-shutdown\n"
 
 
-def test_populate_context_post_run_mtime_corrupt_and_token_usage(tmp_path: Path):
-    """populate_context_post_run picks newest mtime (not alphabetical hex), splits token usage, and survives corrupt sqlite."""
+def test_harbor_context_matches_explicit_id_and_refuses_ambiguous_logs(tmp_path: Path):
     from harbor.agents.base import AgentContext
 
     logs_dir = tmp_path / "logs"
@@ -402,11 +403,14 @@ def test_populate_context_post_run_mtime_corrupt_and_token_usage(tmp_path: Path)
             "usage": {"input": 1000, "cached": 400, "written": 200, "written_1h": 50, "output": 350},
         })
 
-    os.utime(old_run / "events.sqlite", (1000.0, 1000.0))
+    os.utime(old_run / "events.sqlite", (3000.0, 3000.0))
     os.utime(new_run / "events.sqlite", (2000.0, 2000.0))
 
     agent = SwarmoryAgent(logs_dir=logs_dir, model_name="anthropic/claude-haiku-4-5")
     ctx = AgentContext()
+    agent.populate_context_post_run(ctx)
+    assert ctx.cost_usd is None
+    ctx.metadata = {"swarmory": {"run_id": "run-00000001"}}
     agent.populate_context_post_run(ctx)
     assert ctx.cost_usd == pytest.approx(0.42)
     assert ctx.n_input_tokens == 1650
@@ -424,8 +428,7 @@ def test_populate_context_post_run_mtime_corrupt_and_token_usage(tmp_path: Path)
     assert bad_ctx.cost_usd is None
 
 
-def test_container_bootstrap_and_shell_portability(tmp_path: Path):
-    """Bootstrap covers apt/dnf/apk including bash, nodejs, and pip; POSIX sh fallback preserves exit codes."""
+def test_container_bootstrap():
     from swarmory.sandboxes.harbor import container_bootstrap_cmd
 
     cmd_cc = container_bootstrap_cmd("claude-code", server_deps=True)
@@ -434,16 +437,6 @@ def test_container_bootstrap_and_shell_portability(tmp_path: Path):
     assert "python3-pip" in cmd_cc
     assert "apk add --no-cache nodejs npm" in cmd_cc
     assert "rpm.nodesource.com/setup_22.x" in cmd_cc
-
-    log_file = tmp_path / "out.log"
-    sh_cmd = (
-        f"rcf=$(mktemp); "
-        f"(sh -c 'echo boom; exit 42' 2>&1; printf '%s' $? > \"$rcf\") | tee {log_file}; "
-        f"rc=$(cat \"$rcf\"); rm -f \"$rcf\"; exit \"$rc\""
-    )
-    proc = subprocess.run(["sh", "-c", sh_cmd], capture_output=True, text=True)
-    assert proc.returncode == 42
-    assert "boom" in log_file.read_text(encoding="utf-8")
 
 
 def test_guide_team_workflow_omits_general_without_channels():
@@ -562,3 +555,47 @@ async def test_launcher_deadline_starts_after_waves_and_pads_container_deadline(
         elapsed = time.monotonic() - t0
         # 0.15s wave startup + 0.12s timeout must exceed 0.24s (wave boot did not eat run timeout)
         assert elapsed >= 0.24
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [0, 7])
+async def test_harbor_launch_runs_the_structured_child_and_propagates_exit(tmp_path, monkeypatch, exit_code):
+    from harbor.agents.base import AgentContext
+    from swarmory import harbor_agent
+
+    logs, app = tmp_path / "logs", tmp_path / "test repo's root"
+    out = logs / "swarmory"
+    app.mkdir()
+    out.mkdir(parents=True)
+    monkeypatch.setattr(harbor_agent, "_REMOTE_OUT_DIR", str(out))
+    monkeypatch.setattr(harbor_agent, "_REMOTE_TASK_DIR", str(tmp_path / "task files"))
+    monkeypatch.setattr(harbor_agent, "CODE_DIR", str(Path(__file__).resolve().parents[1]))
+    config = tmp_path / "swarmory.toml"
+    config.write_text('[[agent]]\nname="ada"\ncmd=' + json.dumps(["{python}", "-c", f"raise SystemExit({exit_code})"]))
+
+    class Env:
+        async def upload_dir(self, src, dst):
+            shutil.copytree(src, dst)
+
+        async def exec(self, command, timeout_sec, env=None):
+            if command == "pwd":
+                return SimpleNamespace(stdout=str(app))
+            env = {"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "HOME": str(tmp_path),
+                   "PYTHONPATH": env["PYTHONPATH"]}
+            res = await asyncio.to_thread(subprocess.run, ["sh", "-c", command], timeout=30, env=env, cwd=app,
+                                          text=True, capture_output=True)
+            return SimpleNamespace(return_code=res.returncode, stdout=res.stdout, stderr=res.stderr)
+
+    ctx = AgentContext(metadata={"task": "retained"})
+    agent = SwarmoryAgent(logs_dir=logs, config_path=str(config), harness="mock", model_name="mock", budget="none")
+    if exit_code:
+        with pytest.raises(RuntimeError, match=r"failed \(rc=1\)"):
+            await agent.run("harbor test", Env(), ctx)
+    else:
+        await agent.run("harbor test", Env(), ctx)
+    run_id = ctx.metadata["swarmory"]["run_id"]
+    assert ctx.metadata["task"] == "retained"
+    assert (out / run_id / "instruction.md").read_text() == "harbor test\n"
+    assert run_id in (out / f"{run_id}.log").read_text()
+    agent.populate_context_post_run(ctx)
+    assert ctx.metadata["swarmory"]["end_reason"] == ("failed" if exit_code else "completed")

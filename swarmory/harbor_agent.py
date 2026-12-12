@@ -9,6 +9,7 @@ Usage with Harbor CLI:
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import logging
 from pathlib import Path
@@ -22,6 +23,7 @@ from harbor.agents.base import AgentCapabilities, AgentContext, BaseAgent
 from harbor.environments.base import BaseEnvironment
 
 from swarmory.reader import fold_run_state
+from swarmory.run import RunOptions, new_run_id
 from swarmory.sandboxes.harbor import CODE_DIR, PACKAGE_DIR, container_bootstrap_cmd
 
 logger = logging.getLogger(__name__)
@@ -276,35 +278,27 @@ class SwarmoryAgent(BaseAgent):
                 no_web=self._no_web,
             )
 
+        run_id = new_run_id()
+        context.metadata = {**(context.metadata or {}), "swarmory": {"run_id": run_id}}
+        task_dir = f"{_REMOTE_TASK_DIR}/{run_id}"
+        cred_env, use_sub = self._resolve_credentials()
+        options = RunOptions(
+            path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
+            seconds=self._seconds, budget="none" if self._budget is None else self._budget,
+            subscription=use_sub, no_web=self._no_web, out=_REMOTE_OUT_DIR,
+        )
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:
             tdir = Path(td)
             (tdir / "swarmory.toml").write_text(toml_text, encoding="utf-8")
             (tdir / "instruction.md").write_text(instruction.rstrip() + "\n", encoding="utf-8")
-            await environment.upload_dir(tdir, _REMOTE_TASK_DIR)
+            (tdir / "launch.json").write_text(json.dumps(asdict(options), allow_nan=False), encoding="utf-8")
+            await environment.upload_dir(tdir, task_dir)
 
-        cred_env, use_sub = self._resolve_credentials()
-        budget_arg = "none" if self._budget is None else str(self._budget)
-        sub_flag = "--subscription" if use_sub else ""
-        no_web_flag = "--no-web" if self._no_web else ""
-        run_cmd = (
-            f"swarmory run {shlex.quote(workdir)} "
-            f"--config {shlex.quote(_REMOTE_TASK_DIR + '/swarmory.toml')} "
-            f"--goal {shlex.quote(_REMOTE_TASK_DIR + '/instruction.md')} "
-            f"--sandbox local "
-            f"--seconds {self._seconds} "
-            f"--budget {shlex.quote(budget_arg)} "
-            f"{sub_flag} {no_web_flag} "
-            f"--out {shlex.quote(_REMOTE_OUT_DIR)}"
+        log_path = shlex.quote(f"{_REMOTE_OUT_DIR}/{run_id}.log")
+        exec_cmd = (
+            f"rc=0; python3 -m swarmory.run {run_id} < {shlex.quote(task_dir + '/launch.json')} "
+            f'> {log_path} 2>&1 || rc=$?; cat {log_path}; exit "$rc"'
         )
-        log_path = shlex.quote(_REMOTE_OUT_DIR + "/swarmory-run.log")
-        bash_cmd = f"set -o pipefail; {run_cmd} 2>&1 | tee {log_path}"
-        sh_cmd = (
-            f"rcf=$(mktemp); "
-            f"({run_cmd} 2>&1; printf '%s' $? > \"$rcf\") | tee {log_path}; "
-            f"rc=$(cat \"$rcf\"); rm -f \"$rcf\"; exit \"$rc\""
-        )
-        exec_cmd = f"if command -v bash >/dev/null 2>&1; then bash -c {shlex.quote(bash_cmd)}; else {sh_cmd}; fi"
-
         res = await environment.exec(
             exec_cmd,
             env={
@@ -323,18 +317,13 @@ class SwarmoryAgent(BaseAgent):
         root = Path(self.logs_dir) / "swarmory"
         if not root.is_dir():
             return
-        candidates: list[tuple[float, str, Path]] = []
-        for p in root.glob("run-*"):
-            db = p / "events.sqlite"
-            try:
-                if db.is_file():
-                    candidates.append((db.stat().st_mtime, p.name, p))
-            except OSError:
-                continue
-        if not candidates:
+        run_id = ((context.metadata or {}).get("swarmory") or {}).get("run_id")
+        matches = [d for d in root.glob("run-*") if (run_id is None or d.name == run_id)
+                   and (d / "events.sqlite").is_file()]
+        if len(matches) != 1:
+            logger.warning("Expected one Swarmory log for %s, found %d", run_id or root, len(matches))
             return
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        run_dir = candidates[-1][2]
+        [run_dir] = matches
         try:
             st = fold_run_state(run_dir)
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -356,6 +345,7 @@ class SwarmoryAgent(BaseAgent):
                 "run_id": run_dir.name,
                 "tick": st.get("tick"),
                 "ended": st.get("ended"),
+                "end_reason": st.get("end_reason"),
                 "spent": spent,
             },
         }
