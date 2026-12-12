@@ -664,12 +664,9 @@ class Workspace:
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         await self.on_commit(list(self._unsettled_lands.values()), rt)
 
-    async def drain(self) -> None:
+    async def on_stop(self, rt: Any, reason: str) -> None:
         if self._sync_rt is not None:
             await self._sync_rt.flush_commits()
-
-    async def on_stop(self, rt: Any, reason: str) -> None:
-        await self.drain()
 
     def _check_push_rate(self, agent: str) -> bool:
         now, dq = time.monotonic(), self._push_times[agent]

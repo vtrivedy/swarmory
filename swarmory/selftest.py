@@ -103,7 +103,7 @@ async def run_checks() -> dict[str, Any]:
                 ws.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
                 rt_code.act("dev2", json.dumps({"action": "review.submit", "key": "rev-1", "body": {"commit": sha, "verdict": "approve", "text": "lgtm"}}).encode())
                 rt_code.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
-                await ws.drain()
+                await rt_code.flush_commits()
                 new_tip = ws.branch_tip("main")
                 assert new_tip and new_tip != seed_tip
                 diff_txt = subprocess.run(["git", "--git-dir", str(code_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout

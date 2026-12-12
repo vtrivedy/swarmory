@@ -55,6 +55,7 @@ Stopping closes admission first. The coordinator drains accepted work, runs serv
 
 ## Compatibility and tests
 
+- Use `await rt.flush_commits()` to wait for accepted work, including work scheduled by earlier commits. This replaces the `drain()` methods on Workspace and Verify. A caller may stop waiting without cancelling accepted work.
 - New writes keep decision results and routing metadata. JSONL export and reimport preserve them. Older history cannot recover details it never captured. Keep original logs for comparisons.
 - Custom extensions that read mutated state in `react` or `route_event` should instead use the prior state and the candidate's `result`. Only `apply_event` mutates the projection. A reaction must explicitly request `stop_run = true` to stop the run.
 - [Decision and replay tests](../tests/test_decisions.py), [supervision tests](../tests/test_supervision.py), [meter tests](../tests/test_meter.py), [workspace tests](../tests/test_extensions.py), [MCP lifecycle](../tests/test_mcp_launch.py) and [event protocol tests](../tests/test_mcp_events.py) exercise these boundaries.

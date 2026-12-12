@@ -202,10 +202,10 @@ class Runtime:
             loop.call_soon_threadsafe(_invoke)
 
     async def flush_commits(self) -> None:
-        """Await any pending async `ServiceExtension.on_commit` tasks."""
-        await asyncio.sleep(0)
-        while pending := [t for t in self._commit_tasks if not t.done()]:
-            await asyncio.gather(*pending, return_exceptions=True)
+        """Wait through completion callbacks without giving a waiter ownership of the work."""
+        await asyncio.sleep(0)  # Pick up commits dispatched from other threads.
+        while self._commit_tasks:
+            await asyncio.wait(tuple(self._commit_tasks))
             await asyncio.sleep(0)
 
     def _boot(self) -> None:

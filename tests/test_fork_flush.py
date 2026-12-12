@@ -140,7 +140,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
             sha = _make_commit(git_ext, seed, "sol.txt", val, ag)
             git_ext.record_push(rt, ag, sha, f"refs/agents/{ag}/head")
             rt.act(ag, f'{{"action":"verify.submit","key":"s0-{ag}","body":{{"commit":"{sha}"}}}}'.encode())
-        await verify_ext.drain()
+        await rt.flush_commits()
 
         clock_state["prog"] = 0.20
         assert await ff.step_once() == "selected"
@@ -162,7 +162,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         trunk_sha = _make_commit(git_ext, win0, "sol.txt", "v2_trunk", "a2")
         git_ext.record_push(rt, "a2", trunk_sha, "refs/agents/a2/head")
         rt.act("a2", f'{{"action":"verify.submit","key":"s-trunk","body":{{"commit":"{trunk_sha}"}}}}'.encode())
-        await verify_ext.drain()
+        await rt.flush_commits()
 
         # Trigger 1 fires at 0.33 -> promotes 0.88 trunk, resets all branches & agent heads, emits git.landed
         clock_state["prog"] = 0.34
@@ -179,7 +179,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         weak_sha = _make_commit(git_ext, trunk_sha, "sol.txt", "v_weak", "a1")
         git_ext.record_push(rt, "a1", weak_sha, "refs/agents/a1/head")
         rt.act("a1", f'{{"action":"verify.submit","key":"s1-a1","body":{{"commit":"{weak_sha}"}}}}'.encode())
-        await verify_ext.drain()
+        await rt.flush_commits()
 
         clock_state["prog"] = 0.60
         assert await ff.step_once() == "selected"

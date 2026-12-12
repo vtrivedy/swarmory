@@ -336,14 +336,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
                         ev = replace(ev, meta={**ev.meta, "result": result})
                     await self._grade_submission(ev)
 
-    async def drain(self) -> None:
-        if self._sync_rt is not None:
-            await self._sync_rt.flush_commits()
-
     async def on_stop(self, rt: Any, reason: str) -> None:
         if self._sync_rt is None or self._ws is None or not self.has_verifier or self._sync_rt.log._closed:
             return
-        await self.drain()
+        await self._sync_rt.flush_commits()
         teams = sorted(self._sync_rt.teams) if getattr(self._sync_rt, "teams", None) else ["default"]
         seen_branches: set[str] = set()
         for tm in teams:

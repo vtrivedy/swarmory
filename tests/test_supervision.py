@@ -144,6 +144,53 @@ def test_name_conflicts_after_expansion_and_turn_retry(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancelling_a_waiter_preserves_accepted_work(tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Service(BaseExtension):
+        name = "slow"
+
+        async def on_commit(self, events, srt):
+            if any(ev.kind == "notice" for ev in events):
+                started.set()
+                await release.wait()
+                finished.set()
+
+    with Runtime(tmp_path, CFG, SEC, [Service()]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            rt.append("core", "notice", {})
+            await asyncio.wait_for(started.wait(), 1)
+            try:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(rt.flush_commits(), 0.05)
+            finally:
+                release.set()
+            await rt.flush_commits()
+            assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_commit_drain_includes_completion_handlers(tmp_path):
+    class FailsImmediately(BaseExtension):
+        name = "immediate"
+
+        async def on_commit(self, events, srt):
+            if any(ev.kind == "notice" for ev in events):
+                raise OSError("operation failed")
+
+    with Runtime(tmp_path, CFG, SEC, [FailsImmediately()]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            rt.append("core", "notice", {})
+            await rt.flush_commits()
+            assert rt.service_errors == ["on_commit: OSError"]
+        assert rt.log.iter_events()[-1].body["service_errors"] == rt.service_errors
+
+
+@pytest.mark.asyncio
 async def test_startup_failure_unwinds_and_shutdown_settles(tmp_path):
     stopped = []
 

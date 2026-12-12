@@ -306,7 +306,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
             v1 = b"def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n"
             sha1 = _push({"calc.py": v1}, base, "add mul")
             _act(rt, "dev1", "git.land", "land-1", {"commit": sha1[:8]})
-            await git_ext.drain()
+            await rt.flush_commits()
             tip1, fork_seq = git_ext.branch_tip("main"), rt.log.last_seq()
             assert tip1 == sha1
 
@@ -316,7 +316,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
 
             sha2 = _push({"calc.py": v1, "icon.bin": bin_bytes}, sha1, "add binary")
             _act(rt, "dev1", "git.land", "land-2", {})
-            await git_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("main") == sha2
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:

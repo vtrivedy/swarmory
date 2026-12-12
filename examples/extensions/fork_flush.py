@@ -358,8 +358,7 @@ class ForkFlushExtension(BaseExtension):
         eval_teams = [tm for tm in self._branch_teams if only_teams is None or tm in only_teams]
 
         if selector == "verify" and vext is not None and getattr(vext, "has_verifier", False):
-            with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(vext.drain(), timeout=30.0)
+            await asyncio.wait_for(rt.flush_commits(), timeout=30.0)
             candidates = []
             for tm in eval_teams:
                 branch = git_ext.team_branch(tm)
@@ -861,13 +860,8 @@ class ForkFlushExtension(BaseExtension):
             git_ext = raw_ws if getattr(raw_ws, "mode", None) == "git" else None
             eff_sel, vext = self._active_verifier(self._sync_rt)
             if git_ext is not None and self._branch_teams:
-                with contextlib.suppress(asyncio.TimeoutError, Exception):
-                    await asyncio.wait_for(git_ext.drain(), timeout=30.0)
-                if vext is not None:
-                    with contextlib.suppress(asyncio.TimeoutError, Exception):
-                        await asyncio.wait_for(vext.drain(), timeout=30.0)
-                with contextlib.suppress(Exception):
-                    await self._sync_best_to_trunk(self._sync_rt, git_ext, vext, eff_sel, "final_sync")
+                await self._sync_rt.flush_commits()
+                await self._sync_best_to_trunk(self._sync_rt, git_ext, vext, eff_sel, "final_sync")
         self._loop = None
         self._server_rt = None
 

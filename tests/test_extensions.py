@@ -268,7 +268,7 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             sha = make_commit(git_ext.store_path, parent, updates, mode=mode, author=agent)
             push_commit(rt, git_ext, agent, sha)
             rt.act(agent, act_bytes("git.land", key, {"commit": sha}))
-            await git_ext.drain()
+            await rt.flush_commits()
             return sha
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -327,7 +327,7 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             assert_refusal(rt, "bob", "git.land", "l-unp", {"commit": make_commit(git_ext.store_path, base_tip, {"x.txt": b"x\n"}, author="bob")}, "not_pushed")
 
             rt.act("alice", act_bytes("git.land", "l-a", {"commit": sha_a}))
-            await git_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("main") == sha_a
 
             await land_new("bob", base_tip, {"bob.txt": b"from bob\n"}, "l-b")
@@ -359,7 +359,7 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             sha_r2 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"unreviewed\n"}, author="alice")
             rt.act("alice", act_bytes("git.land", "l-r2", {"commit": "HEAD"}))
             push_commit(rt, git_ext, "alice", sha_r2)
-            await git_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("main") == sha_r1
 
             review_ext.require_review = False
@@ -406,7 +406,7 @@ async def test_git_single_store_hide_refs_team_isolation(tmp_path: Path):
             push_commit(rt, git_ext, "b1", sha_b)
             rt.act("r1", act_bytes("git.land", "red", {"commit": sha_r}))
             rt.act("b1", act_bytes("git.land", "blue", {"commit": sha_b}))
-            await git_ext.drain()
+            await rt.flush_commits()
 
             red_url = f"http://r1:{rt.agent_token('r1')}@127.0.0.1:{port}/git"
             ls_out = (await asyncio.to_thread(subprocess.run, ["git", "ls-remote", red_url], capture_output=True, text=True, check=True)).stdout
@@ -536,7 +536,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
             push_commit(rt, git_ext, "a1", sha_a)
             push_commit(rt, git_ext, "b1", sha_b)
             rt.act("a1", act_bytes("git.land", "l-a", {"commit": sha_a}))
-            await git_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_a
 
             await verify_ext.verify_commit_now(sha_b, team="team_b", branch="team_b", by="verify", private=True, key="mid-b")
@@ -624,7 +624,7 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
             sha_frozen = make_commit(git_ext.store_path, seed_a, {"sol.py": b"#PASS\n", "frozen.txt": b"tampered\n"}, author="a1")
             push_commit(rt, git_ext, "a1", sha_frozen)
             rt.act("a1", act_bytes("verify.submit", "sf", {"commit": sha_frozen}))
-            await verify_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == seed_a
             refused_ev = next(e for e in rt.log.iter_events() if e.kind == "verify.score" and e.body.get("commit") == sha_frozen)
             assert refused_ev.body["state"] == "refused" and "frozen" in (refused_ev.body.get("reason") or "")
@@ -635,7 +635,7 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
             push_commit(rt, git_ext, "b1", sha_b1)
             rt.act("a1", act_bytes("verify.submit", "sa1", {"commit": sha_a1}))
             rt.act("b1", act_bytes("verify.submit", "sb1", {"commit": sha_b1}))
-            await verify_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_a1 and git_ext.branch_tip("team_b") == sha_b1
             # Verify emits git.landed on branch advance
             land_seq_a1 = next(e.seq for e in rt.log.iter_events() if e.kind == "git.landed" and e.body.get("branch") == "team_a" and e.body.get("tip") == sha_a1)
@@ -643,13 +643,13 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
             sha_worse = make_commit(git_ext.store_path, sha_a1, {"sol.py": b"# PASS 1234567890_much_longer\n"}, author="a1")
             push_commit(rt, git_ext, "a1", sha_worse)
             rt.act("a1", act_bytes("verify.submit", "sa-worse", {"commit": sha_worse}))
-            await verify_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_a1
 
             sha_better = make_commit(git_ext.store_path, sha_a1, {"sol.py": b"# PASS!\n"}, author="a1")
             push_commit(rt, git_ext, "a1", sha_better)
             rt.act("a1", act_bytes("verify.submit", "sa-better", {"commit": sha_better}))
-            await verify_ext.drain()
+            await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_better
             assert verify_ext.read_state({}, view_a)["best"]["team_a"]["score"] == 8.0
             assert all("SECRET_GOLF_STDOUT" not in json.dumps(e.body) for e in rt.log.iter_events() if e.kind == "verify.score")
@@ -1087,7 +1087,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
 
             # Submit c1 -> on_commit dispatches to grade worker and lands c1
             rt.act("a1", act_bytes("verify.submit", "sub-1", {"commit": c1}))
-            await ver.drain()
+            await rt.flush_commits()
             assert git_v.branch_tip("t1") == c1
             assert ver._team("t1").best["t1"]["score"] == 453.0
 
@@ -1095,7 +1095,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
             git_v.record_push(rt, "a1", c2, "refs/agents/a1/head")
             ver.verify_fn = lambda _s, _sha: VerifyResult(ok=True, reward=300.0, rewards={"bytes": 300.0, "reward": 1.0})
             rt.act("a1", act_bytes("verify.submit", "sub-2", {"commit": c2}))
-            await ver.drain()
+            await rt.flush_commits()
             res2 = ver._team("t1").verdicts["v2"]
             assert not res2["landed"] and res2["reason"] == "merge_conflict"
             assert git_v.branch_tip("t1") == c1
@@ -1140,7 +1140,7 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
             sha = make_commit(git_ext.store_path, git_ext.branch_tip("main"), {"app.py": b"x = 2\n"}, author="a1")
             push_commit(rt, git_ext, "a1", sha)
             rt.act("a1", act_bytes("verify.submit", "s1", {"commit": sha}))
-            await ver_ext.drain()
+            await rt.flush_commits()
     assert len(seen) == 1 and seen[0]["sandbox_kind"] == "docker" and seen[0]["sandbox_cfg"] == {"image": "python:3.12-slim"}
 
 
