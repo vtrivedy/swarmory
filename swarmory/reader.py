@@ -10,16 +10,12 @@ from typing import Any
 import urllib.request
 
 from swarmory.client import read_live_meta
-from swarmory.core.event_log import Event, connect_sqlite_ro
+from swarmory.core.event_log import Event, connect_sqlite_ro, topics_for_range
 from swarmory.core.extensions import BaseExtension
 from swarmory.core.runtime import Runtime
 from swarmory.registry import get_extensions_registry, load_extension
 
 _CORE_NS = frozenset({"sys", "op", "budget", "git"})
-
-
-def _event_from_dict(r: dict[str, Any]) -> Event:
-    return Event(int(r["seq"]), float(r.get("ts") or 0.0), int(r.get("tick") or 0), str(r.get("by") or ""), str(r.get("kind") or ""), r.get("key") or "", r.get("on"), r.get("to"), r.get("team"), dict(r.get("body") or {}), dict(r.get("meta") or {}))
 
 
 def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
@@ -34,7 +30,7 @@ def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
             data = json.loads(resp.read().decode("utf-8"))
         batch = data.get("events") or []
         last = max(last, int(data.get("last_seq") or 0))
-        out.extend(_event_from_dict(raw) for raw in batch)
+        out.extend(Event.from_dict(raw) for raw in batch)
         cursor = max((ev.seq for ev in out[-len(batch):]), default=cursor) if batch else cursor
         if not batch or cursor >= last or (limit is not None and len(out) >= int(limit)):
             return out, last
@@ -67,7 +63,7 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
             out, last = [], 0
             with jl.open(encoding="utf-8", errors="replace") as stream:
                 for s in filter(str.strip, stream):
-                    ev = _event_from_dict(json.loads(s))
+                    ev = Event.from_dict(json.loads(s))
                     last = max(last, ev.seq)
                     if ev.seq > after and (limit is None or len(out) < int(limit)):
                         out.append(ev)
@@ -83,15 +79,16 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
     return [Event(*r[:9], json.loads(r[9]), json.loads(r[10])) for r in rows], last
 
 
-def read_event_topics(run_dir: Path) -> dict[int, list[str]]:
+def read_event_topics(run_dir: Path, start: int = 1, end: int = 2**63 - 1) -> dict[int, list[str]]:
     db = Path(run_dir) / "events.sqlite"
-    if not db.is_file():
-        raise FileNotFoundError(f"missing {db}")
-    out: dict[int, list[str]] = {}
-    with closing(connect_sqlite_ro(db)) as conn:
-        for topic, eseq in conn.execute("SELECT topic, event_seq FROM event_topics ORDER BY event_seq ASC, topic ASC"):
-            out.setdefault(int(eseq), []).append(str(topic))
-    return out
+    if db.is_file():
+        with closing(connect_sqlite_ro(db)) as conn:
+            return topics_for_range(conn, start, end)
+    if (jl := Path(run_dir) / "events.jsonl").is_file():
+        with jl.open(encoding="utf-8") as stream:
+            return {row["seq"]: row["topics"] for row in map(json.loads, filter(str.strip, stream))
+                    if start <= row["seq"] <= end and row.get("topics")}
+    return {}
 
 
 def _event_ns(kind: str) -> str:

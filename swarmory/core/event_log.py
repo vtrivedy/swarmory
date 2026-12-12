@@ -46,6 +46,15 @@ class Event:
     body: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> Event:
+        meta = dict(row.get("meta") or {})
+        if row.get("result"):
+            meta["result"] = row["result"]
+        return cls(int(row["seq"]), float(row.get("ts") or 0), int(row.get("tick") or 0),
+                   row.get("by", ""), row.get("kind", ""), row.get("key", ""),
+                   row.get("on"), row.get("to"), row.get("team"), dict(row.get("body") or {}), meta)
+
     @property
     def result(self) -> dict[str, Any]:
         """Decisions made by the coordinator when accepting an action."""
@@ -64,8 +73,8 @@ class Event:
             "team": self.team,
             "body": self.body,
         }
-        if include_meta and self.meta:
-            out["meta"] = self.meta
+        if include_meta and (meta := {k: v for k, v in self.meta.items() if k != "result"}):
+            out["meta"] = meta
         if self.result:
             out["result"] = self.result
         return out
@@ -84,6 +93,16 @@ def connect_sqlite_ro(path: Path, *, check_same_thread: bool = True) -> sqlite3.
     except sqlite3.OperationalError:
         conn.close()
         return sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=check_same_thread)
+
+
+def topics_for_range(conn: sqlite3.Connection, start: int, end: int) -> dict[int, list[str]]:
+    topics: dict[int, list[str]] = {}
+    for seq, topic in conn.execute(
+        "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic",
+        (start, end),
+    ):
+        topics.setdefault(seq, []).append(topic)
+    return topics
 
 
 class EventLog:
@@ -156,6 +175,7 @@ class EventLog:
                 wakes TEXT NOT NULL
             )"""
         )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS topics_by_sequence ON event_topics(event_seq)")
         self.conn.commit()
         self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
 
@@ -327,35 +347,50 @@ class EventLog:
 
     def export_jsonl(self, dest_path: Path) -> int:
         dest = Path(dest_path)
-        events = self.iter_events()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps(ev.to_dict(include_meta=True), sort_keys=True, separators=(",", ":")) + "\n" for ev in events]
-        dest.write_text("".join(lines), encoding="utf-8")
-        return len(events)
+        with self.lock:
+            end = self.last_seq()
+            routed = self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='event_routes'").fetchone()
+        after = 0
+        with dest.open("w", encoding="utf-8") as stream:
+            while after < end:
+                with self.lock:
+                    rows = self.iter_events(after, min(512, end - after))
+                    if not rows:
+                        break
+                    bounds = (rows[0].seq, rows[-1].seq)
+                    topics = topics_for_range(self.conn, *bounds)
+                    routes = {seq: {"root": root, "wakes": json.loads(wakes)} for seq, root, wakes in
+                              self.conn.execute("SELECT * FROM event_routes WHERE seq BETWEEN ? AND ?", bounds)} if routed else {}
+                for ev in rows:
+                    row = ev.to_dict()
+                    if ev.seq in routes:
+                        row["route"] = routes[ev.seq]
+                    if ev.seq in topics:
+                        row["topics"] = topics[ev.seq]
+                    stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+                after = rows[-1].seq
+        return after
 
     def import_jsonl(self, src_path: Path) -> int:
-        if self.read_only:
-            raise PermissionError("event log is read-only")
+        """Restore a contiguous prefix atomically, including original batch and delivery decisions."""
         inserted = 0
-        for line in Path(src_path).read_text(encoding="utf-8").splitlines():
-            raw = line.strip()
-            if not raw:
-                continue
-            d = json.loads(raw)
-            _, ok = self.append(
-                d["by"],
-                d["kind"],
-                d["body"],
-                key=d["key"],
-                tick=d["tick"],
-                on=d.get("on"),
-                to=d.get("to"),
-                team=d.get("team"),
-                meta=d.get("meta"),
-                ts=d.get("ts"),
-            )
-            if ok:
+        with self.batch(), Path(src_path).open(encoding="utf-8") as stream:
+            for raw in filter(str.strip, stream):
+                row = json.loads(raw)
+                ev = Event.from_dict(row)
+                stored, added = self.append(ev.by, ev.kind, ev.body, key=ev.key, tick=ev.tick, on=ev.on,
+                                            to=ev.to, team=ev.team, meta=ev.meta, ts=ev.ts)
+                if stored.seq != ev.seq:
+                    raise ValueError(f"out of order event {ev.seq}, expected {stored.seq}")
+                if not added:
+                    continue
                 inserted += 1
+                topics = row.get("topics", [])
+                if route := row.get("route"):
+                    self.record_route(ev.seq, route["root"], topics, set(route["wakes"]))
+                else:
+                    self.add_topics([(topic, ev.seq) for topic in topics])
         return inserted
 
     def close(self) -> None:

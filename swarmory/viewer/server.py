@@ -13,10 +13,11 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
+from swarmory.core.event_log import topics_for_range
 from swarmory.gitutil import read_git_blob_checked, run_git
 from swarmory.paths import check_path, norm_rel_path
 from swarmory.reader import (
-    connect_sqlite_ro,
+    read_event_topics,
     effective_agent_state,
     fold_run_state,
     has_event_source,
@@ -30,7 +31,6 @@ VIEW_HTML_PATH = Path(__file__).with_name("view.html")
 SHA_QUERY_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 REF_QUERY_RE = re.compile(r"^[A-Za-z0-9._/-]{1,80}\Z")
 MAX_PATCH_BYTES = 256 * 1024
-_TOPICS_SQL = "SELECT event_seq, topic FROM event_topics WHERE event_seq BETWEEN ? AND ? ORDER BY event_seq, topic"
 
 
 def _bearer(request: Request) -> str:
@@ -250,22 +250,10 @@ class ViewerState:
         return await asyncio.to_thread(self.state_ext, name, params)
 
     def _topics_for_range(self, min_seq: int, max_seq: int) -> dict[int, list[str]]:
-        bounds = (int(min_seq), int(max_seq))
         if self.runtime is not None:
             with self.runtime.log.lock:
-                rows = self.runtime.log.conn.execute(_TOPICS_SQL, bounds).fetchall()
-        elif (db := self.run_dir / "events.sqlite").is_file():
-            conn = connect_sqlite_ro(db)
-            try:
-                rows = conn.execute(_TOPICS_SQL, bounds).fetchall()
-            finally:
-                conn.close()
-        else:
-            return {}
-        out: dict[int, list[str]] = {}
-        for eseq, topic in rows:
-            out.setdefault(int(eseq), []).append(str(topic))
-        return out
+                return topics_for_range(self.runtime.log.conn, min_seq, max_seq)
+        return read_event_topics(self.run_dir, min_seq, max_seq)
 
     def events_page(self, after: int = 0, limit: int = 100) -> dict[str, Any]:
         lim = min(2000, max(1, int(limit)))

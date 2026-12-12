@@ -168,3 +168,36 @@ def test_work_claimed_during_a_turn_does_not_trigger_another(tmp_path):
             assert not rt.deliver(agent, wake_only=True)["events"]
         rt.op(dict(action="steer", key="now", to="cyd", text="check review"))
         assert rt.deliver("cyd")["wake"] and not rt.deliver("bea")["wake"]
+
+
+def test_jsonl_keeps_receipts_visibility_wakes_and_action_batches(tmp_path):
+    from contextlib import closing
+    from swarmory.core import EventLog
+    from swarmory.reader import iter_sqlite_events, read_event_topics
+
+    source, archive, restored = (tmp_path / p for p in ("source", "archive", "restored"))
+    jl = archive / "events.jsonl"
+    with Runtime(source, CFG, SECRETS, [IssuesExtension()]) as rt:
+        act(rt, "issues.open", "post", title="work")
+        claim = act(rt, "issues.claim_next", "take", by="bea")
+        rt.op(dict(action="steer", key="one", to="bea", text="review"))
+        last = rt.log.last_seq()
+        assert rt.log.export_jsonl(jl) == last
+        inbox = {name: rt.deliver(name) for name in rt.agents}
+
+    assert read_event_topics(source) == read_event_topics(archive)
+    assert iter_sqlite_events(archive) == iter_sqlite_events(source)
+    assert fold_run_state(archive)["sections"]["issues"] == fold_run_state(source)["sections"]["issues"]
+    with closing(EventLog(restored / "events.sqlite")) as log:
+        broken = tmp_path / "truncated"
+        broken.write_text(jl.read_text() + "{")
+        with pytest.raises(ValueError):
+            log.import_jsonl(broken)
+        assert log.last_seq() == 0 and log.last_routed() == 0
+        assert log.import_jsonl(jl) == last
+        assert log.import_jsonl(jl) == 0
+    with Runtime(restored, CFG, SECRETS, [IssuesExtension()]) as rt:
+        assert {name: rt.deliver(name) for name in rt.agents} == inbox
+        assert act(rt, "issues.claim_next", "take", by="bea").result == claim.result
+    child = fork_run(restored, claim.seq, tmp_path / "forks")
+    assert iter_sqlite_events(child)[0][-1].kind == "issues.claimed"
