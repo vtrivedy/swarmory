@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio, contextlib, fcntl, hashlib, json, logging, os, re, secrets, shlex, shutil, sys, tarfile, tempfile, tomllib
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from swarmory.harnesses import BUILTIN_HARNESSES, harness_install_commands
@@ -309,6 +309,22 @@ async def _upload_swarmory_runtime(env: Any, staged_pkg: Path) -> None:
     if res.return_code != 0: raise SandboxError(f"failed to install swarmory CLI shim: {res.stderr or res.stdout or res.return_code}")
 
 
+async def _delete_environment(env: Any, trial_dir: Path) -> None:
+    try:
+        if env is not None:
+            await env.stop(delete=True)
+    except Exception as exc:
+        raise SandboxError(f"failed to delete Harbor environment {trial_dir.name}: {type(exc).__name__}") from exc
+    finally:
+        shutil.rmtree(trial_dir, ignore_errors=True)
+
+
+class _Session(NamedTuple):
+    worker: asyncio.Task[int]
+    cleanup: asyncio.Task[None]
+    tags: dict[str, str]
+
+
 class HarborSandbox:
     """Sandbox backend driven by Harbor EnvironmentFactory across Docker, Modal, Daytona, E2B, and more."""
 
@@ -320,7 +336,9 @@ class HarborSandbox:
         self.sandbox_cfg, self.harnesses = dict(sandbox_cfg or {}), tuple(sorted({str(h) for h in harnesses if h}))
         self.cache_root = Path(cache_root) if cache_root else (Path(tempfile.gettempdir()) / "swarmory-harbor-envs")
         self.work_root = Path(work_root) if work_root else (Path(tempfile.gettempdir()) / "swarmory-harbor-sessions")
-        self._env_factory, self._sessions, self._exit_codes, self._pkg_stage_dir = env_factory, {}, {}, None
+        self._env_factory = env_factory
+        self._sessions: dict[str, _Session] = {}
+        self._pkg_stage_dir: Path | None = None
 
     def _get_staged_pkg(self) -> Path:
         if self._pkg_stage_dir is None or not (self._pkg_stage_dir / "swarmory").is_dir():
@@ -357,6 +375,10 @@ class HarborSandbox:
         res_kw, gpu_types = resource_overrides(merged_res)
         if gpu_types: env_cfg = env_cfg.model_copy(update={"gpu_types": gpu_types})
 
+        cmd_str, timeout_sec = shlex.join(list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))), int(spec.get("timeout") or 3600)
+        log_path = Path(spec["log_path"]) if spec.get("log_path") else None
+        if log_path is not None: log_path.parent.mkdir(parents=True, exist_ok=True)
+
         sid = f"hb-{self.kind}-{secrets.token_hex(6)}"
         trial_dir = self.work_root / sid
         extra_compose = extra_hosts_compose(trial_dir, sandbox_kind=self.kind, egress_control=(net_policy.network_mode != NetworkMode.PUBLIC))
@@ -370,18 +392,12 @@ class HarborSandbox:
             await env.start(force_build=False)
             await _upload_swarmory_runtime(env, self._get_staged_pkg())
         except BaseException as exc:
-            if env is not None:
-                with contextlib.suppress(Exception): await env.stop(delete=True)
-            shutil.rmtree(trial_dir, ignore_errors=True)
+            await _delete_environment(env, trial_dir)
             if isinstance(exc, asyncio.CancelledError): raise
             raise SandboxError(f"HarborSandbox({self.kind}) failed to start: {exc}") from exc
 
-        cmd_str, timeout_sec = shlex.join(list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))), int(spec.get("timeout") or 3600)
-        log_path = Path(spec["log_path"]) if spec.get("log_path") else None
-        if log_path is not None: log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        async def _run_worker() -> None:
-            streamed, rc = False, 1
+        async def _run_worker() -> int:
+            streamed = False
             async def _on_output(chunk: str, _stream: str) -> None:
                 nonlocal streamed
                 if log_path is not None and chunk:
@@ -394,43 +410,50 @@ class HarborSandbox:
                 rc = int(res.return_code)
                 if log_path is not None and not streamed and (combined := "".join(p for p in (res.stdout, res.stderr) if p)):
                     with contextlib.suppress(OSError), log_path.open("a", encoding="utf-8") as fh: fh.write(combined)
-            except asyncio.CancelledError:
-                rc = None; raise
             except Exception as exc:
                 logger.warning("HarborSandbox(%s) exec failed for %s: %s", self.kind, sid, exc)
                 if log_path is not None:
                     with contextlib.suppress(OSError), log_path.open("a", encoding="utf-8") as fh: fh.write(f"\n[swarmory] container exec error: {exc}\n")
-                rc = 1
-            finally:
-                self._exit_codes[sid] = rc
-                await self._cleanup_session(sid, cancel_task=False)
+                return 1
+            return rc
 
-        self._exit_codes[sid] = None
-        self._sessions[sid] = {"env": env, "task": asyncio.create_task(_run_worker()), "tags": {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}, "trial_dir": trial_dir, "stop_task": None}
+        worker = asyncio.create_task(_run_worker())
+
+        async def finish() -> None:
+            # Teardown belongs to the session. Even a worker cancelled before
+            # its first instruction must release the allocated environment.
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+            finally:
+                await _delete_environment(env, trial_dir)
+
+        tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
+        self._sessions[sid] = _Session(worker, asyncio.create_task(finish()), tags)
         return sid
 
-    async def _cleanup_session(self, sid: str, *, cancel_task: bool) -> None:
-        if (rec := self._sessions.get(sid)) is None: return
-        if cancel_task and not rec["task"].done() and rec["stop_task"] is None:
-            rec["task"].cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception): await rec["task"]
-        if (st := rec["stop_task"]) is None:
-            async def _teardown() -> None:
-                try:
-                    with contextlib.suppress(Exception): await rec["env"].stop(delete=True)
-                finally:
-                    shutil.rmtree(rec["trial_dir"], ignore_errors=True)
-                    self._sessions.pop(sid, None)
-            st = rec["stop_task"] = asyncio.create_task(_teardown())
-        await asyncio.shield(st)
-
-    def poll_exit(self, sandbox_id: str) -> int | None: return self._exit_codes.get(sandbox_id)
+    def poll_exit(self, sandbox_id: str) -> int | None:
+        session = self._sessions.get(sandbox_id)
+        if session and session.worker.done() and not session.worker.cancelled():
+            return session.worker.result()
+        return None
 
     async def list_live(self, tags: dict[str, str] | None = None) -> list[dict[str, Any]]:
         want = {str(k): str(v) for k, v in (tags or {}).items()}
-        return [{"id": sid, "tags": dict(rec["tags"])} for sid, rec in list(self._sessions.items()) if not rec["task"].done() and all(rec["tags"].get(k) == v for k, v in want.items())]
+        return [
+            {"id": sid, "tags": dict(session.tags)}
+            for sid, session in self._sessions.items()
+            if not session.worker.done() and all(session.tags.get(k) == v for k, v in want.items())
+        ]
 
-    async def stop(self, sandbox_id: str) -> None: await self._cleanup_session(sandbox_id, cancel_task=True)
+    async def stop(self, sandbox_id: str) -> None:
+        if session := self._sessions.get(sandbox_id):
+            session.worker.cancel()
+            try:
+                await asyncio.shield(session.cleanup)
+            finally:
+                if session.cleanup.done():
+                    self._sessions.pop(sandbox_id, None)
 
     async def run_cmd(self, cwd: Path, cmd: list[str], timeout: float = 60.0, env: dict[str, str] | None = None) -> tuple[int | None, str]:
         from harbor.models.task.config import EnvironmentConfig
@@ -454,8 +477,7 @@ class HarborSandbox:
         except asyncio.TimeoutError: return None, "timed out"
         except Exception as exc: return None, str(exc)
         finally:
-            with contextlib.suppress(Exception): await env_inst.stop(delete=True)
-            shutil.rmtree(trial_dir, ignore_errors=True)
+            await _delete_environment(env_inst, trial_dir)
 
 
 async def bootstrap_task_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: str = "docker", env_factory: Any = None) -> dict[str, Any]:
@@ -506,5 +528,4 @@ async def bootstrap_task_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: s
         with tarfile.open(tar_host, "r") as tf: tf.extractall(seed_tree, filter="data")
         return {"seed_path": seed_tree, "bundle_path": None, "workdir": workdir}
     finally:
-        with contextlib.suppress(Exception): await env_inst.stop(delete=True)
-        shutil.rmtree(trial_dir, ignore_errors=True)
+        await _delete_environment(env_inst, trial_dir)

@@ -26,6 +26,7 @@ from swarmory.sandboxes import (
     HarborSandbox,
     LocalSandbox,
     Sandbox,
+    SandboxError,
     bootstrap_task_seed,
     check_agent_env,
     extra_hosts_compose,
@@ -388,6 +389,48 @@ def test_harbor_sandbox_url_rewrite_extra_hosts_resources_and_dockerfile_cache(t
     (plain_env / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /workspace\n", encoding="utf-8")
     dp, _, cfgp, wdp = prepare_agent_env_dir(cache, task_dir=plain_env, harnesses=["mock"])
     assert wdp == "/workspace" and cfgp.workdir == "/workspace" and "FROM ubuntu:24.04" in (dp / "Dockerfile").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("natural_exit", [True, False])
+async def test_harbor_cleanup_is_awaited_once_and_failure_is_reported(tmp_path, natural_exit):
+    stopping = asyncio.Event()
+    release = asyncio.Event()
+    attempts = []
+
+    class BrokenTeardown(_StubHarborEnv):
+        async def exec(self, command, **kwargs):
+            if not natural_exit and command == "true":
+                await release.wait()
+            return await super().exec(command, **kwargs)
+
+        async def stop(self, delete=True):
+            attempts.append(delete)
+            stopping.set()
+            await release.wait()
+            raise RuntimeError("sandbox unavailable")
+
+    sb = HarborSandbox("docker", cache_root=tmp_path / "cache", work_root=tmp_path / "work",
+                       env_factory=lambda **kw: BrokenTeardown(kw))
+    try:
+        sid = await sb.start({"cmd": ["true"]})
+        if natural_exit:
+            await asyncio.wait_for(stopping.wait(), timeout=1)
+            assert sb.poll_exit(sid) == 0
+        first = asyncio.create_task(sb.stop(sid))
+        await asyncio.wait_for(stopping.wait(), timeout=1)
+        second = asyncio.create_task(sb.stop(sid))
+        await asyncio.sleep(0)
+        assert not first.done() and not second.done()
+        release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        assert all(isinstance(e, SandboxError) and sid in str(e) for e in results)
+        assert attempts == [True]
+        assert await sb.list_live() == []
+        assert not (tmp_path / "work" / sid).exists()
+    finally:
+        release.set()
+        sb.close()
 
 
 @pytest.mark.asyncio
