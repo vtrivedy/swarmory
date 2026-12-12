@@ -198,12 +198,20 @@ def read_git_blob_checked(
 
 
 def git_diff_bytes(run_dir: Path, *, branch: str = "main", stat: bool = False) -> bytes:
+    from swarmory.reader import ref_events
+
     store = Path(run_dir).resolve() / "store.git"
     if not store.is_dir():
         raise FileNotFoundError(f"no git store in {run_dir}")
+    # A writer could have moved the branch just before crashing or rolling back.
+    # Pin this export to the last committed receipt, even while the run is live.
+    tip = next((e.body["tip"] for e in reversed(ref_events(run_dir)) if e.body.get("branch") == branch), None)
+    if not tip:
+        if run_git(store, "show-ref", "--verify", f"refs/heads/{branch}", check=False) is None:
+            raise FileNotFoundError(f"unknown branch {branch!r}")
+        return b""
     flags = ["--stat"] if stat else ["--full-index", "--binary"]
-    return subprocess.run(["git", "--git-dir", str(store), "diff", "--no-ext-diff", "--no-textconv",
-                           *flags, f"refs/seed..refs/heads/{branch}", "--"], capture_output=True, check=True).stdout
+    return run_git(store, "diff", "--no-ext-diff", "--no-textconv", *flags, f"refs/seed..{tip}", "--", text=False)
 
 
 def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> str:

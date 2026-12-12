@@ -335,12 +335,16 @@ class EventLog:
         next_cursor = max(after, page[-1].seq) if page else after
         return page, next_cursor, len(rows) > limit
 
-    def iter_events(self, after: int = 0, limit: int | None = None) -> list[Event]:
-        sql = f"SELECT {_COLS} FROM events WHERE seq > ? ORDER BY seq ASC"
-        params: tuple[int, ...] = (int(after),)
+    def iter_events(self, after: int = 0, limit: int | None = None, *, kinds: tuple[str, ...] = ()) -> list[Event]:
+        sql = f"SELECT {_COLS} FROM events WHERE seq > ?"
+        params: tuple[Any, ...] = (int(after),)
+        if kinds:
+            sql += f" AND kind IN ({','.join('?' for _ in kinds)})"
+            params += kinds
+        sql += " ORDER BY seq ASC"
         if limit is not None:
             sql += " LIMIT ?"
-            params = (int(after), int(limit))
+            params += (int(limit),)
         with self.lock:
             rows = self.conn.execute(sql, params).fetchall()
         return [_row_to_event(r) for r in rows]

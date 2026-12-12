@@ -1258,3 +1258,66 @@ def test_offline_replay_never_loads_external_entry_points_without_opt_in(monkeyp
     assert not loads
     assert isinstance(load_extension(entry, registry=registry, trust_external=True)[0], IssuesExtension)
     assert loads == ["third_party"]
+
+
+@pytest.mark.asyncio
+async def test_crash_between_ref_and_receipt_never_exports_unaccepted_work(tmp_path):
+    from swarmory.gitutil import git_diff_bytes
+
+    folder = tmp_path / "run"
+    cfg = load_design({"kit": "message-board", "agent": [{"name": "alice"}]})
+    with open_rt(folder, cfg, []) as rt:
+        ws = rt.workspace
+        seed = ws.init_store(folder, teams=cfg["teams"])
+        sha = make_commit(ws.store_path, seed, {"file.txt": b"candidate\n"})
+        push_commit(rt, ws, "alice", sha)
+        request = rt.act("alice", act_bytes("git.land", "request", {}))
+    # Exit inside the publishing process, bypassing all exception handlers and finally blocks.
+    child = """
+import asyncio, json, os, sys
+from swarmory.core import Runtime
+rt = Runtime(sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3]), [])
+ws = rt.workspace
+ws.init_store(rt.folder, teams=rt.config["teams"])
+ws._emit_landed = lambda *args, **kwargs: os._exit(73)
+asyncio.run(ws.land_commit_async(rt, rt.log.get(int(sys.argv[4]))))
+"""
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", child, str(folder),
+                                                 json.dumps(cfg), json.dumps(SECRETS), str(request.seq))
+    assert await proc.wait() == 73
+    assert ws.branch_tip("main") == sha
+    assert git_diff_bytes(folder) == b""
+    # A later unrecorded push must not become valid evidence, either.
+    extra = make_commit(ws.store_path, sha, {"other.txt": b"unrecorded\n"})
+    run_git(ws.store_path, "update-ref", "refs/agents/alice/head", extra)
+    with open_rt(folder, cfg, []) as resumed:
+        app = create_app(resumed)
+        async with app.router.lifespan_context(app):
+            rebuilt = resumed.workspace
+            assert rebuilt._agent_head("alice") == sha and not rebuilt.has_push("alice", extra)
+            [outcome] = [e for e in resumed.log.iter_events() if e.kind == "git.landed"]
+            assert outcome.on == request.seq and outcome.body["old_tip"] == seed
+            assert outcome.body["tip"] == rebuilt.branch_tip("main") == sha
+            patch = git_diff_bytes(folder)
+            assert b"candidate" in patch and b"unrecorded" not in patch
+
+
+def test_failed_experiment_reset_restores_every_affected_ref(tmp_path, monkeypatch):
+    folder = tmp_path / "run"
+    cfg = load_design({"kit": "message-board", "agent": [{"name": "alice"}, {"name": "bob"}]})
+    with open_rt(folder, cfg, []) as rt:
+        ws = rt.workspace
+        seed = ws.init_store(folder, teams=cfg["teams"])
+        one = make_commit(ws.store_path, seed, {"one": b"one"})
+        two = make_commit(ws.store_path, seed, {"two": b"two"})
+        push_commit(rt, ws, "alice", one)
+        push_commit(rt, ws, "bob", two)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("could not record reset")
+
+        monkeypatch.setattr(rt, "append", fail)
+        with pytest.raises(RuntimeError, match="could not record"):
+            ws.reset_experiment("main", two, rt=rt, team="default", by="test", key="reset", reset_agent_heads=True)
+        assert ws.branch_tip("main") == seed
+        assert ws._agent_head("alice") == one and ws._agent_head("bob") == two

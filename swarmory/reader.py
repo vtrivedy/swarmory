@@ -10,7 +10,7 @@ from typing import Any
 import urllib.request
 
 from swarmory.client import read_live_meta
-from swarmory.core.event_log import Event, connect_sqlite_ro, topics_for_range
+from swarmory.core.event_log import Event, EventLog, connect_sqlite_ro, topics_for_range
 from swarmory.core.extensions import BaseExtension
 from swarmory.core.runtime import Runtime
 from swarmory.registry import get_extensions_registry, load_extension
@@ -77,6 +77,16 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
         rows = conn.execute(sql, (int(after),) if limit is None else (int(after), int(limit))).fetchall()
         last = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
     return [Event(*r[:9], json.loads(r[9]), json.loads(r[10])) for r in rows], last
+
+
+def ref_events(run_dir: Path, *, include_pushes: bool = False) -> list[Event]:
+    """Return only committed ref movements, including when a run was interrupted."""
+    kinds = ("git.landed", "git.reset") + (("git.push",) if include_pushes else ())
+    db = Path(run_dir) / "events.sqlite"
+    if db.is_file():
+        with closing(EventLog(db, read_only=True)) as log:
+            return log.iter_events(kinds=kinds)
+    return [e for e in iter_sqlite_events(run_dir)[0] if e.kind in kinds]
 
 
 def read_event_topics(run_dir: Path, start: int = 1, end: int = 2**63 - 1) -> dict[int, list[str]]:

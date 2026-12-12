@@ -11,22 +11,7 @@ from .event_log import Event
 
 FieldSpec = tuple[Any, ...]
 
-FORBIDDEN_EMIT = (
-    "sys.boot",
-    "sys.session",
-    "sys.worker_exit",
-    "sys.stopping",
-    "sys.tick",
-    "sys.end",
-    "sys.deliver",
-    "sys.refusal",
-    "sys.heartbeat",
-    "sys.winddown",
-    "sys.turn.",
-    "budget.",
-    "op.",
-    "a.",
-)
+FORBIDDEN_EMIT = RESERVED_NS + ("a.", "git.")
 
 INTERNAL_KINDS = frozenset({
     "sys.boot",

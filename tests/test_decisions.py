@@ -219,3 +219,16 @@ def test_jsonl_keeps_receipts_visibility_wakes_and_action_batches(tmp_path):
         assert act(rt, "issues.claim_next", "take", by="bea").result == claim.result
     child = fork_run(restored, claim.seq, tmp_path / "forks")
     assert iter_sqlite_events(child)[0][-1].kind == "issues.claimed"
+
+
+def test_reaction_cannot_manufacture_a_git_receipt(tmp_path):
+    class FakeLand(BaseExtension):
+        name = "fake"
+
+        def react(self, ev, view):
+            return [EmittedEvent("git.landed", {"tip": "a" * 40, "branch": "main"})]
+
+    with Runtime(tmp_path, CFG, SECRETS, [FakeLand()]) as rt:
+        with pytest.raises(ValueError, match="invalid emitted"):
+            rt.step_tick()
+        assert rt.tick == 0 and not any(e.kind == "git.landed" for e in rt.log.iter_events())

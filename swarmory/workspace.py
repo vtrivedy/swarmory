@@ -256,9 +256,7 @@ class Workspace:
         return self._rev_parse(f"refs/agents/{agent}/head")
 
     def has_push(self, agent: str, sha: str, team: str | None = None) -> bool:
-        if any(sha in st.pushed_by_agent.get(agent, ()) for st in self._team_states(team)):
-            return True
-        return self._agent_head(agent) == sha
+        return any(sha in st.pushed_by_agent.get(agent, ()) for st in self._team_states(team))
 
     def resolve_agent_commit(
         self, agent: str, raw_commit: str | None, team: str | None = None, *, fallback_to_branch: bool = False,
@@ -270,8 +268,6 @@ class Workspace:
             for st in states:
                 if head := st.latest_agent_head.get(agent):
                     return head, None
-            if head := self._agent_head(agent):
-                return head, None
             if fallback_to_branch and (fb := self.branch_tip(self.team_branch(team)) or self.seed_sha()):
                 return fb, None
             return None, "not_pushed"
@@ -283,8 +279,6 @@ class Workspace:
                 return cl, None
         else:
             matches = {s for st in states for s in st.pushed_by_agent.get(agent, ()) if s.startswith(cl)}
-            if (head := self._agent_head(agent)) and head.startswith(cl):
-                matches.add(head)
             if len(matches) == 1:
                 return next(iter(matches)), None
             if len(matches) > 1:
@@ -333,7 +327,8 @@ class Workspace:
             if branch not in branches:
                 branches.append(branch)
 
-        if not self._store_path.exists():
+        existing = self._store_path.exists()
+        if not existing:
             self._init_bare_repo(self._store_path)
             bpath = Path(bundle_path) if bundle_path else self.seed_bundle_path
             src = seed_path or self.seed_path
@@ -356,6 +351,8 @@ class Workspace:
             self._configure_bare_repo(self._store_path)
 
         seed_commit = str(run_git(self._store_path, "rev-parse", "refs/seed"))
+        if existing and self._sync_rt is not None:
+            self.restore_refs(self._store_path)
         for br in branches:
             if self.branch_tip(br) is None:
                 run_git(self._store_path, "update-ref", f"refs/heads/{br}", seed_commit)
@@ -367,6 +364,32 @@ class Workspace:
             if tip := self.branch_tip(br):
                 self._team(tname).branch_tips[br] = tip
         return seed_commit
+
+    def restore_refs(self, store: Path) -> None:
+        """Rebuild the run's private Git refs from the same fold on reopen and fork."""
+        seed = run_git(store, "rev-parse", "--verify", "refs/seed")
+        actual = dict(line.split(" ", 1) for line in run_git(
+            store, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/agents/",
+        ).splitlines())
+        desired = {ref: seed for ref in actual if ref.startswith("refs/heads/")}
+        for st in self._teams.values():
+            desired.update({f"refs/heads/{b}": tip for b, tip in st.branch_tips.items()})
+            desired.update({f"refs/agents/{a}/head": tip for a, tip in st.latest_agent_head.items()})
+        self._update_refs(store, actual, desired)
+
+    @staticmethod
+    def _update_refs(store: Path, actual: dict[str, str], desired: dict[str, str]) -> None:
+        """Compare and swap a group of related refs in one Git transaction."""
+        commands = []
+        for ref in sorted(actual.keys() | desired.keys()):
+            old, new = actual.get(ref, "0" * 40), desired.get(ref)
+            if old == new:
+                continue
+            if "\0" in ref or not SHA_RE.fullmatch(old) or (new is not None and not SHA_RE.fullmatch(new)):
+                raise ValueError("invalid recorded ref update")
+            commands.append(f"update {ref}\0{new}\0{old}\0" if new else f"delete {ref}\0{old}\0")
+        if commands:
+            run_git(store, "update-ref", "--no-deref", "--stdin", "-z", input="".join(commands))
 
     def _emit_landed(self, rt: Any, branch: str, commit: str, tip: str, old_tip: str | None, by: str, *, key: str, on: int | None = None, team: str | None = None) -> Event:
         return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": tip, "old_tip": old_tip, "by": by}, key=key, on=on, team=team)
@@ -394,11 +417,22 @@ class Workspace:
             if not old:
                 raise ValueError(f"unknown branch {branch!r}")
             agents = sorted(self._team(team).latest_agent_head) if team and reset_agent_heads else []
-            commands = [f"update refs/heads/{branch} {new_sha} {old}"]
-            commands.extend(f"update refs/agents/{agent}/head {new_sha}" for agent in agents)
-            run_git(self.store_path, "update-ref", "--stdin", input="\n".join(commands) + "\n")
-            rt.append("git", "git.reset", {"branch": branch, "tip": new_sha, "old_tip": old, "by": by,
-                                            "reset_agents": agents}, key=key, team=team)
+            target = f"refs/heads/{branch}"
+            before = {target: old}
+            after = {target: new_sha}
+            for agent in agents:
+                ref = f"refs/agents/{agent}/head"
+                if previous := self._agent_head(agent):
+                    before[ref] = previous
+                after[ref] = new_sha
+            self._update_refs(self.store_path, before, after)
+            try:
+                rt.append("git", "git.reset", {"branch": branch, "tip": new_sha, "old_tip": old, "by": by,
+                                                "reset_agents": agents}, key=key, team=team)
+            except BaseException:
+                if not rt.log.find_key("git", "git.reset", key):
+                    self._update_refs(self.store_path, after, before)
+                raise
         return new_sha
 
     def record_push(self, rt: Any, agent: str, sha: str, ref: str, nbytes: int = 0) -> Event:
@@ -722,7 +756,10 @@ class Workspace:
             async with sem:
                 if is_push:
                     async with self._pushing[agent]:
-                        _auth_git_agent(request)
+                        try:
+                            _auth_git_agent(request)
+                        except Refusal as ref:
+                            return _auth_err(ref)
                         if sync_rt.ended:
                             return JSONResponse({"error": "run_ended", "text": "run is stopping"}, status_code=409)
                         return await self._serve_git_backend(request, sync_rt, agent, team, rest, query, True)
@@ -760,6 +797,7 @@ class Workspace:
 
         push_out_path = ""
         if is_push:
+            session = sync_rt.sessions[agent]
             fd, push_out_path = tempfile.mkstemp(prefix=f"sw-push-{agent}-", suffix=".json")
             os.close(fd)
 
@@ -868,8 +906,20 @@ class Workspace:
                 if pfile.exists() and pfile.stat().st_size > 0:
                     rec = json.loads(pfile.read_text(encoding="utf-8"))
                     # pre-receive can succeed and the ref update still fail.
-                    if self._agent_head(agent) == rec["sha"]:
-                        self.record_push(sync_rt, agent, rec["sha"], rec["ref"], rec.get("bytes") or streamed)
+                    with sync_rt.lock:
+                        if self._agent_head(agent) == rec["sha"]:
+                            before = {} if rec["old_sha"] == "0" * 40 else {rec["ref"]: rec["old_sha"]}
+                            after = {rec["ref"]: rec["sha"]}
+                            if session != sync_rt.sessions[agent]:
+                                self._update_refs(repo_dir, after, before)
+                                return JSONResponse({"error": "stale_token"}, status_code=403)
+                            seq = sync_rt.log.last_seq()
+                            try:
+                                self.record_push(sync_rt, agent, rec["sha"], rec["ref"], rec.get("bytes") or streamed)
+                            except BaseException:
+                                if sync_rt.log.last_seq() == seq:
+                                    self._update_refs(repo_dir, after, before)
+                                raise
 
             return Response(content=body, status_code=(500 if not headers and rc != 0 else status), headers=headers)
         finally:
