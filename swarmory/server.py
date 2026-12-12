@@ -221,16 +221,17 @@ def create_app(
         if req.query_params.get("peek") == "1":
             return JSONResponse(runtime.peek(agent, after, limit))
         topics = runtime.inbox_topics(agent)
-        deadline, blocked = time.monotonic() + wait, False
+        deadline = time.monotonic() + wait
+        until_ready = req.query_params.get("until_ready") == "1"
         while True:
             evs = srt.hub.capture(topics, agent)
             left = deadline - time.monotonic()
             srt.auth_agent(req)  # A session may have changed during the long poll.
-            res = runtime.deliver(agent, after=after, limit=limit, wake_only=(wait > 0))
+            res = runtime.deliver(agent, after=after, limit=limit, wake_only=(wait > 0 and not until_ready))
             ready = res["events"] and (res.get("wake", True) or res.get("has_more"))
-            if ready or res["status"] in ("ended", "paused", "removed") or (blocked and res["status"] == "ok") or left <= 0:
+            if ready or res["status"] in ("ended", "paused", "removed") or (until_ready and res["status"] == "ok") or left <= 0:
                 return JSONResponse(res)
-            blocked = blocked or res["status"] in ("budget_spent", "wait")
+            until_ready = until_ready or res["status"] in ("budget_spent", "wait")
             tasks = [asyncio.create_task(e.wait()) for e in evs]
             try:
                 await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)

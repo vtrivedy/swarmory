@@ -453,10 +453,8 @@ class AgentWorker:
         fresh_note = self.set_aside("restart requested fresh session") if self.fresh_on_start else ""
         extra = "\n\n".join(x for x in (failed_setup, fresh_note) if x)
         pauses = 0
-        initial = not self.started() or self._turn_counter == 0
-        pending_turn: int | None = None
-        pending_prompt = ""
-        budget_blocked = False
+        initial = bool(extra) or not self.started() or self._turn_counter == 0
+        pending_prompt: str | None = None
 
         stop_hb = threading.Event()
 
@@ -470,50 +468,44 @@ class AgentWorker:
         hb_t = threading.Thread(target=_hb_loop, name=f"hb-{self.agent}", daemon=True)
         hb_t.start()
         deferred_events: list[dict[str, Any]] = []
-        wait_poll = False
         try:
             with contextlib.suppress(Exception):
                 self.client.heartbeat({"turn": 0})
             while self.left() > 0:
-                if pending_turn is None:
-                    poll_wait = 0.0 if ((budget_blocked or initial) and not wait_poll) else min(25.0, max(0.1, self.left()))
-                    res = self.client.deliver(wait=poll_wait)
-                    st = res.get("status")
-                    if st in ("ended", "removed"):
-                        break
-                    if st == "budget_spent":
-                        wait_poll = True
-                        continue
-                    if st == "paused":
-                        self.nap(self._pause_wait(res.get("wait_s"), pauses))
-                        pauses += 1
-                        continue
-                    if st != "ok":
-                        wait_poll = True
-                        continue
-                    resumed_from_budget, budget_blocked, wait_poll = budget_blocked, False, False
-                    evs = list(res.get("events") or [])
+                # A first or interrupted turn already has work. It needs admission,
+                # even if the meter was released before this long poll started.
+                res = self.client.deliver(
+                    wait=min(25.0, max(0.1, self.left())),
+                    until_ready=initial or pending_prompt is not None,
+                )
+                st = res.get("status")
+                if st in ("ended", "removed"):
+                    break
+                if st == "paused":
+                    self.nap(self._pause_wait(res.get("wait_s"), pauses))
+                    pauses += 1
+                    continue
+                if st != "ok":
+                    continue
+
+                evs = list(res.get("events") or [])
+                non_self = [ev for ev in evs if ev.get("by") != self.agent]
+                if pending_prompt is not None:
+                    if non_self:
+                        pending_prompt += "\n\n" + format_events(non_self)
+                else:
                     if initial:
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)
-                    elif resumed_from_budget:
-                        ev_text = format_events(deferred_events + evs)
-                        deferred_events = []
-                        pending_prompt = ev_text or "Budget available. Continue your work."
                     else:
-                        non_self = [ev for ev in evs if ev.get("by") != self.agent]
-                        has_waking = bool(res.get("wake", True)) and bool(non_self)
-                        if not has_waking and not extra:
-                            if non_self:
-                                deferred_events = (deferred_events + non_self)[-50:]
+                        if not non_self or not res.get("wake", True):
+                            deferred_events = (deferred_events + non_self)[-50:]
                             continue
-                        deliver_evs, deferred_events = deferred_events + non_self, []
-                        ev_text = format_events(deliver_evs)
-                        pending_prompt = f"{extra}\n\n{ev_text}".strip() if extra else (ev_text or "Continue your work.")
+                        pending_prompt = format_events(deferred_events + non_self)
+                        deferred_events = []
                         if not self.started() or not self.allow_resume:
                             pending_prompt = self._build_first_prompt(pending_prompt, "")
                     self._turn_counter += 1
-                    pending_turn = self._turn_counter
-                    extra = ""
+                pending_turn = self._turn_counter
 
                 with contextlib.suppress(Exception):
                     self.client.heartbeat({"turn": pending_turn, "state": "working"})
@@ -538,19 +530,15 @@ class AgentWorker:
                     break
                 if est == "budget_spent":
                     self._log_diag(f"turn={pending_turn} waiting for available budget")
-                    self._turn_counter -= 1  # No turn was committed. Resume with the same number.
-                    budget_blocked, pending_turn = True, None
                     continue
                 if est == "paused" or transient:
                     self.nap(self._pause_wait(end.get("wait_s"), pauses))
                     pauses += 1
-                    if self.started():
-                        pending_prompt = "Provider outage/rate-limit has passed. Continue your turn."
                     continue
                 if est == "ok" and code == 0 and term_err is None:
                     pauses = 0
                     initial = False
-                    pending_turn = None
+                    pending_prompt = None
                     continue
 
                 # Only the supervisor owns crash retries and the next session.

@@ -44,6 +44,9 @@ async def test_worker_wakes_without_a_cap_change(tmp_path, release):
                 rt.budgets.sweep_holds(time.monotonic() + 1000)
                 rt.step_tick()
             assert (await asyncio.wait_for(poll, 1)).json()["status"] == "ok"
+            # A retry that missed the release must not wait for another event.
+            ready = client.get("/deliver?wait=10&until_ready=1", headers=headers)
+            assert (await asyncio.wait_for(ready, 1)).json()["status"] == "ok"
             assert reserve(rt, "bob", "two", 0.3)["turn"] == 1
             rt.internal_charge({"call_id": "two", "agent": "bob", "tokens": 2, "usd": 0.3})
             assert rt.turn_end("bob", {"turn": 1, "check_model": True})["status"] == "ok"

@@ -272,12 +272,16 @@ class AgentClient:
         after: int | None = None,
         limit: int = 50,
         wait: float = 25.0,
+        until_ready: bool = False,
     ) -> dict[str, Any]:
+        """Wait for a wake or, for queued work, just for admission. Explicit cursors replay."""
         cur = self.seen_cursor() if after is None else max(0, int(after))
         qs = urllib.parse.urlencode({"after": cur, "limit": int(limit), "wait": float(wait)})
+        if until_ready:
+            qs += "&until_ready=1"
         res = self._request_json("GET", f"/deliver?{qs}", timeout=float(wait) + 30.0)
         new_cur = res.get("cursor")
-        if isinstance(new_cur, int) and new_cur > cur:
+        if after is None and isinstance(new_cur, int) and new_cur > cur:
             self.record_cursor(new_cur)
         return res
 

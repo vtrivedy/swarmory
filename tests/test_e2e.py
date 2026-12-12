@@ -157,6 +157,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             assert await _run(["git-credential", "get"], stdin="protocol=https\nhost=evil.example.com\n\n") == ""
 
             env_b = {**env_a, "SWARMORY_AGENT": "bob", "SWARMORY_TOKEN": rt.agent_token("bob"), "SWARMORY_DIR": str(tmp_path / "bob_dir")}
+            assert "hi @bob" in await _run(["inbox", "--after", "0"], env=env_b)
             assert "hi @bob" in json.loads(await _run(["inbox", "--hook"], env=env_b))["hookSpecificOutput"]["additionalContext"]
             assert (await _run(["inbox", "--hook"], env=env_b)).strip() == ""
 

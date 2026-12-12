@@ -55,7 +55,7 @@ class _FakeClient:
     def heartbeat(self, _body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True}
 
-    def deliver(self, wait: float = 25.0) -> dict[str, Any]:
+    def deliver(self, wait: float = 25.0, *, until_ready: bool = False) -> dict[str, Any]:
         return self.responses.pop(0) if self.responses else {"status": "ended"}
 
     def turn_end(self, _turn: int, **_kw: Any) -> dict[str, Any]:
@@ -349,9 +349,14 @@ def test_worker_smart_resume_outage_pause_401_and_budget_402(tmp_path: Path):
         w4.live()
         assert call_num == 4 and set_aside_calls == [] and w4.started() is True
 
+    def steer(seq: int, text: str):
+        return {"status": "ok", "events": [{"seq": seq, "by": "op", "kind": "op.steer", "body": {"text": text}}]}
+
     bc = _FakeClient([
-        {"status": "ok", "events": []},
+        steer(1, "First instruction"),
         {"status": "budget_spent", "reason": "reserved"},
+        steer(2, "New context while paused"),
+        steer(3, "Second instruction"),
         {"status": "ok", "events": []},
         {"status": "ended"},
     ])
@@ -363,14 +368,17 @@ def test_worker_smart_resume_outage_pause_401_and_budget_402(tmp_path: Path):
 
     def _b_run(_turn: int, prompt: str):
         seen_prompts.append(prompt)
-        if len(seen_prompts) == 1:
+        assert _turn == (len(seen_prompts) + 1) // 2
+        if len(seen_prompts) in (1, 3):
             return 1, [], "API Error: 402 budget_exceeded (0.02)", "API Error: 402 budget_exceeded (0.02)"
         wb.resumable.write_text("1", encoding="utf-8")
         return 0, [], None, ""
 
     wb.run_session = _b_run  # type: ignore[method-assign]
     wb.live()
-    assert len(seen_prompts) == 2 and "Debate SQLite vs JSONL" in seen_prompts[1]
+    assert len(seen_prompts) == 4 and "Debate SQLite vs JSONL" in seen_prompts[1]
+    assert "First instruction" in seen_prompts[1] and "New context while paused" in seen_prompts[1]
+    assert "Second instruction" in seen_prompts[3]
 
 
 def test_s2_skills_linking_discovery_and_overview_formatting(tmp_path: Path):
