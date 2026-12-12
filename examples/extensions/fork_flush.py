@@ -327,13 +327,13 @@ class ForkFlushExtension(BaseExtension):
             return False
         old_sha = self._best_sha
         await asyncio.to_thread(
-            git_ext.set_branch_tip, self.trunk, sha, rt=rt, by="fork_flush",
+            git_ext.reset_experiment, self.trunk, sha, rt=rt, by="fork_flush",
             key=f"#ff-land:trunk:{self._round}:{key_suffix}:{sha[:12]}",
         )
         wbr = git_ext.team_branch(winner)
         if wbr != self.trunk:
             await asyncio.to_thread(
-                git_ext.set_branch_tip, wbr, sha, team=winner, rt=rt, by="fork_flush",
+                git_ext.reset_experiment, wbr, sha, team=winner, rt=rt, by="fork_flush",
                 key=f"#ff-land:{winner}:{self._round}:{key_suffix}:{sha[:12]}",
             )
         self._best_sha = sha
@@ -366,7 +366,7 @@ class ForkFlushExtension(BaseExtension):
                 sha, score, passed = self._team_candidate_sha(tm, git_ext, vext)
                 if sha and sha != seed_sha and (branch, sha) not in self._verified_scores:
                     rec = await vext.verify_commit_now(
-                        sha, team=tm, branch=branch, by="fork_flush", land_on_beat=False,
+                        sha, team=tm, branch=branch, by="fork_flush",
                         private=(not vext.live_feedback), key=f"#ff:verify:{self._round}:{tm}:{sha[:12]}",
                     )
                     score = float(rec["score"]) if rec.get("score") is not None else None
@@ -594,7 +594,7 @@ class ForkFlushExtension(BaseExtension):
             tbr = ws.team_branch(tm)
             if self.fork and self._round_base_sha:
                 await asyncio.to_thread(
-                    ws.set_branch_tip, tbr, self._round_base_sha,
+                    ws.reset_experiment, tbr, self._round_base_sha,
                     team=tm, reset_agent_heads=True, rt=rt, by="fork_flush",
                     key=f"#ff-reset:{self._round}:{tm}:{self._round_base_sha[:12]}",
                 )
@@ -834,6 +834,8 @@ class ForkFlushExtension(BaseExtension):
         ws = getattr(self._sync_rt, "workspace", None)
         if ws is None or getattr(ws, "mode", None) != "git":
             raise RuntimeError("fork_flush extension requires [workspace] mode = 'git'")
+        if ws.verify_cmd or getattr(self._sync_rt.exts.by_name.get("review"), "require_review", False):
+            raise ValueError("fork_flush selects whole trees and cannot run with collaborative publication gates")
         if self._best_sha is None:
             self._best_sha = ws.branch_tip(self.trunk) or ws.seed_sha()
         if self._round_base_sha is None:

@@ -15,7 +15,6 @@ _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
 class _TeamReviews:
     def __init__(self) -> None:
-        self.commit_authors: dict[str, str] = {}
         self.requests: dict[str, dict[str, Any]] = {}
         self.reviews: dict[str, dict[str, dict[str, Any]]] = {}
         self.approvers: dict[str, set[str]] = {}
@@ -38,20 +37,12 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             "review.submit": {"commit": ("str", 40), "verdict": ("enum", VERDICTS), "text": ("str", self.max_bytes)},
         }
 
-    def commit_author(self, commit: str, team: str | None) -> str | None:
-        return self._team(team).commit_authors.get(commit)
-
     def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
-        if kind == "git.push":
-            sha, agent = body.get("sha"), body.get("agent") or ev.by
-            if sha and agent:
-                st.commit_authors.setdefault(sha, agent)
-        elif kind == "a.review.ask":
+        if kind == "a.review.ask":
             commit = body["commit"]
-            st.commit_authors.setdefault(commit, ev.by)
             st.requests[commit] = {
-                "commit": commit, "branch": body.get("branch") or "main",
+                "commit": commit, "branch": ev.result.get("branch") or body.get("branch") or "main",
                 "by": ev.by, "note": body.get("note") or "", "seq": ev.seq, "ts": ev.ts, "tick": ev.tick,
             }
         elif kind == "a.review.submit":
@@ -80,27 +71,26 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             commit = act.body["commit"]
             if not SHA_RE.match(commit):
                 return Refusal("bad_schema", "commit must be a 40-char lowercase hex SHA")
-            if kind == "a.review.submit":
-                author = st.commit_authors.get(commit)
-                if author is None and ws is not None:
-                    author = ws.author_of_commit(commit, act.team)
-                if author == act.by:
-                    return Refusal("self_review", "cannot review your own commit", 403)
+            author = ws.author_of_commit(commit, act.team) if ws is not None else None
+            if author is None:
+                return Refusal("not_pushed", "review requires an observed team push", 409)
+            if kind == "a.review.submit" and author == act.by:
+                return Refusal("self_review", "cannot review your own commit", 403)
+            if ws is not None:
+                branch = ws.team_branch(act.team)
+                if act.body.get("branch") and act.body["branch"] != branch:
+                    return Refusal("cross_team_blocked", "review must target the team branch", 403)
+                act.result.update(commit=commit, branch=branch)
             return None
 
         if kind == "a.git.land" and self.require_review:
-            raw_commit = act.body.get("commit")
-            commit = raw_commit or ""
-            if ws is not None:
-                resolved, _err = ws.resolve_agent_commit(act.by, raw_commit, team=act.team)
-                if resolved is None:
-                    return None
-                commit = resolved
+            commit = act.result.get("commit")
             if not commit:
                 return Refusal("bad_schema", "commit is required for review gate")
             if requesters := st.change_requesters.get(commit):
                 return Refusal("changes_requested", f"commit {commit[:12]} has changes requested by {', '.join(sorted(requesters))}", 403)
-            peer_approvers = {a for a in st.approvers.get(commit, ()) if a != act.by}
+            author = ws.author_of_commit(commit, act.team) if ws is not None else None
+            peer_approvers = st.approvers.get(commit, set()) - {act.by, author}
             if len(peer_approvers) < self.min_approvals:
                 return Refusal("review_required", f"commit {commit[:12]} needs {self.min_approvals} peer approval(s) before landing (has {len(peer_approvers)})", 403)
         return None
@@ -110,7 +100,7 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             peers = tuple(a for a in agents_in_team(view, ev.team) if a != ev.by)
             return RouteDirective(wake_topics=(), wake_agents=peers) if peers else _SILENT
         if ev.kind == "a.review.submit":
-            author = self.commit_author(ev.body.get("commit", ""), ev.team)
+            author = view.workspace.author_of_commit(ev.body["commit"], ev.team)
             team_agents = set(agents_in_team(view, ev.team))
             if author and author != ev.by and author in team_agents:
                 return RouteDirective(wake_topics=(), wake_agents=(author,))
@@ -143,17 +133,17 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
         target_team, teams = self._snapshot_teams(params, view)
         compact = bool(params.get("compact"))
         if target_team is not None:
-            return self._snapshot_team(target_team, compact)
-        return {"require_review": self.require_review, "min_approvals": self.min_approvals, "teams": {t: self._snapshot_team(t, compact) for t in teams}}
+            return self._snapshot_team(target_team, compact, view.workspace)
+        return {"require_review": self.require_review, "min_approvals": self.min_approvals, "teams": {t: self._snapshot_team(t, compact, view.workspace) for t in teams}}
 
-    def _snapshot_team(self, team: str, compact: bool) -> dict[str, Any]:
+    def _snapshot_team(self, team: str, compact: bool, workspace: Any) -> dict[str, Any]:
         st = self._team(team)
         items: list[dict[str, Any]] = []
         for sha in sorted(set(st.requests) | set(st.reviews)):
             approvers = sorted(st.approvers.get(sha, ()))
             requesters = sorted(st.change_requesters.get(sha, ()))
             entry: dict[str, Any] = {
-                "commit": sha, "author": st.commit_authors.get(sha),
+                "commit": sha, "author": workspace.author_of_commit(sha, team),
                 "approvals": len(approvers), "approved": len(approvers) >= self.min_approvals and not requesters,
                 "changes_requested_by": requesters,
             }

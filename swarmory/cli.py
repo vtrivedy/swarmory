@@ -120,22 +120,28 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
     }
 
 
-def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> str:
+def git_diff_bytes(run_dir: Path, *, branch: str = "main", stat: bool = False) -> bytes:
     import subprocess
 
     store = Path(run_dir).resolve() / "store.git"
     if not store.is_dir():
         raise FileNotFoundError(f"no git store in {run_dir}")
     flags = ["--stat"] if stat else ["--full-index", "--binary"]
-    return subprocess.run(["git", "--git-dir", str(store), "diff", *flags, f"refs/seed..refs/heads/{branch}"], capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
+    return subprocess.run(["git", "--git-dir", str(store), "diff", "--no-ext-diff", "--no-textconv",
+                           *flags, f"refs/seed..refs/heads/{branch}", "--"], capture_output=True, check=True).stdout
 
 
-def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> str:
+def git_diff_run(run_dir: Path, *, branch: str = "main", stat: bool = False) -> str:
+    """Text preview only. Preserve the original bytes for export and apply."""
+    return git_diff_bytes(run_dir, branch=branch, stat=stat).decode("utf-8", errors="replace")
+
+
+def git_apply_run(run_dir: Path, target_repo: Path, *, branch: str = "main", check_only: bool = False) -> bytes:
     import subprocess
 
-    if not (patch := git_diff_run(run_dir, branch=branch)).strip():
-        return ""
-    subprocess.run(["git", "-C", str(Path(target_repo).resolve()), "apply", *(["--check"] if check_only else [])], input=patch, text=True, check=True)
+    if not (patch := git_diff_bytes(run_dir, branch=branch)):
+        return b""
+    subprocess.run(["git", "-C", str(Path(target_repo).resolve()), "apply", *(["--check"] if check_only else [])], input=patch, check=True)
     return patch
 
 
@@ -474,7 +480,7 @@ def _cmd_op_simple(args: argparse.Namespace) -> int:
 def _cmd_diff_or_apply(args: argparse.Namespace) -> int:
     try:
         if args.cmd == "diff":
-            if out := git_diff_run(Path(args.run), branch=args.branch, stat=args.stat): sys.stdout.write(out)
+            sys.stdout.buffer.write(git_diff_bytes(Path(args.run), branch=args.branch, stat=args.stat))
         else:
             patch = git_apply_run(Path(args.run), Path(args.to), branch=args.branch, check_only=args.check)
             print("nothing to apply" if not patch else ("patch applies cleanly" if args.check else f"applied {len(patch.splitlines())} diff lines to {args.to}"))

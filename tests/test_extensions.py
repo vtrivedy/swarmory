@@ -401,8 +401,9 @@ async def test_git_single_store_hide_refs_team_isolation(tmp_path: Path):
             sha_b = make_commit(git_ext.store_path, seed_sha, {"app.py": b"v = 'blue'\n"}, author="b1")
             push_commit(rt, git_ext, "r1", sha_r)
             push_commit(rt, git_ext, "b1", sha_b)
-            git_ext.advance_branch("red", sha_r, team="red", rt=rt, by="r1")
-            git_ext.advance_branch("blue", sha_b, team="blue", rt=rt, by="b1")
+            rt.act("r1", act_bytes("git.land", "red", {"commit": sha_r}))
+            rt.act("b1", act_bytes("git.land", "blue", {"commit": sha_b}))
+            await git_ext.drain()
 
             red_url = f"http://r1:{rt.agent_token('r1')}@127.0.0.1:{port}/git"
             ls_out = (await asyncio.to_thread(subprocess.run, ["git", "ls-remote", red_url], capture_output=True, text=True, check=True)).stdout
@@ -1075,7 +1076,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
             assert r_a.reward == 453.0 and r_b.reward == 453.0 and len(calls) == 1
 
             # Non-landing probe must not poison st.best["t1"]
-            probe = await ver.verify_commit_now(c1, team="t1", branch="t1", by="probe", land_on_beat=False)
+            probe = await ver.verify_commit_now(c1, team="t1", branch="t1", by="probe")
             assert probe["landed"] is False and "t1" not in ver._team("t1").best
 
             # Submit c1 -> on_commit dispatches to grade worker and lands c1
@@ -1084,16 +1085,16 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
             assert git_v.branch_tip("t1") == c1
             assert ver._team("t1").best["t1"]["score"] == 453.0
 
-            # Divergent better commit c2 creates a merge commit tip != c2, caches tip, and emits git.landed
+            # A better score cannot replace a conflicting change already on t1.
             git_v.record_push(rt, "a1", c2, "refs/agents/a1/head")
             ver.verify_fn = lambda _s, _sha: VerifyResult(ok=True, reward=300.0, rewards={"bytes": 300.0, "reward": 1.0})
-            res2 = await ver.verify_commit_now(c2, team="t1", branch="t1", by="a1", land_on_beat=True)
-            assert res2["landed"] is True and res2["tip"] is not None and res2["tip"] != c2
-            assert res2["tip"] in ver._sha_results
-            assert ("t1", res2["tip"]) in ver._team("t1").verified_shas
-            assert any(e.kind == "git.landed" and e.body.get("tip") == res2["tip"] for e in rt.log.iter_events())
+            rt.act("a1", act_bytes("verify.submit", "sub-2", {"commit": c2}))
+            await ver.drain()
+            res2 = ver._team("t1").verdicts["v2"]
+            assert not res2["landed"] and res2["reason"] == "merge_conflict"
+            assert git_v.branch_tip("t1") == c1
 
-            await ver.verify_commit_now(res2["tip"], team=None, branch="main", by="verify", land_on_beat=False, final=True)
+            await ver.verify_commit_now(c2, team=None, branch="main", by="verify", final=True)
             op_snap = ver.read_state({}, rt.view())
             assert "trunk" in op_snap and op_snap["trunk"]["best"]["main"]["score"] == 300.0
         finally:
@@ -1135,3 +1136,104 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
             rt.act("a1", act_bytes("verify.submit", "s1", {"commit": sha}))
             await ver_ext.drain()
     assert len(seen) == 1 and seen[0]["sandbox_kind"] == "docker" and seen[0]["sandbox_cfg"] == {"image": "python:3.12-slim"}
+
+
+@pytest.mark.asyncio
+async def test_score_is_evidence_and_cannot_bypass_acceptance_or_sync(tmp_path: Path):
+    from swarmory.verifier import VerifyResult
+
+    seed = make_seed(tmp_path, {"seed.txt": "base\n"})
+    target = tmp_path / "target"
+    target.mkdir()
+    ws = Workspace(seed_path=seed)
+    review = ReviewExtension(require_review=True)
+    verify = VerifyExtension(live_feedback=True, verify_fn=lambda *_: VerifyResult(ok=True, reward=1, rewards={"reward": 1}))
+    sync = SyncWorkdirExtension(target_dir=str(target))
+    with open_rt(tmp_path / "publish", base_cfg([{"name": "dev"}, {"name": "peer"}]), [review, verify, sync], workspace=ws) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            base = ws.seed_sha()
+            sha = make_commit(ws.store_path, base, {"candidate.txt": b"candidate"})
+            push_commit(rt, ws, "dev", sha)
+
+            def review_as_peer(key, verdict):
+                rt.act("peer", act_bytes("review.submit", key, {"commit": sha, "verdict": verdict, "text": key}))
+
+            assert_refusal(rt, "dev", "git.land", "direct", {}, "review_required")
+            submitted = rt.act("dev", act_bytes("verify.submit", "score", {"commit": sha[:8]}))
+            await rt.flush_commits()
+            verdict = verify.state_for("default").verdicts[submitted.result["attempt"]]
+            assert verdict["score"] == 1 and not verdict["landed"] and verdict["reason"] == "review_required"
+            review_as_peer("ok", "approve")
+            ws.verify_cmd = [sys.executable, "-c", "raise SystemExit(1)"]
+            rt.act("dev", act_bytes("verify.submit", "retry", {}))
+            await rt.flush_commits()
+            assert verify.state_for("default").verdicts["v2"]["reason"] == "verify_failed"
+
+            ws.verify_cmd = None
+            direct = rt.act("dev", act_bytes("git.land", "accepted", {}))
+            review_as_peer("withdraw", "request_changes")
+            await rt.flush_commits()
+            outcome = next(e for e in rt.log.iter_events(after=direct.seq) if e.on == direct.seq)
+            assert outcome.kind == "git.conflict" and outcome.body["reason"] == "changes_requested"
+            assert ws.branch_tip("main") == base
+        assert not (target / "candidate.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_score_checks_the_merged_tip_and_replay_needs_no_checkout(tmp_path: Path):
+    from swarmory.cli import git_apply_run, git_diff_bytes
+    from swarmory.verifier import VerifyResult
+
+    checked = []
+
+    def score(store, sha):
+        files = {p for *_, p in ls_tree_entries(store, sha)}
+        checked.append(sha)
+        value = 0.8 if "landed.txt" in files else 0.9
+        return VerifyResult(ok=True, reward=value, rewards={"reward": value})
+
+    ws = Workspace(seed_path=make_seed(tmp_path, {"seed.txt": "base\n"}))
+    verify = VerifyExtension(live_feedback=True, verify_fn=score)
+    config = load_design({"kit": "message-board", "team": [{"name": "red", "branch": "custom"}],
+                          "agent": [{"name": "a", "team": "red"}, {"name": "b", "team": "red"}]})
+    folder = tmp_path / "run"
+    with open_rt(folder, config, [verify], workspace=ws) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            base = ws.seed_sha()
+            first = make_commit(ws.store_path, base, {"landed.txt": b"caf\xe9\n"})
+            second = make_commit(ws.store_path, base, {"candidate.txt": b"works"})
+            other = make_commit(ws.store_path, base, {"other.txt": b"new"})
+            push_commit(rt, ws, "a", first)
+            direct = rt.act("a", act_bytes("git.land", "land", {}))
+            push_commit(rt, ws, "a", other)
+            assert direct.result == {"commit": first, "branch": "custom"}
+            await rt.flush_commits()
+            assert ws.branch_tip("custom") == first
+            for sha in (second, other, second):
+                push_commit(rt, ws, "b", sha)
+            request = act_bytes("verify.submit", "grade", {})
+            ev = rt.act("b", request)
+            push_commit(rt, ws, "b", other)
+            await rt.flush_commits()
+            assert rt.act("b", request) == ev
+            assert ev.result == {"commit": second, "branch": "custom", "attempt": "v1"}
+            tip = ws.branch_tip("custom")
+            assert tip not in (first, second) and checked == [second, tip]
+            result = next(e for e in rt.log.iter_events() if e.kind == "verify.score" and e.on == ev.seq)
+            assert result.body["landed"] and result.body["commit"] == result.body["tip"] == tip
+            assert result.body["score"] == 0.8 and result.body["candidate"] == second
+
+    dest = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", str(dest)], check=True)
+    raw = git_apply_run(folder, dest, branch="custom")
+    assert raw == git_diff_bytes(folder, branch="custom") and b"caf\xe9" in raw
+    assert (dest / "landed.txt").read_bytes() == b"caf\xe9\n"
+    assert (dest / "candidate.txt").read_bytes() == b"works"
+    assert not (dest / "other.txt").exists()
+    replay = VerifyExtension(live_feedback=True)
+    with Runtime(folder, config, extensions=[replay], read_only=True) as rt:
+        assert rt.workspace.maybe_store_path is None
+        assert replay.state_for("red").attempts == verify.state_for("red").attempts
+        assert replay.state_for("red").best["custom"]["tip"] == tip

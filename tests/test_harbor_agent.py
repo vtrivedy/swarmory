@@ -83,7 +83,7 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
     target_app2.mkdir()
     (target_app2 / "seed.txt").write_text("ok\n", encoding="utf-8")
     git_ext2 = Workspace(seed_path=target_app2)
-    sync_ext2 = SyncWorkdirExtension(target_dir=str(target_app2))
+    sync_ext2 = SyncWorkdirExtension(target_dir=str(target_app2), fallback_to_agent_head=True)
     with closing(Runtime(tmp_path / "run2", cfg, _secrets(), extensions=[sync_ext2], workspace=git_ext2)) as rt2:
         await git_ext2.on_start(rt2)
         await sync_ext2.on_start(rt2)
@@ -91,6 +91,7 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
         seed2 = str(run_git(store2, "rev-parse", "refs/seed"))
         c2 = _make_commit(store2, seed2, {"seed.txt": b"ok\n", "out.py": b"print('fallback')\n"}, "unlanded")
         run_git(store2, "update-ref", "refs/agents/alice/head", c2)
+        git_ext2.record_push(rt2, "alice", c2, "refs/agents/alice/head")
         await sync_ext2.on_stop(rt2, "timeout")
         await git_ext2.on_stop(rt2, "timeout")
         assert (target_app2 / "out.py").read_text(encoding="utf-8") == "print('fallback')\n"

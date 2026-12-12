@@ -120,6 +120,7 @@ def build_local_swarm_toml(
             "",
             "[[extension]]",
             'use = "sync_workdir"',
+            'fallback_to_agent_head = true',
             f"target_dir = {json.dumps(workdir)}",
             'branch = "main"',
             "",

@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 import contextlib
 import json
 import os
@@ -90,6 +92,7 @@ class _TeamGitState:
         self.pushed_by_agent: dict[str, set[str]] = defaultdict(set)
         self.commit_author: dict[str, str] = {}
         self.latest_agent_head: dict[str, str] = {}
+        self.last_push: str | None = None
         self.branch_tips: dict[str, str] = {}
         self.lands: deque[dict[str, Any]] = deque(maxlen=100)
         self.conflicts: deque[dict[str, Any]] = deque(maxlen=50)
@@ -165,12 +168,10 @@ class Workspace:
         self._seed_bundle: Path | None = None
         self._team_branches: dict[str, str] = {}
         self._http_sem: asyncio.Semaphore | None = None
-        self._land_queue: asyncio.Queue[Event] | None = None
-        self._land_worker_task: asyncio.Task[Any] | None = None
         self._sync_rt: Any = None
         self._unsettled_lands: dict[int, Event] = {}
-        self._settled_land_seqs: set[int] = set()
-        self._pinned_land_commits: dict[int, str] = {}
+        self._publishing: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._pushing: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._sandbox_kind: str = "local"
         self._sandbox_cfg: dict[str, Any] | None = None
         self._task_dir: Path | None = None
@@ -203,7 +204,9 @@ class Workspace:
         for lk in ("max_tree_files", "max_tree_bytes"):
             if lk not in kw and lk in limits:
                 kw[lk] = limits[lk]
-        return cls(**kw)
+        ws = cls(**kw)
+        ws._team_branches.update({t["name"]: t["branch"] for t in cfg.get("teams", ()) if t.get("branch")})
+        return ws
 
     @property
     def is_git(self) -> bool:
@@ -368,45 +371,39 @@ class Workspace:
     def _emit_landed(self, rt: Any, branch: str, commit: str, tip: str, old_tip: str | None, by: str, *, key: str, on: int | None = None, team: str | None = None) -> Event:
         return rt.append("git", "git.landed", {"branch": branch, "commit": commit, "tip": tip, "old_tip": old_tip, "by": by}, key=key, on=on, team=team)
 
-    def advance_branch(
-        self, branch: str, new_sha: str, old_sha: str | None = None, team: str | None = None, *,
-        rt: Any = None, by: str = "git", commit: str | None = None, on_seq: int | None = None, key: str | None = None,
-    ) -> str:
-        """Advance `refs/heads/<branch>` atomically and emit `git.landed` when `rt` is provided."""
-        with self._branch_locks[branch]:
-            prev_tip = old_sha if old_sha is not None else self.branch_tip(branch)
-            run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha, *([old_sha] if old_sha is not None else ()))
-        if team:
-            self._team(team).branch_tips[branch] = new_sha
-        if rt is not None:
-            self._emit_landed(rt, branch, commit or new_sha, new_sha, prev_tip, by, key=key or f"#land-adv:{branch}:{new_sha[:12]}:{time.monotonic_ns()}", on=on_seq, team=team)
-        return new_sha
+    def grading_target(self, team: str, *, fallback: bool = False) -> tuple[str | None, str]:
+        """Resolve benchmark input by committed push order, independently of publication."""
+        tip = self.branch_tip(self.team_branch(team))
+        if fallback and (not tip or tip == self.seed_sha()) and (head := self._team(team).last_push):
+            return head, "last_push"
+        return tip, "branch"
 
-    def set_branch_tip(
-        self, branch: str, new_sha: str, *, team: str | None = None, reset_agent_heads: bool = False,
-        rt: Any = None, by: str = "git", key: str | None = None,
+    def reset_experiment(
+        self, branch: str, new_sha: str, *, rt: Any, by: str, key: str,
+        team: str | None = None, reset_agent_heads: bool = False,
     ) -> str:
-        """Force-point `refs/heads/<branch>` (and optionally team agent heads) to `new_sha` under lock."""
+        """Explicit whole-tree selection for isolated benchmark rounds."""
+        if self.verify_cmd or getattr(rt.exts.by_name.get("review"), "require_review", False):
+            raise ValueError("whole-tree selection cannot be combined with collaborative publication gates")
         if not SHA_RE.match(new_sha) or self._rev_parse(new_sha) is None:
             raise ValueError(f"unknown commit {new_sha!r}")
-        with self._branch_locks[branch]:
-            prev_tip = self.branch_tip(branch)
-            run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha)
-            if team and reset_agent_heads:
-                st = self._team(team)
-                for ag in list(st.latest_agent_head):
-                    run_git(self.store_path, "update-ref", f"refs/agents/{ag}/head", new_sha)
-                    st.latest_agent_head[ag] = new_sha
-                    st.pushed_by_agent[ag].add(new_sha)
-        if team:
-            self._team(team).branch_tips[branch] = new_sha
-        if rt is not None:
-            self._emit_landed(rt, branch, new_sha, new_sha, prev_tip, by, key=key or f"#land-set:{branch}:{new_sha[:12]}:{time.monotonic_ns()}", team=team)
+        with self._branch_locks[branch], rt.lock:
+            if prior := rt.log.find_key("git", "git.reset", key):
+                return prior[0].body["tip"]
+            old = self.branch_tip(branch)
+            if not old:
+                raise ValueError(f"unknown branch {branch!r}")
+            agents = sorted(self._team(team).latest_agent_head) if team and reset_agent_heads else []
+            commands = [f"update refs/heads/{branch} {new_sha} {old}"]
+            commands.extend(f"update refs/agents/{agent}/head {new_sha}" for agent in agents)
+            run_git(self.store_path, "update-ref", "--stdin", input="\n".join(commands) + "\n")
+            rt.append("git", "git.reset", {"branch": branch, "tip": new_sha, "old_tip": old, "by": by,
+                                            "reset_agents": agents}, key=key, team=team)
         return new_sha
 
     def record_push(self, rt: Any, agent: str, sha: str, ref: str, nbytes: int = 0) -> Event:
         team = rt.agents.get(agent, {}).get("team", "default")
-        return rt.append("git", "git.push", {"agent": agent, "sha": sha, "ref": ref, "bytes": int(nbytes)}, key=f"#push:{agent}:{sha}", team=team)
+        return rt.append("git", "git.push", {"agent": agent, "sha": sha, "ref": ref, "bytes": int(nbytes)}, team=team)
 
     def _emit_conflict(self, rt: Any, ev: Event, branch: str, commit: str, tip: str | None, reason: str, conflicts: list[str] = (), **extra: Any) -> Event:
         body = {"branch": branch, "commit": commit, "tip": tip, "by": ev.by, "conflicts": list(conflicts), "reason": reason, **extra}
@@ -422,16 +419,16 @@ class Workspace:
             return lines[0].split()[0], []
         return None, sorted({ln for ln in lines[1:] if not ln.startswith("CONFLICT")})
 
-    def _prepare_land(self, branch: str, commit: str) -> tuple[str, Any]:
+    def _prepare_land(self, branch: str, commit: str, message: str, author: str) -> tuple[str, Any]:
         with self._branch_locks[branch]:
             old_tip = self.branch_tip(branch)
             if old_tip is None:
                 return "conflict", (None, f"unknown branch {branch!r}", [])
-            if old_tip == commit:
-                return "noop", old_tip
             base = run_git(self.store_path, "merge-base", old_tip, commit, check=False)
             if base is None:
                 return "conflict", (old_tip, "no common history with branch", [])
+            if base == commit:
+                return "noop", old_tip
             tree_sha, conflicts = self._merge_tree_with_conflicts(old_tip, commit)
             if tree_sha is None:
                 return "conflict", (old_tip, "merge_conflict", conflicts)
@@ -439,48 +436,69 @@ class Workspace:
                 validate_land_tree(self.store_path, old_tip, tree_sha, self.max_tree_files, self.max_tree_bytes)
             except Refusal as ref:
                 return "conflict", (old_tip, f"{ref.kind}: {ref.text}", [])
-            return "ready", (old_tip, base, tree_sha)
+            fast_forward = base == old_tip and tree_sha == run_git(self.store_path, "rev-parse", f"{commit}^{{tree}}")
+            tip = commit if fast_forward else commit_tree(
+                self.store_path, tree_sha, [old_tip, commit], message, author=author,
+            )
+            return "ready", (old_tip, tree_sha, tip)
 
-    def _finalize_land(self, branch: str, old_tip: str, base: str, tree_sha: str, commit: str, message: str, author: str) -> str | None:
-        with self._branch_locks[branch]:
-            if self.branch_tip(branch) != old_tip:
+    def _publish(self, rt: Any, ev: Event, branch: str, commit: str, old: str, tip: str) -> Event | None:
+        """Recheck the same land policy after slow checks, then compare-and-swap."""
+        with self._branch_locks[branch], rt.lock:
+            if self.branch_tip(branch) != old:
                 return None
-            cand_tree = run_git(self.store_path, "rev-parse", f"{commit}^{{tree}}")
-            new_sha = commit if (base == old_tip and tree_sha == cand_tree) else commit_tree(self.store_path, tree_sha, [old_tip, commit], message, author=author)
-            if run_git(self.store_path, "update-ref", f"refs/heads/{branch}", new_sha, old_tip, check=False) is None:
+            info = rt.agents[ev.by]
+            allowed = info.get("actions")
+            if info.get("workspace", "write") != "write" or (allowed is not None and "git.land" not in allowed):
+                return self._emit_conflict(rt, ev, branch, commit, old, "unauthorized_action")
+            values = {"commit": commit, "branch": branch}
+            action = Act(ev.by, "git.land", "a.git.land", ev.key, ev.to, ev.on, ev.team,
+                         {**values, "message": ev.body.get("message")}, result=values)
+            if refusal := rt.exts.check_action(action, rt.view(viewer_agent=ev.by)):
+                return self._emit_conflict(rt, ev, branch, commit, old, refusal.kind)
+            ref, key = f"refs/heads/{branch}", f"#land:{ev.seq}"
+            if old != tip and run_git(self.store_path, "update-ref", ref, tip, old, check=False) is None:
                 return None
-            return new_sha
+            try:
+                return self._emit_landed(rt, branch, commit, tip, old, ev.by, key=key, on=ev.seq, team=ev.team)
+            except BaseException:
+                if old != tip and not rt.log.find_key("git", "git.landed", key):
+                    run_git(self.store_path, "update-ref", ref, old, tip)
+                raise
 
-    async def land_commit_async(self, rt: Any, ev: Event) -> Event:
-        raw_commit = ev.body.get("commit")
-        commit = self._pinned_land_commits.pop(ev.seq, None) or self.resolve_agent_commit(ev.by, raw_commit, team=ev.team)[0] or str(raw_commit or "")
-        branch = ev.body.get("branch") or self.team_branch(ev.team)
+    async def land_commit_async(
+        self, rt: Any, ev: Event, *, check_tip: Callable[[str], Awaitable[str | None]] | None = None,
+    ) -> Event:
+        """Publish a pinned direct or scored proposal, checking the actual combined tree."""
+        commit, branch = ev.result["commit"], ev.result["branch"]
         message = ev.body.get("message") or f"land {commit[:12]} by {ev.by}"
-        if not SHA_RE.match(commit):
-            return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), f"unresolved commit {raw_commit!r}")
-
-        for _ in range(5):
-            status, payload = await asyncio.to_thread(self._prepare_land, branch, commit)
-            if status == "conflict":
-                tip, reason, conflicts = payload
-                return self._emit_conflict(rt, ev, branch, commit, tip, reason, conflicts)
-            if status == "noop":
-                return self._emit_landed(rt, branch, commit, payload, payload, ev.by, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
-            old_tip, base, tree_sha = payload
-            if self.verify_cmd:
-                from swarmory.verifier import verify_cmd_commit
-                vres = await verify_cmd_commit(
-                    self.store_path, tree_sha, self.verify_cmd,
-                    sandbox_kind=self._sandbox_kind, sandbox_cfg=self._sandbox_cfg, task_dir=self._task_dir, timeout=self.verify_timeout,
-                )
-                if not vres.ok:
-                    return self._emit_conflict(rt, ev, branch, commit, old_tip, "verify_failed", verify_output=(vres.stdout or vres.error or "")[-1000:])
-            new_sha = await asyncio.to_thread(self._finalize_land, branch, old_tip, base, tree_sha, commit, message, ev.by)
-            if new_sha is None:
-                continue
-            return self._emit_landed(rt, branch, commit, new_sha, old_tip, ev.by, key=f"#land:{ev.seq}", on=ev.seq, team=ev.team)
-
-        return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
+        async with self._publishing[branch]:
+            for kind in ("git.landed", "git.conflict"):
+                if prior := rt.log.find_key("git", kind, f"#land:{ev.seq}"):
+                    return prior[0]
+            for _ in range(5):
+                status, data = await asyncio.to_thread(self._prepare_land, branch, commit, message, ev.by)
+                if status == "conflict":
+                    old, reason, conflicts = data
+                    return self._emit_conflict(rt, ev, branch, commit, old, reason, conflicts)
+                if status == "noop":
+                    old = tip = data
+                else:
+                    old, tree, tip = data
+                    if self.verify_cmd:
+                        from swarmory.verifier import verify_cmd_commit
+                        result = await verify_cmd_commit(
+                            self.store_path, tree, self.verify_cmd, sandbox_kind=self._sandbox_kind,
+                            sandbox_cfg=self._sandbox_cfg, task_dir=self._task_dir, timeout=self.verify_timeout,
+                        )
+                        if not result.ok:
+                            return self._emit_conflict(rt, ev, branch, commit, old, "verify_failed",
+                                                       verify_output=(result.stdout or result.error or "")[-1000:])
+                if check_tip and (reason := await check_tip(tip)):
+                    return self._emit_conflict(rt, ev, branch, commit, old, reason)
+                if outcome := await asyncio.to_thread(self._publish, rt, ev, branch, commit, old, tip):
+                    return outcome
+            return self._emit_conflict(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
     def apply_event(self, ev: Event) -> None:
         if not self.is_git:
@@ -491,11 +509,16 @@ class Workspace:
             if agent and sha:
                 st.pushed_by_agent[agent].add(sha)
                 st.commit_author.setdefault(sha, agent)
-                st.latest_agent_head[agent] = sha
+                st.latest_agent_head[agent] = st.last_push = sha
                 st.total_pushes += 1
+        elif kind == "git.reset":
+            st.branch_tips[body["branch"]] = body["tip"]
+            for agent in body["reset_agents"]:
+                st.latest_agent_head[agent] = body["tip"]
+                st.pushed_by_agent[agent].add(body["tip"])
+            st.last_push = None
         elif kind == "git.landed":
             if ev.on is not None:
-                self._settled_land_seqs.add(ev.on)
                 self._unsettled_lands.pop(ev.on, None)
             br, tip = body.get("branch", self.default_branch), body.get("tip")
             if tip:
@@ -504,21 +527,23 @@ class Workspace:
             st.lands.append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "branch": br, "commit": body.get("commit"), "tip": tip, "by": body.get("by")})
         elif kind == "git.conflict":
             if ev.on is not None:
-                self._settled_land_seqs.add(ev.on)
                 self._unsettled_lands.pop(ev.on, None)
             st.conflicts.append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "branch": body.get("branch"), "commit": body.get("commit"), "by": body.get("by"), "conflicts": list(body.get("conflicts") or ()), "reason": body.get("reason")})
         elif kind == "a.git.land":
-            if pinned := self.resolve_agent_commit(ev.by, body.get("commit"), team=ev.team)[0]:
-                self._pinned_land_commits[ev.seq] = pinned
-            if ev.seq not in self._settled_land_seqs:
-                self._unsettled_lands[ev.seq] = ev
+            if not ev.result:  # Resolve legacy requests at their original log position.
+                commit = self.resolve_agent_commit(ev.by, body.get("commit"), team=ev.team)[0]
+                branch = body.get("branch") or self.team_branch(ev.team)
+                ev = replace(ev, meta={**ev.meta, "result": {"commit": commit or "", "branch": branch}})
+            self._unsettled_lands[ev.seq] = ev
 
     async def on_commit(self, events: list[Event], srt: Any) -> None:
-        if not self.is_git or self._land_queue is None:
-            return
-        for ev in events:
-            if ev.kind == "a.git.land" and ev.seq not in self._settled_land_seqs:
-                self._land_queue.put_nowait(ev)
+        for item in events:
+            if item.kind == "a.git.land" and (ev := self._unsettled_lands.get(item.seq)):
+                try:
+                    await self.land_commit_async(_unwrap_rt(srt), ev)
+                except Exception as exc:
+                    self._emit_conflict(_unwrap_rt(srt), ev, ev.result["branch"], ev.result["commit"], None,
+                                        f"merge_error: {exc}")
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if not self.is_git or act.kind != "a.git.land":
@@ -532,10 +557,11 @@ class Workspace:
         if branch is not None:
             if not BRANCH_RE.match(branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
                 return Refusal("bad_schema", f"invalid branch name {branch!r}")
-            if len(self._team_branches) > 1 and branch != self.team_branch(act.team):
+            if branch != self.team_branch(act.team):
                 return Refusal("cross_team_blocked", f"team {act.team!r} may only land on its own branch", 403)
         if resolved is None:
             return commit_error_refusal(err, raw_commit, act.by)
+        act.result.update(commit=resolved, branch=branch or self.team_branch(act.team))
         return None
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
@@ -543,6 +569,8 @@ class Workspace:
             return None
         if ev.kind in ("git.push", "a.git.land"):
             return _SILENT
+        if ev.kind == "git.reset":
+            return RouteDirective(topics=())
         if ev.kind in ("git.landed", "git.conflict"):
             author = ev.body.get("by")
             target = _scope_team(view, ev.team)
@@ -610,43 +638,14 @@ class Workspace:
         await asyncio.to_thread(self.init_store, folder, seed_path=seed, bundle_path=bundle, teams=teams_cfg)
         sync_rt.bind_service_loop(asyncio.get_running_loop(), rt)
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
-        self._land_queue = asyncio.Queue()
-        for seq in sorted(self._unsettled_lands):
-            if seq not in self._settled_land_seqs:
-                self._land_queue.put_nowait(self._unsettled_lands[seq])
-        self._land_worker_task = asyncio.create_task(self._merge_worker(sync_rt))
-
-    async def _merge_worker(self, sync_rt: Any) -> None:
-        assert self._land_queue is not None
-        while True:
-            ev = await self._land_queue.get()
-            try:
-                if ev.seq not in self._settled_land_seqs:
-                    await self.land_commit_async(sync_rt, ev)
-            except Exception as exc:
-                self._emit_conflict(sync_rt, ev, ev.body.get("branch") or self.team_branch(ev.team), ev.body.get("commit", ""), None, f"merge_error: {exc}")
-            finally:
-                self._land_queue.task_done()
+        await self.on_commit(list(self._unsettled_lands.values()), rt)
 
     async def drain(self) -> None:
-        if not self.is_git:
-            return
         if self._sync_rt is not None:
             await self._sync_rt.flush_commits()
-        if self._land_queue is not None:
-            await self._land_queue.join()
 
     async def on_stop(self, rt: Any, reason: str) -> None:
-        if not self.is_git:
-            return
-        if self._land_queue is not None:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._land_queue.join(), timeout=10.0)
-        if self._land_worker_task is not None:
-            self._land_worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._land_worker_task
-            self._land_worker_task = None
+        await self.drain()
 
     def _check_push_rate(self, agent: str) -> bool:
         now, dq = time.monotonic(), self._push_times[agent]
@@ -709,6 +708,8 @@ class Workspace:
                 return JSONResponse({"error": "unauthorized_action", "text": "disallowed git request"}, status_code=403)
             is_push = rest == "/git-receive-pack"
             is_receive = is_push or (rest == "/info/refs" and bool(svc) and svc[0] == "git-receive-pack")
+            if is_receive and sync_rt.ended:
+                return JSONResponse({"error": "run_ended", "text": "run is stopping"}, status_code=409)
             if is_receive and agent_info.get("workspace", "write") != "write":
                 return JSONResponse({"error": "unauthorized_action", "text": f"agent {agent!r} has read-only workspace access"}, status_code=403)
             if is_push:
@@ -719,7 +720,13 @@ class Workspace:
                     return JSONResponse({"error": "too_large", "text": "push exceeds max_push_bytes"}, status_code=413)
             sem = self._http_sem or asyncio.Semaphore(self.http_concurrency)
             async with sem:
-                return await self._serve_git_backend(request, sync_rt, agent, team, rest, query, is_push)
+                if is_push:
+                    async with self._pushing[agent]:
+                        _auth_git_agent(request)
+                        if sync_rt.ended:
+                            return JSONResponse({"error": "run_ended", "text": "run is stopping"}, status_code=409)
+                        return await self._serve_git_backend(request, sync_rt, agent, team, rest, query, True)
+                return await self._serve_git_backend(request, sync_rt, agent, team, rest, query, False)
 
         return [
             Route("/seed.bundle", handle_seed_bundle, methods=["GET"]),
@@ -860,7 +867,9 @@ class Workspace:
                 pfile = Path(push_out_path)
                 if pfile.exists() and pfile.stat().st_size > 0:
                     rec = json.loads(pfile.read_text(encoding="utf-8"))
-                    self.record_push(sync_rt, rec["agent"], rec["sha"], rec["ref"], rec.get("bytes") or streamed)
+                    # pre-receive can succeed and the ref update still fail.
+                    if self._agent_head(agent) == rec["sha"]:
+                        self.record_push(sync_rt, agent, rec["sha"], rec["ref"], rec.get("bytes") or streamed)
 
             return Response(content=body, status_code=(500 if not headers and rc != 0 else status), headers=headers)
         finally:

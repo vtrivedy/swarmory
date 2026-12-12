@@ -23,8 +23,9 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]]) -> None
             agent = b.get("agent") or ev["by"]
             if agent and b.get("sha"):
                 agent_heads[agent] = b["sha"]
-        elif kind == "git.landed" and b.get("tip"):
+        elif kind in ("git.landed", "git.reset") and b.get("tip"):
             branch_tips[b.get("branch", "main")] = b["tip"]
+            agent_heads.update({agent: b["tip"] for agent in b.get("reset_agents", ())})
 
     existing = (run_git(repo_dir, "for-each-ref", "--format=%(refname)") or "").splitlines()
     cmds: list[str] = []

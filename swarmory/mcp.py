@@ -169,7 +169,7 @@ class SwarmoryMCPServer:
         if name == "swarmory_apply":
             check_only = bool(a.get("check_only", False))
             patch = git_apply_run(Path(a["run"]), Path(a["to"]), branch=str(a.get("branch") or "main"), check_only=check_only)
-            return {"ok": True, "applied_bytes": len(patch.encode("utf-8")), "check_only": check_only}
+            return {"ok": True, "applied_bytes": len(patch), "check_only": check_only}
         if name == "swarmory_explain":
             return explain_event(Path(a["run"]), str(a["agent"]), seq=(int(a["seq"]) if a.get("seq") is not None else None))
         if name == "swarmory_fork":

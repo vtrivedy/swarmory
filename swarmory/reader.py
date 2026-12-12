@@ -161,9 +161,9 @@ class _MetricsFold(BaseExtension):
                         self.token_usage[uk] += int(uval)
             if (an := b.get("agent")) in self.agents:
                 self.last_act_ts[an] = ev.ts
-        elif kind in ("git.push", "git.landed", "git.conflict"):
+        elif kind in ("git.push", "git.landed", "git.conflict", "git.reset"):
             self.counts[kind] += 1
-            if kind == "git.landed" and b.get("branch") and b.get("tip"):
+            if kind in ("git.landed", "git.reset") and b.get("branch") and b.get("tip"):
                 self.tips[b["branch"]] = b["tip"]
         elif kind.startswith("a."):
             if ev.by in self.agents:
