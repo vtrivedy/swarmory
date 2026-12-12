@@ -542,12 +542,13 @@ class Runtime:
 
             events, cursor, has_more = self.log.query_topics(self.inbox_topics(agent), after=after, limit=limit)
 
-            wake_tick = self.exts.wake_at(agent, len(events), self.view(viewer_agent=agent))
+            view = self.view(viewer_agent=agent)
+            wake_tick = self.exts.wake_at(agent, len(events), view)
             if wake_tick is None or wake_tick > self.tick:
                 return _reply("wait", wake=False)
 
             targets = self.log.wake_targets([ev.seq for ev in events])
-            should_wake = any(agent in recipients for recipients in targets.values())
+            should_wake = any(agent in targets.get(ev.seq, ()) and self.exts.wake_pending(ev, view) for ev in events)
 
             if wake_only and events and not should_wake and not has_more:
                 return _reply("ok", after, (), False, wake=False)

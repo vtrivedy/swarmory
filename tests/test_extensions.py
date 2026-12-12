@@ -349,7 +349,10 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
             push_commit(rt, git_ext, "alice", sha_r1)
             assert_refusal(rt, "alice", "git.land", "l-r0", {}, "review_required", status=403)
             assert_refusal(rt, "alice", "review.submit", "self", {"commit": sha_r1, "verdict": "approve", "text": "lgtm"}, "self_review")
+            request = rt.act("alice", act_bytes("review.ask", "ask", {"commit": sha_r1}))
+            assert rt.deliver("bob", after=request.seq - 1)["wake"]
             rt.act("bob", act_bytes("review.submit", "rc", {"commit": sha_r1, "verdict": "request_changes", "text": "fix"}))
+            assert not rt.deliver("bob", after=request.seq - 1)["wake"]
             assert_refusal(rt, "alice", "git.land", "l-r1", {"commit": sha_r1}, "changes_requested")
 
             rt.act("bob", act_bytes("review.submit", "ok", {"commit": sha_r1, "verdict": "approve", "text": "ok"}))

@@ -151,3 +151,20 @@ def test_ready_work_wakes_only_agents_that_can_claim(tmp_path):
         act(rt, "issues.claim_next", "pick")
         release = act(rt, "issues.release", "handoff", id="i2")
         assert rt.woke_count(release.seq) == 1
+        assert rt.deliver("bea")["wake"]
+        act(rt, "issues.claim_next", "take", "bea")
+        assert not rt.deliver("bea")["wake"]
+
+
+def test_work_claimed_during_a_turn_does_not_trigger_another(tmp_path):
+    cfg = {"agents": [{"name": name} for name in ("ada", "bea", "cyd")]}
+    with Runtime(tmp_path, cfg, SECRETS, [IssuesExtension()]) as rt:
+        opened = act(rt, "issues.open", "open", title="docker handoff")
+        act(rt, "issues.claim_next", "first", "bea")
+        assert rt.woke_count(opened.seq) == 2
+        for agent in ("bea", "cyd"):
+            delivery = rt.deliver(agent)
+            assert not delivery["wake"] and delivery["events"][0]["seq"] == opened.seq
+            assert not rt.deliver(agent, wake_only=True)["events"]
+        rt.op(dict(action="steer", key="now", to="cyd", text="check review"))
+        assert rt.deliver("cyd")["wake"] and not rt.deliver("bea")["wake"]

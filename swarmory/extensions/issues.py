@@ -16,6 +16,9 @@ _QUIET_ISSUE_KINDS = frozenset({
     "a.issues.close",
 })
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
+_READY_KINDS = frozenset({
+    "a.issues.open", "a.issues.release", "a.issues.reopen", "issues.unblocked", "issues.lease_expired",
+})
 
 
 class _TeamIssues:
@@ -218,7 +221,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         kind, team = ev.kind, ev.team
         if kind in _QUIET_ISSUE_KINDS:
             return _SILENT
-        if kind in ("a.issues.open", "a.issues.release", "a.issues.reopen", "issues.unblocked", "issues.lease_expired"):
+        if kind in _READY_KINDS:
             st = self._team(team)
             if kind == "a.issues.open" and any(st.issues[dep]["status"] == "open" for dep in (ev.body.get("needs") or ())):
                 return _SILENT
@@ -236,6 +239,16 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                     return RouteDirective(wake_topics=(), wake_agents=targets)
             return _SILENT
         return None
+
+    def wake_pending(self, ev: Event, view: RunView) -> bool:
+        if ev.kind not in _READY_KINDS:
+            return True
+        ready = self._team(ev.team).ready_set
+        if ev.kind == "issues.unblocked":
+            return not ready.isdisjoint(ev.body["unblocked"])
+        if ev.kind == "issues.lease_expired":
+            return any(item["id"] in ready for item in ev.body.get("expired", [ev.body]))
+        return (ev.result.get("id") or ev.body.get("id")) in ready
 
     def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
         if ev.kind == "a.issues.claim_next" and ev.result:

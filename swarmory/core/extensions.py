@@ -353,6 +353,11 @@ class ExtensionHost:
 
         self.list: list[Any] = _topo_sort(raw_list, self.by_name)
         self.actions = action_catalog(self.list, workspace)
+        self._wake_checks = [ext.wake_pending for ext in self.list if hasattr(ext, "wake_pending")]
+
+    def wake_pending(self, ev: Event, view: RunView) -> bool:
+        """A routed wake can become obsolete before receipt. Its audience never expands."""
+        return all(check(ev, view) for check in self._wake_checks)
 
     def apply_event(self, ev: Event) -> None:
         for ext in self.list:

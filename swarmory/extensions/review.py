@@ -109,6 +109,12 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             return _SILENT
         return None
 
+    def wake_pending(self, ev: Event, view: RunView) -> bool:
+        if ev.kind != "a.review.ask":
+            return True
+        reviews = self._team(ev.team).reviews.get(ev.body["commit"], {})
+        return reviews.get(view.viewer_agent, {}).get("seq", 0) < ev.seq
+
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         allowed = set(agent["actions"]) if agent.get("actions") is not None else None
         has = lambda v: allowed is None or v in allowed
