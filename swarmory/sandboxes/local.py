@@ -34,9 +34,26 @@ def _collect_writable(cwd: str | Path, env: dict[str, str], extra: Iterable[str 
 
 
 def _kill_pg(proc: subprocess.Popen[Any]) -> None:
-    with contextlib.suppress(ProcessLookupError, OSError):
-        if proc.poll() is None:
+    # Do not poll here. A dead group leader may still have live descendants.
+    if proc.returncode is None:
+        try:
             os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin returns EPERM for a group containing only its zombie leader.
+            if proc.poll() is None:
+                raise
+
+
+def _poll_worker(proc: subprocess.Popen[Any]) -> int | None:
+    """Clean the private group before reaping the leader, while its ID cannot be reused."""
+    if proc.returncode is None:
+        if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            return None
+        _kill_pg(proc)
+        return proc.wait()
+    return proc.returncode
 
 
 def build_seatbelt_profile(writable_paths: Iterable[str | Path], *, net: str | list[str] = "none") -> str:
@@ -167,17 +184,16 @@ class LocalSandbox:
     def poll_exit(self, sandbox_id: str) -> int | None:
         with self._lock:
             item = self._procs.get(sandbox_id)
-        return item[0].poll() if item is not None else None
+            return _poll_worker(item[0]) if item is not None else None
 
     async def list_live(self, tags: dict[str, str] | None = None) -> list[dict[str, Any]]:
         want = {str(k): str(v) for k, v in (tags or {}).items()}
         with self._lock:
-            items = list(self._procs.items())
-        return [
-            {"id": sid, "pid": proc.pid, "tags": dict(stags)}
-            for sid, (proc, stags) in items
-            if proc.poll() is None and all(stags.get(k) == v for k, v in want.items())
-        ]
+            return [
+                {"id": sid, "pid": proc.pid, "tags": dict(stags)}
+                for sid, (proc, stags) in self._procs.items()
+                if all(stags.get(k) == v for k, v in want.items()) and _poll_worker(proc) is None
+            ]
 
     async def stop(self, sandbox_id: str) -> None:
         with self._lock:
@@ -261,3 +277,4 @@ class LocalSandbox:
             self._procs.clear()
         for proc, _ in items:
             _kill_pg(proc)
+            proc.wait()

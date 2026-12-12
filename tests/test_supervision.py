@@ -287,3 +287,60 @@ main()
     report = build_status_report(folder)
     assert proc.returncode == 1 and report["end_reason"] == "failed"
     assert report["worker_exits"]["dev"]["attempt"] == 6
+    assert report["worker_exits"]["dev"]["exit_code"] == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_releases_its_process_group(tmp_path):
+    import fcntl
+    from swarmory.sandboxes import LocalSandbox
+
+    # A crashed worker leaves a child holding a file lock. Keep the child bounded even on regression.
+    program = """
+import fcntl, os, subprocess, sys
+lock = open("work.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"], pass_fds=[lock.fileno()])
+os._exit(7)
+"""
+    sb = LocalSandbox(os_sandbox="none")
+    sid = await sb.start({"cwd": str(tmp_path), "cmd": [sys.executable, "-c", program]})
+    try:
+        async with asyncio.timeout(3):
+            while await sb.list_live():
+                await asyncio.sleep(0.02)
+        assert sb.poll_exit(sid) == 7
+        await sb.stop(sid)
+        with (tmp_path / "work.lock").open() as probe:
+            async with asyncio.timeout(1):
+                while True:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.02)
+    finally:
+        sb.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_inventory_still_stops_known_workers_and_records_failure(tmp_path):
+    class InventoryDown(Sandbox):
+        async def list_live(self, _):
+            raise OSError("inventory unavailable")
+
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            sandbox = InventoryDown()
+            sandbox.allow.set()
+            launcher = AsyncLauncher(rt, sandbox, server_url="http://localhost")
+            await launcher.start_waves()
+            assert sandbox.active
+            rt.end("operator")
+            with pytest.raises(OSError, match="inventory unavailable"):
+                await launcher.stop_all()
+            assert not sandbox.active
+            await launcher.stop_all()
+        assert rt.finalized and rt.failed
+        assert rt.log.iter_events()[-1].body["service_errors"] == ["worker cleanup: OSError"]

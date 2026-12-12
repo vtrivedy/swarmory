@@ -559,13 +559,14 @@ def main() -> None:
     finally:
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
-        with contextlib.suppress(OSError):
-            os.killpg(0, signal.SIGTERM)
+        # The sandbox owns final teardown. Keep the worker's actual exit status
+        # and never signal an unrelated process group if setpgid failed.
+        if os.getpgrp() == os.getpid():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(0, signal.SIGTERM)
         if worker.running is not None:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                worker.running.wait(10)
-        with contextlib.suppress(OSError):
-            os.killpg(0, signal.SIGKILL)
+            worker._terminate(worker.running)
+
 
 
 if __name__ == "__main__":

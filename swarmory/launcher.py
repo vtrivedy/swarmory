@@ -528,21 +528,31 @@ class AsyncLauncher:
             for lock in list(self._agent_locks.values()):
                 async with lock:
                     pass
+            self._closed = True
+            errors: list[BaseException] = []
+            ids = set(self.sandbox_ids.values())
             try:
-                ids = set(self.sandbox_ids.values())
                 ids.update(i["id"] for i in await self.sandbox.list_live({"run": self.run_id, "role": "agent"}))
-                async def stop(sid: str) -> None:
-                    async with self._op_sem:
-                        await self.sandbox.stop(sid)
-                failures = await asyncio.gather(*(stop(sid) for sid in ids), return_exceptions=True)
+            except Exception as exc:
+                errors.append(exc)  # Discovery must never gate cleanup of known IDs.
+
+            async def stop(sid: str) -> None:
+                async with self._op_sem:
+                    await self.sandbox.stop(sid)
+
+            try:
+                results = await asyncio.gather(*(stop(sid) for sid in ids), return_exceptions=True)
+                errors.extend(exc for exc in results if isinstance(exc, BaseException))
                 self._running.clear()
-                for failure in failures:
-                    if isinstance(failure, BaseException):
-                        raise failure
             finally:
-                self._closed = True
-                if close := getattr(self.sandbox, "close", None):
-                    close()
+                try:
+                    if close := getattr(self.sandbox, "close", None):
+                        close()
+                except Exception as exc:
+                    errors.append(exc)
+                self.rt.service_errors.extend(f"worker cleanup: {type(exc).__name__}" for exc in errors)
+            if errors:
+                raise errors[0]
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
