@@ -17,11 +17,15 @@ import shlex
 import shutil
 import sqlite3
 import tempfile
+import tomllib
 from typing import Any
 
 from harbor.agents.base import AgentCapabilities, AgentContext, BaseAgent
 from harbor.environments.base import BaseEnvironment
 
+from swarmory.config import load_design
+from swarmory.harnesses import get_harness
+from swarmory.proxy.credentials import ROUTES
 from swarmory.models import model_provider, strip_provider
 from swarmory.reader import fold_run_state
 from swarmory.run import RunOptions, new_run_id
@@ -163,7 +167,11 @@ class SwarmoryAgent(BaseAgent):
         self._seconds = max(30, int(seconds))
         self._budget = _parse_budget(budget, 10.0)
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
-        self._config_path = Path(config_path).expanduser().resolve() if config_path else None
+        self._design_text = Path(config_path).expanduser().read_text(encoding="utf-8") if config_path else None
+        self._harnesses = (self._harness,)
+        if self._design_text is not None:
+            design = load_design(tomllib.loads(self._design_text))
+            self._harnesses = tuple(sorted({a["harness"] for a in design["agents"] if a.get("harness")}))
 
     @staticmethod
     def name() -> str:
@@ -173,47 +181,30 @@ class SwarmoryAgent(BaseAgent):
         return "0.1.0"
 
     def _resolve_credentials(self) -> tuple[dict[str, str], bool]:
+        """Forward only the selected roster's credentials, respecting explicit billing mode."""
+        providers = {get_harness(h).providers[0] for h in self._harnesses if h != "mock"}
+        routes = [r for r in ROUTES if r.name in providers]
+
+        def value(key: str) -> str:
+            return (self._get_env(key) or "").strip()
+
+        use_sub = self._subscription
+        if use_sub is None:
+            forced = "claude-code" in self._harnesses and _parse_bool(value("CLAUDE_FORCE_OAUTH"), False)
+            use_sub = forced or any(
+                r.login_var and value(r.login_var) and not any(map(value, r.env_keys)) for r in routes
+            )
+
         env_out: dict[str, str] = {}
-        force_oauth = _parse_bool(self._get_env("CLAUDE_FORCE_OAUTH"), False)
-        oauth_tok = (self._get_env("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
-        anth_key = (self._get_env("ANTHROPIC_API_KEY") or "").strip()
-        oai_key = (self._get_env("OPENAI_API_KEY") or "").strip()
-        codex_auth = (self._get_env("CODEX_AUTH_JSON") or "").strip()
-        if codex_auth and not codex_auth.startswith("{"):
-            p = Path(codex_auth).expanduser()
-            if p.is_file():
-                codex_auth = p.read_text(encoding="utf-8").strip()
-        gem_key = (self._get_env("GEMINI_API_KEY") or "").strip()
-
-        default_sub = bool(
-            (self._harness == "claude-code" and (force_oauth or (oauth_tok and not anth_key)))
-            or (self._harness == "codex" and codex_auth and not oai_key)
-        )
-        use_sub = self._subscription if self._subscription is not None else default_sub
-        if use_sub and oauth_tok:
-            env_out["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_tok
-        elif anth_key:
-            env_out["ANTHROPIC_API_KEY"] = anth_key
-            if self._harness == "claude-code":
-                use_sub = False
-        elif oauth_tok:
-            env_out["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_tok
-            if self._harness == "claude-code":
-                use_sub = True
-
-        if use_sub and codex_auth:
-            env_out["CODEX_AUTH_JSON"] = codex_auth
-        elif oai_key:
-            env_out["OPENAI_API_KEY"] = oai_key
-            if self._harness == "codex":
-                use_sub = False
-        elif codex_auth:
-            env_out["CODEX_AUTH_JSON"] = codex_auth
-            if self._harness == "codex":
-                use_sub = True
-
-        if gem_key:
-            env_out["GEMINI_API_KEY"] = gem_key
+        for route in routes:
+            keys = (route.login_var,) if use_sub and route.login_var else route.env_keys
+            key = next((k for k in keys if value(k)), None)
+            if not key:
+                raise ValueError(f"missing {' or '.join(keys)} for the selected Swarmory billing mode")
+            credential = value(key)
+            if key == "CODEX_AUTH_JSON" and not credential.startswith("{"):
+                credential = Path(credential).expanduser().read_text(encoding="utf-8").strip()
+            env_out[key] = credential
         return env_out, use_sub
 
     async def setup(self, environment: BaseEnvironment) -> None:
@@ -228,7 +219,7 @@ class SwarmoryAgent(BaseAgent):
             await environment.upload_dir(staged, f"{CODE_DIR}/swarmory")
 
         res = await environment.exec(
-            container_bootstrap_cmd(self._harness, server_deps=True),
+            container_bootstrap_cmd(self._harnesses, server_deps=True),
             user="root",
             timeout_sec=600,
         )
@@ -247,8 +238,8 @@ class SwarmoryAgent(BaseAgent):
         if not workdir or workdir == "/":
             workdir = "/app"
 
-        if self._config_path is not None:
-            toml_text = self._config_path.read_text(encoding="utf-8")
+        if self._design_text is not None:
+            toml_text = self._design_text
         else:
             toml_text = build_local_swarm_toml(
                 model=self._model,

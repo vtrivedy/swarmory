@@ -184,7 +184,7 @@ def test_swarmory_agent_resolve_credentials_codex_and_claude(tmp_path: Path, mon
     # Unrelated CODEX_AUTH_JSON on host must NOT flip claude-code into --subscription mode when ANTHROPIC_API_KEY is set.
     ag_claude_api = SwarmoryAgent(logs_dir=tmp_path / "l1b", model_name="anthropic/claude-haiku-4-5")
     env_api, sub_api = ag_claude_api._resolve_credentials()
-    assert sub_api is False and env_api["ANTHROPIC_API_KEY"] == "sk-ant-test"
+    assert sub_api is False and env_api == {"ANTHROPIC_API_KEY": "sk-ant-test"}
 
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
     ag_claude_sub = SwarmoryAgent(logs_dir=tmp_path / "l2", model_name="anthropic/claude-haiku-4-5", subscription="true")
@@ -196,14 +196,24 @@ def test_swarmory_agent_resolve_credentials_codex_and_claude(tmp_path: Path, mon
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
     ag_agy = SwarmoryAgent(logs_dir=tmp_path / "l3", model_name="google/gemini-2.5-pro")
     env_agy, sub_agy = ag_agy._resolve_credentials()
-    assert sub_agy is False and env_agy["GEMINI_API_KEY"] == "gem-test-key"
+    assert sub_agy is False and env_agy == {"GEMINI_API_KEY": "gem-test-key"}
 
     # Unrelated CLAUDE_CODE_OAUTH_TOKEN must NOT flip codex + OPENAI_API_KEY into --subscription mode.
     monkeypatch.delenv("CODEX_AUTH_JSON", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-test")
     ag_codex_api = SwarmoryAgent(logs_dir=tmp_path / "l4", model_name="openai/gpt-5.4")
     env_oai, sub_oai = ag_codex_api._resolve_credentials()
-    assert sub_oai is False and env_oai["OPENAI_API_KEY"] == "sk-oai-test"
+    assert sub_oai is False and env_oai == {"OPENAI_API_KEY": "sk-oai-test"}
+    with pytest.raises(ValueError, match="CODEX_AUTH_JSON"):
+        SwarmoryAgent(logs_dir=tmp_path, harness="codex", subscription=True)._resolve_credentials()
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        SwarmoryAgent(logs_dir=tmp_path, harness="claude-code", subscription=False)._resolve_credentials()
+
+    config = tmp_path / "custom.toml"
+    config.write_text('[[agent]]\nharness="codex"\n[[agent]]\nharness="agy"\n')
+    mixed = SwarmoryAgent(logs_dir=tmp_path, config_path=str(config), subscription=False)
+    assert mixed._resolve_credentials() == ({**env_oai, **env_agy}, False)
+    assert SwarmoryAgent(logs_dir=tmp_path, harness="mock")._resolve_credentials() == ({}, False)
 
 
 def test_only_explicit_shared_mode_exposes_local_workdir(tmp_path: Path):

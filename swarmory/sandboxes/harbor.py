@@ -40,8 +40,8 @@ def stage_container_package(src_pkg: Path, dst_pkg: Path) -> Path:
     return dst_pkg
 
 
-def container_bootstrap_cmd(harness: str, *, server_deps: bool = False) -> str:
-    """Build a shell command that installs system packages, one agent CLI, optional server deps, and the swarmory CLI shim."""
+def container_bootstrap_cmd(harness: str | tuple[str, ...], *, server_deps: bool = False) -> str:
+    """Build a shell command that installs system packages, agent CLIs, optional server deps, and the swarmory CLI shim."""
     apt_pip = " && (python3 -m pip --version >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3-pip)" if server_deps else ""
     dnf_pip = " python3-pip" if server_deps else ""
     apk_pip = " py3-pip" if server_deps else ""
@@ -53,7 +53,7 @@ def container_bootstrap_cmd(harness: str, *, server_deps: bool = False) -> str:
         "rm -rf /var/lib/apt/lists/*; "
         f"elif command -v dnf >/dev/null 2>&1; then dnf install -y bash git ca-certificates curl procps-ng python3{dnf_pip} && dnf clean all; "
         f"elif command -v apk >/dev/null 2>&1; then apk add --no-cache bash git ca-certificates curl procps python3{apk_pip}; fi",
-        *harness_install_commands([harness]),
+        *harness_install_commands([harness] if isinstance(harness, str) else harness),
     ]
     if server_deps:
         parts.append(
