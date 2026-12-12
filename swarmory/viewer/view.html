@@ -1020,14 +1020,15 @@ button.drow:hover { background: var(--hover); }
           if (iss.assignee && agentsMap.has(iss.assignee)) { agentsMap.get(iss.assignee).issuesClaimed++; touchActive(iss.assignee, ev.ts, 2); }
           snapshotBoardCounts(ev.ts);
         }
-      } else if (ev.kind === "issues.lease_expired" && b.id) {
-        const iss = findIssue(evTeam, b.id);
-        if (iss) {
+      } else if (ev.kind === "issues.lease_expired") {
+        for (const lease of b.expired || [b]) {
+          const iss = findIssue(evTeam, lease.id);
+          if (!iss || iss.assignee !== lease.previous_assignee) continue;
           if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
           iss.assignee = null;
           iss.spans.push({ state: "open", by: "sys", start: ev.ts, end: null });
-          snapshotBoardCounts(ev.ts);
         }
+        snapshotBoardCounts(ev.ts);
       } else if (ev.kind === "a.issues.release" && b.id) {
         const iss = findIssue(evTeam, b.id);
         if (iss) {

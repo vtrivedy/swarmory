@@ -167,7 +167,6 @@ class _MetricsFold(BaseExtension):
                 self.tips[b["branch"]] = b["tip"]
         elif kind.startswith("a."):
             if ev.by in self.agents:
-                self.speakers.add(ev.by)
                 self.last_act_ts[ev.by] = ev.ts
             if kind == "a.channels.send":
                 self.counts["messages"] += 1

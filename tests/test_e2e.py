@@ -64,7 +64,9 @@ class VotesExtension(BaseExtension):
 
     def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.votes.cast":
-            return [EmittedEvent(kind="votes.tallied", key=f"tally:{ev.seq}", body={"tallies": dict(self.tallies)})]
+            choice = ev.body["choice"]
+            tallies = {**self.tallies, choice: self.tallies.get(choice, 0) + 1}
+            return [EmittedEvent(kind="votes.tallied", key=f"tally:{ev.seq}", body={"tallies": tallies})]
         return []
 
     def read_state(self, params, view) -> dict:

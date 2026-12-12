@@ -149,6 +149,8 @@ def parse_act(
     if meta is not None:
         if type(meta) is not dict or len(json.dumps(meta, separators=(",", ":")).encode()) > MAX_META_BYTES:
             raise Refusal("bad_schema", "invalid or oversized meta")
+        if "result" in meta:
+            raise Refusal("bad_schema", "meta.result is reserved for the coordinator")
 
     schema = actions[action]
     if type(body) is not dict or (set(body) & RESERVED_FIELDS) or (set(body) - set(schema)):

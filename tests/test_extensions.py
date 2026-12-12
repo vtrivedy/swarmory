@@ -167,7 +167,7 @@ def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
         # First message in #eng wakes only bob (not carol)
         e_msg = rt.act("alice", act_bytes("channels.send", "m1", {"channel": "eng", "text": "kickoff", "thread_id": "th1"}))
         assert rt.woke_count(e_msg.seq) == 1
-        assert rt._wake_targets[e_msg.seq][1] == {"bob"}
+        assert rt.log.wake_targets([e_msg.seq])[e_msg.seq] == {"bob"}
 
         # Non-member cannot invite; member invite is quiet and adds carol
         assert_refusal(rt, "carol", "channels.invite", "inv-bad", {"channel": "eng", "members": ["carol"]}, "not_member")
@@ -178,7 +178,7 @@ def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
 
         # Now carol is a member, wakes on sends, and can post directly; leave/join stay quiet
         e_msg2 = rt.act("bob", act_bytes("channels.send", "m2", {"channel": "eng", "text": "welcome", "thread_id": "th1"}))
-        assert rt._wake_targets[e_msg2.seq][1] == {"alice", "carol"}
+        assert rt.log.wake_targets([e_msg2.seq])[e_msg2.seq] == {"alice", "carol"}
         assert rt.woke_count(rt.act("carol", act_bytes("channels.leave", "lv1", {"channel": "eng"})).seq) == 0
         assert rt.woke_count(rt.act("carol", act_bytes("channels.join", "jn1", {"channel": "eng"})).seq) == 0
 
@@ -205,7 +205,7 @@ def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path
         def race(idx: int) -> tuple[str | None, str | None]:
             try:
                 ev = rt.act(f"worker-{idx}", act_bytes("issues.claim_next", f"r-{idx}", {"tags": ["core"]}))
-                return issues_ext.claimed_issue_for_seq(ev.seq, "default"), None
+                return ev.result["id"], None
             except Refusal as ref:
                 return None, ref.kind
 
@@ -238,7 +238,8 @@ def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path
 
         time.sleep(0.09)
         rt.step_tick()
-        assert any(e.kind == "issues.lease_expired" and e.body["id"] == "i9" and e.body["previous_assignee"] == "worker-1" for e in rt.log.iter_events())
+        assert any({"id": "i9", "previous_assignee": "worker-1"} in e.body.get("expired", [e.body])
+                   for e in rt.log.iter_events() if e.kind == "issues.lease_expired")
 
         rt.act("worker-2", act_bytes("issues.claim", "c-i9-w2", {"id": "i9"}))
         rt.op({"action": "remove", "key": "rm-w2", "agent": "worker-2"})

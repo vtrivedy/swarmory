@@ -46,6 +46,11 @@ class Event:
     body: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def result(self) -> dict[str, Any]:
+        """Decisions made by the coordinator when accepting an action."""
+        return self.meta.get("result", {})
+
     def to_dict(self, *, include_meta: bool = True) -> dict[str, Any]:
         out: dict[str, Any] = {
             "seq": self.seq,
@@ -61,6 +66,8 @@ class Event:
         }
         if include_meta and self.meta:
             out["meta"] = self.meta
+        if self.result:
+            out["result"] = self.result
         return out
 
 
@@ -141,6 +148,13 @@ class EventLog:
                 PRIMARY KEY(topic, event_seq)
             ) WITHOUT ROWID
             """
+        )
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS event_routes (
+                seq INTEGER PRIMARY KEY,
+                root INTEGER NOT NULL,
+                wakes TEXT NOT NULL
+            )"""
         )
         self.conn.commit()
         self._last_seq = int(self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
@@ -258,6 +272,23 @@ class EventLog:
             else:
                 with self.conn:
                     self.conn.executemany(sql, rows)
+
+    def last_routed(self) -> int:
+        with self.lock:
+            return self.conn.execute("SELECT COALESCE(MAX(seq), 0) FROM event_routes").fetchone()[0]
+
+    def record_route(self, seq: int, root: int, topics: list[str], wakes: set[str]) -> None:
+        """Save the original audience and wake decision in the append transaction."""
+        with self.batch():
+            self.add_topics([(topic, seq) for topic in topics])
+            self.conn.execute("INSERT INTO event_routes VALUES (?, ?, ?)", (seq, root, json.dumps(sorted(wakes))))
+
+    def wake_targets(self, seqs: list[int]) -> dict[int, set[str]]:
+        if not seqs:
+            return {}
+        sql = "SELECT seq, wakes FROM event_routes WHERE seq IN (" + ",".join("?" for _ in seqs) + ")"
+        with self.lock:
+            return {seq: set(json.loads(names)) for seq, names in self.conn.execute(sql, seqs)}
 
     def query_topics(self, topics: tuple[str, ...], after: int = 0, limit: int = 50) -> tuple[list[Event], int, bool]:
         """Return `(events, next_cursor, has_more)` across the given topics strictly after global `after`."""

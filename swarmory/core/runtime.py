@@ -119,8 +119,7 @@ class Runtime:
         self.sessions: dict[str, int] = {}
         self.agent_states: dict[str, str] = {}
         self.heartbeats: dict[str, float] = {}
-        self._woke: dict[int, int] = {}
-        self._wake_targets: dict[int, tuple[set[str], set[str]]] = {}
+        self._fault: Exception | None = None
         self._winddown_emitted: set[str] = set()
         self.turns: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
@@ -143,8 +142,16 @@ class Runtime:
         else:
             self.log = EventLog(self.folder / "events.sqlite", read_only=self.read_only)
             replay_events = self.log.iter_events()
-        self._replaying = True
-        need_topics = (not self.read_only) and self.log.last_seq() > 0 and not self.log.has_topics()
+        try:
+            self._restore(replay_events, max_usd)
+            if not self.read_only and self.log.last_seq() == 0:
+                self._boot()
+        except BaseException:
+            self.log.close()
+            raise
+
+    def _restore(self, replay_events: list[Event], max_usd: float | None) -> None:
+        routed = self.log.last_seq() if self.read_only else self.log.last_routed()
         for ev in replay_events:
             if max_usd is not None and ev.kind == "budget.charge" and not ev.body.get("aborted"):
                 raw_usd = ev.body.get("usd")
@@ -152,13 +159,10 @@ class Runtime:
                 if self.budgets.spent["run"]["usd"] + usd_val > max_usd:
                     self.cutoff_seq = ev.seq
                     break
+            if ev.seq > routed:
+                self._route_and_record(ev, ev.seq)
             self._apply(ev)
             self.last_event_ts = ev.ts
-            if need_topics:
-                self._route_and_record(ev)
-        self._replaying = False
-        if not self.read_only and self.log.last_seq() == 0:
-            self._boot()
 
     def all_actions(self) -> dict[str, dict[str, Any]]:
         """Return combined action specs for workspace and all registered extensions."""
@@ -289,7 +293,7 @@ class Runtime:
         raise Refusal("stale_token", "invalid or stale token", 403)
 
     def woke_count(self, seq: int) -> int:
-        return self._woke.get(seq, 0)
+        return len(self.log.wake_targets([seq]).get(seq, ()))
 
     def view(
         self,
@@ -297,6 +301,8 @@ class Runtime:
         viewer_team: str | None = None,
         now: float | None = None,
     ) -> Any:
+        if self._fault:
+            raise RuntimeError("run projection failed, reopen the run") from self._fault
         effective_team = viewer_team
         if effective_team is None and viewer_agent is not None:
             effective_team = self.agents[viewer_agent]["team"]
@@ -315,6 +321,7 @@ class Runtime:
     def _apply(self, ev: Event) -> None:
         kind, body = ev.kind, ev.body
         if kind == "sys.boot":
+            self.config["run_id"] = body["run_id"]
             self.started_at = ev.ts
             self.teams.update(body.get("teams") or ())
             for agent in body.get("agents") or ():
@@ -358,15 +365,11 @@ class Runtime:
             self.workspace.apply_event(ev)
         self.exts.apply_event(ev)
 
-    def _route_and_record(self, ev: Event) -> tuple[set[str], set[str]]:
+    def _route_and_record(self, ev: Event, root: int) -> tuple[set[str], set[str]]:
         extra = (self.workspace,) if self.workspace is not None else ()
         topics, wake_topics, wake_agents = self.exts.route_event(
             ev, self.view(now=ev.ts), self.agents, self.teams, extra_routers=extra
         )
-        if topics:
-            self.log.add_topics([(topic, ev.seq) for topic in topics])
-
-        self._wake_targets[ev.seq] = (set(wake_topics), set(wake_agents))
         active = {a for a in self.agents if self.agent_states.get(a) != "removed" and a != ev.by}
         if "all" in wake_topics:
             woken = active
@@ -375,7 +378,7 @@ class Runtime:
                 a for a in active
                 if f"team:{self.agents[a]['team']}" in wake_topics or f"agent:{a}" in wake_topics
             } | (wake_agents & active)
-        self._woke[ev.seq] = len(woken)
+        self.log.record_route(ev.seq, root, topics, woken)
 
         if ev.kind in ("sys.end", "sys.tick", "op.stop", "op.budget"):
             wake_topics.add("all")
@@ -397,53 +400,56 @@ class Runtime:
         to: str | None = None,
         team: str | None = None,
         meta: dict[str, Any] | None = None,
-        _depth: int = 0,
+        ts: float | None = None,
     ) -> Event:
+        """Commit the action, reactions and routing before changing any projection."""
         if self.read_only:
             raise PermissionError("runtime is read-only")
-        committed: list[Event] = []
         wake_topics: set[str] = set()
         wake_agents: set[str] = set()
         stop_reason: str | None = None
+        with self.lock:
+            if self._fault:
+                raise RuntimeError("cannot append after projection failure") from self._fault
+            with self.log.batch():
+                tick = int(body["n"]) if kind == "sys.tick" else self.tick
+                ev, inserted = self.log.append(by, kind, body, key=key, tick=tick, on=on, to=to, team=team, meta=meta, ts=ts)
+                if not inserted:
+                    return ev
+                committed = [ev]
+                if kind not in NO_REACT_KINDS:
+                    reactions = self.exts.react(ev, self.view(now=ev.ts), self.max_emit)
+                    for idx, (ext_name, item) in enumerate(reactions):
+                        em, added = self.log.append(
+                            f"ext:{ext_name}", item.kind, item.body,
+                            key=item.key or f"#emit:{ext_name}:{ev.seq}:{idx}",
+                            tick=tick, ts=ev.ts, on=ev.seq if item.on is None else item.on,
+                            to=item.to, team=ev.team if item.team is None else item.team,
+                        )
+                        if added:
+                            committed.append(em)
+                            if em.body.get("stop_run") is True:
+                                stop_reason = str(em.body.get("reason", em.kind))
+                for event in committed:
+                    wt, wa = self._route_and_record(event, ev.seq)
+                    wake_topics.update(wt)
+                    wake_agents.update(wa)
 
-        def _commit(event: Event) -> None:
-            self._apply(event)
-            wt, wa = self._route_and_record(event)
-            committed.append(event)
-            wake_topics.update(wt)
-            wake_agents.update(wa)
+            try:
+                for event in committed:
+                    self._apply(event)
+                    self.last_event_ts = event.ts
+            except Exception as exc:
+                # The log is durable. Never serve a partially folded projection.
+                self._fault = exc
+                self.ended, self.end_reason = True, "projection_failed"
+                raise
 
-        with self.lock, self.log.batch():
-            ev_tick = int(body["n"]) if kind == "sys.tick" else self.tick
-            ev, inserted = self.log.append(by, kind, body, key=key, tick=ev_tick, on=on, to=to, team=team, meta=meta)
-            if not inserted:
-                return ev
-            _commit(ev)
-
-            if _depth == 0 and kind not in NO_REACT_KINDS:
-                reactions = self.exts.react(ev, self.view(now=ev.ts), self.max_emit)
-                for idx, (ext_name, item) in enumerate(reactions):
-                    em, em_inserted = self.log.append(
-                        f"ext:{ext_name}",
-                        item.kind,
-                        item.body,
-                        key=item.key or f"#emit:{ext_name}:{ev.seq}:{idx}",
-                        tick=self.tick,
-                        on=ev.seq if item.on is None else item.on,
-                        to=item.to,
-                        team=ev.team if item.team is None else item.team,
-                    )
-                    if em_inserted:
-                        _commit(em)
-                        if (em.kind.endswith(".stop") or em.body.get("stop_run")) and not self.ended:
-                            stop_reason = str(em.body.get("reason", em.kind))
-
-        if not self._replaying:
             if self._on_commit:
                 self._on_commit(committed, wake_topics, wake_agents)
             self._dispatch_ext_commits(committed)
-        if stop_reason and not self.ended:
-            self.end(stop_reason)
+            if stop_reason and not self.ended:
+                self.end(stop_reason)
         return ev
 
     def act(self, agent: str, raw: bytes) -> Event:
@@ -462,6 +468,8 @@ class Runtime:
                     raise KeyMismatch("key mismatch")
                 return prev[0]
 
+            if self.ended or self.agent_states.get(agent) == "removed":
+                raise Refusal("run_ended", "agent is no longer active", 409)
             action = Act(agent, parsed["action"], parsed["kind"], parsed["key"], parsed["to"], parsed["on"], team, parsed["body"], parsed["meta"])
             act_view = self.view(viewer_agent=agent)
             refusal = self.workspace.check_action(action, act_view) if self.workspace is not None else None
@@ -474,7 +482,9 @@ class Runtime:
                 )
                 raise refusal
 
-            return self.append(agent, parsed["kind"], parsed["body"], key=parsed["key"], on=parsed["on"], to=parsed["to"], team=team, meta=parsed["meta"])
+            meta = {**action.meta, "result": action.result} if action.result else action.meta
+            return self.append(agent, action.kind, action.body, key=action.key, on=action.on, to=action.to,
+                               team=team, meta=meta, ts=act_view.now)
 
     def deliver(self, agent: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
         def _reply(status: str, cur: int = after, evs: Any = (), more: bool = False, **extra: Any) -> dict[str, Any]:
@@ -498,18 +508,8 @@ class Runtime:
             if wake_tick is None or wake_tick > self.tick:
                 return _reply("wait", wake=False)
 
-            should_wake = False
-            for ev in events:
-                if ev.by == agent:
-                    continue
-                targets = self._wake_targets.get(ev.seq)
-                if targets is None:
-                    should_wake = True
-                    break
-                wt, wa = targets
-                if "all" in wt or f"team:{team}" in wt or f"agent:{agent}" in wt or agent in wa:
-                    should_wake = True
-                    break
+            targets = self.log.wake_targets([ev.seq for ev in events])
+            should_wake = any(agent in recipients for recipients in targets.values())
 
             if wake_only and events and not should_wake and not has_more:
                 return _reply("ok", after, (), False, wake=False)
@@ -583,6 +583,9 @@ class Runtime:
                 raise Refusal("run_ended", f"cannot {action} agent after run has ended", 409)
             if action == "steer":
                 to = req.get("to")
+                if to is not None and (not isinstance(to, str) or to not in self.teams | self.agents.keys() | {"all"}
+                                       or self.agent_states.get(to) == "removed"):
+                    raise Refusal("bad_schema", f"unknown recipient {to!r}")
                 if to in self.agents:
                     team = self.agents[to]["team"]
                 elif to in self.teams:

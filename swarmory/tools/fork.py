@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 from typing import Any
 
+from swarmory.core.event_log import payload_hash
 from swarmory.gitutil import run_git
 from swarmory.reader import connect_sqlite_ro
 
@@ -50,14 +51,16 @@ def _rewind_bare_repo(repo_dir: Path, kept_events: list[dict[str, Any]]) -> None
 
 
 def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None = None) -> Path:
-    """Create a forked run folder with `events.sqlite` truncated at `at_seq` and git refs rewound."""
+    """Snapshot through the complete batch containing at_seq and rewind Git refs."""
     src = Path(src_folder).resolve()
     src_db = src / "events.sqlite"
     if not src_db.is_file():
         raise FileNotFoundError(f"missing {src_db}")
     rid = secrets.token_hex(6)
     dest = Path(out_dir).resolve() / (name or f"{src.name}-fork-{at_seq}-{rid}")
-    dest.mkdir(parents=True, exist_ok=True)
+    if dest.parent != Path(out_dir).resolve() or at_seq < 1:
+        raise ValueError("expected a folder name and a positive event sequence")
+    dest.mkdir(parents=True, exist_ok=False)
 
     for sub in ("task", "ext"):
         if (src / sub).is_dir():
@@ -72,11 +75,30 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
     try:
         src_conn.backup(dst_conn)
         with dst_conn:
+            requested = int(at_seq)
+            has_routes = dst_conn.execute("SELECT 1 FROM sqlite_master WHERE name='event_routes'").fetchone()
+            if has_routes:
+                last = dst_conn.execute("SELECT MAX(seq) FROM event_routes WHERE root <= ?", (requested,)).fetchone()[0]
+                at_seq = max(requested, last or 0)
             dst_conn.execute("DELETE FROM events WHERE seq > ? OR kind = 'sys.end'", (int(at_seq),))
+            if has_routes:
+                dst_conn.execute("DELETE FROM event_routes WHERE seq NOT IN (SELECT seq FROM events)")
             dst_conn.execute(
                 "DELETE FROM event_topics WHERE event_seq > ? OR event_seq NOT IN (SELECT seq FROM events)",
                 (int(at_seq),),
             )
+            boot = dst_conn.execute("SELECT body_json FROM events WHERE kind = 'sys.boot'").fetchone()
+            if boot:
+                body = json.loads(boot[0])
+                cutoff = dst_conn.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+                source = {"run_id": body.get("run_id"), "requested_seq": requested, "at_seq": cutoff}
+                body.update(run_id=dest.name, fork=source)
+                dst_conn.execute("UPDATE events SET body_json=?, payload_hash=? WHERE kind='sys.boot'",
+                                 (json.dumps(body), payload_hash(None, None, body)))
+                cfg = dest / "config.json"
+                config = json.loads(cfg.read_text()) if cfg.exists() else {}
+                config.update(run_id=dest.name, fork=source)
+                cfg.write_text(json.dumps(config, indent=2) + "\n")
         rows = dst_conn.execute(
             "SELECT seq, ts, tick, by, kind, key, on_seq, to_agent, team, body_json, meta_json "
             "FROM events ORDER BY seq ASC"

@@ -63,6 +63,7 @@ class Act:
     team: str
     body: dict[str, Any]
     meta: dict[str, Any] = field(default_factory=dict)
+    result: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +102,11 @@ class Extension(Protocol):
         ...
 
     def check_action(self, act: Act, view: "RunView") -> Refusal | None:
-        """Allow or reject an agent action before it commits to the event log."""
+        """Validate against the prior state. Record resolved values in act.result."""
         ...
 
     def route_event(self, ev: Event, view: "RunView") -> RouteDirective | None:
-        """Control which topics receive an event and which agents wake up."""
+        """Choose recipients using the candidate event and the prior state."""
         ...
 
     def wake_at(self, agent: str, pending_count: int, view: "RunView") -> int | None:
@@ -113,7 +114,7 @@ class Extension(Protocol):
         ...
 
     def react(self, ev: Event, view: "RunView") -> list[EmittedEvent]:
-        """Return follow-up events to append in reaction to a committed event."""
+        """Derive atomic follow-ups from the candidate event and the prior state."""
         ...
 
     def read_state(self, params: dict[str, Any], view: "RunView") -> dict[str, Any]:

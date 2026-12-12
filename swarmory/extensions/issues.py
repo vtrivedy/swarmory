@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-import heapq
 from typing import Any
 
 from swarmory.core.auth import Refusal
@@ -11,6 +10,7 @@ from swarmory.extensions.view import TeamScopedExtension, agents_in_team
 
 RESOLUTIONS = ("done", "wontfix", "duplicate")
 _QUIET_ISSUE_KINDS = frozenset({
+    "issues.claimed",
     "a.issues.claim",
     "a.issues.claim_next",
     "a.issues.close",
@@ -22,45 +22,18 @@ _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
 class _TeamIssues:
     def __init__(self) -> None:
-        self.counter: int = 0
         self.issues: dict[str, dict[str, Any]] = {}
         self.dependents: dict[str, set[str]] = defaultdict(set)
         self.unmet_count: dict[str, int] = {}
         self.ready_set: set[str] = set()
         self.agent_claims: dict[str, set[str]] = defaultdict(set)
-        self.lease_heap: list[tuple[float, str, int]] = []
-        self.claim_next_by_seq: dict[int, str] = {}
-        self.unblocked_by_seq: dict[int, list[str]] = {}
-        self.expired_by_seq: dict[int, list[tuple[str, str]]] = {}
 
     def is_lease_expired(self, issue: dict[str, Any], now: float) -> bool:
         return issue["assignee"] is not None and issue["lease_until"] is not None and now >= issue["lease_until"]
 
-    def _push_lease(self, iid: str, iss: dict[str, Any], until: float) -> None:
-        iss["lease_until"] = until
-        iss["lease_gen"] += 1
-        heapq.heappush(self.lease_heap, (until, iid, iss["lease_gen"]))
-
-    def _iter_expired_heap(self, now: float) -> list[str]:
-        heap, n = self.lease_heap, len(self.lease_heap)
-        if not n or heap[0][0] > now:
-            return []
-        out, seen, stack = [], set(), [0]
-        while stack:
-            idx = stack.pop()
-            until, iid, gen = heap[idx]
-            if until > now:
-                continue
-            iss = self.issues.get(iid)
-            if iid not in seen and iss is not None and iss["lease_gen"] == gen and iss["status"] == "open" and self.unmet_count.get(iid, 0) == 0:
-                seen.add(iid)
-                out.append(iid)
-            left = 2 * idx + 1
-            if left < n:
-                stack.append(left)
-            if left + 1 < n:
-                stack.append(left + 1)
-        return out
+    def expired(self, now: float) -> list[str]:
+        return sorted(iid for claims in self.agent_claims.values() for iid in claims
+                      if self.is_lease_expired(self.issues[iid], now))
 
     def _clear_assignee(self, iid: str) -> str | None:
         iss = self.issues.get(iid)
@@ -69,43 +42,28 @@ class _TeamIssues:
         prev = iss["assignee"]
         self.agent_claims[prev].discard(iid)
         iss["assignee"], iss["lease_until"] = None, None
-        iss["lease_gen"] += 1
         if iss["status"] == "open" and self.unmet_count.get(iid, 0) == 0:
             self.ready_set.add(iid)
         return prev
 
-    def expire_leases(self, now: float) -> list[tuple[str, str]]:
-        expired: list[tuple[str, str]] = []
-        while self.lease_heap and self.lease_heap[0][0] <= now:
-            _, iid, gen = heapq.heappop(self.lease_heap)
-            iss = self.issues.get(iid)
-            if iss is not None and iss["lease_gen"] == gen and iss["assignee"] is not None:
-                if prev := self._clear_assignee(iid):
-                    expired.append((iid, prev))
-        return expired
-
-    def release_agent(self, agent: str) -> list[str]:
-        return [iid for iid in list(self.agent_claims.pop(agent, ())) if self._clear_assignee(iid) is not None]
-
     def renew_agent(self, agent: str, now: float) -> None:
-        for iid in list(self.agent_claims.get(agent, ())):
-            iss = self.issues.get(iid)
-            if iss is not None and iss["assignee"] == agent and iss["status"] == "open" and not self.is_lease_expired(iss, now):
-                self._push_lease(iid, iss, now + iss["lease_ttl"])
+        for iid in self.agent_claims.get(agent, ()):
+            issue = self.issues[iid]
+            if not self.is_lease_expired(issue, now):
+                issue["lease_until"] = now + issue["lease_ttl"]
 
     def assign_lease(self, iid: str, agent: str, now: float, ttl: float) -> None:
         iss = self.issues[iid]
-        if iss["assignee"] and iss["assignee"] != agent:
+        if iss["assignee"]:
             self.agent_claims[iss["assignee"]].discard(iid)
-        iss.update(assignee=agent, claimed_at=now, lease_ttl=ttl)
+        iss.update(assignee=agent, claimed_at=now, lease_ttl=ttl, lease_until=now + ttl)
         self.ready_set.discard(iid)
         self.agent_claims[agent].add(iid)
-        self._push_lease(iid, iss, now + ttl)
 
     def pick_next_ready(self, tags: tuple[str, ...], now: float) -> str | None:
         req = set(tags)
         cands = []
-        for iid in set(self.ready_set) | set(self._iter_expired_heap(now)):
+        for iid in self.ready_set.union(self.expired(now)):
             iss = self.issues.get(iid)
             if iss is None or iss["status"] != "open" or self.unmet_count.get(iid, 0) != 0:
                 continue
@@ -137,53 +95,31 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
         }
 
-    def claimed_issue_for_seq(self, seq: int, team: str | None = None) -> str | None:
-        for st in self._team_states(team):
-            if seq in st.claim_next_by_seq:
-                return st.claim_next_by_seq[seq]
-        return None
-
-    def _sweep_and_renew(self, st: _TeamIssues, ev: Event, agent: str | None) -> None:
-        if exp := st.expire_leases(ev.ts):
-            st.expired_by_seq[ev.seq] = exp
-        if agent:
-            st.renew_agent(agent, ev.ts)
-
     def apply_event(self, ev: Event) -> None:
         kind, now = ev.kind, ev.ts
+        # Expiry notices are informational. A claim can replace a timed-out
+        # lease before the next tick, even when the same agent claims it.
         if kind == "sys.tick":
             for st in self._teams.values():
-                if exp := st.expire_leases(now):
-                    st.expired_by_seq[ev.seq] = exp
-            return
-        if kind == "issues.lease_expired":
-            st = self._team(ev.team)
-            iid, prev = ev.body.get("id"), ev.body.get("previous_assignee")
-            if iid and (iss := st.issues.get(iid)) and (prev is None or iss["assignee"] == prev):
-                st._clear_assignee(iid)
-            return
-        if kind == "sys.turn.end":
-            agent = ev.body.get("agent") or ev.by
-            for st in self._team_states(ev.team):
-                self._sweep_and_renew(st, ev, agent if (ev.team is not None or (agent and agent in st.agent_claims)) else None)
+                for iid in st.expired(now):
+                    st._clear_assignee(iid)
             return
         if kind == "op.remove":
-            if removed := ev.body.get("agent"):
-                for st in self._teams.values():
-                    if rel := st.release_agent(removed):
-                        st.expired_by_seq[ev.seq] = [(iid, removed) for iid in rel]
+            for st in self._team_states(ev.team):
+                for iid in list(st.agent_claims.pop(ev.body["agent"], ())):
+                    st._clear_assignee(iid)
             return
-        if not kind.startswith("a.issues."):
-            if kind.startswith("a.") and ev.by and ev.team is not None:
-                self._sweep_and_renew(self._team(ev.team), ev, ev.by)
+        if kind == "sys.turn.end":
+            for st in self._team_states(ev.team):
+                st.renew_agent(ev.body["agent"], now)
+            return
+        if not kind.startswith("a."):
             return
 
         st, body, by = self._team(ev.team), ev.body, ev.by
-        self._sweep_and_renew(st, ev, by)
-
+        st.renew_agent(by, now)
         if kind == "a.issues.open":
-            st.counter += 1
-            iid = f"i{st.counter}"
+            iid = ev.result.get("id") or f"i{len(st.issues) + 1}"
             needs, tags = list(dict.fromkeys(body.get("needs") or ())), list(dict.fromkeys(body.get("tags") or ()))
             unmet = 0
             for dep in needs:
@@ -195,16 +131,17 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 "id": iid, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "title": body["title"],
                 "body": body.get("body") or "", "tags": tags, "needs": needs, "priority": int(body.get("priority") or 0),
                 "status": "open", "resolution": None, "author": by, "assignee": None,
-                "lease_until": None, "lease_ttl": self.lease_seconds, "lease_gen": 0, "comments": [],
+                "lease_until": None, "lease_ttl": self.lease_seconds, "comments": [],
             }
             if unmet == 0:
                 st.ready_set.add(iid)
-        elif kind == "a.issues.claim" and body["id"] in st.issues:
-            st.assign_lease(body["id"], by, now, float(body.get("lease_seconds") or self.lease_seconds))
-        elif kind == "a.issues.claim_next":
-            if iid := st.pick_next_ready(tuple(body.get("tags") or ()), now):
-                st.assign_lease(iid, by, now, float(body.get("lease_seconds") or self.lease_seconds))
-                st.claim_next_by_seq[ev.seq] = iid
+        elif kind in ("a.issues.claim", "a.issues.claim_next"):
+            iid = ev.result.get("id") or body.get("id")
+            if not iid:  # Logs written before action results were recorded.
+                iid = st.pick_next_ready(tuple(body.get("tags") or ()), now)
+            if iid in st.issues:
+                ttl = ev.result.get("lease_seconds") or body.get("lease_seconds") or self.lease_seconds
+                st.assign_lease(iid, by, now, float(ttl))
         elif kind == "a.issues.release" and (iss := st.issues.get(body["id"])):
             st._clear_assignee(body["id"])
             if body.get("note"):
@@ -218,7 +155,6 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             st.ready_set.discard(iid)
             if body.get("note"):
                 iss["comments"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "text": f"[close] {body['note']}"})
-            unblocked = []
             for child in sorted(st.dependents.get(iid, ())):
                 cur = max(0, st.unmet_count.get(child, 0) - 1)
                 st.unmet_count[child] = cur
@@ -226,9 +162,6 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 if cur == 0 and c_iss is not None and c_iss["status"] == "open":
                     if c_iss["assignee"] is None:
                         st.ready_set.add(child)
-                    unblocked.append(child)
-            if unblocked:
-                st.unblocked_by_seq[ev.seq] = unblocked
         elif kind == "a.issues.reopen" and (iss := st.issues.get(body["id"])) and iss["status"] == "closed":
             iid = body["id"]
             iss["status"], iss["resolution"] = "open", None
@@ -249,15 +182,19 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             for dep in body.get("needs") or ():
                 if dep not in st.issues:
                     return Refusal("not_found", f"unknown dependency issue {dep!r}", 404)
+            act.result["id"] = f"i{len(st.issues) + 1}"
             return None
+        iid = body.get("id")
         if kind == "a.issues.claim_next":
-            return None if st.pick_next_ready(tuple(body.get("tags") or ()), view.now) else Refusal("no_ready_issue", "no ready unclaimed issue available", 404)
-        iid, iss = body["id"], st.issues.get(body["id"])
+            iid = st.pick_next_ready(tuple(body.get("tags") or ()), view.now)
+            if not iid:
+                return Refusal("no_ready_issue", "no ready unclaimed issue available", 404)
+        iss = st.issues.get(iid)
         if iss is None:
             known = sorted(st.issues)[-10:]
             hint = f" (known: {', '.join(known)}; run `swarmory read issues`)" if known else " (no issues open yet)"
             return Refusal("not_found", f"unknown issue {iid!r}{hint}", 404)
-        if kind == "a.issues.claim":
+        if kind in ("a.issues.claim", "a.issues.claim_next"):
             if iss["status"] != "open":
                 return Refusal("bad_state", f"issue {iid} is {iss['status']}", 409)
             if st.unmet_count.get(iid, 0) > 0:
@@ -265,8 +202,11 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 return Refusal("blocked", f"issue {iid} is blocked by {', '.join(unmet)}", 409)
             if iss["assignee"] not in (None, act.by) and not st.is_lease_expired(iss, view.now):
                 return Refusal("already_claimed", f"issue {iid} is leased by {iss['assignee']}", 409)
+            ttl = float(body.get("lease_seconds") or self.lease_seconds)
+            act.result.update(id=iid, title=iss["title"], assignee=act.by, tags=list(iss["tags"]),
+                              lease_seconds=ttl, lease_until=view.now + ttl)
         elif kind == "a.issues.release":
-            if iss["assignee"] is None:
+            if iss["assignee"] is None or st.is_lease_expired(iss, view.now):
                 return Refusal("bad_state", f"issue {iid} is not claimed", 409)
             if iss["assignee"] != act.by:
                 return Refusal("unauthorized_action", f"only {iss['assignee']} may release {iid}", 403)
@@ -293,22 +233,27 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         return None
 
     def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
-        out: list[EmittedEvent] = []
-        if ev.kind == "a.issues.claim_next":
-            st = self._team(ev.team)
-            if (iid := st.claim_next_by_seq.get(ev.seq)) and iid in st.issues:
-                iss = st.issues[iid]
-                out.append(EmittedEvent(kind="issues.claimed", key=f"claim_next:{ev.seq}", to=ev.by, team=ev.team, on=ev.seq, body={"id": iid, "title": iss["title"], "assignee": ev.by, "lease_until": iss["lease_until"], "tags": list(iss["tags"])}))
-        elif ev.kind == "a.issues.close":
-            if unblocked := self._team(ev.team).unblocked_by_seq.pop(ev.seq, None):
-                out.append(EmittedEvent(kind="issues.unblocked", key=f"unblocked:{ev.seq}", to=ev.team or "all", team=ev.team, on=ev.seq, body={"by_issue": ev.body["id"], "unblocked": unblocked}))
+        if ev.kind == "a.issues.claim_next" and ev.result:
+            return [EmittedEvent("issues.claimed", ev.result, to=ev.by)]
+        if ev.kind == "a.issues.close":
+            st, iid = self._team(ev.team), ev.body["id"]
+            unblocked = sorted(child for child in st.dependents.get(iid, ())
+                               if st.unmet_count[child] == 1 and st.issues[child]["status"] == "open")
+            if unblocked:
+                return [EmittedEvent("issues.unblocked", {"by_issue": iid, "unblocked": unblocked}, to=ev.team)]
+        if ev.kind not in ("sys.tick", "op.remove"):
+            return []
 
-        teams = [(ev.team or "_global", self._team(ev.team))] if (ev.team and ev.kind != "sys.tick") else list(self._teams.items())
-        for team_key, st in teams:
-            if expired := st.expired_by_seq.pop(ev.seq, None):
-                tv = None if team_key == "_global" else team_key
-                for iid, prev in expired:
-                    out.append(EmittedEvent(kind="issues.lease_expired", key=f"expired:{ev.seq}:{iid}", to=tv or "all", team=tv, on=ev.seq, body={"id": iid, "previous_assignee": prev}))
+        out: list[EmittedEvent] = []
+        for team, st in sorted(self._teams.items()):
+            if ev.team and team != ev.team:
+                continue
+            ids = st.expired(ev.ts) if ev.kind == "sys.tick" else sorted(st.agent_claims.get(ev.body["agent"], ()))
+            if ids:
+                expired = [{"id": iid, "previous_assignee": st.issues[iid]["assignee"]} for iid in ids]
+                # One wake per team even when an entire queue expires together.
+                body = expired[0] if len(expired) == 1 else {"expired": expired}
+                out.append(EmittedEvent("issues.lease_expired", body, to=team, team=team))
         return out
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
@@ -323,7 +268,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         if has("issues.open"):
             lines.append('- Open: `swarmory act issues.open --title "Short title" --body "Scope and files" [--tags tag1,tag2] [--needs i1] [--priority 10]`')
         if claim_parts := [p for v, p in (("issues.claim", "`swarmory act issues.claim --id i1`"), ("issues.claim_next", "`swarmory act issues.claim_next [--tags tag1]`")) if has(v)]:
-            lines.append(f"- Claim: {' or '.join(claim_parts)}")
+            lines.append(f"- Claim: {' or '.join(claim_parts)}. Use result.id and result.lease_until from the receipt.")
         if has("issues.comment"):
             lines.append('- Comment: `swarmory act issues.comment --id i1 --text "Update or commit SHA"`')
         if has("issues.close"):
