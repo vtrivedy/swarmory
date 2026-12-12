@@ -48,6 +48,7 @@ class Page:
     cursor: int
     head: int
     truncated: bool = False
+    floor: float | None = None
 
     @property
     def more(self) -> bool:
@@ -81,14 +82,14 @@ class Feed:
             return Page([], head, head, head)
         if not isinstance(value, str) or not value.startswith(self.prefix) or not value[len(self.prefix):].isdigit():
             raise ValueError("cursor does not belong to this subscription")
-        return self.page(integer(int(value[len(self.prefix):]), "cursor"), limit, max_age_ms=age)
+        floor = time.time() - age / 1000 if age is not None else None
+        return self.page(integer(int(value[len(self.prefix):]), "cursor"), limit, floor=floor)
 
-    def page(self, after: int, limit: int, *, max_age_ms: int | None = None, quiet: bool = True) -> Page:
+    def page(self, after: int, limit: int, *, floor: float | None = None, quiet: bool = True) -> Page:
         rows, head = self.read(after, 512)
         if after > head:
             return Page([], head, head, head, truncated=True)
-        page = Page([], after, after, head)
-        floor = time.time() - max_age_ms / 1000 if max_age_ms is not None else None
+        page = Page([], after, after, head, floor=floor)
         for row in rows:
             if floor is not None and row["ts"] < floor:
                 page.truncated = True
@@ -98,16 +99,23 @@ class Feed:
                   and (self.on is None or row.get("on") == self.on)):
                 if len(page.events) >= limit:
                     break
-                page.events.append(row)
+                page.events.append(self._data(row))
             page.cursor = row["seq"]
         return page
 
-    def occurrence(self, row: dict[str, Any]) -> dict[str, Any]:
-        ts = datetime.fromtimestamp(row["ts"], timezone.utc).isoformat().replace("+00:00", "Z")
+    def _data(self, row: dict[str, Any]) -> dict[str, Any]:
         data = {k: v for k, v in row.items() if k != "meta"}
         if row["kind"] == "sys.boot":
             data["body"] = {"run_id": self.run_id}
-        return {"name": self.name, "eventId": f"{self.run_id}:{row['seq']}", "timestamp": ts, "data": data}
+        elif row["kind"] == "op.add":
+            agent = row["body"]["agent"]
+            public = ("name", "team", "model", "harness", "role", "actions", "workspace")
+            data["body"] = {"agent": {k: agent[k] for k in public if k in agent}}
+        return data
+
+    def occurrence(self, data: dict[str, Any]) -> dict[str, Any]:
+        ts = datetime.fromtimestamp(data["ts"], timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"name": self.name, "eventId": f"{self.run_id}:{data['seq']}", "timestamp": ts, "data": data}
 
     def poll(self, params: dict[str, Any]) -> dict[str, Any]:
         page = self.resume(params)

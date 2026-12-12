@@ -11,7 +11,7 @@ from typing import Any
 
 from swarmory import __version__
 from swarmory.client import Refused
-from swarmory.mcp_events import EXTENSION, SUBSCRIPTION, Feed, Page, descriptor, integer
+from swarmory.mcp_events import EXTENSION, FILTERS, SUBSCRIPTION, Feed, Page, descriptor, integer
 
 VERSION = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -99,6 +99,13 @@ class MCPServer:
                 args = params.get("arguments", {})
                 if not isinstance(args, dict):
                     return error(-32602, "Expected an arguments object")
+                allowed = set(FILTERS)
+                if self.event_name == "swarmory.run":
+                    allowed.add("run")
+                    if not isinstance(args.get("run"), str) or not args["run"]:
+                        return error(-32602, "Expected a run directory")
+                if set(args) - allowed:
+                    return error(-32602, "Unknown event argument")
                 feed = self.feed(args)
                 if method == "events/poll":
                     result = feed.poll(params)
@@ -145,7 +152,7 @@ class MCPServer:
         try:
             initial = True
             while not stop.is_set():
-                if initial or page.truncated:
+                if initial:
                     notify("active", cursor=feed.cursor(page.start), truncated=page.truncated, heartbeatMs=heartbeat)
                     initial = False
                 for event in page.events:
@@ -157,7 +164,7 @@ class MCPServer:
                 if stop.wait(0 if page.more else min(0.25, delay)):
                     return
                 try:
-                    page = feed.page(page.cursor, 100)
+                    page = feed.page(page.cursor, 100, floor=page.floor if page.more else None)
                 except (PermissionError, FileNotFoundError, Refused) as exc:
                     code, msg = (-32023, "NotFound") if isinstance(exc, FileNotFoundError) else (-32024, "Forbidden")
                     notify("terminated", error={"code": code, "message": msg})

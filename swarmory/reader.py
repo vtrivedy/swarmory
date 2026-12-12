@@ -23,7 +23,7 @@ def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
     base, tok = str(meta.get("server_url") or "").rstrip("/"), str(meta.get("view_token") or meta.get("op_token") or "")
     if not base or not tok:
         raise FileNotFoundError(f"live.json in {run_dir} missing server_url or view_token")
-    hdrs, out, cursor, last = {"Authorization": f"Bearer {tok}"}, [], int(after), int(after)
+    hdrs, out, cursor, last = {"Authorization": f"Bearer {tok}"}, [], int(after), 0
     while True:
         page_sz = 1000 if limit is None else min(1000, max(1, int(limit) - len(out)))
         with urllib.request.urlopen(urllib.request.Request(f"{base}/api/events?after={cursor}&limit={page_sz}", headers=hdrs), timeout=15.0) as resp:
@@ -236,7 +236,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         }
 
 
-def _coordinator_present(run_dir: Path) -> bool:
+def coordinator_present(run_dir: Path) -> bool:
     # The writer lock also covers an embedded Runtime with no HTTP endpoint.
     import fcntl
 
@@ -257,7 +257,7 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
     agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
     paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
     errs = [a for a, (i, st, _w) in agent_views.items() if i["last_error"] and st != "removed"]
-    if not f["finalized"] and not _coordinator_present(run_dir):
+    if not f["finalized"] and not coordinator_present(run_dir):
         status, summary = "offline", ["no live coordinator or final run record"]
     elif f["ended"] and not f["finalized"]:
         status, summary = "stopping", [f"stopping ({f['end_reason']})"]

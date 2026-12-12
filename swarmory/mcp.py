@@ -14,7 +14,10 @@ from typing import Any
 from swarmory.gitutil import git_apply_run, git_diff_run
 from swarmory.run import RunOptions, new_run_id
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
-from swarmory.reader import build_status_report, has_event_source, has_local_events, iter_sqlite_events, load_run_config
+from swarmory.reader import (
+    build_status_report, coordinator_present, has_event_source, has_local_events,
+    iter_sqlite_events, load_run_config, read_event_topics,
+)
 from swarmory.mcp_events import Feed, FILTERS, integer
 from swarmory.mcp_stdio import MCPServer
 from swarmory.selftest import run_checks
@@ -249,16 +252,19 @@ class SwarmoryMCPServer(MCPServer):
 
     def feed(self, arguments: dict[str, Any]) -> Feed:
         run = Path(arguments["run"]).expanduser().resolve()
-        run_id = load_run_config(run).get("run_id") or read_live_meta(run).get("run_id") or run.name
+        run_id = load_run_config(run).get("run_id") or read_live_meta(run).get("run_id")
+        if not run_id:
+            first, _ = iter_sqlite_events(run, limit=1)
+            run_id = (first[0].body.get("run_id") if first else None) or run.name
 
         def read(after: int, limit: int) -> tuple[list[dict[str, Any]], int]:
             events, head = iter_sqlite_events(run, after=after, limit=limit)
             return [e.to_dict(include_meta=False) for e in events], head
 
-        return Feed(self.event_name, run_id, read, **{k: v for k, v in arguments.items() if k != "run"})
+        return Feed(self.event_name, run_id, read, scope=str(run), **{k: arguments[k] for k in FILTERS if k in arguments})
 
     def _inspect(self, a: dict[str, Any]) -> dict[str, Any]:
-        run_path = Path(a["run"])
+        run_path = Path(a["run"]).expanduser().resolve()
         what = str(a.get("what") or "summary")
         if what == "events":
             feed = self.feed({key: a[key] for key in ("run", *FILTERS) if key in a})
@@ -267,10 +273,15 @@ class SwarmoryMCPServer(MCPServer):
             deadline = time.monotonic() + min(25, float(a.get("wait_seconds", 0)))
             while True:
                 page = feed.page(after, limit, quiet=False)
-                if page.events or page.truncated or page.more or time.monotonic() >= deadline:
+                if page.events or page.truncated or page.more or time.monotonic() >= deadline or not coordinator_present(run_path):
                     break
                 after = page.cursor
                 time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            if page.events:
+                topics = read_event_topics(run_path, page.events[0]["seq"], page.cursor)
+                for ev in page.events:
+                    if ev["seq"] in topics:
+                        ev["topics"] = topics[ev["seq"]]
             return {"events": page.events, "last_seq": page.head, "cursor": page.cursor,
                     "has_more": page.more, "truncated": page.truncated}
         if what == "ext":

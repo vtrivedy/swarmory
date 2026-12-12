@@ -206,3 +206,43 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
             assert call("swarmory_read")["isError"]
             send("events/poll", 4, **sub, cursor=page["cursor"])
             assert recv()["error"]["code"] == -32024
+
+
+def test_operator_filters_reject_unknown_fields_and_omit_private_configuration(tmp_path):
+    server = SwarmoryMCPServer()
+    run = str(tmp_path)
+    with Runtime(tmp_path, {"run_id": "explicit-id", "agents": [{"name": "a", "private_prompt": "SECRET"}]}, SEC) as rt:
+        sub = {"name": "swarmory.run", "arguments": {"run": run}}
+        start = rpc(server, "events/poll", **sub)["result"]
+        rt.op({"action": "add", "key": "new", "agent": {"name": "b", "private_prompt": "SECRET",
+                                                           "setup": {"private": "SECRET"}}})
+        rt.op({"action": "steer", "key": "b", "to": "b", "text": "look"})
+        pushed = rpc(server, "events/poll", **sub, cursor=start["cursor"])["result"]
+        assert "SECRET" not in json.dumps(pushed)
+        assert pushed["events"][0]["eventId"].startswith("explicit-id:")
+        assert pushed["events"][0]["data"]["body"]["agent"]["name"] == "b"
+        for unknown in ("scope", "anything", "read"):
+            bad = rpc(server, "events/poll", name="swarmory.run", arguments={"run": run, unknown: "s"})
+            assert bad["error"]["code"] == -32602
+        page = server.call_tool("swarmory_inspect", {"run": run, "what": "events"})
+        assert "SECRET" not in json.dumps(page)
+        assert page["events"][-1]["topics"] == ["agent:b"]
+        rt.end()
+    reply = server.call_tool("swarmory_inspect", {"what": "events", "run": run, "after": page["cursor"],
+                                                  "kinds": ["op.steer"], "wait_seconds": 10})
+    assert reply["events"] == [] and reply["cursor"] == reply["last_seq"]
+
+
+def test_stream_keeps_the_age_floor_across_internal_pages(tmp_path):
+    with Runtime(tmp_path, CFG, SEC) as rt, pipe() as (send, receive):
+        sub = {"name": "swarmory.run", "arguments": {"run": str(tmp_path)}}
+        send("events/poll", 1, **sub)
+        cursor = receive()["result"]["cursor"]
+        old = time.time() - 60
+        for i in range(518):
+            rt.append("core", "notice", {"id": i}, ts=old)
+        recent = rt.append("core", "notice", {"id": "current"})
+        send("events/stream", 2, **sub, cursor=cursor, maxAgeMs=5000)
+        assert receive()["params"]["truncated"]
+        assert receive()["params"]["data"]["seq"] == recent.seq
+        send("notifications/cancelled", requestId=2)
