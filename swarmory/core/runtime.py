@@ -130,7 +130,6 @@ class Runtime:
         self.turns: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
         self.last_turn_tick: dict[str, int] = {}
-        self._turn_ans: dict[str, int] = defaultdict(int)
 
         init_limits: dict[str, dict[str, float]] = {"run": dict(self.config.get("budget") or {})}
         for team_cfg in self.config.get("teams") or ():
@@ -324,7 +323,8 @@ class Runtime:
         self.agent_states[name] = "waiting" if generation else "removed"
         self.active_turns.pop(name, None)
         self.heartbeats.pop(name, None)
-        self._turn_ans[name] = self.budgets.answered_seq.get(name, 0)
+        self.budgets.answered.discard(name)
+        self.budgets.declined.pop(name, None)
 
     def _apply(self, ev: Event) -> None:
         kind, body = ev.kind, ev.body
@@ -354,7 +354,8 @@ class Runtime:
             self.turns[agent] = max(self.turns[agent] + 1, int(body.get("turn", self.turns[agent] + 1)))
             self.active_turns.pop(agent, None)
             self.last_turn_tick[agent] = ev.tick
-            self._turn_ans[agent] = max(self._turn_ans[agent], self.budgets.answered_seq.get(agent, 0))
+            self.budgets.answered.discard(agent)
+            self.budgets.declined.pop(agent, None)
             if body.get("status") != "paused" and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "waiting"
         elif kind in ("op.stop", "sys.stopping", "sys.end"):
@@ -380,7 +381,12 @@ class Runtime:
         elif kind == "op.budget":
             self.budgets.update_limits(body["scope"], body["limits"])
         elif kind.startswith("budget."):
-            self.budgets.apply(ev)
+            name = body.get("agent")
+            current = name is None or (
+                body.get("session", self.sessions[name]) == self.sessions[name]
+                and body.get("turn", self.turns[name] + 1) == self.turns[name] + 1
+            )
+            self.budgets.apply(ev, current_turn=current)
 
         if self.workspace is not None:
             self.workspace.apply_event(ev)
@@ -403,6 +409,8 @@ class Runtime:
 
         if ev.kind in ("sys.end", "sys.stopping", "sys.tick", "op.stop", "op.budget"):
             wake_topics.add("all")
+        elif ev.kind in ("budget.charge", "budget.pause") and (ev.body.get("call_id") or ev.body.get("release_call_id")):
+            wake_topics.add("all")  # Recheck reservations without scheduling a model turn.
         elif ev.kind in ("op.remove", "op.restart", "budget.pause"):
             if target := ev.body.get("agent"):
                 wake_agents.add(target)
@@ -520,8 +528,8 @@ class Runtime:
             if self.agent_states.get(agent) == "removed":
                 return _reply("removed")
             team = self.agents[agent]["team"]
-            if self.budgets.is_over(agent, team):
-                return _reply("budget_spent")
+            if reason := self.budgets.blocked(agent, team):
+                return _reply("budget_spent", reason=reason)
 
             topics = ("all", f"team:{team}", f"agent:{agent}")
             events, cursor, has_more = self.log.query_topics(topics, after=after, limit=limit)
@@ -591,9 +599,12 @@ class Runtime:
                 raise Refusal("bad_turn", f"expected turn {self.turns[agent] + 1}", 409)
             if req.get("status") == "paused" or self.budgets.paused_wait(agent) > 0:
                 return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(agent)), 3)}
-            if req.get("check_model") and self.budgets.answered_seq.get(agent, 0) <= self._turn_ans.get(agent, 0):
-                status = "budget_spent" if self.budgets.is_over(agent, team) else "no_model_answer"
-                return {"status": status, "wait_s": 0}
+            if req.get("status") == "budget_spent":
+                return {"status": "budget_spent", "reason": self.budgets.blocked(agent, team)}
+            if req.get("check_model") and agent not in self.budgets.answered:
+                if reason := self.budgets.blocked(agent, team):
+                    return {"status": "budget_spent", "reason": reason}
+                return {"status": "no_model_answer", "wait_s": 0}
             self.append("core", "sys.turn.end", record, key=key, team=team, meta=dict(req.get("meta") or {}))
             return {"status": "ok", "tick": self.tick, "turn": turn_num}
 
@@ -695,16 +706,15 @@ class Runtime:
         with self.lock:
             info, scope = self._verify_hold_token(str(req.get("token") or ""))
             agent, team = info["name"], info["team"]
-            no_web = bool(self.config.get("no_web", False))
+            if self.ended or self.agent_states.get(agent) not in ("waiting", "working"):
+                raise Refusal("run_ended", "agent is no longer active", 409)
+            result = {
+                "ok": True, "agent": agent, "team": team, "model": info.get("model"),
+                "session": self.sessions[agent], "turn": self.turns[agent] + 1,
+                "no_web": bool(self.config.get("no_web")),
+            }
             if req.get("check_only"):
-                return {
-                    "ok": True,
-                    "agent": agent,
-                    "team": team,
-                    "model": info.get("model"),
-                    "turn": self.turns[agent],
-                    "no_web": no_web,
-                }
+                return result
 
             call_id = req.get("call_id")
             est = req.get("est_usd", 0.0)
@@ -713,22 +723,36 @@ class Runtime:
             if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
                 raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
 
-            if self.ended or self.agent_states.get(agent) not in ("waiting", "working"):
-                raise Refusal("run_ended", "agent is no longer active", 409)
-            self.budgets.place_hold(call_id, agent, team, float(est))
-            if not self.ended and self.agent_states.get(agent) != "removed":
-                self.agent_states[agent] = "working"
-                self.active_turns[agent] = max(self.active_turns.get(agent, 0), self.turns[agent] + 1)
-            return {
-                "ok": True,
-                "call_id": call_id,
-                "agent": agent,
-                "team": team,
-                "model": info.get("model"),
-                "turn": self.turns[agent],
-                "est_usd": float(est),
-                "no_web": no_web,
-            }
+            if (self.log.find_key("proxy", "budget.charge", f"#charge:{call_id}")
+                    or self.log.find_key("proxy", "budget.pause", f"#pause:{call_id}")):
+                raise Refusal("already_charged", "call_id already settled", 409)
+            self.budgets.place_hold(call_id, agent, team, float(est), session=result["session"], turn=result["turn"])
+            self.agent_states[agent] = "working"
+            self.active_turns[agent] = result["turn"]
+            return {**result, "call_id": call_id, "est_usd": float(est)}
+
+    def _call_origin(self, req: dict[str, Any], call_id: str, kind: str, key: str) -> dict[str, int]:
+        """A late settlement counts toward spend, but only its admitting turn can use it."""
+        agent = req.get("agent")
+        if previous := self.log.find_key("proxy", kind, key):
+            source = previous[0].body
+            if agent != source.get("agent"):
+                raise KeyMismatch("different agent for the same call")
+            return {k: source[k] for k in ("session", "turn") if k in source}
+        other = ("budget.pause", f"#pause:{call_id}") if kind == "budget.charge" else ("budget.charge", f"#charge:{call_id}")
+        if self.log.find_key("proxy", *other):
+            raise Refusal("already_settled", "call_id already settled", 409)
+        hold = self.budgets.holds.get(call_id)
+        if self.finalized or (self.ended and not hold):
+            raise Refusal("run_ended", "no pending call to settle", 409)
+        if hold and hold.agent != agent:
+            raise Refusal("hold_mismatch", "call belongs to another agent", 409)
+        session = hold.session if hold else self.sessions[agent]
+        turn = hold.turn if hold else self.turns[agent] + 1
+        # The proxy also carries this identity across an expired reservation.
+        if not hold and req.get("session") is not None and req.get("turn") is not None:
+            session, turn = req["session"], req["turn"]
+        return {"session": session, "turn": turn}
 
     def internal_charge(self, req: dict[str, Any]) -> dict[str, Any]:
         call_id = str(req.get("call_id") or "")
@@ -737,6 +761,8 @@ class Runtime:
             if not call_id or agent not in self.agents:
                 raise Refusal("bad_schema", "charge requires call_id and valid agent")
             team = self.agents[agent]["team"]
+            key = f"#charge:{call_id}"
+            origin = self._call_origin(req, call_id, "budget.charge", key)
             usage = dict(req.get("usage") or {})
             if req.get("tokens") is not None:
                 tokens = int(req["tokens"])
@@ -751,15 +777,19 @@ class Runtime:
             else:
                 usd = 0.0
 
+            axes = dict(req.get("axes") or {})
+            if tokens < 0 or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+                                 for v in (usd or 0.0, *axes.values())):
+                raise Refusal("bad_schema", "charges must be finite and non-negative")
             body: dict[str, Any] = {
-                "call_id": call_id, "agent": agent, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""),
+                **origin, "call_id": call_id, "agent": agent, "model": req.get("model", ""), "asked_model": req.get("asked_model", ""),
                 "usd": usd, "unpriced": unpriced, "tokens": tokens, "usage": usage, "scopes": list(scopes_for(agent, team)),
                 "aborted": bool(req.get("aborted", False)), "incomplete": bool(req.get("incomplete", False)),
-                "ms": req.get("ms", 0), "axes": dict(req.get("axes") or {}),
+                "ms": req.get("ms", 0), "axes": axes,
             }
             if "subscription" in req:
                 body["subscription"] = bool(req["subscription"])
-            ev = self.append("proxy", "budget.charge", body, key=f"#charge:{call_id}", team=team)
+            ev = self.append("proxy", "budget.charge", body, key=key, team=team)
             if self.ended and self._service_loop is None and not self.budgets.holds:
                 self.finalize()
             return {"ok": True, "seq": ev.seq, "call_id": call_id, "usd": usd, "unpriced": unpriced, "tokens": tokens}
@@ -768,19 +798,28 @@ class Runtime:
         agent = req.get("agent")
         until_wall = float(req["until_wall"]) if req.get("until_wall") is not None else time.time() + float(req.get("seconds", 30.0))
         with self.lock:
+            call_id = req.get("release_call_id")
+            if (agent is not None and agent not in self.agents) or (call_id and not agent) or not math.isfinite(until_wall):
+                raise Refusal("bad_schema", "invalid pause")
             team = self.agents[agent]["team"] if agent in self.agents else None
+            key = f"#pause:{call_id}" if call_id else req.get("key")
+            origin = self._call_origin(req, call_id, "budget.pause", key) if call_id else {}
+            if not call_id and self.ended:
+                raise Refusal("run_ended", "cannot pause an ended run", 409)
             ev = self.append(
                 "proxy",
                 "budget.pause",
                 {
-                    "agent": agent,
+                    **origin, "agent": agent,
                     "until_wall": until_wall,
                     "reason": str(req.get("reason") or "upstream_pause"),
                     "release_call_id": req.get("release_call_id"),
                 },
-                key=req.get("key"),
+                key=key,
                 team=team,
             )
+            if self.ended and self._service_loop is None and not self.budgets.holds:
+                self.finalize()
             return {"ok": True, "seq": ev.seq, "agent": agent, "until_wall": until_wall}
 
     def charge_axis(
@@ -794,15 +833,21 @@ class Runtime:
     ) -> Event:
         with self.lock:
             team = self.agents[agent]["team"]
-            self.budgets.check(agent, team, axis, amount)
+            if type(amount) not in (float, int) or not math.isfinite(amount) or amount < 0:
+                raise Refusal("bad_schema", "invalid charge amount")
             body = {
                 "agent": agent,
                 "usd": 0.0,
                 "tokens": 0,
                 "axes": {axis: float(amount)},
                 "scopes": list(scopes_for(agent, team)),
-                **(detail or {}),
             }
+            if detail:
+                body["detail"] = detail
+            if not key or not self.log.find_key("core", "budget.charge", key):
+                if self.ended:
+                    raise Refusal("run_ended", "cannot admit a new charge", 409)
+                self.budgets.check(agent, team, axis, amount)
             return self.append("core", "budget.charge", body, key=key, team=team)
 
     def _check_winddown(self, now: float) -> None:
@@ -832,6 +877,7 @@ class Runtime:
         if self.read_only:
             raise PermissionError("runtime is read-only")
         with self.lock:
+            self.budgets.sweep_holds()
             now = round(time.time(), 3)
             ev = self.append("core", "sys.tick", {"n": self.tick + 1, "wall": now}, key=f"#tick:{self.tick + 1}")
             if not self.ended:
@@ -855,6 +901,8 @@ class Runtime:
                 "reason": self.end_reason or reason or "shutdown",
                 "spent": self.budgets.totals(),
                 "unsettled_calls": len(self.budgets.holds),
+                "unpriced": self.budgets.unpriced["run"],
+                "incomplete": self.budgets.incomplete,
                 "service_errors": list(self.service_errors),
             }, key="#end")
 
@@ -887,7 +935,8 @@ class Runtime:
                 "finalized": self.finalized,
                 "failed": self.failed,
                 "service_errors": list(self.service_errors),
-                "unsettled_calls": self.unsettled_calls,
+                "unsettled_calls": self.unsettled_calls if self.finalized else len(self.budgets.holds),
+                "incomplete": self.budgets.incomplete,
                 "worker_exits": dict(self.worker_exits),
                 "last_seq": self.log.last_seq(),
                 "spent": self.budgets.totals(),

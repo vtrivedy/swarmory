@@ -454,8 +454,6 @@ class AgentWorker:
         pending_turn: int | None = None
         pending_prompt = ""
         budget_blocked = False
-        blocked_snap: dict[str, Any] | None = None
-        last_budget: dict[str, Any] | None = None
 
         stop_hb = threading.Event()
 
@@ -475,47 +473,29 @@ class AgentWorker:
                 self.client.heartbeat({"turn": 0})
             while self.left() > 0:
                 if pending_turn is None:
-                    poll_wait = 0.0 if (not budget_blocked and not self.started() and not wait_poll) else min(25.0, max(0.1, self.left()))
+                    poll_wait = 0.0 if ((budget_blocked or not self.started()) and not wait_poll) else min(25.0, max(0.1, self.left()))
                     res = self.client.deliver(wait=poll_wait)
                     st = res.get("status")
                     if st in ("ended", "removed"):
                         break
                     if st == "budget_spent":
-                        self.nap(min(5.0, self.left()))
+                        wait_poll = True
                         continue
                     if st == "paused":
                         self.nap(self._pause_wait(res.get("wait_s"), pauses))
                         pauses += 1
                         continue
-                    resumed_from_budget = False
-                    if budget_blocked:
-                        cur_budget = res.get("budget")
-                        # Only wake once budget limits actually changed (or server lacks budget snapshot & returned ok).
-                        budget_raised = (
-                            (blocked_snap is not None and cur_budget is not None and cur_budget != blocked_snap)
-                            or (blocked_snap is None and st == "ok")
-                        )
-                        if not (st == "ok" and budget_raised):
-                            if st == "ok":
-                                if non_self := [ev for ev in (res.get("events") or ()) if ev.get("by") != self.agent]:
-                                    deferred_events = (deferred_events + non_self)[-50:]
-                            continue
-                        budget_blocked, blocked_snap, last_budget, resumed_from_budget = False, None, cur_budget, True
-                    else:
-                        if "budget" in res:
-                            last_budget = res.get("budget")
-                        if st != "ok":
-                            wait_poll = st == "wait"
-                            continue
-
-                    wait_poll = False
+                    if st != "ok":
+                        wait_poll = True
+                        continue
+                    resumed_from_budget, budget_blocked, wait_poll = budget_blocked, False, False
                     evs = list(res.get("events") or [])
                     if not self.started():
                         pending_prompt = self._build_first_prompt(format_events(evs), extra)
                     elif resumed_from_budget:
                         ev_text = format_events(deferred_events + evs)
                         deferred_events = []
-                        pending_prompt = ev_text or "Budget raised. Continue your work."
+                        pending_prompt = ev_text or "Budget available. Continue your work."
                     else:
                         non_self = [ev for ev in evs if ev.get("by") != self.agent]
                         has_waking = bool(res.get("wake", True)) and bool(non_self)
@@ -552,14 +532,10 @@ class AgentWorker:
                 if est in ("ended", "removed"):
                     break
                 if est == "budget_spent" or budget_hit:
-                    self._log_diag(f"turn={pending_turn} budget_spent; waiting for budget raise")
-                    blocked_snap, budget_blocked, pending_turn = last_budget, True, None
-                    if blocked_snap is None:
-                        with contextlib.suppress(Exception):
-                            probe = self.client.deliver(wait=0.0)
-                            if probe.get("status") in ("ended", "removed"):
-                                return
-                            blocked_snap = probe.get("budget")
+                    self._log_diag(f"turn={pending_turn} waiting for available budget")
+                    if est == "budget_spent":
+                        self._turn_counter -= 1  # No turn was committed. Resume with the same number.
+                    budget_blocked, pending_turn = True, None
                     continue
                 if est == "paused" or transient:
                     self.nap(self._pause_wait(end.get("wait_s"), pauses))

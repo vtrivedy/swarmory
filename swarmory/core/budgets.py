@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
+import math
 import time
 from typing import Any
 
@@ -24,6 +26,16 @@ def scopes_for(agent: str, team: str) -> tuple[str, str, str]:
     return ("run", f"team/{team}", f"agent/{agent}")
 
 
+@dataclass(frozen=True, slots=True)
+class Hold:
+    agent: str
+    scopes: tuple[str, ...]
+    usd: float
+    expires: float
+    session: int
+    turn: int
+
+
 class Budgets:
     """Tracks multi-axis limits, in-flight USD holds, spend totals, and outage pauses."""
 
@@ -39,12 +51,13 @@ class Budgets:
         self.max_inflight = int(max_inflight)
         self.axes: set[str] = {"usd", "tokens"}
         self.spent: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-        self.holds: dict[str, tuple[str, tuple[str, ...], float, float]] = {}
+        self.holds: dict[str, Hold] = {}
+        self.declined: dict[str, float] = {}
         self.held_by_scope: dict[str, float] = defaultdict(float)
         self.inflight_by_agent: dict[str, int] = defaultdict(int)
         self.pauses: dict[str | None, float] = {}
-        self.answered_seq: dict[str, int] = {}
-        self.paused_seq: dict[str | None, int] = {}
+        self.answered: set[str] = set()
+        self.incomplete = 0
         self.unpriced: dict[str, int] = defaultdict(int)
 
     def register_axis(self, axis: str) -> None:
@@ -58,7 +71,7 @@ class Budgets:
 
     def sweep_holds(self, now: float | None = None) -> int:
         cutoff = time.monotonic() if now is None else now
-        expired = [call_id for call_id, hold in self.holds.items() if hold[3] <= cutoff]
+        expired = [call_id for call_id, hold in self.holds.items() if hold.expires <= cutoff]
         for call_id in expired:
             self.release_hold(call_id)
         return len(expired)
@@ -71,37 +84,65 @@ class Budgets:
         est_usd: float,
         *,
         now: float | None = None,
-    ) -> None:
+        session: int = 1,
+        turn: int = 1,
+    ) -> Hold:
         t = time.monotonic() if now is None else now
         self.sweep_holds(t)
-        if call_id in self.holds:
-            return
+        scopes = scopes_for(agent, team)
+        hold = Hold(agent, scopes, est_usd, t + self.hold_ttl, session, turn)
+        if old := self.holds.get(call_id):
+            if old != Hold(agent, scopes, est_usd, old.expires, session, turn):
+                raise Refusal("hold_mismatch", "call_id already reserved for another request", 409)
+            return old
         if self.inflight_by_agent[agent] >= self.max_inflight:
             raise Refusal("too_many_inflight", f"{agent} has too many concurrent calls", 429)
-        self.check(agent, team, "usd", est_usd)
-        scopes = scopes_for(agent, team)
-        self.holds[call_id] = (agent, scopes, est_usd, t + self.hold_ttl)
+        try:
+            self.check(agent, team, "tokens")
+            self.check(agent, team, "usd", est_usd)
+        except OverBudget:
+            self.declined[agent] = est_usd
+            raise
+        self.declined.pop(agent, None)
+        self.holds[call_id] = hold
         self.inflight_by_agent[agent] += 1
         for scope in scopes:
             self.held_by_scope[scope] += est_usd
+        return hold
 
     def release_hold(self, call_id: str | None) -> float:
-        if not call_id or call_id not in self.holds:
+        if not call_id or not (hold := self.holds.pop(call_id, None)):
             return 0.0
-        agent, scopes, est, _ = self.holds.pop(call_id)
-        self.inflight_by_agent[agent] = max(0, self.inflight_by_agent[agent] - 1)
-        for scope in scopes:
-            self.held_by_scope[scope] = max(0.0, self.held_by_scope[scope] - est)
-        return est
+        self.inflight_by_agent[hold.agent] -= 1
+        for scope in hold.scopes:
+            self.held_by_scope[scope] = max(0.0, self.held_by_scope[scope] - hold.usd)
+        return hold.usd
 
     def check(self, agent: str, team: str, axis: str, amt: float = 0.0) -> None:
+        if type(amt) not in (float, int) or not math.isfinite(amt) or amt < 0:
+            raise Refusal("bad_schema", "amount must be finite and non-negative")
         for scope in scopes_for(agent, team):
             limit = self.limits.get(scope, {}).get(axis)
             if limit is None:
                 continue
             held = self.held_by_scope[scope] if axis == "usd" else 0.0
-            if self.spent[scope][axis] + held + amt > limit:
+            used = self.spent[scope][axis] + held
+            if used >= limit or used + amt > limit:
                 raise OverBudget(scope, axis, limit)
+
+    def blocked(self, agent: str, team: str) -> str | None:
+        """Re-evaluate the actual declined request as reservations and limits change."""
+        self.sweep_holds()
+        estimate = self.declined.get(agent, 0.0)
+        try:
+            self.check(agent, team, "tokens")
+            self.check(agent, team, "usd", estimate)
+        except OverBudget as exc:
+            spent = self.spent[exc.scope][exc.axis]
+            if exc.axis == "usd" and spent < exc.limit and spent + estimate <= exc.limit:
+                return "reserved"
+            return "limit"
+        return None
 
     def charge(self, scopes: tuple[str, ...] | list[str], amounts: dict[str, float]) -> None:
         for axis, amount in amounts.items():
@@ -111,7 +152,7 @@ class Budgets:
             for scope in scopes:
                 self.spent[scope][axis] += float(amount)
 
-    def apply(self, ev: Event) -> None:
+    def apply(self, ev: Event, *, current_turn: bool = True) -> None:
         body = ev.body
         if ev.kind == "budget.charge":
             self.release_hold(body.get("call_id"))
@@ -139,16 +180,19 @@ class Budgets:
 
             self.charge(scopes, amounts)
             agent = body.get("agent")
-            if not body.get("incomplete") and amounts["tokens"] > 0 and agent:
-                self.answered_seq[agent] = ev.seq
+            if body.get("incomplete"):
+                self.incomplete += 1
+            elif current_turn and amounts["tokens"] > 0 and agent and body.get("call_id"):
+                self.answered.add(agent)
                 self.pauses.pop(agent, None)
 
         elif ev.kind == "budget.pause":
             self.release_hold(body.get("release_call_id"))
+            if not current_turn:
+                return
             agent = body.get("agent")
             until_wall = float(body.get("until_wall", 0.0))
             self.pauses[agent] = max(self.pauses.get(agent, 0.0), until_wall)
-            self.paused_seq[agent] = ev.seq
 
     def paused_wait(self, agent: str | None = None, now: float | None = None) -> float:
         current = time.time() if now is None else now
@@ -166,14 +210,6 @@ class Budgets:
 
     def spent_of(self, scope: str, axis: str = "usd") -> float:
         return round(self.spent[scope][axis], 6)
-
-    def is_over(self, agent: str, team: str) -> bool:
-        for scope in scopes_for(agent, team):
-            for axis, limit in self.limits.get(scope, {}).items():
-                held = self.held_by_scope[scope] if axis == "usd" else 0.0
-                if self.spent[scope][axis] + held >= limit:
-                    return True
-        return False
 
     def totals(self) -> dict[str, float]:
         return {ax: round(self.spent["run"][ax], 6) for ax in sorted(self.axes)}

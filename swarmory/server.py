@@ -214,28 +214,21 @@ def create_app(
         ev = runtime.act(srt.auth_agent(req)["name"], raw)
         return JSONResponse({**ev.to_dict(include_meta=False), "woke_count": runtime.woke_count(ev.seq)})
 
-    def _agent_budget_limits(agent: str, tm: str) -> dict[str, dict[str, float]]:
-        scopes = ("run", f"team/{tm}", f"agent/{agent}")
-        return {s: {k: float(v) for k, v in sorted(lims.items())} for s in scopes if (lims := runtime.budgets.limits.get(s))}
-
     async def handle_deliver(req: Request) -> Response:
         info = srt.auth_agent(req)
         agent, tm = info["name"], info["team"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
-        topics, deadline, was_budget_spent, was_wait = ("all", f"team:{tm}", f"agent:{agent}"), time.monotonic() + wait, False, False
-        start_budget = _agent_budget_limits(agent, tm)
+        topics = ("all", f"team:{tm}", f"agent:{agent}")
+        deadline, blocked = time.monotonic() + wait, False
         while True:
             evs = srt.hub.capture(topics, agent)
             left = deadline - time.monotonic()
             srt.auth_agent(req)  # A session may have changed during the long poll.
             res = runtime.deliver(agent, after=after, limit=limit, wake_only=(wait > 0))
-            cur_budget = _agent_budget_limits(agent, tm)
-            budget_changed = cur_budget != start_budget
-            if (res["events"] and (res.get("wake", True) or res.get("has_more"))) or res["status"] in ("ended", "paused", "removed") or ((was_budget_spent or was_wait) and res["status"] == "ok") or budget_changed or wait <= 0 or left <= 0:
-                res["budget"] = cur_budget
+            ready = res["events"] and (res.get("wake", True) or res.get("has_more"))
+            if ready or res["status"] in ("ended", "paused", "removed") or (blocked and res["status"] == "ok") or left <= 0:
                 return JSONResponse(res)
-            was_budget_spent = was_budget_spent or (res["status"] == "budget_spent")
-            was_wait = was_wait or (res["status"] == "wait")
+            blocked = blocked or res["status"] in ("budget_spent", "wait")
             tasks = [asyncio.create_task(e.wait()) for e in evs]
             try:
                 await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)

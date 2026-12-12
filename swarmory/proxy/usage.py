@@ -62,6 +62,17 @@ FALLBACK_PRICES: dict[str, dict[str, float]] = {
     "gpt-6-astra": _price_entry(2.5, 15.0, 0.25),
     "gpt-6.1-sol": _price_entry(2.0, 10.0, 0.2),
     "gpt-6.2-astra": _price_entry(2.5, 15.0, 0.25),
+    # https://developers.openai.com/api/docs/models/gpt-6.3-astra (standard text)
+    "gpt-6.3-astra": {
+        **_price_entry(8, 40, 0.4),
+        "cache_creation_input_token_cost": 10e-6,
+        "cache_creation_input_token_cost_above_1hr": 20e-6,
+        "input_cost_per_token_above_272k_tokens": 16e-6,
+        "output_cost_per_token_above_272k_tokens": 60e-6,
+        "cache_read_input_token_cost_above_272k_tokens": 0.8e-6,
+        "cache_creation_input_token_cost_above_272k_tokens": 20e-6,
+        "cache_creation_input_token_cost_above_1hr_above_272k_tokens": 40e-6,
+    },
     "gpt-4.1": _price_entry(2.0, 8.0, 0.5),
     "o3": _price_entry(2.0, 8.0, 0.5),
     "o4-mini": _price_entry(1.1, 4.4, 0.275),

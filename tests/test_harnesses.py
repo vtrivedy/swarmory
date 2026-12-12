@@ -350,9 +350,9 @@ def test_worker_smart_resume_outage_pause_401_and_budget_402(tmp_path: Path):
         assert call_num == 4 and set_aside_calls == [] and w4.started() is True
 
     bc = _FakeClient([
-        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.02}}},
-        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.02}}},
-        {"status": "ok", "events": [], "budget": {"run": {"usd": 0.35}}},
+        {"status": "ok", "events": []},
+        {"status": "budget_spent", "reason": "reserved"},
+        {"status": "ok", "events": []},
         {"status": "ended"},
     ])
     bdir = tmp_path / "agent-budget"

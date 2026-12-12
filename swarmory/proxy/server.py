@@ -133,6 +133,7 @@ class _CallCtx:
     call_id: str
     agent: str
     team: str | None
+    session: int | None
     turn: int | None
     hold_model: str
     prices: dict[str, dict[str, Any]]
@@ -522,7 +523,8 @@ class ProxyServer:
             run_id=run_id, meter=meter, route=route, signed=signed, use_sub=use_sub, agent_count=agent_count, max_oauth_agents=max_oauth,
             method=request.method, subpath=subpath, clean_q=clean_q, base_headers=base_headers,
             out_body=(json.dumps(req, ensure_ascii=False).encode("utf-8") if mutated else body), req_dict=req, call_id=call_id,
-            agent=agent, team=hold.get("team") or (agent_info or {}).get("team"), turn=hold.get("turn"), hold_model=hold_model, prices=prices,
+            agent=agent, team=hold.get("team") or (agent_info or {}).get("team"), session=hold.get("session"), turn=hold.get("turn"),
+            hold_model=hold_model, prices=prices,
         )
         return await self._forward_upstream(ctx)
 
@@ -562,6 +564,7 @@ class ProxyServer:
             st.streaks.pop(ctx.agent, None)
         payload = {
             "call_id": ctx.call_id, "agent": ctx.agent, "model": resp_model, "asked_model": ctx.hold_model, "usd": usd,
+            "session": ctx.session, "turn": ctx.turn,
             "unpriced": unpriced, "subscription": ctx.use_sub, "tokens": toks, "usage": used,
             "aborted": False, "incomplete": incomplete, "status": status, "ms": int((self._monotonic() - t0) * 1000),
         }
