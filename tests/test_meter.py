@@ -108,6 +108,24 @@ def test_astra_standard_and_long_context_estimates():
     assert price_usage(rates, "gpt-6.3-astra", {"input": 272000, "cached": 1, "output": 1}) == pytest.approx(4.3520608)
 
 
+def test_authorized_hold_knows_the_current_roster_and_configured_price(tmp_path):
+    cfg = {"agents": [{"name": "alice", "harness": "codex", "model": "openai/gpt-6.3-astra",
+                       "private_prompt": "never needed by the proxy"}],
+           "prices": {"openai/gpt-6.3-astra": {"input_cost_per_token": 0.01, "output_cost_per_token": 0.02}}}
+    with Runtime(tmp_path, cfg, SEC) as rt:
+        boot = rt.internal_boot()
+        assert "agents" not in boot
+        rates = load_pricing_catalog(boot["prices"])
+        assert price_usage(rates, "gpt-6.3-astra", {"input": 1}) == 0.01
+        assert price_usage(rates, "openai/gpt-6.3-astra", {"input": 1}) == 0.01
+        before = reserve(rt, "alice", "one", 0.1)
+        assert before["harness"] == "codex" and before["harness_count"] == 1
+        rt.op({"action": "add", "agent": {"name": "bob", "harness": "codex", "model": "gpt-5.4"}, "key": "add"})
+        assert reserve(rt, "alice", "two", 0.1)["harness_count"] == 2
+        rt.op({"action": "remove", "agent": "bob", "key": "remove"})
+        assert reserve(rt, "alice", "three", 0.1)["harness_count"] == 1
+
+
 def test_subscription_usage_is_a_budget_estimate_in_live_and_offline_reports(tmp_path):
     from swarmory.reader import build_status_report, format_usage
 

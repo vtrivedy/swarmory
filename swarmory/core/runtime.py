@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from swarmory.models import model_provider
+from swarmory.models import is_model_snapshot, model_provider
 
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
@@ -696,8 +696,6 @@ class Runtime:
             return {
                 "run_id": self.config.get("run_id") or self.folder.name,
                 "config_hash": self.config.get("config_hash", ""),
-                "agents": list(self.agents.values()),
-                "teams": sorted(self.teams),
                 "prices": self.config.get("prices") or {},
                 "no_web": bool(self.config.get("no_web", False)),
                 "limits": self.config.get("limits") or {},
@@ -709,8 +707,11 @@ class Runtime:
             agent, team = info["name"], info["team"]
             if self.ended or self.agent_states.get(agent) not in ("waiting", "working"):
                 raise Refusal("run_ended", "agent is no longer active", 409)
+            harness = info.get("harness")
             result = {
                 "ok": True, "agent": agent, "team": team, "model": info.get("model"),
+                "harness": harness,
+                "harness_count": sum(1 for n, a in self.agents.items() if self.sessions[n] and a.get("harness") == harness),
                 "session": self.sessions[agent], "turn": self.turns[agent] + 1,
                 "no_web": bool(self.config.get("no_web")),
             }
@@ -723,7 +724,7 @@ class Runtime:
                 raise Refusal("bad_schema", "hold requires call_id and finite non-negative est_usd")
             if scope is None and (model := info.get("model")) and (asked := req.get("model")):
                 provider = model_provider(model)
-                if ((model != asked and (not provider or model_provider(asked) != provider))
+                if ((not is_model_snapshot(asked, model) and (not provider or model_provider(asked) != provider))
                         or (provider and req.get("provider", provider) != provider)):
                     raise Refusal("model_mismatch", f"agent {agent} may only call the provider for {model}", 403)
 

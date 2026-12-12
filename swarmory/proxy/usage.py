@@ -97,6 +97,9 @@ def merge_pricing_tables(
         if (not isinstance(v, dict) or not {"input_cost_per_token", "output_cost_per_token"} <= v.keys()
                 or any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in v.values())):
             raise ValueError(f"prices.{k} needs finite non-negative input_cost_per_token and output_cost_per_token rates")
+        # Requests carry the bare model even when the roster and price override
+        # use a qualified name. Resolve the override once for both paths.
+        k = strip_provider(k)
         entry = dict(v)
         if "web_search_cost_per_request" not in entry and isinstance(prev := out.get(k), dict):
             if (ws := _num(prev.get("web_search_cost_per_request"))) is not None:

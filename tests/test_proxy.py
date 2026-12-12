@@ -92,7 +92,7 @@ class FakeInternal:
         if req.url.path == "/internal/boot":
             self.boot_calls += 1
             return httpx.Response(200, json={
-                "run_id": self.run_id, "config_hash": "cfg", "agents": self.agents, "teams": ["t1"],
+                "run_id": self.run_id, "config_hash": "cfg",
                 "prices": self.prices, "no_web": self.no_web, "limits": self.limits,
             })
         b = json.loads(req.content)
@@ -109,6 +109,8 @@ class FakeInternal:
             self.hold_log.append(b)
             return httpx.Response(200, json={
                 "ok": True, "call_id": call_id, "agent": agent, "team": info.get("team"),
+                "harness": info.get("harness"),
+                "harness_count": sum(a.get("harness") == info.get("harness") for a in self.agents),
                 "model": info.get("model"), "turn": self.turns[agent], "est_usd": b.get("est_usd", 0.0),
             })
         if req.url.path == "/internal/charge":
@@ -633,7 +635,7 @@ async def test_responses_compact_gemini_model_get_job_token_and_pause_clear(tmp_
 
 
 @pytest.mark.asyncio
-async def test_dynamic_op_add_refreshes_boot_before_hold_and_enforces_oauth_cap():
+async def test_live_holds_route_credentials_and_bound_the_current_roster():
     seen_hdrs: list[dict[str, str]] = []
 
     def upstream(req: httpx.Request) -> httpx.Response:
@@ -649,20 +651,23 @@ async def test_dynamic_op_add_refreshes_boot_before_hold_and_enforces_oauth_cap(
             assert r0.status_code == 200 and seen_hdrs[-1]["authorization"] == "Bearer sk-ant-oat01-live" and internal.charges[-1]["subscription"] is True
             assert internal.boot_calls == 1
 
-            # Dynamically add an 11th agent with harness=None: boot_cache MUST refresh BEFORE hold
-            # so hold receives the canonical model ("anthropic/claude-sonnet-4-6") and harness=None uses API key.
+            # A raw command and a subscribed worker can use the same model.
             internal.agents.append({"name": "dyn-raw", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": None})
             r_raw = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-raw.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_raw.status_code == 200 and seen_hdrs[-1].get("x-api-key") == "sk-ant-api" and "authorization" not in seen_hdrs[-1]
-            assert internal.boot_calls == 2
-            assert internal.hold_log[-1]["model"] == "anthropic/claude-sonnet-4-6"
+            assert internal.hold_log[-1]["model"] == "claude-sonnet-4-6"
             assert internal.charges[-1]["subscription"] is False and internal.charges[-1]["asked_model"] == "anthropic/claude-sonnet-4-6"
 
-            # Dynamically add an OAuth agent pushing agent_count > 10: refreshed boot_cache enforces MAX_OAUTH_AGENTS.
+            # The cap applies immediately, including to an existing worker.
             internal.agents.append({"name": "dyn-cc", "team": "t1", "model": "anthropic/claude-sonnet-4-6", "harness": "claude-code"})
             r_cap = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-cc.1.sig"}, json={"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]})
             assert r_cap.status_code == 403 and "<= 10" in r_cap.text
-            assert internal.boot_calls == 3 and internal.hold_log[-1]["model"] == "anthropic/claude-sonnet-4-6"
+            r_prior = await c.post("/anthropic/v1/messages", headers={"x-api-key": "a0.1.sig"}, json={"model": "claude-sonnet-4-6"})
+            assert r_prior.status_code == 403 and len(seen_hdrs) == 2
+            internal.agents.pop(1)
+            r_after = await c.post("/anthropic/v1/messages", headers={"x-api-key": "dyn-cc.1.sig"}, json={"model": "claude-sonnet-4-6"})
+            assert r_after.status_code == 200 and internal.charges[-1]["subscription"]
+            assert internal.boot_calls == 1 and not internal.holds
     finally:
         await proxy.aclose()
 

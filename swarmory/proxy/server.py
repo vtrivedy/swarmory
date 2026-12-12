@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route as StarletteRoute
 
 from swarmory.proxy.credentials import (
-    OAUTH_HARNESS_PROVIDER, OAUTH_HARNESSES, OAuthError, OAuthManager,
+    OAUTH_HARNESSES, OAuthError, OAuthManager,
     OAuthNonRefreshableError, OAuthRefreshError, Route, SignedRequest, resolve_route,
 )
 from swarmory.models import is_model_snapshot, strip_provider
@@ -201,17 +201,6 @@ def _strip_hosted_tools(protocol: str, body: dict[str, Any], headers: dict[str, 
     return mutated
 
 
-def _agent_info(boot: dict[str, Any], name: str) -> dict[str, Any] | None:
-    return next((a for a in (boot.get("agents") or ()) if isinstance(a, dict) and a.get("name") == name), None) if name else None
-
-
-def _oauth_agent_count(boot: dict[str, Any], route_name: str) -> int:
-    agents = boot.get("agents")
-    if not isinstance(agents, list):
-        return 1
-    return sum(1 for a in agents if isinstance(a, dict) and OAUTH_HARNESS_PROVIDER.get(str(a.get("harness") or "")) == route_name)
-
-
 async def _read_bounded(resp: httpx.Response, limit: int) -> bytes:
     buf = bytearray()
     try:
@@ -361,18 +350,6 @@ class ProxyServer:
         payload = {"agent": agent, "reason": reason, "seconds": round(wait_s, 3), "until_wall": round(self._clock() + wait_s, 3), "release_call_id": call_id}
         return await self._retry_meter(meter.pause, payload, self.pause_retries) is not None
 
-    def _canonical_model(self, boot: dict[str, Any], agent: str, route_name: str, asked: str) -> str:
-        if (info := _agent_info(boot, agent)) and (cfg := info.get("model")):
-            if cfg in (asked, f"{route_name}/{asked}", f"gemini/{asked}") or is_model_snapshot(asked, cfg):
-                return str(cfg)
-        return asked
-
-    def _uses_sub(self, agent_info: dict[str, Any] | None) -> bool:
-        return bool(self.subscription and agent_info and agent_info.get("harness") in OAUTH_HARNESSES)
-
-    def _is_self_hosted(self, route: Route, *, use_sub: bool) -> bool:
-        return False if (use_sub and route.login_var) else (bool(route.self_hosted) or (route.protocol == "openai" and bool(self.upstream_proxy)))
-
     async def _sign_or_error(
         self, route: Route, *, meter: Meter, run_id: str, call_id: str, agent: str, model: str,
         use_sub: bool, agent_count: int, max_oauth_agents: int | None = None,
@@ -448,16 +425,6 @@ class ProxyServer:
             with (self.record_llm_dir / f"{safe}.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(line)
 
-    async def _refresh_agent_boot(self, run_id: str, agent: str, boot: dict[str, Any], prices: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any] | None]:
-        info = _agent_info(boot, agent)
-        if agent and info is None:
-            with contextlib.suppress(Exception):
-                boot = await self.boot_run(run_id)
-                if st := self._get_run_state(run_id):
-                    prices = st.prices
-                info = _agent_info(boot, agent)
-        return boot, prices, info
-
     async def handle(self, request: Request) -> Response:
         run_id = (request.headers.get("x-swarmory-run") or self.default_run or "").strip()
         if (meter := self._get_meter(run_id)) is None:
@@ -480,19 +447,16 @@ class ProxyServer:
         if not (asked := (req.get("model") if isinstance(req.get("model"), str) else "") or (path_model or "")):
             return JSONResponse(route.error_body(400, "model is required"), status_code=400)
 
-        agent_hint = token.rsplit(".", 2)[0] if "." in token else ""
-        # Refresh boot_cache BEFORE hold if a dynamically added agent (op.add) is missing.
-        boot, prices, hint_info = await self._refresh_agent_boot(run_id, agent_hint, boot, prices)
-        hold_model, call_id = self._canonical_model(boot, agent_hint, route.name, asked), f"c-{secrets.token_hex(8)}"
+        call_id = f"c-{secrets.token_hex(8)}"
         u, n = st.avg_usd
-        self_hosted = self._is_self_hosted(route, use_sub=self._uses_sub(hint_info))
-        est = estimate_usd(prices, hold_model, len(body), (u / n) if n else 0.0, self_hosted=self_hosted)
+        self_hosted = route.self_hosted or (route.protocol == "openai" and bool(self.upstream_proxy))
+        est = estimate_usd(prices, asked, len(body), (u / n) if n else 0.0, self_hosted=self_hosted)
 
         # Authenticate token & reserve hold BEFORE touching OAuth or pausing agents.
         try:
             code, hold = await meter.hold({
-                "token": token, "call_id": call_id, "est_usd": est, "model": hold_model,
-                "priced": self_hosted or lookup_price(prices, hold_model) is not None,
+                "token": token, "call_id": call_id, "est_usd": est, "model": asked,
+                "priced": self_hosted or lookup_price(prices, asked) is not None,
                 "provider": route.name,
             })
         except (httpx.HTTPError, OSError, sqlite3.Error) as exc:
@@ -503,11 +467,17 @@ class ProxyServer:
                 return JSONResponse(route.error_body(402, msg, error_type="budget_exceeded"), status_code=402, headers={"X-Swarmory-Reason": "budget_exceeded"})
             return JSONResponse(route.error_body(code, msg), status_code=code)
 
-        agent = str(hold.get("agent") or agent_hint)
-        boot, prices, agent_info = await self._refresh_agent_boot(run_id, agent, boot, prices)
-        agent_count = _oauth_agent_count(boot, route.name)
-        max_oauth = (boot.get("limits") if isinstance(boot.get("limits"), dict) else {}).get("max_oauth_agents")
-        use_sub, hold_model = self._uses_sub(agent_info), self._canonical_model(boot, agent, route.name, asked)
+        # The authenticated hold owns session identity and the current roster.
+        # A cached boot snapshot cannot select billing for a newly added agent.
+        agent = hold["agent"]
+        if self.subscription and ("harness" not in hold or "harness_count" not in hold):
+            await self._post_aborted(meter, run_id=run_id, call_id=call_id, agent=agent, model=asked, status=503)
+            return JSONResponse(route.error_body(503, "missing billing context in hold"), status_code=503)
+        use_sub = self.subscription and hold.get("harness") in OAUTH_HARNESSES
+        agent_count = hold.get("harness_count", 1)
+        max_oauth = (boot.get("limits") or {}).get("max_oauth_agents")
+        configured = hold.get("model")
+        hold_model = configured if configured and is_model_snapshot(asked, configured) else asked
 
         signed, sign_err = await self._sign_or_error(
             route, meter=meter, run_id=run_id, call_id=call_id, agent=agent, model=hold_model,
@@ -535,7 +505,7 @@ class ProxyServer:
             run_id=run_id, meter=meter, route=route, signed=signed, use_sub=use_sub, agent_count=agent_count, max_oauth_agents=max_oauth,
             method=request.method, subpath=subpath, clean_q=clean_q, base_headers=base_headers,
             out_body=(json.dumps(req, ensure_ascii=False).encode("utf-8") if mutated else body), req_dict=req, call_id=call_id,
-            agent=agent, team=hold.get("team") or (agent_info or {}).get("team"), session=hold.get("session"), turn=hold.get("turn"),
+            agent=agent, team=hold.get("team"), session=hold.get("session"), turn=hold.get("turn"),
             hold_model=hold_model, prices=prices,
         )
         return await self._forward_upstream(ctx)
