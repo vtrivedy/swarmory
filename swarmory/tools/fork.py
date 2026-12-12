@@ -80,7 +80,7 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
             if has_routes:
                 last = dst_conn.execute("SELECT MAX(seq) FROM event_routes WHERE root <= ?", (requested,)).fetchone()[0]
                 at_seq = max(requested, last or 0)
-            dst_conn.execute("DELETE FROM events WHERE seq > ? OR kind = 'sys.end'", (int(at_seq),))
+            dst_conn.execute("DELETE FROM events WHERE seq > ? OR kind IN ('sys.end','sys.stopping','op.stop')", (int(at_seq),))
             if has_routes:
                 dst_conn.execute("DELETE FROM event_routes WHERE seq NOT IN (SELECT seq FROM events)")
             dst_conn.execute(

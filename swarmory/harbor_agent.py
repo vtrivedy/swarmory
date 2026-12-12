@@ -127,7 +127,7 @@ def build_local_swarm_toml(
     else:
         lines += [
             "[workspace]",
-            'mode = "none"',
+            'mode = "shared"',
             "",
         ]
 

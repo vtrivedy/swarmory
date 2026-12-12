@@ -165,7 +165,7 @@ class AgentWorker:
         self.workspace_mode = raw_ws if raw_ws in ("git", "shared", "none") else "none"
         self.has_git = self.workspace_mode == "git"
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
-        raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip()
+        raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip() if self.workspace_mode != "none" else ""
         self.in_place_work = bool(raw_workdir)
         self.work = Path(raw_workdir) if raw_workdir else (self.dir / "work")
         self.sessions, self.resumable = self.dir / "sessions", self.dir / "resumable"
@@ -191,7 +191,7 @@ class AgentWorker:
         self.heartbeat_interval, self.trace_flush_interval, self.retry_base_s = float(heartbeat_interval), float(trace_flush_interval), float(retry_base_s)
         self.check_model = (self.harness.name != "mock") if check_model is None else bool(check_model)
         self.running: subprocess.Popen[Any] | None = None
-        self._turn_counter = 0
+        self._turn_counter = int(self.env.get("SWARMORY_LAST_TURN", "0"))
 
     def left(self) -> float:
         return self.deadline - time.time()
@@ -549,6 +549,8 @@ class AgentWorker:
                     end = self.client.turn_end(pending_turn, status=turn_status, check_model=self.check_model)
                     est = end.get("status", "ok")
 
+                if est in ("ended", "removed"):
+                    break
                 if est == "budget_spent" or budget_hit:
                     self._log_diag(f"turn={pending_turn} budget_spent; waiting for budget raise")
                     blocked_snap, budget_blocked, pending_turn = last_budget, True, None
@@ -570,6 +572,9 @@ class AgentWorker:
                     pending_turn = None
                     continue
 
+                if est == "ok":
+                    self._turn_counter += 1
+                    pending_turn = self._turn_counter
                 fails += 1
                 self.nap(min(self.retry_base_s, self.left()))
                 if fails >= 2:

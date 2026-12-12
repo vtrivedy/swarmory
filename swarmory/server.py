@@ -78,7 +78,8 @@ class ServerRuntime:
         self.traces_dir = self.folder / "traces"
         self.traces = TraceStore(self.traces_dir)
         self.viewer = ViewerState(runtime=runtime, traces=self.traces)
-        self._stopped_exts, self._stop_done, self._stop_tasks = False, False, []
+        self._services: list[Any] = []
+        self._stop_done = False
         self._prev_on_commit = runtime._on_commit
         runtime._on_commit = self._on_commit
 
@@ -109,30 +110,28 @@ class ServerRuntime:
             res = self.op_callback(ev)
             if inspect.isawaitable(res):
                 await res
-        if body.get("action") == "stop":
-            self._stop_tasks.append(asyncio.create_task(self.stop_extensions(str(body.get("reason", "operator")))))
         return ev
 
+    async def start_extensions(self) -> None:
+        for service in (self.rt.workspace, *self.rt.exts.list):
+            if fn := getattr(service, "on_start", None):
+                await fn(self)
+            self._services.append(service)
+
     async def stop_extensions(self, reason: str) -> None:
-        if self._stopped_exts:
-            return
-        self._stopped_exts = True
         self.hub.wake_all()
-        try:
-            await self.rt.flush_commits()
-            for ext in reversed(self.rt.exts.list):
-                if fn := getattr(ext, "on_stop", None):
-                    try:
-                        await fn(self, reason)
-                    except Exception:
-                        logger.exception("extension %s on_stop failed", getattr(ext, "name", ext))
-            if (ws := getattr(self.rt, "workspace", None)) is not None and (fn := getattr(ws, "on_stop", None)):
+        await self.rt.flush_commits()
+        while self._services:
+            service = self._services.pop()
+            if fn := getattr(service, "on_stop", None):
                 try:
                     await fn(self, reason)
-                except Exception:
-                    logger.exception("workspace on_stop failed")
-        finally:
-            self._stop_done = True
+                except Exception as exc:
+                    name = getattr(service, "name", type(service).__name__)
+                    self.rt.service_errors.append(f"{name}.on_stop: {type(exc).__name__}")
+                    logger.exception("%s on_stop failed", name)
+                await self.rt.flush_commits()
+        self._stop_done = True
 
 
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
@@ -183,28 +182,36 @@ def create_app(
         loop = asyncio.get_running_loop()
         srt.hub.bind_loop(loop)
         runtime.bind_service_loop(loop, srt)
-        if (ws := getattr(runtime, "workspace", None)) is not None and (fn := getattr(ws, "on_start", None)):
-            await fn(srt)
-        for ext in runtime.exts.list:
-            if fn := getattr(ext, "on_start", None):
-                await fn(srt)
-        ttask = asyncio.create_task(_tick_loop()) if runtime.tick_driver == "timer" else None
+        ttask = None
         try:
+            try:
+                await srt.start_extensions()
+            except BaseException:
+                runtime.end("startup_failed")
+                raise
+            ttask = asyncio.create_task(_tick_loop())
             yield
         finally:
             if ttask is not None:
                 ttask.cancel()
                 await asyncio.gather(ttask, return_exceptions=True)
-            if srt._stop_tasks:
-                await asyncio.gather(*srt._stop_tasks, return_exceptions=True)
-            await runtime.flush_commits()
-            await srt.stop_extensions("shutdown")
-            if proxy is not None:
-                await proxy.aclose()
-            srt.traces.close()
+            if not runtime.ended:
+                runtime.end("shutdown")
+            try:
+                await srt.stop_extensions(runtime.end_reason or "shutdown")
+                if proxy is not None:
+                    await proxy.aclose()
+            except Exception as exc:
+                runtime.service_errors.append(f"shutdown: {type(exc).__name__}")
+                raise
+            finally:
+                runtime.bind_service_loop(None)
+                runtime.finalize()
+                srt.traces.close()
 
     async def handle_act(req: Request) -> Response:
-        ev = runtime.act(srt.auth_agent(req)["name"], await req.body())
+        raw = await req.body()
+        ev = runtime.act(srt.auth_agent(req)["name"], raw)
         return JSONResponse({**ev.to_dict(include_meta=False), "woke_count": runtime.woke_count(ev.seq)})
 
     def _agent_budget_limits(agent: str, tm: str) -> dict[str, dict[str, float]]:
@@ -220,6 +227,7 @@ def create_app(
         while True:
             evs = srt.hub.capture(topics, agent)
             left = deadline - time.monotonic()
+            srt.auth_agent(req)  # A session may have changed during the long poll.
             res = runtime.deliver(agent, after=after, limit=limit, wake_only=(wait > 0))
             cur_budget = _agent_budget_limits(agent, tm)
             budget_changed = cur_budget != start_budget

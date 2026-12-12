@@ -1,12 +1,13 @@
 """Strict TOML loaders for design, kits, limits, sandbox, and agent specs."""
 from dataclasses import asdict, dataclass
+import math
 from pathlib import Path
 import random
 import re
 import tomllib
 from typing import Any
 
-from swarmory.core.auth import AGENT_NAME_RE
+from swarmory.core.auth import AGENT_NAME_RE as AGENT_NAME_RE, valid_agent_name
 from swarmory.sandboxes.base import SANDBOX_FORBIDDEN_ENV, check_agent_env, parse_resources
 
 KIT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
@@ -253,12 +254,21 @@ def pick_agent_names(total: int, *, seed: int | None = None) -> list[str]:
     return out
 
 
+def validate_budget(budget: Any) -> None:
+    if not isinstance(budget, dict) or any(
+        not axis or type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for axis, value in budget.items()
+    ):
+        raise ConfigError("budget must contain finite, non-negative limits")
+
+
 def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
-    teams = {t["name"]: t for t in (design.get("team") or [])}
+    teams = {t["name"]: t for t in (design.get("team") or [{"name": "default"}])}
+    taken = {name.lower() for name in teams}
     raw_agents = list(design.get("agent") or [])
     explicit_names = {str(a["name"]).lower() for a in raw_agents if isinstance(a, dict) and a.get("name")}
     need_auto = sum(int(a.get("count", 1)) for a in raw_agents if isinstance(a, dict) and not a.get("name") and type(a.get("count", 1)) is int and a.get("count", 1) > 0)
-    auto_iter = iter([n for n in pick_agent_names(need_auto + len(explicit_names) + 8) if n.lower() not in explicit_names]) if need_auto else iter(())
+    auto_iter = iter(n for n in pick_agent_names(need_auto + len(explicit_names) + len(taken)) if n.lower() not in explicit_names | taken) if need_auto else iter(())
     out: list[dict[str, Any]] = []
     for i, a in enumerate(raw_agents):
         p = f"design.agent[{i}]"
@@ -271,7 +281,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         )
         raw_name = a.get("name")
         if raw_name is not None:
-            if type(raw_name) is not str or not AGENT_NAME_RE.match(raw_name) or ".." in raw_name:
+            if not valid_agent_name(raw_name):
                 raise ConfigError(f"{p}.name: invalid agent name {raw_name!r}")
             if raw_name.lower() in RESERVED_AGENT_NAMES:
                 raise ConfigError(f"{p}.name: reserved agent name {raw_name!r} is not allowed")
@@ -279,8 +289,15 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         if type(count) is not int or count <= 0:
             raise ConfigError(f"{p}.count: expected positive int")
         tm = a.get("team", "default")
-        if teams and tm not in teams:
+        if type(tm) is not str or tm not in teams:
             raise ConfigError(f"{p}.team: unknown team {tm!r}")
+        validate_budget(a.get("budget", {}))
+        for field in ("actions", "cmd"):
+            if field in a and (not isinstance(a[field], list) or not all(isinstance(v, str) for v in a[field])):
+                raise ConfigError(f"{p}.{field}: expected list[str]")
+        for field in ("harness", "model", "provider", "role", "private_prompt"):
+            if field in a and not isinstance(a[field], str):
+                raise ConfigError(f"{p}.{field}: expected string")
         resources: dict[str, Any] | None = None
         if "resources" in a and a["resources"] is not None:
             try:
@@ -303,6 +320,9 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         branch = teams.get(tm, {}).get("branch", "main" if tm == "default" else tm)
         for idx in range(1, count + 1):
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
+            if not valid_agent_name(name) or name.lower() in taken:
+                raise ConfigError(f"{p}.name: invalid, duplicate or ambiguous name {name!r}")
+            taken.add(name.lower())
             agent_args = {k: list(v) if isinstance(v, list) else v for k, v in norm_args.items()}
             agent = {"name": name, "team": tm, "branch": branch, "actions": a.get("actions"),
                      "budget": dict(a.get("budget") or {}), "args": agent_args}
@@ -334,8 +354,15 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
             raise ConfigError(f"design.tick.driver: invalid driver {data['tick']['driver']!r} (only 'timer' is supported)")
         if "interval_seconds" in data["tick"] and (type(data["tick"]["interval_seconds"]) is not int or data["tick"]["interval_seconds"] <= 0):
             raise ConfigError("design.tick.interval_seconds: expected positive int")
+    validate_budget(data.get("budget", {}))
+    team_names: set[str] = set()
     for i, t in enumerate(data.get("team") or []):
         _strict(t, {"name", "branch", "budget"}, {"name"}, f"design.team[{i}]")
+        name = t["name"]
+        if not valid_agent_name(name) or name.lower() in team_names | {"all"}:
+            raise ConfigError(f"invalid or duplicate team name {name!r}")
+        team_names.add(name.lower())
+        validate_budget(t.get("budget", {}))
     exts, kit_defaults = expand_kits(data, kits_dir)
     for i, ex in enumerate(exts):
         if not isinstance(ex, dict) or "use" not in ex:
@@ -354,9 +381,12 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         ws_base.update(data["workspace"])
     workspace = load_workspace(ws_base, default_mode="git") if ws_base else {"mode": "none"}
     eff_no_web = bool(data["no_web"]) if "no_web" in data else bool(kit_defaults.get("no_web", False))
-    agents = expand_agents(data)
-    teams_out = list(data.get("team") or [{"name": "default", "branch": "main"}])
-    out = dict(data)
+    teams_out = []
+    for t in data.get("team") or [{"name": "default"}]:
+        branch = workspace.get("default_branch", "main") if t["name"] == "default" else t["name"]
+        teams_out.append({"branch": branch, **t})
+    agents = expand_agents({**data, "team": teams_out})
+    out = {k: v for k, v in data.items() if k not in ("agent", "team")}
     out["extension"] = exts
     out["workspace"] = workspace
     if kit_defaults.get("disabled_extensions"):

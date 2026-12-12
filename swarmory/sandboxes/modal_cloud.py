@@ -169,8 +169,11 @@ async def run_coordinator_main() -> None:
         srv = uvicorn.Server(uvicorn.Config(app_inst, host="0.0.0.0", port=SERVER_PORT, log_level="warning"))
         srv_task = asyncio.create_task(srv.serve())
         while not srv.started and not srv_task.done(): await asyncio.sleep(0.05)
-        if srv_task.done(): await srv_task
-        try: await launcher.run(timeout_seconds=timeout_s)
+        try:
+            if srv_task.done():
+                await srv_task
+                raise RuntimeError("coordinator exited during startup")
+            await launcher.run(timeout_seconds=timeout_s)
         finally:
             srv.should_exit = True  # Stop Uvicorn first so lifespan flushes commits, stops extensions, and closes proxy/traces.
             await asyncio.gather(srv_task, return_exceptions=True)
@@ -178,6 +181,8 @@ async def run_coordinator_main() -> None:
                 with rt.log.lock:
                     if not rt.log._closed: rt.log.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             with contextlib.suppress(Exception): rt.close()
+        if rt.failed:
+            raise RuntimeError(f"run failed: {rt.end_reason}")
     finally:
         if seed_boot_dir is not None: shutil.rmtree(seed_boot_dir, ignore_errors=True)
 
@@ -225,30 +230,44 @@ async def run_modal_swarm(
             await _wait_healthz(client, server_url, "server")
             if split_proxy: await _wait_healthz(client, proxy_url, "proxy")
             print(f"{run_id} live app={app_nm} server={server_url}", file=sys.stderr, flush=True)
-            deadline, stop_reason, poll_fn = time.monotonic() + float(seconds) + 30.0, "timeout", getattr(coord_proc, "poll", None)
+            deadline = time.monotonic() + float(seconds) + 30.0
+            poll_fn = getattr(coord_proc, "poll", None)
+            exit_code = None
+            stop_reason = "timeout"
             while time.monotonic() < deadline:
-                if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
+                if poll_fn is not None:
+                    exit_code = await _aio(poll_fn)
+                    if exit_code is not None:
+                        break
                 await asyncio.sleep(poll_interval)
-                if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
-                try: st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
+                try:
+                    st_r = await client.get(f"{server_url}/api/status", headers=view_hdr)
                 except Exception as exc:
-                    if poll_fn is not None and (await _aio(poll_fn)) is not None: stop_reason = "completed"; break
-                    logger.warning("Modal status poll error: %s", exc); continue
+                    logger.warning("Modal status poll error: %s", exc)
+                    continue
                 if st_r.status_code == 200:
                     st = st_r.json()
-                    if on_status is not None: on_status(st)
-                    if st.get("ended"): stop_reason = "completed"; break
-            with contextlib.suppress(Exception): await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "reason": stop_reason})
-        if hasattr(coord_proc, "wait"):  # Wait for coordinator exit (WAL checkpoint + close) before tarring.
-            try: await asyncio.wait_for(_aio(coord_proc.wait), timeout=180.0 if modal_mod is None else 5.0)
-            except Exception as exc: logger.warning("Modal coordinator exit wait failed: %s", exc)
+                    if on_status is not None:
+                        on_status(st)
+                    if st.get("ended"):
+                        stop_reason = st.get("end_reason") or "completed"
+                        break
+            if exit_code is None:
+                with contextlib.suppress(Exception):
+                    await client.post(f"{server_url}/op", headers=op_hdr, json={"action": "stop", "key": f"modal-stop-{tag}", "reason": stop_reason})
+        if hasattr(coord_proc, "wait"):
+            # Do not export an active SQLite writer. A nonzero exit still
+            # has a useful log and artifacts, so propagate it after export.
+            result = await asyncio.wait_for(_aio(coord_proc.wait), timeout=180.0 if modal_mod is None else 5.0)
+            if exit_code is None:
+                exit_code = result
         await _sb_exec(coord_sb, "tar", "-czf", "/tmp/swarmory-export.tar.gz", "--exclude=./seed", "--exclude=./task", "--exclude=./.seed-boot", "-C", remote_run, ".")
         exp = await _pull_tar(coord_sb, "/tmp/swarmory-export.tar.gz", run_dir, run_id)
         if record_llm and proxy_sb is not None:
             with contextlib.suppress(Exception):
                 await _sb_exec(proxy_sb, "sh", "-c", "mkdir -p /tmp/swarmory-llm-calls && tar -czf /tmp/swarmory-llm.tar.gz -C /tmp/swarmory-llm-calls .")
                 await _pull_tar(proxy_sb, "/tmp/swarmory-llm.tar.gz", run_dir / "llm_calls", run_id)
-        return {"run_id": run_id, "app_name": app_nm, "server_url": server_url, "proxy_url": proxy_url, "export": exp}
+        return {"run_id": run_id, "app_name": app_nm, "server_url": server_url, "proxy_url": proxy_url, "export": exp, "exit_code": exit_code}
     finally:
         with contextlib.suppress(OSError): (run_dir / "live.json").unlink(missing_ok=True)
         for sb in (filter(None, (proxy_sb, coord_sb)) if not keep_remote else ()):

@@ -57,7 +57,7 @@ def has_event_source(run_dir: Path) -> bool:
 
 def effective_agent_state(info: dict[str, Any], now: float) -> tuple[str, float]:
     wait = max(0.0, float(info.get("paused_until") or 0.0) - now)
-    return ("paused" if (wait > 0.0 and info["state"] != "removed") else info["state"]), round(wait, 1)
+    return ("paused" if (wait > 0.0 and info["state"] in ("waiting", "working")) else info["state"]), round(wait, 1)
 
 
 def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
@@ -218,6 +218,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         limits = {k: dict(v) for k, v in rt.budgets.limits.items()}
         return {
             "run_id": m.run_id, "config_hash": m.config_hash, "tick": rt.tick, "ended": rt.ended, "end_reason": rt.end_reason,
+            "worker_exits": rt.worker_exits, "finalized": rt.finalized, "failed": rt.failed,
+            "service_errors": rt.service_errors, "unsettled_calls": rt.unsettled_calls,
             "last_seq": last_seq, "teams": sorted(rt.teams), "has_git": (run / "store.git").is_dir(),
             "spent": {"usd": rt.budgets.spent_of("run", "usd"), "tokens": int(rt.budgets.spent_of("run", "tokens")), "unpriced": int(rt.budgets.unpriced.get("run", 0))},
             "token_usage": dict(m.token_usage),

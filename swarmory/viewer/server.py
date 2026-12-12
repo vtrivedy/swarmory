@@ -145,7 +145,7 @@ class ViewerState:
         agents_out = []
         for name, info in sorted(rt.agents.items()):
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
-            state = "paused" if (pw > 0 and rt.agent_states.get(name) != "removed") else rt.agent_states.get(name, "waiting")
+            state = "paused" if (pw > 0 and rt.agent_states.get(name) in ("waiting", "working")) else rt.agent_states.get(name, "waiting")
             agents_out.append({
                 "name": name, "team": info.get("team", "default"), "model": info.get("model", ""),
                 "harness": info.get("harness", ""), "state": state, "turn": rt.display_turn(name),
@@ -164,6 +164,7 @@ class ViewerState:
         return {
             "mode": "live", "run_id": st["run_id"], "config_hash": rt.config.get("config_hash", ""), "tick": st["tick"],
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
+            "end_reason": st["end_reason"], "worker_exits": st["worker_exits"], "failed": st["failed"], "finalized": st["finalized"],
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "teams": teams,
             "has_git": self._store_path().is_dir(),
@@ -194,6 +195,7 @@ class ViewerState:
         teams = sorted({a["team"] for a in agents_out} or {"default"})
         return {
             "mode": "offline", "run_id": f["run_id"], "config_hash": f["config_hash"], "tick": f["tick"], "ended": f["ended"],
+            "end_reason": f["end_reason"], "worker_exits": f["worker_exits"], "failed": f["failed"], "finalized": f["finalized"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
             "teams": teams, "has_git": f["has_git"],
             "git_summary": f["git_summary"], "agents": agents_out, "sections": f["sections"],
@@ -216,6 +218,8 @@ class ViewerState:
             return self.runtime.status()
         s = self.summary()
         return {"run_id": s["run_id"], "tick": s["tick"], "ended": s["ended"], "last_seq": s["last_seq"], "spent": s["spent"],
+                "end_reason": s.get("end_reason"), "failed": s.get("failed", False),
+                "worker_exits": s.get("worker_exits", {}), "finalized": s.get("finalized", False),
                 "agents": {x["name"]: {"team": x["team"], "state": x["state"], "turn": x["turn"], "heartbeat": None} for x in s["agents"]}}
 
     def _live_state_target(self, name: str) -> Any:

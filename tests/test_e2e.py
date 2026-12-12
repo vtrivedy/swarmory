@@ -329,6 +329,8 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
                 fjs = (await c.get("/api/file?path=calc.py", headers=hv)).json()
                 assert fjs["path"] == "calc.py" and "def mul" in fjs["content"]
                 assert (await c.get("/api/file?path=../escape.py", headers=hv)).status_code == 400
+            live = build_status_report(run_a)
+            assert live["status"] == "paused" and live["agents"]["dev2"]["state"] == "paused"
 
     (run_a / "ext").mkdir()
     (run_a / "ext" / "custom.py").write_text("X = 1\n", encoding="utf-8")
@@ -339,7 +341,7 @@ async def test_cli_workflow_status_diff_apply_explain_fork_compare_export(tmp_pa
     assert "def mul" in (target / "calc.py").read_text(encoding="utf-8") and (target / "icon.bin").read_bytes() == bin_bytes
 
     st = build_status_report(run_a)
-    assert st["status"] == "paused" and st["git_summary"]["lands"] == 2 and st["agents"]["dev2"]["state"] == "paused"
+    assert st["status"] == "ended" and st["finalized"] and st["git_summary"]["lands"] == 2
 
     w = explain_event(run_a, "dev2", seq=msg_ev.seq)
     assert w["seen_up_to"] >= msg_ev.seq and w["events"][0]["verdict"] == "seen"
@@ -818,7 +820,7 @@ async def test_regressions_shutdown_order_act_coercion_mcp_jsonl_and_view_workin
     from swarmory.mcp import TOOLS, SwarmoryMCPServer
     from swarmory.viewer.server import VIEW_HTML_PATH
 
-    # 1. Shutdown order: _run_swarm_async flushes in-flight on_commit BEFORE running on_stop("shutdown")
+    # 1. Shutdown flushes in-flight on_commit before on_stop receives the run reason.
     order_file = tmp_path / "order.log"
     proj = tmp_path / "shut_proj"
     proj.mkdir()
@@ -852,7 +854,7 @@ async def test_regressions_shutdown_order_act_coercion_mcp_jsonl_and_view_workin
     )
     rc = await _run_swarm_async(build_parser().parse_args(["run", str(proj), "--config", str(proj / "swarmory.toml"), "--seconds", "20", "--out", str(tmp_path / "runs")]))
     assert rc == 0
-    assert order_file.read_text(encoding="utf-8").splitlines() == ["on_commit_done", "on_stop:shutdown"]
+    assert order_file.read_text(encoding="utf-8").splitlines() == ["on_commit_done", "on_stop:completed"]
 
     # 2. _parse_act_body handles invalid int/bool via clean SystemExit and non-JSON bracketed strings in list fields
     with pytest.raises(SystemExit, match="invalid value for --code"):

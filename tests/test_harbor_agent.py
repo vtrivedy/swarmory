@@ -135,7 +135,7 @@ def test_build_local_swarm_toml_uses_builtin_sync_workdir(tmp_path: Path):
             exts, _ = load_extensions(design["extension"])
             assert any(getattr(e, "name", "") == "sync_workdir" for e in exts)
         else:
-            assert design["workspace"]["mode"] == "none"
+            assert design["workspace"]["mode"] == "shared"
             assert "git" not in ext_names
             assert "sync_workdir" not in ext_names
 
@@ -202,7 +202,7 @@ def test_swarmory_agent_resolve_credentials_codex_and_claude(tmp_path: Path, mon
     assert sub_oai is False and env_oai["OPENAI_API_KEY"] == "sk-oai-test"
 
 
-def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):
+def test_only_explicit_shared_mode_exposes_local_workdir(tmp_path: Path):
     seed_app = tmp_path / "app"
     seed_app.mkdir()
     (seed_app / "data.txt").write_text("hello\n", encoding="utf-8")
@@ -217,7 +217,7 @@ def test_local_sandbox_git_false_sets_swarmory_workdir(tmp_path: Path):
     with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[])) as rt:
         launcher = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
         spec = launcher.build_agent_spec(cfg["agents"][0])
-        assert spec["env"]["SWARMORY_WORKDIR"] == str(seed_app.resolve())
+        assert "SWARMORY_WORKDIR" not in spec["env"]
         assert spec["env"]["SWARMORY_WORKSPACE_MODE"] == "none"
 
     shared_cfg = {**cfg, "workspace": {"mode": "shared", "seed_path": str(seed_app.resolve())}}

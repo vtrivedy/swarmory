@@ -20,7 +20,7 @@ from .extensions import Act, ExtensionHost, RunView, _serialize_spec
 logger = logging.getLogger(__name__)
 
 NO_REACT_KINDS = frozenset({
-    "sys.boot", "sys.session", "sys.end", "sys.deliver", "sys.heartbeat", "sys.winddown", "budget.charge", "budget.pause",
+    "sys.boot", "sys.session", "sys.worker_exit", "sys.stopping", "sys.end", "sys.deliver", "sys.heartbeat", "sys.winddown", "budget.charge", "budget.pause",
 })
 
 
@@ -113,10 +113,16 @@ class Runtime:
         self.tick = 0
         self.ended = False
         self.end_reason: str | None = None
+        self.finalized = False
+        self.service_errors: list[str] = []
+        self.unsettled_calls = 0
         self.started_at = time.time()
         self.agents: dict[str, dict[str, Any]] = {}
         self.teams: set[str] = {t["name"] for t in (self.config.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
         self.sessions: dict[str, int] = {}
+        self.session_options: dict[str, dict[str, Any]] = {}
+        self.worker_exits: dict[str, dict[str, Any]] = {}
+        self.validate_roster: Callable[[list[dict[str, Any]]], None] | None = None
         self.agent_states: dict[str, str] = {}
         self.heartbeats: dict[str, float] = {}
         self._fault: Exception | None = None
@@ -195,6 +201,7 @@ class Runtime:
         def _done(t: asyncio.Task[Any]) -> None:
             self._commit_tasks.discard(t)
             if not t.cancelled() and t.exception() is not None:
+                self.service_errors.append(f"on_commit: {type(t.exception()).__name__}")
                 logger.exception("extension on_commit failed", exc_info=t.exception())
 
         def _invoke() -> None:
@@ -205,7 +212,8 @@ class Runtime:
                         task = loop.create_task(res)
                         self._commit_tasks.add(task)
                         task.add_done_callback(_done)
-                except Exception:
+                except Exception as exc:
+                    self.service_errors.append(f"on_commit: {type(exc).__name__}")
                     logger.exception("extension on_commit failed")
 
         try:
@@ -243,14 +251,6 @@ class Runtime:
             },
             key="#boot",
         )
-        for agent in agents:
-            self.append(
-                "core",
-                "sys.session",
-                {"agent": agent["name"], "n": 1, "state": "started"},
-                key=f"#session:{agent['name']}:1",
-                team=agent.get("team", "default"),
-            )
 
     def agent_token(self, agent: str) -> str:
         return make_token(self.secret, agent, self.sessions[agent], "agent")
@@ -314,9 +314,17 @@ class Runtime:
             raise Refusal("bad_schema", f"invalid agent name {info.get('name')!r}")
         self.agents[info["name"]] = info
         self.teams.add(info["team"])
-        self.agent_states.setdefault(info["name"], "waiting")
+        self._set_session(info["name"], 1)
         if info.get("budget"):
             self.budgets.update_limits(f"agent/{info['name']}", info["budget"])
+
+    def _set_session(self, name: str, generation: int, **options: Any) -> None:
+        self.sessions[name] = generation
+        self.session_options[name] = options
+        self.agent_states[name] = "waiting" if generation else "removed"
+        self.active_turns.pop(name, None)
+        self.heartbeats.pop(name, None)
+        self._turn_ans[name] = self.budgets.answered_seq.get(name, 0)
 
     def _apply(self, ev: Event) -> None:
         kind, body = ev.kind, ev.body
@@ -326,11 +334,16 @@ class Runtime:
             self.teams.update(body.get("teams") or ())
             for agent in body.get("agents") or ():
                 self._register_agent(agent)
-        elif kind == "sys.session":
-            agent = body["agent"]
-            self.sessions[agent] = int(body["n"])
-            if agent in self.agents and self.agent_states.get(agent) != "removed":
-                self.agent_states[agent] = "waiting"
+        elif kind == "sys.session":  # Older logs recorded session changes separately.
+            self.sessions[body["agent"]] = int(body["n"])
+        elif kind == "sys.worker_exit":
+            name = body["agent"]
+            self.worker_exits[name] = body
+            self.active_turns.pop(name, None)
+            if body["retry"]:
+                self._set_session(name, body["session"] + 1)
+            else:
+                self.agent_states[name] = "exited" if body["exit_code"] == 0 else "failed"
         elif kind == "sys.tick":
             self.tick = int(body["n"])
         elif kind == "sys.winddown":
@@ -344,8 +357,12 @@ class Runtime:
             self._turn_ans[agent] = max(self._turn_ans[agent], self.budgets.answered_seq.get(agent, 0))
             if body.get("status") != "paused" and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "waiting"
-        elif kind == "sys.end":
+        elif kind in ("op.stop", "sys.stopping", "sys.end"):
             self.ended = True
+            if kind == "sys.end":
+                self.finalized = True
+                self.service_errors = list(body.get("service_errors", ()))
+                self.unsettled_calls = int(body.get("unsettled_calls", 0))
             self.end_reason = str(body.get("reason", "completed"))
             self.active_turns.clear()
             for a_name, a_st in list(self.agent_states.items()):
@@ -354,8 +371,12 @@ class Runtime:
         elif kind == "op.add":
             self._register_agent(body["agent"])
         elif kind == "op.remove":
-            self.agent_states[body["agent"]] = "removed"
-            self.sessions[body["agent"]] = 0
+            self._set_session(body["agent"], 0)
+        elif kind == "op.restart":
+            name = body["agent"]
+            self.worker_exits.pop(name, None)
+            self._set_session(name, self.sessions[name] + 1, reset_to=body.get("reset_to"),
+                              fresh_session=bool(body.get("fresh_session")))
         elif kind == "op.budget":
             self.budgets.update_limits(body["scope"], body["limits"])
         elif kind.startswith("budget."):
@@ -380,7 +401,7 @@ class Runtime:
             } | (wake_agents & active)
         self.log.record_route(ev.seq, root, topics, woken)
 
-        if ev.kind in ("sys.end", "sys.tick", "op.stop", "op.budget"):
+        if ev.kind in ("sys.end", "sys.stopping", "sys.tick", "op.stop", "op.budget"):
             wake_topics.add("all")
         elif ev.kind in ("op.remove", "op.restart", "budget.pause"):
             if target := ev.body.get("agent"):
@@ -447,7 +468,8 @@ class Runtime:
 
             if self._on_commit:
                 self._on_commit(committed, wake_topics, wake_agents)
-            self._dispatch_ext_commits(committed)
+            if ev.kind != "sys.end":
+                self._dispatch_ext_commits(committed)
             if stop_reason and not self.ended:
                 self.end(stop_reason)
         return ev
@@ -468,7 +490,7 @@ class Runtime:
                     raise KeyMismatch("key mismatch")
                 return prev[0]
 
-            if self.ended or self.agent_states.get(agent) == "removed":
+            if self.ended or self.agent_states.get(agent) in ("removed", "exited", "failed"):
                 raise Refusal("run_ended", "agent is no longer active", 409)
             action = Act(agent, parsed["action"], parsed["kind"], parsed["key"], parsed["to"], parsed["on"], team, parsed["body"], parsed["meta"])
             act_view = self.view(viewer_agent=agent)
@@ -530,7 +552,7 @@ class Runtime:
         req = body or {}
         with self.lock:
             self.heartbeats[agent] = time.time()
-            if not self.ended and agent in self.agents and self.agent_states.get(agent) != "removed":
+            if not self.ended and agent in self.agents and self.agent_states.get(agent) in ("waiting", "working"):
                 st = req.get("state")
                 if st in ("working", "waiting"):
                     self.agent_states[agent] = st
@@ -553,20 +575,26 @@ class Runtime:
         req = body or {}
         with self.lock:
             team = self.agents[agent]["team"]
+            turn_num = req.get("turn", self.turns[agent] + 1)
+            if type(turn_num) is not int or turn_num <= 0:
+                raise Refusal("bad_schema", "turn must be a positive integer")
+            session = self.sessions[agent]
+            key = f"#turn:{agent}:{session}:{turn_num}"
+            record = {"agent": agent, "session": session, "turn": turn_num, "status": req.get("status", "ok")}
+            if prev := self.log.find_key("core", "sys.turn.end", key):
+                if prev[0].body != record:
+                    raise KeyMismatch("different result for the same turn")
+                return {"status": "ok", "tick": prev[0].tick, "turn": turn_num}
+            if self.ended or self.agent_states[agent] not in ("waiting", "working"):
+                return {"status": "ended" if self.ended else "removed"}
+            if turn_num != self.turns[agent] + 1:
+                raise Refusal("bad_turn", f"expected turn {self.turns[agent] + 1}", 409)
             if req.get("status") == "paused" or self.budgets.paused_wait(agent) > 0:
                 return {"status": "paused", "wait_s": round(max(1.0, self.budgets.paused_wait(agent)), 3)}
             if req.get("check_model") and self.budgets.answered_seq.get(agent, 0) <= self._turn_ans.get(agent, 0):
                 status = "budget_spent" if self.budgets.is_over(agent, team) else "no_model_answer"
                 return {"status": status, "wait_s": 0}
-            turn_num = int(req.get("turn", self.turns[agent] + 1))
-            meta = dict(req.get("meta") or {})
-            self.append(
-                "core",
-                "sys.turn.end",
-                {"agent": agent, "turn": turn_num, "status": req.get("status", "ok")},
-                team=team,
-                meta=meta,
-            )
+            self.append("core", "sys.turn.end", record, key=key, team=team, meta=dict(req.get("meta") or {}))
             return {"status": "ok", "tick": self.tick, "turn": turn_num}
 
     def op(self, req: dict[str, Any]) -> Event:
@@ -579,8 +607,9 @@ class Runtime:
             raise Refusal("bad_schema", "invalid op action or key")
 
         with self.lock:
-            if self.ended and action in ("add", "restart"):
-                raise Refusal("run_ended", f"cannot {action} agent after run has ended", 409)
+            previous = self.log.find_key("op", f"op.{action}", key)
+            if self.ended and not previous and action != "stop":
+                raise Refusal("run_ended", "run is stopping or has ended", 409)
             if action == "steer":
                 to = req.get("to")
                 if to is not None and (not isinstance(to, str) or to not in self.teams | self.agents.keys() | {"all"}
@@ -596,52 +625,53 @@ class Runtime:
 
             if action == "stop":
                 reason = str(req.get("reason", "operator"))
+                if self.ended and not previous:
+                    raise Refusal("run_ended", "run is stopping or has ended", 409)
                 ev = self.append("op", "op.stop", {"reason": reason}, key=key)
-                self.end(reason)
+                if self._service_loop is None and not self.budgets.holds:
+                    self.finalize()
                 return ev
 
             if action == "add":
-                raw_agent = dict(req.get("agent") or {})
-                agent = {**raw_agent, "team": raw_agent.get("team", "default")}
-                if self.log.find_key("op", "op.add", key):
-                    return self.append("op", "op.add", {"agent": agent}, key=key, team=agent["team"])
-                if not valid_agent_name(agent.get("name")) or agent["name"] in self.agents:
-                    raise Refusal("bad_schema", "add requires valid unique agent.name")
-                ev = self.append("op", "op.add", {"agent": agent}, key=key, team=agent["team"])
-                self.append(
-                    "core",
-                    "sys.session",
-                    {"agent": agent["name"], "n": 1, "state": "added"},
-                    key=f"#session:{agent['name']}:1",
-                    team=agent["team"],
-                )
-                return ev
+                from swarmory.config import expand_agents
+
+                raw = req.get("agent")
+                if type(raw) is not dict or not raw.get("name") or raw.get("count", 1) != 1:
+                    raise Refusal("bad_schema", "add requires one named agent")
+                teams = self.config.get("teams") or [{"name": t} for t in self.teams]
+                try:
+                    [agent] = expand_agents({"agent": [raw], "team": teams})
+                    if not previous:
+                        if agent["name"].lower() in {n.lower() for n in self.agents}:
+                            raise ValueError("add requires a unique agent name")
+                        if self.validate_roster:
+                            self.validate_roster([a for n, a in self.agents.items() if self.sessions[n]] + [agent])
+                except ValueError as exc:
+                    raise Refusal("bad_schema", str(exc)) from None
+                return self.append("op", "op.add", {"agent": agent}, key=key, team=agent["team"],
+                                   meta={"result": {"session": 1}})
 
             if action in ("remove", "restart"):
                 name = str(req.get("agent", ""))
-                if name not in self.agents:
-                    raise Refusal("bad_schema", f"unknown agent {name!r}")
+                if name not in self.agents or (not previous and not self.sessions[name]):
+                    raise Refusal("bad_schema", f"unknown or removed agent {name!r}")
                 team = self.agents[name]["team"]
                 if action == "remove":
                     return self.append("op", "op.remove", {"agent": name}, key=key, team=team)
                 rbody = {"agent": name, "reset_to": req.get("reset_to"), "fresh_session": bool(req.get("fresh_session"))}
-                if self.log.find_key("op", "op.restart", key):
-                    return self.append("op", "op.restart", rbody, key=key, team=team)
-                next_session = self.sessions.get(name, 0) + 1
-                ev = self.append("op", "op.restart", rbody, key=key, team=team)
-                self.append(
-                    "core",
-                    "sys.session",
-                    {"agent": name, "n": next_session, "state": "restarted"},
-                    key=f"#session:{name}:{next_session}",
-                    team=team,
-                )
-                return ev
+                return self.append("op", "op.restart", rbody, key=key, team=team,
+                                   meta={"result": {"session": self.sessions[name] + 1}})
+
+            from swarmory.config import validate_budget
 
             scope = str(req.get("scope", ""))
             limits = req.get("limits")
-            if not scope or type(limits) is not dict:
-                raise Refusal("bad_schema", "budget requires scope and limits dict")
+            if scope not in {"run", *(f"team/{t}" for t in self.teams), *(f"agent/{a}" for a in self.agents)}:
+                raise Refusal("bad_schema", f"unknown budget scope {scope!r}")
+            try:
+                validate_budget(limits)
+            except ValueError as exc:
+                raise Refusal("bad_schema", str(exc)) from None
             return self.append(
                 "op",
                 "op.budget",
@@ -683,6 +713,8 @@ class Runtime:
             if scope is None and info.get("model") and req.get("model") and not _model_ok(info["model"], req["model"]):
                 raise Refusal("model_mismatch", f"agent {agent} may only call {info['model']}", 403)
 
+            if self.ended or self.agent_states.get(agent) not in ("waiting", "working"):
+                raise Refusal("run_ended", "agent is no longer active", 409)
             self.budgets.place_hold(call_id, agent, team, float(est))
             if not self.ended and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "working"
@@ -728,6 +760,8 @@ class Runtime:
             if "subscription" in req:
                 body["subscription"] = bool(req["subscription"])
             ev = self.append("proxy", "budget.charge", body, key=f"#charge:{call_id}", team=team)
+            if self.ended and self._service_loop is None and not self.budgets.holds:
+                self.finalize()
             return {"ok": True, "seq": ev.seq, "call_id": call_id, "usd": usd, "unpriced": unpriced, "tokens": tokens}
 
     def internal_pause(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -805,15 +839,37 @@ class Runtime:
             return ev
 
     def end(self, reason: str = "completed") -> Event | None:
-        if self.read_only:
-            raise PermissionError("runtime is read-only")
+        """Close admission immediately. The serving lifecycle drains accepted work."""
         with self.lock:
             if self.ended:
                 return None
-            return self.append("core", "sys.end", {"reason": reason, "spent": self.budgets.totals()}, key="#end")
+            if self._service_loop is None and not self.budgets.holds:
+                return self.finalize(reason)
+            return self.append("core", "sys.stopping", {"reason": reason}, key="#stopping")
+
+    def finalize(self, reason: str | None = None) -> Event | None:
+        with self.lock:
+            if self.finalized or self._fault:
+                return None
+            return self.append("core", "sys.end", {
+                "reason": self.end_reason or reason or "shutdown",
+                "spent": self.budgets.totals(),
+                "unsettled_calls": len(self.budgets.holds),
+                "service_errors": list(self.service_errors),
+            }, key="#end")
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.service_errors) or self.end_reason in {
+            "failed", "partial_failure", "coordinator_failed", "projection_failed", "startup_failed",
+        }
 
     def close(self) -> None:
-        self.log.close()
+        try:
+            if self.ended and not self.read_only:
+                self.finalize()
+        finally:
+            self.log.close()
 
     def __enter__(self) -> "Runtime":
         return self
@@ -827,6 +883,12 @@ class Runtime:
                 "run_id": self.config.get("run_id") or self.folder.name,
                 "tick": self.tick,
                 "ended": self.ended,
+                "end_reason": self.end_reason,
+                "finalized": self.finalized,
+                "failed": self.failed,
+                "service_errors": list(self.service_errors),
+                "unsettled_calls": self.unsettled_calls,
+                "worker_exits": dict(self.worker_exits),
                 "last_seq": self.log.last_seq(),
                 "spent": self.budgets.totals(),
                 "unpriced": self.budgets.unpriced["run"],

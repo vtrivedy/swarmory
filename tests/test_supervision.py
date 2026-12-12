@@ -1,0 +1,196 @@
+"""Real worker outcomes, session ownership and lifecycle boundaries."""
+
+import asyncio
+import json
+import subprocess
+import sys
+
+import pytest
+
+from swarmory.cli import build_status_report
+from swarmory.config import ConfigError, load_design
+from swarmory.core import BaseExtension, Refusal, Runtime
+from swarmory.extensions import ChannelsExtension
+from swarmory.launcher import AsyncLauncher
+from swarmory.reader import iter_sqlite_events
+from swarmory.server import create_app
+
+SEC = {k: f"test-{k}" for k in ("secret", "proxy", "op", "view")}
+CFG = load_design({"team": [{"name": "red", "branch": "integration"}],
+                   "agent": [{"name": "ada", "team": "red", "harness": "mock"}]})
+
+
+class Sandbox:
+    kind = "local"
+
+    def __init__(self):
+        self.starts = []
+        self.active = set()
+        self.allow = asyncio.Event()
+        self.entered = asyncio.Event()
+
+    async def start(self, spec):
+        self.starts.append(spec)
+        sid = str(len(self.starts))
+        self.entered.set()
+        await self.allow.wait()
+        self.active.add(sid)
+        return sid
+
+    async def stop(self, sid):
+        self.active.remove(sid)
+
+    async def list_live(self, _):
+        return [{"id": sid} for sid in self.active]
+
+
+@pytest.mark.asyncio
+async def test_launch_generation_fences_retries_and_interleaved_start(tmp_path):
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        sandbox = Sandbox()
+        launcher = AsyncLauncher(rt, sandbox, server_url="http://localhost")
+        add = {"action": "add", "key": "once", "agent": {"name": "bea", "team": "red", "harness": "mock"}}
+        restart = {"action": "restart", "key": "next", "agent": "bea", "fresh_session": True}
+        first = asyncio.create_task(launcher.apply_op(add))
+        await asyncio.wait_for(sandbox.entered.wait(), timeout=2)
+        old_token = rt.agent_token("bea")
+        restarted = rt.op(restart)
+        sandbox.allow.set()
+        await asyncio.gather(first, launcher.apply_op(add), launcher.reconcile_op(restarted), launcher.apply_op(restart))
+        assert sandbox.active == {"2"}
+        assert [spec["tags"]["gen"] for spec in sandbox.starts] == ["1", "2"]
+        assert {spec["env"]["SWARMORY_BRANCH"] for spec in sandbox.starts} == {"integration"}
+        assert sandbox.starts[-1]["env"]["SWARMORY_FRESH_SESSION"] == "1"
+        with pytest.raises(Refusal):
+            rt.verify_agent_token(old_token)
+        await launcher.apply_op({"action": "remove", "key": "rm", "agent": "bea"})
+        await launcher.apply_op(restart)
+        assert not sandbox.active
+        before = rt.log.last_seq()
+        with pytest.raises(Refusal):
+            await launcher.apply_op({**restart, "key": "new"})
+        assert rt.log.last_seq() == before
+        await launcher.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_live_retry_after_start_failure(tmp_path):
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        sandbox = Sandbox()
+        sandbox.allow.set()
+        launcher = AsyncLauncher(rt, sandbox, server_url="http://localhost")
+        op = {"action": "add", "key": "retry", "agent": {"name": "bea", "team": "red", "harness": "mock"}}
+        start = sandbox.start
+
+        async def fail_once(spec):
+            sandbox.start = start
+            raise ValueError("start failed")
+
+        sandbox.start = fail_once
+        with pytest.raises(ValueError, match="start failed"):
+            await launcher.apply_op(op)
+        ev = await launcher.apply_op(op)
+        assert ev.result["session"] == 1
+        assert sandbox.active == {"1"}
+        assert sum(e.kind == "op.add" for e in rt.log.iter_events()) == 1
+        await launcher.stop_all()
+
+
+@pytest.mark.parametrize("agent", [{"name": "all"}, {"name": "red"}, {"name": "a", "team": "unknown"},
+                                   {"name": "ADa"}, {"name": "bea", "budget": {"tokens": -1}}])
+def test_invalid_live_add_leaves_history_unchanged(tmp_path, agent):
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        before = rt.log.last_seq()
+        with pytest.raises(Refusal):
+            rt.op({"action": "add", "key": "k", "agent": {"team": "red", **agent}})
+        assert rt.log.last_seq() == before
+
+
+def test_name_conflicts_after_expansion_and_turn_retry(tmp_path):
+    with pytest.raises(ConfigError, match="duplicate"):
+        load_design({"agent": [{"name": "dev", "count": 2}, {"name": "dev-1"}]})
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        first = rt.turn_end("ada", {"turn": 1})
+        rt.step_tick()
+        assert rt.turn_end("ada", {"turn": 1}) == first
+        assert rt.turns["ada"] == 1
+        rt.op({"action": "restart", "key": "next", "agent": "ada"})
+        with pytest.raises(Refusal, match="expected turn"):
+            rt.turn_end("ada", {"turn": 1})
+        assert rt.turn_end("ada", {"turn": 2})["turn"] == 2
+
+
+@pytest.mark.asyncio
+async def test_startup_failure_unwinds_and_shutdown_settles(tmp_path):
+    stopped = []
+
+    class First(BaseExtension):
+        name = "first"
+
+        async def on_start(self, srt):
+            pass
+
+        async def on_stop(self, srt, reason):
+            stopped.append(reason)
+
+    class Fails(BaseExtension):
+        name = "bad"
+
+        async def on_start(self, srt):
+            raise ValueError("service unavailable")
+
+    with Runtime(tmp_path / "bad", CFG, SEC, [First(), Fails()]) as rt:
+        app = create_app(rt)
+        with pytest.raises(ValueError, match="service unavailable"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("startup unexpectedly succeeded")
+        assert stopped == ["startup_failed"]
+        assert rt.failed and rt.finalized
+
+    class Settles(BaseExtension):
+        name = "settles"
+
+        async def on_stop(self, srt, reason):
+            srt.rt.internal_charge({"agent": "ada", "call_id": "first", "usd": 0.1, "tokens": 1})
+
+    with Runtime(tmp_path / "good", CFG, SEC, [ChannelsExtension(), Settles()]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            token = rt.proxy_token("ada")
+            rt.internal_hold({"token": token, "call_id": "first", "est_usd": 0.4})
+            req = {"action": "channels.send", "body": {"text": "first"}, "key": "first"}
+            saved = rt.act("ada", json.dumps(req).encode())
+            rt.op({"action": "stop", "reason": "enough", "key": "stop"})
+            assert rt.ended and not rt.finalized
+            with pytest.raises(Refusal):
+                rt.internal_hold({"token": token, "call_id": "late", "est_usd": 0.4})
+            assert rt.act("ada", json.dumps(req).encode()) == saved
+            with pytest.raises(Refusal):
+                rt.act("ada", json.dumps({**req, "key": "late"}).encode())
+        end = rt.log.get(rt.log.last_seq())
+        assert end.kind == "sys.end" and end.body["reason"] == "enough"
+        assert end.body["spent"]["usd"] == 0.1 and end.body["unsettled_calls"] == 0
+
+
+@pytest.mark.parametrize(("codes", "reason", "rc"), [([0], "completed", 0), ([7], "failed", 1),
+                                                     ([7, 0], "partial_failure", 1), ([None], "timeout", 0)])
+def test_real_worker_exit_outcomes(tmp_path, codes, reason, rc):
+    config = tmp_path / "swarmory.toml"
+    blocks = []
+    for i, code in enumerate(codes):
+        script = "import time; time.sleep(20)" if code is None else f"raise SystemExit({code})"
+        blocks.append(f'[[agent]]\nname="dev{i}"\ncmd=' + json.dumps(["{python}", "-c", script]))
+    config.write_text("\n".join(blocks))
+    proc = subprocess.run([sys.executable, "-m", "swarmory.cli", "run", "--config", str(config),
+                           "--out", str(tmp_path), "--seconds", "1" if None in codes else "20"],
+                          timeout=35, capture_output=True, text=True)
+    assert proc.returncode == rc, proc.stderr
+    [folder] = tmp_path.glob("run-*")
+    report = build_status_report(folder)
+    assert report["finalized"] and report["end_reason"] == reason
+    assert not (folder / "live.json").exists()
+    assert iter_sqlite_events(folder)[0][-1].kind == "sys.end"
+    for i, code in enumerate(codes):
+        if code is not None:
+            exit_info = report["worker_exits"][f"dev{i}"]
+            assert exit_info["exit_code"] == code and exit_info["attempt"] == (6 if code else 1)

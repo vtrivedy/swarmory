@@ -96,16 +96,23 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
     agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
     paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
     errs = [a for a, (i, st, _w) in agent_views.items() if i["last_error"] and st != "removed"]
-    if f["ended"]: status, summary = "ended", [f"run ended ({f['end_reason']})"]
+    if f["ended"]: status, summary = ("failed" if f["failed"] else "ended"), [f"run ended ({f['end_reason']})"]
     elif paused: status, summary = "paused", [f"{len(paused)} agent(s) paused on upstream backoff"]
     elif errs: status, summary = "degraded", [f"{len(errs)} agent(s) reported refusals/errors"]
     else: status, summary = "healthy", [f"{sum(st != 'removed' for _i, st, _w in agent_views.values())} active agent(s)"]
-    if gs["lands"]: summary.append(f"{gs['lands']} landed commit(s) on main")
+    for name, ev in f["worker_exits"].items():
+        if ev["exit_code"] != 0 and not ev["retry"]:
+            summary.append(f"{name} exited {ev['exit_code']} after {ev['attempt']} attempt(s)")
+    summary.extend(f["service_errors"])
+    if f["unsettled_calls"]: summary.append(f"{f['unsettled_calls']} unsettled call(s)")
+    if gs["lands"]: summary.append(f"{gs['lands']} landed commit(s)")
     if gs["conflicts"]: summary.append(f"{gs['conflicts']} merge conflict(s)")
     if f.get("best_score"): summary.append("scores: " + ", ".join(f"{k}={v}" for k, v in sorted(f["best_score"].items())))
     return {
         "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],
         "end_reason": f["end_reason"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
+        "worker_exits": f["worker_exits"], "finalized": f["finalized"], "failed": f["failed"],
+        "service_errors": f["service_errors"], "unsettled_calls": f["unsettled_calls"],
         "git_summary": gs, "scores": f.get("scores") or [], "best_score": f.get("best_score") or {},
         "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                        "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
@@ -168,6 +175,8 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
     from swarmory.config import KITS_DIR, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
+    if args.config and args.agents:
+        raise SystemExit("error: specify only one roster, --config or --agents")
     if not args.config and not args.agents and (raw_dir := getattr(args, "path", None)):
         cand = Path(raw_dir).resolve()
         cand_dir = cand if cand.is_dir() else cand.parent
@@ -186,9 +195,13 @@ def prepare_run_config(args: argparse.Namespace) -> tuple[dict[str, Any], Path, 
         else:
             try: design.setdefault("budget", {})["usd"] = float(raw_b)
             except ValueError: raise SystemExit(f"error: invalid --budget value {args.budget!r} (expected float or 'none')") from None
-    run_id = f"run-{secrets.token_hex(4)}"
+    from swarmory.config import validate_budget
+    validate_budget(design.get("budget", {}))
+    if args.seconds is not None and args.seconds <= 0:
+        raise SystemExit("error: --seconds must be positive")
+    run_id = f"run-{secrets.token_hex(6)}"
     run_dir = Path(args.out).resolve() / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
 
     mission_dir = task_dir = seed_src = None
     skip_top: frozenset[str] = frozenset()
@@ -351,7 +364,7 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
             )
             st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
             print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
-            return 0
+            return int(bool(res.get("exit_code") or st.get("failed") or not st.get("ended")))
 
         saved_cfg = {**cfg, "extension": _bundle_local_extensions(run_dir, list(cfg["extension"]), ext_base)}
         (run_dir / "config.json").write_text(json.dumps(saved_cfg, indent=2), encoding="utf-8")
@@ -360,38 +373,47 @@ async def _run_swarm_async(args: argparse.Namespace) -> int:
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
         ws = Workspace.from_config(saved_cfg, seed_path=seed_path)
         rt = Runtime(run_dir, saved_cfg, sec, extensions=exts, workspace=ws)
-        proxy = ProxyServer(
-            meter=InProcessMeter(rt),
-            default_run=cfg["run_id"],
-            subscription=args.subscription,
-            upstream_proxy=args.upstream_proxy,
-            record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None,
-        )
-        server_app = create_app(rt, proxy=proxy)
-        srv, srv_task, local_server_url = await _start_local_uvicorn(server_app, host=bind_host)
-        local_proxy_url = local_server_url
-        rt.config["proxy_url"] = explicit_proxy_url or local_proxy_url
-        (run_dir / "live.json").write_text(json.dumps({
-            "run_id": cfg["run_id"], "server_url": local_server_url, "proxy_url": local_proxy_url,
-            "op_token": rt.op_token, "view_token": rt.view_token,
-        }, indent=2), encoding="utf-8")
-
-        sb = make_sandbox("local") if args.sandbox == "local" else make_sandbox(
-            args.sandbox, task_dir=task_dir, sandbox_cfg=dict(cfg.get("sandbox") or {}),
-            harnesses=[str(a.get("harness") or "") for a in (cfg.get("agents") or ()) if isinstance(a, dict)],
-        )
-        launcher = AsyncLauncher(rt, sb, server_url=explicit_server_url or local_server_url, proxy_url=explicit_proxy_url or local_proxy_url, run_timeout_seconds=eff_seconds)
-        server_app.state.server_runtime.op_callback = launcher.reconcile_op
         try:
-            res = await launcher.run(timeout_seconds=eff_seconds)
-            print(f"{cfg['run_id']} ended={res['ended']} tick={res['tick']} usd=${rt.budgets.spent_of('run', 'usd'):.4f}")
-            return 0
+            def validate_roster(agents: list[dict[str, Any]]) -> None:
+                preflight({**saved_cfg, "agents": agents}, sandbox_kind=args.sandbox, subscription=args.subscription,
+                          upstream_proxy=args.upstream_proxy, check_cli=args.sandbox == "local")
+
+            rt.validate_roster = validate_roster
+            proxy = ProxyServer(
+                meter=InProcessMeter(rt), default_run=cfg["run_id"], subscription=args.subscription,
+                upstream_proxy=args.upstream_proxy,
+                record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None,
+            )
+            server_app = create_app(rt, proxy=proxy)
+            srv, srv_task, url = await _start_local_uvicorn(server_app, host=bind_host)
+            live_file = run_dir / "live.json"
+            try:
+                rt.config["proxy_url"] = explicit_proxy_url or url
+                sb = make_sandbox("local") if args.sandbox == "local" else make_sandbox(
+                    args.sandbox, task_dir=task_dir, sandbox_cfg=dict(cfg.get("sandbox") or {}),
+                    harnesses=[a.get("harness", "") for a in cfg["agents"]],
+                )
+                launcher = AsyncLauncher(rt, sb, server_url=explicit_server_url or url,
+                                         proxy_url=rt.config["proxy_url"], run_timeout_seconds=eff_seconds)
+                server_app.state.server_runtime.op_callback = launcher.reconcile_op
+                live_file.write_text(json.dumps({
+                    "run_id": cfg["run_id"], "server_url": url, "proxy_url": url,
+                    "op_token": rt.op_token, "view_token": rt.view_token,
+                }, indent=2), encoding="utf-8")
+                await launcher.run(timeout_seconds=eff_seconds)
+            except BaseException:
+                rt.end("coordinator_failed")
+                raise
+            finally:
+                srv.should_exit = True
+                try:
+                    await srv_task
+                finally:
+                    live_file.unlink(missing_ok=True)
+            print(f"{cfg['run_id']} ended={rt.ended} reason={rt.end_reason} tick={rt.tick} "
+                  f"usd=${rt.budgets.spent_of('run', 'usd'):.4f} unsettled={rt.unsettled_calls}")
+            return int(rt.failed or not rt.finalized)
         finally:
-            try: (run_dir / "live.json").unlink(missing_ok=True)
-            except OSError: pass
-            srv.should_exit = True
-            await asyncio.gather(srv_task, return_exceptions=True)
-            await server_app.state.server_runtime.stop_extensions("shutdown")
             rt.close()
     finally:
         for d in (staged_seed, boot_dir):

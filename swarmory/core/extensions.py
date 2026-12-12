@@ -14,6 +14,8 @@ FieldSpec = tuple[Any, ...]
 FORBIDDEN_EMIT = (
     "sys.boot",
     "sys.session",
+    "sys.worker_exit",
+    "sys.stopping",
     "sys.tick",
     "sys.end",
     "sys.deliver",
@@ -29,6 +31,8 @@ FORBIDDEN_EMIT = (
 INTERNAL_KINDS = frozenset({
     "sys.boot",
     "sys.session",
+    "sys.worker_exit",
+    "sys.stopping",
     "sys.tick",
     "sys.heartbeat",
     "sys.turn.end",

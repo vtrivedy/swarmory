@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-import contextlib
 import json
 import logging
 import os
@@ -161,40 +160,6 @@ def build_container_agent_spec(
     if eff_res := merge_agent_resources(agent, compute_overrides):
         spec["resources"] = eff_res
     return spec
-
-
-async def reconcile_exits(
-    sandbox: Any,
-    sandbox_ids: dict[str, str],
-    live_ids: set[str],
-    *,
-    max_restarts: int,
-    restart_counts: dict[str, int],
-    exited_clean: set[str],
-    restart_fn: Any,
-    can_restart: Any,
-    snapshot_ids: dict[str, str] | None = None,
-) -> tuple[list[str], list[str]]:
-    """Shared exit reconciliation for local and Modal agent supervisors: mark clean exits or restart up to max_restarts."""
-    restarted: list[str] = []
-    exited: list[str] = []
-    items = list(snapshot_ids.items()) if snapshot_ids is not None else list(sandbox_ids.items())
-    for name, sid in items:
-        if sid in live_ids or sandbox_ids.get(name) != sid:
-            continue
-        del sandbox_ids[name]
-        rc = await asyncio.to_thread(sandbox.poll_exit, sid) if hasattr(sandbox, "poll_exit") else 0
-        if rc == 0:
-            exited_clean.add(name)
-            exited.append(name)
-        else:
-            restart_counts[name] = restart_counts.get(name, 0) + 1
-            if restart_counts[name] <= max_restarts and can_restart(name):
-                await restart_fn(name)
-                restarted.append(name)
-            else:
-                exited.append(name)
-    return restarted, exited
 
 
 def preflight(
@@ -359,10 +324,8 @@ class AsyncLauncher:
         self.run_timeout_seconds = run_timeout_seconds
 
         self.run_id: str = str(self.rt.config.get("run_id") or self.rt.folder.name)
-        self.sandbox_ids: dict[str, str] = {}
-        self.agent_gens: dict[str, int] = {}
-        self.restart_counts: dict[str, int] = {}
-        self.exited_clean: set[str] = set()
+        self._running: dict[str, tuple[int, str]] = {}
+        self._closed = False
         self._stop_event = asyncio.Event()
         self._op_lock = asyncio.Lock()
         self._agent_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -426,10 +389,10 @@ class AsyncLauncher:
             PYTHONPATH=str(Path(__file__).resolve().parents[1]),
         )
         raw_seed = (ws.seed_path if ws is not None else None) or self.rt.config.get("seed_path")
-        if ws_mode != "git" and raw_seed and Path(str(raw_seed)).is_dir():
+        if ws_mode == "shared" and raw_seed and Path(str(raw_seed)).is_dir():
             local_env.setdefault("SWARMORY_WORKDIR", str(Path(str(raw_seed)).resolve()))
         check_agent_env(local_env)
-        cmd = [str(c).format(python=sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
+        cmd = [str(c).replace("{python}", sys.executable) for c in agent["cmd"]] if agent.get("cmd") else [sys.executable, "-m", "swarmory.worker"]
         spec: dict[str, Any] = {
             "cmd": cmd, "cwd": str(adir), "env": local_env,
             "net": allowlist_hosts(self.server_url, self.proxy_url),
@@ -443,168 +406,140 @@ class AsyncLauncher:
     def _is_runnable(self, agent: dict[str, Any]) -> bool:
         return bool(agent.get("harness") or agent.get("cmd"))
 
-    async def start_agent(self, name: str, *, reset_to: str | None = None, fresh_session: bool = False) -> str | None:
-        agent = self.rt.agents.get(name)
-        if agent is None or not self._is_runnable(agent) or self.rt.agent_states.get(name) == "removed" or self.rt.ended or self._stop_event.is_set():
-            return None
-        sid = await self.sandbox.start(self.build_agent_spec(agent, reset_to=reset_to, fresh_session=fresh_session))
-        if self.rt.ended or self._stop_event.is_set() or self.rt.agent_states.get(name) == "removed":
-            with contextlib.suppress(Exception):
-                await self.sandbox.stop(sid)
-            return None
-        self.sandbox_ids[name] = sid
-        self.agent_gens[name] = int(self.rt.sessions.get(name, 1))
-        return sid
+    @property
+    def sandbox_ids(self) -> dict[str, str]:
+        return {name: sid for name, (_, sid) in self._running.items()}
 
-    async def stop_agent(self, name: str) -> None:
-        if sid := self.sandbox_ids.pop(name, None):
-            with contextlib.suppress(Exception):
-                await self.sandbox.stop(sid)
-        for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent", "agent": name}):
-            with contextlib.suppress(Exception):
-                await self.sandbox.stop(item["id"])
+    @property
+    def exited_clean(self) -> set[str]:
+        return {n for n, state in self.rt.agent_states.items() if state == "exited"}
 
-    async def restart_agent(self, name: str, *, reset_to: str | None = None, fresh_session: bool = False) -> str | None:
-        await self.stop_agent(name)
-        self.exited_clean.discard(name)
-        return await self.start_agent(name, reset_to=reset_to, fresh_session=fresh_session)
+    async def _reconcile(self, name: str, missing: str | None = None) -> str | None:
+        """Converge on the current session. Only this path starts a worker."""
+        async with self._agent_locks[name], self._op_sem:
+            while not self._stop_event.is_set() and not self.rt.ended:
+                agent = self.rt.agents[name]
+                generation = self.rt.sessions[name]
+                running = self._running.get(name)
+                if running:
+                    gen, sid = running
+                    if gen == generation and sid != missing:
+                        return None
+                    code = await asyncio.to_thread(self.sandbox.poll_exit, sid) if sid == missing else None
+                    await self.sandbox.stop(sid)
+                    del self._running[name]
+                    if gen == self.rt.sessions[name] and not self.rt.ended and not self._stop_event.is_set():
+                        attempt = self.rt.worker_exits.get(name, {}).get("attempt", 0) + 1
+                        self.rt.append("core", "sys.worker_exit", {
+                            "agent": name, "session": gen, "attempt": attempt, "exit_code": code,
+                            "retry": code != 0 and attempt <= self.max_restarts,
+                        }, key=f"#exit:{name}:{gen}", team=agent["team"])
+                    missing = None
+                    continue
+
+                if not self._is_runnable(agent) or self.rt.agent_states[name] not in ("waiting", "working"):
+                    return None
+                spec = self.build_agent_spec(agent, **self.rt.session_options[name])
+                spec["env"]["SWARMORY_LAST_TURN"] = str(self.rt.turns.get(name, 0))
+                sid = await self.sandbox.start(spec)
+                self._running[name] = (generation, sid)
+                if generation == self.rt.sessions[name] and not self.rt.ended and not self._stop_event.is_set():
+                    return sid
+                # A newer command arrived during start. Never label the old
+                # process with the new generation, even for one liveness scan.
+                await self.sandbox.stop(sid)
+                del self._running[name]
+        return None
 
     async def start_waves(self) -> list[str]:
-        runnable = [
-            n for n, a in sorted(self.rt.agents.items())
-            if self._is_runnable(a) and self.rt.agent_states.get(n) != "removed" and n not in self.sandbox_ids
-        ]
+        names = sorted(n for n, a in self.rt.agents.items() if self._is_runnable(a))
         started: list[str] = []
-        sem = asyncio.Semaphore(self.wave_concurrency)
-
-        async def _launch(n: str) -> str | None:
-            async with self._agent_locks[n]:
-                async with sem:
-                    return await self.start_agent(n)
-
-        for off in range(0, len(runnable), self.wave_size):
+        for off in range(0, len(names), self.wave_size):
             if self.rt.ended or self._stop_event.is_set():
                 break
-            res = await asyncio.gather(*(_launch(n) for n in runnable[off : off + self.wave_size]))
-            started.extend(sid for sid in res if sid)
+            wave = names[off:off + self.wave_size]
+            results = await asyncio.gather(*(self._reconcile(n) for n in wave))
+            started.extend(sid for sid in results if sid)
         return started
 
     async def reconcile_op(self, ev: Any) -> None:
-        """Reconcile a committed `op.*` event (callback hook for `server.py:handle_op`)."""
-        kind, body = ev.kind, ev.body
-        if kind == "op.stop":
+        if ev.kind == "op.stop":
             await self.stop_all()
-            return
-        if kind == "op.add":
-            name = body["agent"]["name"]
-            if self._stop_event.is_set() or self.rt.ended:
-                return
-            async with self._agent_locks[name]:
-                async with self._op_sem:
-                    await self.start_agent(name)
-        elif kind == "op.remove":
-            name = body["agent"]
-            async with self._agent_locks[name]:
-                await self.stop_agent(name)
-        elif kind == "op.restart":
-            name = body["agent"]
-            if self._stop_event.is_set() or self.rt.ended:
-                return
-            async with self._agent_locks[name]:
-                async with self._op_sem:
-                    await self.restart_agent(name, reset_to=body.get("reset_to"), fresh_session=bool(body.get("fresh_session")))
+        elif ev.kind in ("op.add", "op.restart", "op.remove"):
+            agent = ev.body["agent"]
+            await self._reconcile(agent["name"] if ev.kind == "op.add" else agent)
 
     async def apply_op(self, req: dict[str, Any]) -> Any:
-        """Apply an operator command (`add`, `remove`, `restart`, `budget`, `steer`, `stop`) and reconcile sandboxes."""
         ev = self.rt.op(req)
         await self.reconcile_op(ev)
         return ev
 
     async def check_liveness(self) -> dict[str, Any]:
-        """Reconcile sandbox exits and live op.add/op.restart session bumps."""
         async with self._op_lock:
-            return await self._check_liveness_locked()
-
-    async def _check_liveness_locked(self) -> dict[str, Any]:
-        snap_ids = {n: s for n, s in self.sandbox_ids.items() if not self._agent_locks[n].locked()}
-        live_ids = {item["id"] for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent"})}
-        restarted: list[str] = []
-        exited: list[str] = []
-
-        for name, agent in list(self.rt.agents.items()):
-            if not self._is_runnable(agent) or self.rt.ended or self._stop_event.is_set() or self._agent_locks[name].locked():
-                continue
-            async with self._agent_locks[name]:
-                if self.rt.ended or self._stop_event.is_set():
-                    break
-                if self.rt.agent_states.get(name, "waiting") == "removed":
-                    if name in self.sandbox_ids:
-                        await self.stop_agent(name)
-                    continue
-                cur_gen = int(self.rt.sessions.get(name, 1))
-                if name in self.sandbox_ids and cur_gen > self.agent_gens.get(name, 0):
-                    await self.restart_agent(name)
-                    restarted.append(name)
-                elif name not in self.sandbox_ids and name not in self.exited_clean and self.restart_counts.get(name, 0) <= self.max_restarts:
-                    if name not in self.agent_gens or cur_gen > self.agent_gens.get(name, 0):
-                        await self.start_agent(name)
-                        restarted.append(name)
-
-        check_ids = {n: s for n, s in snap_ids.items() if not self._agent_locks[n].locked() and self.sandbox_ids.get(n) == s}
-
-        async def _locked_restart(n: str) -> str | None:
-            async with self._agent_locks[n]:
-                return await self.start_agent(n)
-
-        exit_restarted, exited = await reconcile_exits(
-            self.sandbox, self.sandbox_ids, live_ids,
-            max_restarts=self.max_restarts, restart_counts=self.restart_counts, exited_clean=self.exited_clean,
-            restart_fn=_locked_restart,
-            can_restart=lambda n: not self.rt.ended and not self._stop_event.is_set() and not self._agent_locks[n].locked(),
-            snapshot_ids=check_ids,
-        )
-        restarted.extend(exit_restarted)
-        return {"live": len(self.sandbox_ids), "restarted": restarted, "exited": exited}
-
-    async def _stop_all_locked(self) -> None:
-        ids = list(dict.fromkeys([*self.sandbox_ids.values(), *(i["id"] for i in await self.sandbox.list_live({"run": self.run_id, "role": "agent"}))]))
-        self.sandbox_ids.clear()
-        sem = asyncio.Semaphore(self.wave_concurrency)
-
-        async def _stop(sid: str) -> None:
-            async with sem:
-                with contextlib.suppress(Exception):
-                    await self.sandbox.stop(sid)
-
-        if ids:
-            await asyncio.gather(*(_stop(sid) for sid in ids))
-        if callable(getattr(self.sandbox, "close", None)):
-            with contextlib.suppress(Exception):
-                self.sandbox.close()
+            snapshot = self.sandbox_ids
+            live = {item["id"] for item in await self.sandbox.list_live({"run": self.run_id, "role": "agent"})}
+            names = [n for n in self.rt.agents if not self._agent_locks[n].locked()
+                     and (snapshot.get(n) not in live or self._running.get(n, (None,))[0] != self.rt.sessions[n])]
+            results = await asyncio.gather(*(self._reconcile(n, snapshot.get(n)) for n in names))
+            return {
+                "live": len(self._running),
+                "restarted": [n for n, sid in zip(names, results) if sid],
+                "exited": [n for n in names if n in snapshot and n not in self._running],
+            }
 
     async def stop_all(self) -> None:
         self._stop_event.set()
         async with self._op_lock:
+            if self._closed:
+                return
             for lock in list(self._agent_locks.values()):
                 async with lock:
                     pass
-            await self._stop_all_locked()
+            try:
+                ids = set(self.sandbox_ids.values())
+                ids.update(i["id"] for i in await self.sandbox.list_live({"run": self.run_id, "role": "agent"}))
+                async def stop(sid: str) -> None:
+                    async with self._op_sem:
+                        await self.sandbox.stop(sid)
+                failures = await asyncio.gather(*(stop(sid) for sid in ids), return_exceptions=True)
+                self._running.clear()
+                for failure in failures:
+                    if isinstance(failure, BaseException):
+                        raise failure
+            finally:
+                self._closed = True
+                if close := getattr(self.sandbox, "close", None):
+                    close()
 
     async def run(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         eff_timeout = timeout_seconds if timeout_seconds is not None else self.run_timeout_seconds
         try:
             await self.start_waves()
-            deadline = (time.monotonic() + float(eff_timeout)) if eff_timeout is not None else None
+            deadline = time.monotonic() + float(eff_timeout) if eff_timeout is not None else None
             while not self.rt.ended and not self._stop_event.is_set():
-                await asyncio.sleep(self.reconcile_interval)
-                await self.check_liveness()
-                active = [n for n, a in self.rt.agents.items() if self._is_runnable(a) and self.rt.agent_states.get(n) != "removed"]
-                if active and all(n not in self.sandbox_ids and (n in self.exited_clean or self.restart_counts.get(n, 0) > self.max_restarts) for n in active):
-                    self.rt.end("completed")
+                remaining = deadline - time.monotonic() if deadline is not None else self.reconcile_interval
+                if remaining <= 0:
+                    self.rt.end("timeout")
                     break
+                await asyncio.sleep(min(self.reconcile_interval, remaining))
                 if deadline is not None and time.monotonic() >= deadline:
                     self.rt.end("timeout")
                     break
+                await self.check_liveness()
+                states = [self.rt.agent_states[n] for n, a in self.rt.agents.items()
+                          if self._is_runnable(a) and self.rt.sessions[n]]
+                if states and all(state in ("exited", "failed") for state in states):
+                    failed = states.count("failed")
+                    self.rt.end("failed" if failed == len(states) else "partial_failure" if failed else "completed")
+                    break
+        except BaseException:
+            self.rt.end("coordinator_failed")
+            raise
         finally:
             await self.stop_all()
-        return {"run_id": self.run_id, "ended": self.rt.ended, "tick": self.rt.tick, "exited_clean": sorted(self.exited_clean), "restarts": dict(self.restart_counts)}
+        return {
+            "run_id": self.run_id, "ended": self.rt.ended, "tick": self.rt.tick,
+            "end_reason": self.rt.end_reason, "exited_clean": sorted(self.exited_clean),
+            "worker_exits": dict(self.rt.worker_exits),
+            "restarts": {n: r["attempt"] - int(not r["retry"]) for n, r in self.rt.worker_exits.items()},
+        }
