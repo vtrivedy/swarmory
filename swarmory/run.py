@@ -282,7 +282,7 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
     from swarmory.core import Runtime
     from swarmory.launcher import AsyncLauncher, PreflightError, preflight
     from swarmory.proxy.server import InProcessMeter, ProxyServer
-    from swarmory.reader import fold_run_state
+    from swarmory.reader import fold_run_state, format_usage
     from swarmory.registry import compute_config_hash, load_extensions
     from swarmory.sandboxes import bootstrap_task_seed, make_sandbox
     from swarmory.server import create_app
@@ -327,7 +327,7 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
                 record_llm=args.record_llm, seconds=eff_seconds,
             )
             st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
-            print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} usd=${st.get('spent', {}).get('usd', 0.0):.4f} app={res.get('app_name', '')}")
+            print(f"{cfg['run_id']} ended={st.get('ended', True)} tick={st.get('tick', 0)} {format_usage(st)} app={res.get('app_name', '')}")
             return int(bool(res.get("exit_code") or st.get("failed") or not st.get("ended")))
 
         saved_cfg = {**cfg, "extension": _bundle_local_extensions(run_dir, list(cfg["extension"]), ext_base)}
@@ -377,8 +377,7 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
                     await srv_task
                 finally:
                     live_file.unlink(missing_ok=True)
-            print(f"{cfg['run_id']} ended={rt.ended} reason={rt.end_reason} tick={rt.tick} "
-                  f"usd=${rt.budgets.spent_of('run', 'usd'):.4f} unsettled={rt.unsettled_calls}")
+            print(f"{cfg['run_id']} ended={rt.ended} reason={rt.end_reason} tick={rt.tick} {format_usage(rt.status())}")
             return int(rt.failed or not rt.finalized)
         finally:
             rt.close()

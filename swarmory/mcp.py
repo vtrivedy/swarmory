@@ -230,6 +230,7 @@ class SwarmoryMCPServer(MCPServer):
                 items.append({
                     "run_id": st["run_id"], "run_dir": str(d), "status": st["status"], "ended": st["ended"],
                     "tick": st["tick"], "usd": st["spent"]["usd"], "agents": len(st["agents"]), "lands": st["git_summary"]["lands"],
+                    "subscription_usage": st["subscription_usage"], "end_reason": st["end_reason"], "failed": st["failed"],
                 })
             except Exception as exc:
                 items.append({"run_id": d.name, "run_dir": str(d), "error": str(exc)})

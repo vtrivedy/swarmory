@@ -224,13 +224,14 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         if "git" not in sections and any(git_summary.values()):
             sections["git"] = {"tips": m.tips, "total_lands": git_summary["lands"], "total_pushes": git_summary["pushes"], "conflicts": git_summary["conflicts"]}
         limits = {k: dict(v) for k, v in rt.budgets.limits.items()}
+        accounting = rt.budgets.accounting()
+        accounting["spent"].update(tokens=int(accounting["spent"].get("tokens", 0)), unpriced=accounting["unpriced"])
         return {
             "run_id": m.run_id, "config_hash": m.config_hash, "tick": rt.tick, "ended": rt.ended, "end_reason": rt.end_reason,
             "worker_exits": rt.worker_exits, "finalized": rt.finalized, "failed": rt.failed,
             "service_errors": rt.service_errors, "unsettled_calls": rt.unsettled_calls,
             "last_seq": last_seq, "teams": sorted(rt.teams), "has_git": (run / "store.git").is_dir(),
-            "incomplete": rt.budgets.incomplete,
-            "spent": {"usd": rt.budgets.spent_of("run", "usd"), "tokens": int(rt.budgets.spent_of("run", "tokens")), "unpriced": int(rt.budgets.unpriced.get("run", 0))},
+            **accounting,
             "token_usage": dict(m.token_usage),
             "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary, "sections": sections,
             "turns": m.counts["turns"], "messages": m.counts["messages"], "broadcasts": m.counts["broadcasts"], "active_speakers": m.speakers,
@@ -280,9 +281,24 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
         "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],
         "end_reason": f["end_reason"], "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
         "worker_exits": f["worker_exits"], "finalized": f["finalized"], "failed": f["failed"],
+        "subscription_usage": f["subscription_usage"],
         "incomplete": f["incomplete"], "service_errors": f["service_errors"], "unsettled_calls": f["unsettled_calls"],
         "git_summary": gs, "scores": f.get("scores") or [], "best_score": f.get("best_score") or {},
         "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                        "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
                    for a, (i, st, wait_s) in agent_views.items()},
     }
+
+
+def format_usage(status: dict[str, Any]) -> str:
+    if not status.get("spent"):
+        return "usage unavailable"
+    spent = status["spent"]
+    sub = status.get("subscription_usage") or {}
+    fields = [f"estimated_usd=${spent.get('usd', 0):.4f}", f"tokens={int(spent.get('tokens', 0))}"]
+    if sub.get("calls"):
+        fields.append(f"subscription_calls={sub['calls']} (included at ${sub['estimated_usd']:.4f} equivalent)")
+    for field in ("unpriced", "incomplete", "unsettled_calls"):
+        if count := status.get(field, spent.get(field)):
+            fields.append(f"{field}={count}")
+    return " ".join(fields)

@@ -106,3 +106,22 @@ def test_astra_standard_and_long_context_estimates():
     rates = load_pricing_catalog()
     assert price_usage(rates, "gpt-6.3-astra", {"input": 272000, "output": 1}) == pytest.approx(2.17604)
     assert price_usage(rates, "gpt-6.3-astra", {"input": 272000, "cached": 1, "output": 1}) == pytest.approx(4.3520608)
+
+
+def test_subscription_usage_is_a_budget_estimate_in_live_and_offline_reports(tmp_path):
+    from swarmory.reader import build_status_report, format_usage
+
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        charge = {"agent": "alice", "subscription": True, "call_id": "sub", "usd": 0.2, "tokens": 7}
+        rt.internal_charge(charge)
+        rt.internal_charge(charge)
+        rt.internal_charge({**charge, "call_id": "failed", "aborted": True})
+        rt.internal_charge({**charge, "call_id": "other", "subscription": False, "usd": 0.1})
+        live = rt.status()
+        final = rt.end().body
+    offline = build_status_report(tmp_path)
+    for status in (live, final, offline):
+        assert status["subscription_usage"] == {"calls": 1, "estimated_usd": 0.2}
+        assert status["spent"]["usd"] == 0.3 and status["spent"]["tokens"] == 14
+        assert "subscription_calls=1" in format_usage(status)
+    assert "unavailable" in format_usage({})

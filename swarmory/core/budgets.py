@@ -58,6 +58,8 @@ class Budgets:
         self.pauses: dict[str | None, float] = {}
         self.answered: set[str] = set()
         self.incomplete = 0
+        self.subscription_calls = 0
+        self.subscription_usd = 0.0
         self.unpriced: dict[str, int] = defaultdict(int)
 
     def register_axis(self, axis: str) -> None:
@@ -179,6 +181,9 @@ class Budgets:
                 amounts[axis] = amounts.get(axis, 0.0) + float(value)
 
             self.charge(scopes, amounts)
+            if body.get("subscription"):
+                self.subscription_calls += 1
+                self.subscription_usd += usd
             agent = body.get("agent")
             if body.get("incomplete"):
                 self.incomplete += 1
@@ -213,3 +218,10 @@ class Budgets:
 
     def totals(self) -> dict[str, float]:
         return {ax: round(self.spent["run"][ax], 6) for ax in sorted(self.axes)}
+
+    def accounting(self) -> dict[str, Any]:
+        """USD is a budget valuation. Subscription charges count at equivalent token prices."""
+        return {
+            "spent": self.totals(), "incomplete": self.incomplete, "unpriced": self.unpriced["run"],
+            "subscription_usage": {"calls": self.subscription_calls, "estimated_usd": round(self.subscription_usd, 6)},
+        }

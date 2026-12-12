@@ -908,10 +908,8 @@ class Runtime:
                 return None
             return self.append("core", "sys.end", {
                 "reason": self.end_reason or reason or "shutdown",
-                "spent": self.budgets.totals(),
+                **self.budgets.accounting(),
                 "unsettled_calls": len(self.budgets.holds),
-                "unpriced": self.budgets.unpriced["run"],
-                "incomplete": self.budgets.incomplete,
                 "service_errors": list(self.service_errors),
             }, key="#end")
 
@@ -945,11 +943,9 @@ class Runtime:
                 "failed": self.failed,
                 "service_errors": list(self.service_errors),
                 "unsettled_calls": self.unsettled_calls if self.finalized else len(self.budgets.holds),
-                "incomplete": self.budgets.incomplete,
                 "worker_exits": dict(self.worker_exits),
                 "last_seq": self.log.last_seq(),
-                "spent": self.budgets.totals(),
-                "unpriced": self.budgets.unpriced["run"],
+                **self.budgets.accounting(),
                 "agents": {
                     name: {
                         "team": info["team"],

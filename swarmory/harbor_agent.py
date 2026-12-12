@@ -346,6 +346,7 @@ class SwarmoryAgent(BaseAgent):
                 "tick": st.get("tick"),
                 "ended": st.get("ended"),
                 "end_reason": st.get("end_reason"),
+                "subscription_usage": st.get("subscription_usage"),
                 "spent": spent,
             },
         }

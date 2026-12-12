@@ -41,13 +41,13 @@ def export_run_bundle(run_dir: Path, dest: Path, *, fmt: str = "bundle") -> dict
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    from swarmory.reader import build_status_report
+    from swarmory.reader import build_status_report, format_usage
     r = build_status_report(Path(args.run), trust_extensions=bool(getattr(args, "trust_extensions", False)))
     if args.json:
         print(json.dumps(r, indent=2))
         return 0
-    gs, unp = r["git_summary"], int(r["spent"].get("unpriced") or 0)
-    print(f"{r['run_id']}  status={r['status']}  tick={r['tick']}  usd=${r['spent']['usd']:.4f}  tokens={r['spent']['tokens']}" + (f"  unpriced={unp}" if unp else ""))
+    gs = r["git_summary"]
+    print(f"{r['run_id']}  status={r['status']}  tick={r['tick']}  {format_usage(r)}")
     print(f"  summary: {'; '.join(r['summary'])}")
     print(f"  git: {gs['lands']} lands, {gs['pushes']} pushes, {gs['conflicts']} conflicts ({' '.join(f'{b}:{s[:8]}' for b, s in gs['tips'].items()) or 'none'})")
     if r.get("best_score"):

@@ -165,6 +165,7 @@ class ViewerState:
         return {
             "mode": "live", "run_id": st["run_id"], "config_hash": rt.config.get("config_hash", ""), "tick": st["tick"],
             "ended": st["ended"], "last_seq": st["last_seq"], "spent": spent,
+            "subscription_usage": st["subscription_usage"], "unsettled_calls": st["unsettled_calls"], "incomplete": st["incomplete"],
             "end_reason": st["end_reason"], "worker_exits": st["worker_exits"], "failed": st["failed"], "finalized": st["finalized"],
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "teams": teams,
@@ -198,6 +199,7 @@ class ViewerState:
             "mode": "offline", "run_id": f["run_id"], "config_hash": f["config_hash"], "tick": f["tick"], "ended": f["ended"],
             "end_reason": f["end_reason"], "worker_exits": f["worker_exits"], "failed": f["failed"], "finalized": f["finalized"],
             "last_seq": f["last_seq"], "spent": f["spent"], "budget_usd": f["budget_usd"],
+            "subscription_usage": f["subscription_usage"], "unsettled_calls": f["unsettled_calls"], "incomplete": f["incomplete"],
             "teams": teams, "has_git": f["has_git"],
             "git_summary": f["git_summary"], "agents": agents_out, "sections": f["sections"],
         }
