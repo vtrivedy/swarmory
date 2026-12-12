@@ -321,6 +321,10 @@ class AgentClient:
         return json.loads(res_raw) if res_raw else {"ok": True}
 
     def state(self, ext: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not isinstance(ext, str) or not ext or any(c in ext for c in ("/", "\\", "..", "?", "#", "%")):
+            raise ValueError("invalid state view")
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("params must be an object")
         qs = f"?{urllib.parse.urlencode(params)}" if params else ""
         return self._request_json("GET", f"/state/{ext}{qs}")
 
@@ -393,44 +397,43 @@ def resolve_op_target(
     use_env: bool = False,
 ) -> tuple[str, str]:
     """Resolve live operator `(url, op_token)` from explicit args, env, and/or `<run>/live.json`."""
-    eff_url = (url or (os.environ.get("SWARMORY_SERVER_URL", "") if use_env else "")).strip()
-    eff_tok = (token or (os.environ.get("SWARMORY_OP_TOKEN", "") if use_env else "")).strip()
+    ambient = use_env and not run
+    eff_url = (url or (os.environ.get("SWARMORY_SERVER_URL", "") if ambient else "")).strip()
+    eff_tok = (token or (os.environ.get("SWARMORY_OP_TOKEN", "") if ambient else "")).strip()
     if run:
         live = read_live_meta(run)
         eff_url = eff_url or str(live.get("server_url") or "").strip()
         eff_tok = eff_tok or str(live.get("op_token") or "").strip()
     if not eff_url or not eff_tok:
-        if run and not use_env:
+        if run:
             raise ValueError(f"no live server metadata in {Path(run) / 'live.json'}")
         raise ValueError("specify --run <dir> with live.json or --url and --token")
     return eff_url.rstrip("/"), eff_tok
 
 
-def build_op_payload(action: str, **kwargs: Any) -> dict[str, Any]:
-    """Build a canonical `/op` request payload shared by CLI and MCP."""
+def build_op_payload(action: str, *, key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    """CLI and MCP share the request shape and the same idempotency semantics."""
+    req: dict[str, Any] = {"action": action, "key": key if key is not None else f"{action}-{secrets.token_hex(8)}"}
     if action == "steer":
-        return {"action": "steer", "key": f"steer-{secrets.token_hex(4)}", "text": str(kwargs["text"]), "to": kwargs.get("to")}
-    if action == "stop":
-        return {"action": "stop", "key": f"stop-{secrets.token_hex(4)}", "reason": str(kwargs.get("reason") or "operator")}
-    if action == "budget":
-        lims = {k: float(kwargs[k]) for k in ("usd", "tokens") if kwargs.get(k) is not None}
-        if not lims:
+        req.update(text=kwargs["text"], to=kwargs.get("to"))
+    elif action == "stop":
+        req["reason"] = kwargs.get("reason") or "operator"
+    elif action == "budget":
+        limits = {k: kwargs[k] for k in ("usd", "tokens") if kwargs.get(k) is not None}
+        if not limits:
             raise ValueError("specify --usd and/or --tokens")
-        return {"action": "budget", "key": f"budget-{secrets.token_hex(4)}", "scope": str(kwargs.get("scope") or "run"), "limits": lims}
-    if action == "add":
-        name = str(kwargs["name"])
-        agent = {"name": name, "team": str(kwargs.get("team") or "default"), **{k: kwargs[k] for k in ("harness", "model") if kwargs.get(k)}}
-        return {"action": "add", "key": f"add-{name}-{secrets.token_hex(3)}", "agent": agent}
-    if action == "remove":
-        name = str(kwargs["name"])
-        return {"action": "remove", "key": f"rm-{name}-{secrets.token_hex(3)}", "agent": name}
-    if action == "restart":
-        name = str(kwargs["name"])
-        return {
-            "action": "restart", "key": f"rs-{name}-{secrets.token_hex(3)}", "agent": name,
-            "reset_to": kwargs.get("reset_to"), "fresh_session": bool(kwargs.get("fresh_session", False)),
-        }
-    raise ValueError(f"unknown operator action: {action!r}")
+        req.update(scope=kwargs.get("scope") or "run", limits=limits)
+    elif action == "add":
+        fields = ("harness", "model", "role", "actions", "workspace")
+        req["agent"] = {"name": kwargs["name"], "team": kwargs.get("team") or "default",
+                        **{k: kwargs[k] for k in fields if kwargs.get(k) is not None}}
+    elif action in ("remove", "restart"):
+        req["agent"] = kwargs["name"]
+        if action == "restart":
+            req.update(reset_to=kwargs.get("reset_to"), fresh_session=bool(kwargs.get("fresh_session")))
+    else:
+        raise ValueError(f"unknown operator action: {action!r}")
+    return req
 
 
 def post_op(url: str, token: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:

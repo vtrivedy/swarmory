@@ -365,8 +365,10 @@ class Runtime:
             self.end_reason = str(body.get("reason", "completed"))
             self.active_turns.clear()
             for a_name, a_st in list(self.agent_states.items()):
-                if a_st == "working":
-                    self.agent_states[a_name] = "waiting"
+                if a_st in ("working", "waiting"):
+                    self.agent_states[a_name] = "stopped" if self.finalized else "stopping"
+                elif a_st == "stopping" and self.finalized:
+                    self.agent_states[a_name] = "stopped"
         elif kind == "op.add":
             self._register_agent(body["agent"])
         elif kind == "op.remove":
@@ -443,6 +445,8 @@ class Runtime:
                 ev, inserted = self.log.append(by, kind, body, key=key, tick=tick, on=on, to=to, team=team, meta=meta, ts=ts)
                 if not inserted:
                     return ev
+                if self.finalized:
+                    raise Refusal("run_ended", "cannot append after final accounting", 409)
                 committed = [ev]
                 if kind not in NO_REACT_KINDS:
                     reactions = self.exts.react(ev, self.view(now=ev.ts), self.max_emit)
@@ -633,7 +637,7 @@ class Runtime:
             if action == "steer":
                 to = req.get("to")
                 if to is not None and (not isinstance(to, str) or to not in self.teams | self.agents.keys() | {"all"}
-                                       or self.agent_states.get(to) == "removed"):
+                                       or (not previous and self.agent_states.get(to) == "removed")):
                     raise Refusal("bad_schema", f"unknown recipient {to!r}")
                 if to in self.agents:
                     team = self.agents[to]["team"]

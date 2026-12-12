@@ -81,3 +81,42 @@ def test_invalid_launch_has_no_side_effects(tmp_path):
     with pytest.raises(ValueError, match="only one roster"):
         server.call_tool("swarmory_run", {"out": str(tmp_path), "agents": "mock:mock", "config": "swarmory.toml"})
     assert not list(tmp_path.iterdir())
+
+
+def test_cli_and_mcp_share_keys_and_respect_explicit_targets(tmp_path, monkeypatch):
+    from swarmory.client import Refused
+
+    server = SwarmoryMCPServer()
+    with start_mcp() as proc:
+        folder = launch(proc, tmp_path, "retry")
+        monkeypatch.setenv("SWARMORY_SERVER_URL", "http://127.0.0.1:1")
+        monkeypatch.setenv("SWARMORY_OP_TOKEN", "wrong-host")
+        run = str(folder)
+        def cli(*args):
+            return json.loads(subprocess.check_output(
+                [sys.executable, "-m", "swarmory.cli", *args, "--json", "--run", run],
+                timeout=10, text=True))
+
+        add = {"run": run, "action": "add", "name": "reader", "harness": "mock", "model": "mock",
+               "workspace": "read", "actions": ["issues.claim_next"], "role": "Reviewer", "key": "add-reader"}
+        one = server.call_tool("swarmory_agent", add)
+        assert one["seq"] == cli("agent", "add", "reader", "--harness", "mock", "--model", "mock",
+                                 "--role", "Reviewer", "--workspace", "read", "--actions", "issues.claim_next",
+                                 "--key", "add-reader")["seq"]
+        restart = cli("agent", "restart", "reader", "--key", "twice")
+        retry = server.call_tool("swarmory_agent", {"run": run, "action": "restart", "name": "reader", "key": "twice"})
+        assert restart == retry and retry["result"]["session"] == 2
+        steer = {"run": run, "to": "reader", "text": "check", "key": "review"}
+        original = server.call_tool("swarmory_steer", steer)
+        assert cli("steer", "check", "--to", "reader", "--key", "review") == original
+        with pytest.raises(Refused) as mismatch:
+            server.call_tool("swarmory_steer", {**steer, "text": "changed"})
+        assert mismatch.value.status == 409
+        budget = cli("budget", "run", "--tokens", "500", "--key", "cap")
+        assert server.call_tool("swarmory_budget", {"run": run, "tokens": 500, "key": "cap"}) == budget
+        cli("agent", "remove", "reader", "--key", "done")
+        assert server.call_tool("swarmory_steer", steer) == original
+        disconnect(proc)
+    events = iter_sqlite_events(folder)[0]
+    for kind in ("op.add", "op.restart", "op.steer", "op.budget"):
+        assert len([e for e in events if e.kind == kind]) == 1

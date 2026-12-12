@@ -36,8 +36,6 @@ class AgentMCPServer(MCPServer):
             view = args.get("view", "overview")
             if view == "actions":
                 return self.client.schemas()
-            if not isinstance(view, str) or not view or any(c in view for c in ("/", "\\", "..", "?", "#", "%")):
-                raise ValueError("invalid state view")
             return self.client.state(view, args.get("params"))
         if name == "swarmory_act":
             if not args.get("key") or not isinstance(args.get("body", {}), dict):
@@ -45,6 +43,8 @@ class AgentMCPServer(MCPServer):
             return self.client.act(args["action"], args.get("body"), key=args["key"], to=args.get("to"), on=args.get("on"))
         if name == "swarmory_inbox":
             limit = integer(args.get("limit", 50), "limit", 1)
+            if limit > 500:
+                raise ValueError("limit cannot exceed 500")
             if "after" in args:
                 return self.client.peek(integer(args["after"], "after"), limit)
             return self.client.deliver(limit=limit, wait=0)

@@ -497,7 +497,12 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
         rt.turn_end("lead", {"turn": 1, "status": "ok"})
         assert rt.status()["agents"]["lead"]["state"] == "waiting" and rt.status()["agents"]["lead"]["turn"] == 1
         rt.end("completed")
-        assert rt.status()["agents"]["w1"]["state"] == "waiting"
+        assert rt.status()["agents"]["w1"]["state"] == "stopping"
+        rt.internal_charge({"agent": "w1", "call_id": "c1", "usd": 0.01})
+        assert rt.status()["agents"]["w1"]["state"] == "stopped"
+        with pytest.raises(Refusal, match="final accounting"):
+            rt.append("core", "after", {})
+        assert rt.log.get(rt.log.last_seq()).kind == "sys.end"
     finally:
         rt.close()
 

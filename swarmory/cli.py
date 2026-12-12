@@ -344,6 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def _op_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--key", help="Reuse this key when retrying the same operator request")
         p.add_argument("--run", help="Path to active run directory containing live.json")
         p.add_argument("--url", help="Override live server URL (or SWARMORY_SERVER_URL)")
         p.add_argument("--token", help="Override operator bearer token (or SWARMORY_OP_TOKEN)")
@@ -410,6 +411,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--team", default="default", help="Team name (default: default)")
             p.add_argument("--harness", help="Agent CLI name (claude-code, codex, agy, mock)")
             p.add_argument("--model", help="Model identifier")
+            p.add_argument("--role", help="Role in the team's instructions")
+            p.add_argument("--actions", nargs="*", help="Allowed action names. Supply no names for read-only access")
+            p.add_argument("--workspace", choices=("read", "write"), help="Agent workspace permissions")
         elif sc == "restart":
             p.add_argument("--reset-to", default=None, help="Git ref or SHA to reset workspace to")
             p.add_argument("--fresh-session", action="store_true", help="Start a fresh session")

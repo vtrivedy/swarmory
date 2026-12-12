@@ -26,6 +26,13 @@ def _schema(props: dict[str, Any], required: list[str] = ()) -> dict[str, Any]:
     return {"type": "object", "properties": props, "required": list(required)}
 
 
+def _op_schema(props: dict[str, Any], *required: str) -> dict[str, Any]:
+    return _schema({"run": {"type": "string"}, "key": {
+        "type": "string", "description": "Reuse this key when retrying the same operation.",
+        "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+    }, **props}, ["run", *required])
+
+
 TOOLS: list[dict[str, Any]] = [
     {"name": "swarmory_check", "description": "Run zero-credential offline smoke checks across built-in extensions, co-located InProcessMeter proxy, custom external extensions, and schema coercion.", "inputSchema": _schema({})},
     {
@@ -74,10 +81,25 @@ TOOLS: list[dict[str, Any]] = [
             "trust_extensions": {"type": "boolean", "default": False, "description": "Import external extensions during offline replay."},
         }, ["run"]),
     },
-    {"name": "swarmory_steer", "description": "Send a live operator steer message to a running swarm.", "inputSchema": _schema({"run": {"type": "string"}, "text": {"type": "string"}, "to": {"type": "string"}}, ["run", "text"])},
-    {"name": "swarmory_budget", "description": "Update live USD or token budget for run, team/<t>, or agent/<a>.", "inputSchema": _schema({"run": {"type": "string"}, "scope": {"type": "string", "default": "run"}, "usd": {"type": "number"}, "tokens": {"type": "number"}}, ["run"])},
-    {"name": "swarmory_agent", "description": "Add, restart, or remove an agent in a live run.", "inputSchema": _schema({"run": {"type": "string"}, "action": {"type": "string", "enum": ["add", "restart", "remove"]}, "name": {"type": "string"}, "team": {"type": "string", "default": "default"}, "harness": {"type": "string"}, "model": {"type": "string"}, "reset_to": {"type": "string", "description": "Optional git ref/SHA to reset workspace to on restart."}, "fresh_session": {"type": "boolean", "default": False, "description": "Start a fresh harness session on restart."}}, ["run", "action", "name"])},
-    {"name": "swarmory_stop", "description": "Gracefully stop a live run.", "inputSchema": _schema({"run": {"type": "string"}, "reason": {"type": "string", "default": "mcp_operator"}}, ["run"])},
+    {"name": "swarmory_steer", "description": "Message a worker, team or the whole run.", "inputSchema": _op_schema({
+        "text": {"type": "string"}, "to": {"type": "string"},
+    }, "text")},
+    {"name": "swarmory_budget", "description": "Set a budget for run, team/<name> or agent/<name>.", "inputSchema": _op_schema({
+        "scope": {"type": "string", "default": "run"}, "usd": {"type": "number", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+    })},
+    {"name": "swarmory_agent", "description": "Add, restart or remove one worker. Supply a harness and model to launch a worker.",
+     "inputSchema": _op_schema({
+         "action": {"type": "string", "enum": ["add", "restart", "remove"]}, "name": {"type": "string"},
+         "team": {"type": "string", "default": "default"}, "harness": {"type": "string"}, "model": {"type": "string"},
+         "role": {"type": "string"}, "actions": {"type": "array", "items": {"type": "string"}},
+         "workspace": {"type": "string", "enum": ["read", "write"]},
+         "reset_to": {"type": "string", "description": "Git ref to reset to on restart."},
+         "fresh_session": {"type": "boolean", "default": False},
+     }, "action", "name")},
+    {"name": "swarmory_stop", "description": "Gracefully stop a live run.", "inputSchema": _op_schema({
+        "reason": {"type": "string", "default": "operator"},
+    })},
     {"name": "swarmory_diff", "description": "Inspect landed git diff for a run branch.", "inputSchema": _schema({"run": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "stat": {"type": "boolean", "default": True}}, ["run"])},
     {"name": "swarmory_apply", "description": "Apply (or dry-run check) a run's landed git diff onto a target repository.", "inputSchema": _schema({"run": {"type": "string"}, "to": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "check_only": {"type": "boolean", "default": False}}, ["run", "to"])},
     {"name": "swarmory_explain", "description": "Explain event visibility and refusals for an agent.", "inputSchema": _schema({"run": {"type": "string"}, "agent": {"type": "string"}, "seq": {"type": "integer", "description": "Optional specific event sequence number to explain."}}, ["run", "agent"])},
@@ -121,10 +143,6 @@ class SwarmoryMCPServer(MCPServer):
                     proc.kill()
                     proc.wait()
 
-    def _post_live_op(self, run: str, action: str, **kwargs: Any) -> dict[str, Any]:
-        url, tok = resolve_op_target(run=run)
-        return post_op(url, tok, build_op_payload(action, **kwargs))
-
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         a = dict(args or {})
         if name == "swarmory_check":
@@ -137,21 +155,14 @@ class SwarmoryMCPServer(MCPServer):
             return build_status_report(Path(a["run"]), trust_extensions=bool(a.get("trust_extensions", False)))
         if name == "swarmory_inspect":
             return self._inspect(a)
-        if name == "swarmory_steer":
-            return self._post_live_op(a["run"], "steer", text=a["text"], to=a.get("to"))
-        if name == "swarmory_budget":
-            return self._post_live_op(a["run"], "budget", scope=a.get("scope") or "run", usd=a.get("usd"), tokens=a.get("tokens"))
-        if name == "swarmory_agent":
-            act = str(a["action"])
-            if act not in ("add", "remove", "restart"):
-                raise ValueError(f"unknown agent action: {act!r}")
-            return self._post_live_op(
-                a["run"], act, name=a["name"], team=a.get("team") or "default",
-                harness=a.get("harness"), model=a.get("model"),
-                reset_to=a.get("reset_to"), fresh_session=bool(a.get("fresh_session", False)),
-            )
-        if name == "swarmory_stop":
-            return self._post_live_op(a["run"], "stop", reason=a.get("reason") or "mcp_operator")
+        if name in ("swarmory_steer", "swarmory_budget", "swarmory_agent", "swarmory_stop"):
+            action = name.removeprefix("swarmory_")
+            if action == "agent":
+                action = a.pop("action")
+                if action not in ("add", "remove", "restart"):
+                    raise ValueError(f"unknown agent action: {action!r}")
+            url, token = resolve_op_target(run=a.pop("run"))
+            return post_op(url, token, build_op_payload(action, **a))
         if name == "swarmory_diff":
             branch = str(a.get("branch") or "main")
             txt = git_diff_run(Path(a["run"]), branch=branch, stat=bool(a.get("stat", True)))
