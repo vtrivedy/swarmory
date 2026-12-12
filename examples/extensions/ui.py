@@ -5,7 +5,7 @@ import re
 from typing import Any
 
 from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, EmittedEvent, Event, RouteDirective, RunView
+from swarmory.core.extensions import Act, Event, RouteDirective, RunView
 from swarmory.extensions.view import TeamScopedExtension, scope_team
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -77,6 +77,7 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
                     return Refusal("no_change", f"fact {fid!r} is unchanged from v{prev['version']}", 409)
             elif len(st.facts) >= self.max_facts:
                 return Refusal("too_many_facts", f"team reached max facts ({self.max_facts})", 429)
+            act.result.update(id=fid, version=prev["version"] + 1 if prev else 1)
             return None
 
         if act.kind != "a.ui.publish":
@@ -97,70 +98,40 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
                 str(prev.get("body") or "") == content
                 and prev.get("title") == body["title"]
                 and prev.get("format") == body["format"]
+                and prev.get("summary") == body.get("summary")
                 and (prev.get("status") or "live") == new_status
                 and (body.get("pin") is not True or st.pinned == slug)
             ):
                 return Refusal("no_change", f"review interface {slug!r} is unchanged from v{prev['version']}", 409)
+        act.result.update(slug=slug, version=prev["version"] + 1 if prev else 1)
         return None
 
-    def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
-        if ev.kind == "a.ui.fact":
-            b = ev.body
-            return [
-                EmittedEvent(
-                    kind="ui.fact_recorded",
-                    key=f"ui-fact:{ev.seq}",
-                    team=ev.team,
-                    on=ev.seq,
-                    body={
-                        "id": b["id"], "kind": b["kind"], "label": b["label"], "value": b["value"],
-                        "detail": b.get("detail"), "source": b.get("source"), "by": ev.by,
-                    },
-                )
-            ]
-        if ev.kind == "a.ui.publish":
-            b = ev.body
-            return [
-                EmittedEvent(
-                    kind="ui.published",
-                    key=f"ui-pub:{ev.seq}",
-                    team=ev.team,
-                    on=ev.seq,
-                    body={
-                        "slug": b["slug"], "title": b["title"], "format": b["format"],
-                        "status": b.get("status") or "live", "summary": b.get("summary"),
-                        "body": b["body"], "pin": b.get("pin"), "by": ev.by,
-                    },
-                )
-            ]
-        return []
-
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
-        if ev.kind in ("a.ui.fact", "ui.fact_recorded", "a.ui.publish", "ui.published"):
+        if ev.kind in ("a.ui.fact", "a.ui.publish"):
             return RouteDirective(wake_topics=(), suppress_wake=True)
         return None
 
     def apply_event(self, ev: Event) -> None:
-        if ev.kind == "ui.fact_recorded" and (fid := ev.body.get("id")):
+        if ev.kind == "a.ui.fact" and (fid := ev.body.get("id")):
             b, st = ev.body, self._team(ev.team)
             prev = st.facts.get(fid)
             st.facts[fid] = {
                 "id": fid, "kind": b.get("kind") or "finding", "label": b.get("label") or fid,
                 "value": b.get("value") or "", "detail": b.get("detail"), "source": b.get("source"),
-                "version": int(prev["version"]) + 1 if prev is not None else 1,
-                "seq": ev.seq, "ts": ev.ts, "by": b.get("by") or ev.by,
+                "version": ev.result.get("version") or (prev["version"] + 1 if prev else 1),
+                "seq": ev.seq, "ts": ev.ts, "by": ev.by,
             }
             return
 
-        if ev.kind != "ui.published" or not (slug := ev.body.get("slug")):
+        if ev.kind != "a.ui.publish" or not (slug := ev.body.get("slug")):
             return
         b, st = ev.body, self._team(ev.team)
         prev = st.interfaces.get(slug)
         rec = {
             "slug": slug, "title": b.get("title") or slug, "format": b.get("format") or "markdown",
             "status": b.get("status") or "live", "body": str(b.get("body") or ""),
-            "summary": b.get("summary"), "version": int(prev["version"]) + 1 if prev is not None else 1,
-            "seq": ev.seq, "ts": ev.ts, "by": b.get("by") or ev.by,
+            "summary": b.get("summary"), "version": ev.result.get("version") or (prev["version"] + 1 if prev else 1),
+            "seq": ev.seq, "ts": ev.ts, "by": ev.by,
         }
         st.interfaces[slug] = rec
         hist = st.history.setdefault(slug, [])

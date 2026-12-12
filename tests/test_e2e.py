@@ -20,9 +20,9 @@ from swarmory.config import KITS_DIR, Limits, load_design
 from swarmory.core import BaseExtension, EmittedEvent, Runtime
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.reader import fold_run_state
-from swarmory.registry import (
-    compute_config_hash, get_extensions_registry, get_harnesses_registry, get_sandboxes_registry, load_extensions,
-)
+from swarmory.harnesses import get_harness
+from swarmory.registry import compute_config_hash, get_extensions_registry, load_extensions
+from swarmory.sandboxes import make_sandbox
 from swarmory.server import create_app
 from swarmory.tools import compare_runs, explain_event, fork_run
 from swarmory.traces import TraceStore
@@ -82,8 +82,10 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     assert res["ok"] is True
     assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_review_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
     assert set(get_extensions_registry()) == {"channels", "issues", "verify", "review", "sync_workdir"}
-    assert {"claude-code", "codex", "agy", "mock"} <= set(get_harnesses_registry())
-    assert {"local", "harbor"} <= set(get_sandboxes_registry())
+    for name in ("claude-code", "codex", "agy", "mock"):
+        assert get_harness(name).name == name
+    for kind in ("local", "docker"):
+        assert make_sandbox(kind).kind == kind
     assert {"docker", "modal", "daytona", "e2b"} <= set(harbor_env_names())
 
 

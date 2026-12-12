@@ -1,4 +1,4 @@
-"""Central registry (EXTENSIONS, HARNESSES, SANDBOXES) and external path.py:Obj / entry-point loader."""
+"""Discover extensions and load trusted external implementations."""
 import ast
 import hashlib
 import importlib
@@ -11,40 +11,13 @@ import sys
 import textwrap
 from typing import Any
 
-EXTENSIONS: dict[str, Any] = {}
-HARNESSES: dict[str, Any] = {}
-SANDBOXES: dict[str, Any] = {}
-
-_REGISTRIES: tuple[tuple[dict[str, Any], str, str, str], ...] = (
-    (EXTENSIONS, "swarmory.extensions", "BUILTIN_EXTENSIONS", "swarmory.extensions"),
-    (HARNESSES, "swarmory.harnesses", "BUILTIN_HARNESSES", "swarmory.harnesses"),
-    (SANDBOXES, "swarmory.sandboxes", "SANDBOXES", "swarmory.sandboxes"),
-)
-
-
-def _get_registry(idx: int) -> dict[str, Any]:
-    store, mod_name, attr, ep_group = _REGISTRIES[idx]
-    if not store:
-        try:
-            store.update(getattr(importlib.import_module(mod_name), attr))
-        except ImportError:
-            pass
-    reg = dict(store)
-    for ep in importlib.metadata.entry_points(group=ep_group):
-        reg.setdefault(ep.name, ep)
-    return reg
-
-
 def get_extensions_registry() -> dict[str, Any]:
-    return _get_registry(0)
+    from swarmory.extensions import BUILTIN_EXTENSIONS
 
-
-def get_harnesses_registry() -> dict[str, Any]:
-    return _get_registry(1)
-
-
-def get_sandboxes_registry() -> dict[str, Any]:
-    return _get_registry(2)
+    registry: dict[str, Any] = dict(BUILTIN_EXTENSIONS)
+    for entry in importlib.metadata.entry_points(group="swarmory.extensions"):
+        registry.setdefault(entry.name, entry)
+    return registry
 
 
 def _ast_hash_source(src: str) -> str:
@@ -101,6 +74,8 @@ def load_extension(
     if use in reg:
         target = reg[use]
         if isinstance(target, importlib.metadata.EntryPoint):
+            if not trust_external:
+                raise PermissionError(f"external extension {use!r} skipped (trust_external=False)")
             target = target.load()
         ast_hash = _ast_hash_obj(target)
     elif ":" in use:
@@ -120,6 +95,8 @@ def load_extensions(
     *,
     trust_external: bool = True,
 ) -> tuple[list[Any], dict[str, str]]:
+    if registry is None:
+        registry = get_extensions_registry()
     loaded, hashes = [], {}
     for entry in entries:
         inst, h = load_extension(entry, base_dir=base_dir, registry=registry, trust_external=trust_external)

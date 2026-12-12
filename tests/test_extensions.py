@@ -680,7 +680,10 @@ def test_ui_example_extension_inline_and_untrusted_fallback(tmp_path: Path):
         rt.act("b1", act_bytes("ui.fact", "fb1", {"id": "secret_b", "kind": "finding", "label": "B", "value": "team b only"}))
 
         rt.act("a1", act_bytes("ui.publish", "p1", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Initial notes", "body": "# v1"}))
-        assert_refusal(rt, "a1", "ui.publish", "p1-dup", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Same", "body": "# v1"}, "no_change", status=409)
+        assert_refusal(rt, "a1", "ui.publish", "p1-dup", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Initial notes", "body": "# v1"}, "no_change", status=409)
+        changed = rt.act("a1", act_bytes("ui.publish", "summary", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "live", "summary": "Changed", "body": "# v1"}))
+        assert changed.result == {"slug": "notes", "version": 2}
+        assert not any(e.kind in ("ui.published", "ui.fact_recorded") for e in rt.log.iter_events())
         rt.act("a1", act_bytes("ui.publish", "p2", {"slug": "notes", "title": "Notes", "format": "markdown", "status": "needs_review", "summary": "Added benchmarks", "body": "# v2"}))
         rt.act("a1", act_bytes("ui.publish", "p3", {"slug": "review", "title": "Review", "format": "html", "status": "final", "summary": "Done", "body": "<h1>v1</h1>", "pin": True}))
         rt.act("b1", act_bytes("ui.publish", "pb1", {"slug": "notes", "title": "B", "format": "markdown", "body": "team b only"}))
@@ -1240,3 +1243,18 @@ async def test_score_checks_the_merged_tip_and_replay_needs_no_checkout(tmp_path
         assert rt.workspace.maybe_store_path is None
         assert replay.state_for("red").attempts == verify.state_for("red").attempts
         assert replay.state_for("red").best["custom"]["tip"] == tip
+
+
+def test_offline_replay_never_loads_external_entry_points_without_opt_in(monkeypatch):
+    from importlib.metadata import EntryPoint
+    from swarmory.registry import load_extension
+
+    installed = EntryPoint(name="third_party", value="third_party:Extension", group="swarmory.extensions")
+    loads = []
+    monkeypatch.setattr(EntryPoint, "load", lambda ep: loads.append(ep.name) or IssuesExtension)
+    entry, registry = {"use": installed.name}, {installed.name: installed}
+    with pytest.raises(PermissionError):
+        load_extension(entry, registry=registry, trust_external=False)
+    assert not loads
+    assert isinstance(load_extension(entry, registry=registry, trust_external=True)[0], IssuesExtension)
+    assert loads == ["third_party"]

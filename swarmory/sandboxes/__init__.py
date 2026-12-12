@@ -18,8 +18,6 @@ from .modal_cloud import (
     run_proxy_main, server_image, split_disjoint_env,
 )
 
-SANDBOXES: dict[str, type] = {"local": LocalSandbox, "harbor": HarborSandbox}
-
 
 def make_sandbox(kind: str = "local", **kwargs: Any) -> Any:
     """Instantiate a sandbox backend ('local' or any Harbor EnvironmentFactory backend name)."""
