@@ -33,6 +33,7 @@ def launch(proc, out, label, detached=False):
     assert result["ready"] and result["running"]
     folder = Path(result["run_dir"])
     assert result["run_id"] == folder.name == read_live_meta(folder)["run_id"]
+    assert (folder / "live.json").stat().st_mode & 0o077 == 0
     assert (folder / "instruction.md").read_text().strip() == label
     return folder
 

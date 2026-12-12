@@ -372,6 +372,17 @@ class AgentClient:
         return f"{self.url}/git"
 
 
+def write_live_meta(run_dir: Path, **metadata: Any) -> None:
+    """Publish operator credentials atomically, readable only by the owner."""
+    fd, tmp = tempfile.mkstemp(dir=run_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"pid": os.getpid(), **metadata}, stream, indent=2)
+        os.replace(tmp, run_dir / "live.json")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def read_live_meta(run_dir: Path | str) -> dict[str, Any]:
     """Read live server metadata from `<run_dir>/live.json`, returning `{}` if absent/corrupt."""
     lf = Path(run_dir) / "live.json"

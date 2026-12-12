@@ -629,6 +629,8 @@ def test_split_disjoint_env_and_preflight(tmp_path: Path):
             "ANTHROPIC_API_KEY": "sk-ant",
             "CLAUDE_CODE_OAUTH_TOKEN": "oauth",
             "EXA_TOKEN": "exa",
+            "OTHER_API_KEY": "do-not-copy",
+            "OTHER_OAUTH_TOKEN": "do-not-copy",
             "SWARMORY_SECRET": "master",
             "MODAL_TOKEN_ID": "ak-1",
             "SWARMORY_PROXY_AUTH": "px",
@@ -1030,6 +1032,7 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
     assert not ({"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON"} & set(coord_sec))
     assert proxy_sec["SWARMORY_SERVER_URL"] == "https://sb-0-8000.modal.test"
     assert proxy_sec["SWARMORY_SUBSCRIPTION"] == "1"
+    assert json.loads(coord_sec["SWARMORY_PROXY_ROUTES"]) == {"anthropic": "oauth", "openai": "oauth"}
     assert proxy_sec["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-claude"
     assert "oauth-codex" in proxy_sec["CODEX_AUTH_JSON"]
     assert not ({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "MODAL_TOKEN_ID"} & set(proxy_sec))

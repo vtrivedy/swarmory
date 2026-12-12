@@ -285,7 +285,8 @@ async def _start_local_uvicorn(app: Any, *, host: str = "127.0.0.1") -> tuple[An
 async def run(args: RunOptions, *, run_id: str | None = None) -> int:
     import importlib.util, shutil
     from swarmory.core import Runtime
-    from swarmory.launcher import AsyncLauncher, PreflightError, preflight
+    from swarmory.client import write_live_meta
+    from swarmory.launcher import AsyncLauncher, PreflightError, bind_roster_validation, preflight
     from swarmory.proxy.server import InProcessMeter, ProxyServer
     from swarmory.reader import fold_run_state, format_usage
     from swarmory.registry import compute_config_hash, load_extensions
@@ -343,11 +344,8 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
         ws = Workspace.from_config(saved_cfg, seed_path=seed_path)
         rt = Runtime(run_dir, saved_cfg, sec, extensions=exts, workspace=ws)
         try:
-            def validate_roster(agents: list[dict[str, Any]]) -> None:
-                preflight({**saved_cfg, "agents": agents}, sandbox_kind=args.sandbox, subscription=args.subscription,
-                          upstream_proxy=args.upstream_proxy, check_cli=args.sandbox == "local")
-
-            rt.validate_roster = validate_roster
+            bind_roster_validation(rt, sandbox_kind=args.sandbox, subscription=args.subscription,
+                                   upstream_proxy=args.upstream_proxy, check_cli=args.sandbox == "local")
             proxy = ProxyServer(
                 meter=InProcessMeter(rt), default_run=cfg["run_id"], subscription=args.subscription,
                 upstream_proxy=args.upstream_proxy,
@@ -365,13 +363,8 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
                 launcher = AsyncLauncher(rt, sb, server_url=explicit_server_url or url,
                                          proxy_url=rt.config["proxy_url"], run_timeout_seconds=eff_seconds)
                 server_app.state.server_runtime.op_callback = launcher.reconcile_op
-                live_tmp = live_file.with_suffix(".tmp")
-                live_tmp.write_text(json.dumps({
-                    "pid": os.getpid(),
-                    "run_id": cfg["run_id"], "server_url": url, "proxy_url": url,
-                    "op_token": rt.op_token, "view_token": rt.view_token,
-                }, indent=2), encoding="utf-8")
-                live_tmp.replace(live_file)
+                write_live_meta(run_dir, run_id=cfg["run_id"], server_url=url, proxy_url=url,
+                                op_token=rt.op_token, view_token=rt.view_token)
                 await launcher.run(timeout_seconds=eff_seconds)
             except BaseException:
                 rt.end("coordinator_failed")

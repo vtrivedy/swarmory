@@ -6,12 +6,16 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
+from swarmory.client import write_live_meta
+from swarmory.proxy.credentials import ROUTES, resolve_codex_auth
+
 from .harbor import CLI_SHIM_CMD, CODE_DIR, PACKAGE_DIR
 
 logger = logging.getLogger(__name__)
 DEFAULT_APP_NAME, WORK_DIR, SERVER_PORT = "swarmory", "/tmp/swarmory-work", 8000
 SERVER_SIZE, PROXY_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}, {"cpu": (0.5, 2.0), "memory": (512, 1024)}
-PROXY_EXACT_KEYS = frozenset({"HF_TOKEN", "CODEX_AUTH_JSON", "SWARMORY_PROXY_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY", "SWARMORY_ANTHROPIC_URL", "SWARMORY_OPENAI_URL", "SWARMORY_GEMINI_URL", "SWARMORY_MAX_OAUTH_AGENTS"})
+PROXY_EXACT_KEYS = frozenset({"SWARMORY_PROXY_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY", "SWARMORY_MAX_OAUTH_AGENTS",
+                             *(k for r in ROUTES for k in (*r.env_keys, r.login_var, r.upstream_env) if k)})
 SERVER_EXACT_KEYS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_PROXY_AUTH", "MODAL_ENVIRONMENT", "SWARMORY_MODAL_APP"})
 _SKIP_DIRS, _PKG_RE = frozenset({".git", "__pycache__", "runs", ".venv", "venv", "node_modules"}), re.compile(r"^\s*([A-Za-z0-9._-]+)")
 _BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27")
@@ -24,7 +28,7 @@ def split_disjoint_env(env: dict[str, str], *, extra_proxy_keys: Iterable[str] =
         ku = k.upper()
         if ku == "SWARMORY_PROXY_AUTH": proxy_env[k] = server_env[k] = v
         elif ku in SERVER_EXACT_KEYS or ku.startswith(("MODAL_TOKEN_", "MODAL_SECRET_")): server_env[k] = v
-        elif ku in PROXY_EXACT_KEYS or ku in extra or ku.endswith(("_API_KEY", "_OAUTH_TOKEN")) or ku.startswith("SWARMORY_PROXY_"): proxy_env[k] = v
+        elif ku in PROXY_EXACT_KEYS or ku in extra: proxy_env[k] = v
     return {"proxy": proxy_env, "server": server_env}
 
 
@@ -134,7 +138,7 @@ async def run_coordinator_main() -> None:
     """In-sandbox entrypoint for the ephemeral Modal coordinator + AsyncLauncher."""
     import uvicorn
     from swarmory.core import Runtime
-    from swarmory.launcher import AsyncLauncher
+    from swarmory.launcher import AsyncLauncher, bind_roster_validation
     from swarmory.registry import load_extensions
     from swarmory.sandboxes.harbor import HarborSandbox, bootstrap_task_seed
     from swarmory.server import create_app
@@ -155,6 +159,8 @@ async def run_coordinator_main() -> None:
                 if boot.get(k): config["seed_bundle_path" if k == "bundle_path" else "seed_path"] = str(boot[k]); break
         exts, _ = load_extensions(config.get("extension") or [], base_dir=work_run)
         rt = Runtime(work_run, config, {k: os.environ[ev] for k, ev in (("secret", "SWARMORY_SECRET"), ("op", "SWARMORY_OP_TOKEN"), ("view", "SWARMORY_VIEW_TOKEN"), ("proxy", "SWARMORY_PROXY_AUTH"))}, extensions=exts)
+        bind_roster_validation(rt, sandbox_kind="modal", env=os.environ,
+                               proxy_routes=json.loads(os.environ.get("SWARMORY_PROXY_ROUTES", "{}")))
         proxy = None
         if os.environ.get("SWARMORY_EMBED_PROXY") == "1":
             from swarmory.proxy.server import InProcessMeter, ProxyServer
@@ -196,7 +202,6 @@ async def run_modal_swarm(
 ) -> dict[str, Any]:
     """Run Swarmory inside ephemeral Modal Sandboxes with disjoint secrets and tarball export on exit."""
     import httpx
-    from swarmory.proxy.credentials import resolve_codex_auth
 
     m, host_env, tag = (modal_mod if modal_mod is not None else __import__("modal")), dict(os.environ if env is None else env), secrets.token_hex(4)
     app_nm, run_dir = app_name or f"swarmory-run-{tag}", Path(run_dir).resolve()
@@ -210,6 +215,18 @@ async def run_modal_swarm(
             if (tid := m.config.config.get("token_id")) and (tsec := m.config.config.get("token_secret")): server_env.update(MODAL_TOKEN_ID=str(tid), MODAL_TOKEN_SECRET=str(tsec))
     proxy_env = {**split["proxy"], "SWARMORY_PROXY_AUTH": sec["proxy"], "SWARMORY_RUN_ID": run_id, "SWARMORY_SUBSCRIPTION": "1" if subscription else "0", **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}), **({"SWARMORY_RECORD_LLM_DIR": "/tmp/swarmory-llm-calls"} if (record_llm and split_proxy) else {})}
     if subscription and (codex_json := resolve_codex_auth(host_env, allow_default_home=(env is None), require_tokens=True)[0]): proxy_env["CODEX_AUTH_JSON"] = codex_json
+    modes: dict[str, str] = {}
+    for route in ROUTES:
+        if upstream_proxy and route.name == "openai":
+            modes[route.name] = "self_hosted"
+        elif subscription and route.login_var:
+            if proxy_env.get(route.login_var):
+                modes[route.name] = "oauth"
+        elif any(proxy_env.get(key) for key in route.env_keys):
+            modes[route.name] = "api"
+    server_env["SWARMORY_PROXY_ROUTES"] = json.dumps(modes)
+    if limit := proxy_env.get("SWARMORY_MAX_OAUTH_AGENTS"):
+        server_env["SWARMORY_MAX_OAUTH_AGENTS"] = limit
     sb_timeout, app, coord_sb, proxy_sb = max(300, int(seconds) + 300), await _aio(m.App.lookup, app_nm, create_if_missing=True), None, None
     try:
         coord_env = server_env if split_proxy else {**server_env, **proxy_env, "SWARMORY_EMBED_PROXY": "1", **({"SWARMORY_RECORD_LLM": "1"} if record_llm else {})}
@@ -223,7 +240,8 @@ async def run_modal_swarm(
             await _sb_xfer(coord_sb, in_tar, "/tmp/swarmory-inputs.tar.gz", upload=True)
         await _sb_exec(coord_sb, "sh", "-c", f"mkdir -p {shlex.quote(remote_run)} && tar -xzf /tmp/swarmory-inputs.tar.gz -C {shlex.quote(remote_run)} && rm -f /tmp/swarmory-inputs.tar.gz")
         coord_proc = await _sb_exec(coord_sb, "python3", "-m", "swarmory.sandboxes.modal_cloud", "server", wait=False)
-        (run_dir / "live.json").write_text(json.dumps({"run_id": run_id, "app_name": app_nm, "server_url": server_url, "proxy_url": proxy_url, "op_token": sec["op"], "view_token": sec["view"]}, indent=2), encoding="utf-8")
+        write_live_meta(run_dir, run_id=run_id, app_name=app_nm, server_url=server_url,
+                        proxy_url=proxy_url, op_token=sec["op"], view_token=sec["view"])
         view_hdr, op_hdr = {"Authorization": f"Bearer {sec['view']}"}, {"Authorization": f"Bearer {sec['op']}"}
         async with contextlib.AsyncExitStack() as stack:
             client = http_client if http_client is not None else await stack.enter_async_context(httpx.AsyncClient(timeout=30.0))

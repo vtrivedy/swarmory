@@ -173,6 +173,7 @@ def preflight(
     upstream_proxy: str | None = None,
     check_cli: bool = False,
     verify_keys: bool = False,
+    proxy_routes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Fast 2-second preflight check: validates sandbox, agents, harnesses, routes, credentials, and OAuth caps."""
     if agent_env:
@@ -256,7 +257,7 @@ def preflight(
         prov = agent.get("provider") or model_provider(model) or h.providers[0]
         if prov == "gemini":
             prov = "google"
-        if upstream_proxy and "openai" in h.providers:
+        if (upstream_proxy or (proxy_routes or {}).get("openai") == "self_hosted") and "openai" in h.providers:
             if subscription:
                 raise PreflightError("Codex cannot use --upstream-proxy and --subscription together")
             continue
@@ -273,6 +274,13 @@ def preflight(
             warnings.append(f"{msg}. Token usage will still be tracked")
 
         login_var = getattr(route, "login_var", None)
+        if proxy_routes is not None:
+            # A split coordinator only knows the modes available on the proxy.
+            if proxy_routes.get(prov) == "oauth" and hname in OAUTH_HARNESSES:
+                oauth_by_prov[prov] = oauth_by_prov.get(prov, 0) + 1
+            elif proxy_routes.get(prov) != "api":
+                raise PreflightError(f"agent {aname!r}: proxy has no route for {prov!r}")
+            continue
         if subscription and login_var and hname in OAUTH_HARNESSES:
             oauth_by_prov[prov] = oauth_by_prov.get(prov, 0) + 1
             if login_var == "CODEX_AUTH_JSON":
@@ -292,7 +300,7 @@ def preflight(
             checked_providers.add(prov)
 
     oauth_agents = sum(oauth_by_prov.values())
-    if subscription:
+    if subscription or oauth_agents:
         raw_lim = (design.get("limits") or {}).get("max_oauth_agents")
         try:
             max_oauth = resolve_max_oauth_agents(host_env, limit=raw_lim)
@@ -306,6 +314,17 @@ def preflight(
                 )
 
     return {"ok": True, "sandbox_kind": norm_kind, "agent_count": len(agents), "oauth_agents": oauth_agents, "warnings": warnings}
+
+
+def bind_roster_validation(runtime: Any, **options: Any) -> None:
+    """Use launch admission for live additions with the current budget scopes."""
+    def validate(agents: list[dict[str, Any]]) -> None:
+        caps = runtime.budgets.limits
+        teams = [{"name": name, "budget": caps.get(f"team/{name}", {})} for name in runtime.teams]
+        roster = [{**a, "budget": caps.get(f"agent/{a['name']}", a.get("budget", {}))} for a in agents]
+        preflight({**runtime.config, "agents": roster, "teams": teams, "budget": caps.get("run", {})}, **options)
+
+    runtime.validate_roster = validate
 
 
 class AsyncLauncher:

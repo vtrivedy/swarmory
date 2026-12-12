@@ -20,6 +20,29 @@ CFG = load_design({"team": [{"name": "red", "branch": "integration"}],
                    "agent": [{"name": "ada", "team": "red", "harness": "mock"}]})
 
 
+def test_live_add_checks_remote_routes_active_roster_and_current_limits(tmp_path):
+    from swarmory.launcher import bind_roster_validation
+
+    with Runtime(tmp_path, CFG, SEC) as rt:
+        bind_roster_validation(rt, sandbox_kind="modal", env={"SWARMORY_MAX_OAUTH_AGENTS": "1"},
+                               proxy_routes={"openai": "oauth"})
+
+        def add(name, harness="codex", model="gpt-6.3-astra"):
+            rt.op({"action": "add", "key": name, "agent": dict(name=name, harness=harness, model=model, team="red")})
+
+        with pytest.raises(Refusal, match="no route"):
+            add("bea", "agy", "gemini-4-neon")
+        add("bea")
+        with pytest.raises(Refusal, match="at most 1"):
+            add("cat")
+        rt.op({"action": "remove", "key": "remove", "agent": "bea"})
+        rt.op({"action": "budget", "key": "limit", "scope": "team/red", "limits": {"usd": 2}})
+        with pytest.raises(Refusal, match="known price"):
+            add("cat", model="gpt-future")
+        add("cat")
+        assert rt.sessions["cat"] == 1
+
+
 class Sandbox:
     kind = "local"
 
