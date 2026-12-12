@@ -19,7 +19,17 @@ from .modal_cloud import (
 )
 
 
-def make_sandbox(kind: str = "local", **kwargs: Any) -> Any:
+__all__ = [
+    "Sandbox", "SandboxError", "LocalSandbox", "HarborSandbox", "make_sandbox",
+    "ALLOWED_AGENT_TOKENS", "FORBIDDEN_AGENT_ENV", "check_agent_env", "filter_sandbox_env",
+    "parse_resources", "validate_net", "bootstrap_task_seed", "extra_hosts_compose", "harbor_env_names",
+    "network_policy_for", "prepare_agent_env_dir", "resource_overrides", "rewrite_agent_env_urls",
+    "rewrite_loopback_url", "stage_container_package", "DEFAULT_APP_NAME", "proxy_image",
+    "run_coordinator_main", "run_modal_swarm", "run_proxy_main", "server_image", "split_disjoint_env",
+]
+
+
+def make_sandbox(kind: str = "local", **kwargs: Any) -> Sandbox:
     """Instantiate a sandbox backend ('local' or any Harbor EnvironmentFactory backend name)."""
     if kind == "local":
         return LocalSandbox()

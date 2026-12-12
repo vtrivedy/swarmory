@@ -1166,8 +1166,6 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
                 events_order.append("uvicorn_exiting")
             events_order.append("lifespan_done")
 
-    orig_run = AsyncLauncher.run
-
     async def _fast_run(self: Any, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         orig_close = self.rt.close
 

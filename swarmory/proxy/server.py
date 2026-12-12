@@ -162,9 +162,9 @@ def _extract_client_token(request: Request) -> str:
 def _strip_hosted_tools(protocol: str, body: dict[str, Any], headers: dict[str, str], *, route_key: str = "") -> bool:
     """Strip provider-hosted web/execution tools and non-cache Anthropic betas when `no_web` is enabled."""
     mutated = False
-    for field in _HOSTED_STRIP_FIELDS:
-        if field in body:
-            del body[field]
+    for key in _HOSTED_STRIP_FIELDS:
+        if key in body:
+            del body[key]
             mutated = True
     if protocol == "openai":
         is_resp = route_key.endswith("responses") or (not route_key and "input" in body)
