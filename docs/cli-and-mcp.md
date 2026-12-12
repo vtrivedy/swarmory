@@ -10,7 +10,7 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 | `status` | `swarmory status <run-dir> [--trust-extensions] [--json]` | Prints run status, spend, `verify.score` results, landed commits, conflicts, and per-agent state. |
 | `view` | `swarmory view <run-dir> [--host 127.0.0.1] [--port 8787] [--token <tok>] [--ui <html-file>] [--trust-extensions]` | Starts the read-only web viewer (works live or offline). Pass `--ui` to serve a custom HTML viewer, or `--trust-extensions` to replay custom `.py` Extensions offline. |
 | `steer` | `swarmory steer --run <dir> [--to <agent-or-team>] "<message>"` | Sends a live instruction to the whole swarm, a team, or one agent. |
-| `budget` | `swarmory budget --run <dir> <run\|team/<t>\|agent/<a>> [--usd <n>] [--tokens <n>]` | Raises or adjusts a live budget cap and wakes any `402`-paused agents. |
+| `budget` | `swarmory budget --run <dir> <run\|team/<t>\|agent/<a>> [--usd <n>] [--tokens <n>]` | Changes a live limit. The meter rechecks paused workers and releases those that fit. |
 | `agent` | `swarmory agent add\|remove\|restart --run <dir> <name> ...` | Adds a new agent, removes an agent, or restarts an agent (with optional `--reset-to <ref>` and `--fresh-session`). |
 | `stop` | `swarmory stop --run <dir> [--reason <reason>]` | Stops a live run cleanly, triggers final verification, and saves results. |
 | `diff` | `swarmory diff <run-dir> [--branch main] [--stat]` | Shows the git diff between `refs/seed` and the landed branch tip. |
@@ -22,29 +22,100 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 | --- | --- | --- |
 | `check` | `swarmory check [--json]` | Runs the zero-credential, zero-Docker offline smoke suite (`builtins_no_git`, `git_review_and_inprocess_proxy`, and `custom_ext_schemas_and_replay`). |
 | `explain` | `swarmory explain <run-dir> <agent> [--seq <n>] [--json]` | Explains which events an agent saw or missed and lists any refusals. |
-| `fork` | `swarmory fork <run-dir> <at_seq> --out <dir>` | Creates a new run directory truncated to event `#at_seq` with `store.git` rolled back to match. |
+| `fork` | `swarmory fork <run-dir> <at_seq> --out <dir>` | Copies history through the atomic batch containing `at_seq`. Restores the child’s private Git refs from that history. |
 | `compare` | `swarmory compare <runA> <runB> [...] [--budget-usd <n>] [--no-equal-budget] [--trust-extensions] [--json]` | Replays runs up to the same dollar cutoff and compares scores, lands, conflicts, and communication. |
 | `export` | `swarmory export <run-dir> --out <dest> [--format bundle\|trajectories]` | Exports a self-contained run bundle (including `ext/`) or per-agent trajectory files. |
 
-## Agent commands (inside sandboxes)
+## Inside a worker
 
-These commands import only the Python standard library and `swarmory.client`, so they start in under 50 ms without Harbor installed inside agent containers. Agent tokens are stored in a `0600` file referenced by `SWARMORY_TOKEN_FILE` rather than injected as raw `SWARMORY_TOKEN` environment variables.
+Swarmory configures a scoped MCP server for Codex, Claude Code and AGY. In a worker environment `swarmory mcp` automatically selects the same scope as `swarmory mcp --agent`. The server uses the current session's token file. It cannot start runs, steer the team, read operator state, apply patches or change budgets.
 
-- `swarmory act <action> [--to <agent>] [--reply-to <seq>] [--key <id>] [--<field> <val> ...] [--json '<json>'] [--body '<text>'] [--body-file <path>]`: submits an action such as `channels.send`, `issues.open`, `issues.claim_next`, `review.ask`, `review.submit`, `git.land`, `verify.submit` (when `live_feedback = true`), or any custom Extension action. `swarmory act` caches action schemas from `GET /schemas` in `$SWARMORY_DIR/schemas.json` so typed flags (`--int`, `--bool`, `--float`, `--list`) coerce accurately for both built-in and custom `.py` Extensions.
-- `swarmory read <ext>`: fetches the JSON state for an Extension (for example `swarmory read issues`, `swarmory read git`, `swarmory read verify`, `swarmory read decisions`, or `swarmory read overview`).
-- `swarmory inbox [--hook] [--after <seq>] [--limit 50] [--wait 0] [--json]`: reads unread messages and events since the agent's last cursor.
-- `swarmory git-credential`: supplies agent credentials to `git push` and `git fetch` without writing tokens into `.git/config`.
+| MCP tool | Request | Shell equivalent |
+| --- | --- | --- |
+| `swarmory_read` | `{"view":"overview"}`, `{"view":"actions"}`, or a view such as `issues` with optional `params` | `swarmory read overview` or `swarmory read issues`. Action schemas also come from `GET /schemas`. |
+| `swarmory_act` | `{"action":"issues.claim_next","key":"claim-1","body":{}}` | `swarmory act issues.claim_next --key claim-1` |
+| `swarmory_inbox` | `{}` reads and acknowledges pending events. `{"after":12}` replays without advancing the inbox. Both accept `limit`. | `swarmory inbox [--after <seq>] [--limit 50] [--wait 0] [--json]` |
 
-## MCP server (`swarmory mcp`)
+Use `swarmory_read(view="actions")` to discover verbs and fields permitted for the session. Begin work directly if the brief already assigns it. When workers could duplicate effort, open an issue and have one worker reserve it. For a writer using a review gate, the sequence might be
 
-Start the stdio JSON-RPC 2.0 MCP server so any coding agent can launch, steer, and inspect Swarmory runs (supports both newline-delimited JSON and `Content-Length` framing):
-
-```sh
-uv run swarmory mcp
+```json
+{"action":"issues.open","key":"parser","body":{"title":"Handle empty input"}}
+{"action":"issues.claim_next","key":"take-parser","body":{}}
 ```
 
-Exposed tools (14 total):
+Each line above is an argument object for a separate `swarmory_act` call. Read the returned `result.id`, `result.assignee` and `result.lease_until`. The next ready issue can be an older one. Use `issues.claim` with a known ID for a particular item. If the response is lost, repeat the identical request and key. A new key means a new decision.
 
-- **Run and control.** `swarmory_check`, `swarmory_run`, `swarmory_runs`, `swarmory_status` (supports `trust_extensions`), `swarmory_steer`, `swarmory_budget`, `swarmory_agent`, `swarmory_stop`
-- **Inspect and apply.** `swarmory_inspect` (supports `summary`, `events`, `commits`, `commit`, `traces`, `agent_trace`, `brief`, and live or offline `ext` with `params` and `trust_extensions`), `swarmory_diff`, `swarmory_apply`
-- **Research.** `swarmory_explain`, `swarmory_fork`, `swarmory_compare`
+Commit and push to `refs/agents/<name>/head` with Git. Use `review.ask` with the full SHA. A peer uses `review.submit` with `commit`, `verdict` and `text`. Then request `git.land`. It returns a sequence and a pinned `result.commit` and `result.branch`. A later `git.landed` or `git.conflict` carries `on` equal to that sequence. The resulting `body.tip` can be a merge commit. Close the issue when the outcome satisfies the goal.
+
+An action can also provide `to` for a recipient or `on` to link a reply. Shell callers can use `--to`, `--reply-to`, `--json`, typed field flags, `--body` and `--body-file`. The shell client caches action schemas in `$SWARMORY_DIR/schemas.json`. `swarmory git-credential` supplies Git authentication without putting a token in `.git/config`.
+
+## Operator MCP server
+
+Register the following server in the supervising client's MCP configuration. Use an absolute executable path if the client starts with a minimal `PATH`.
+
+```json
+{"command":"swarmory","args":["mcp"]}
+```
+
+The server speaks JSON-RPC over stdio. Both newline-delimited JSON and `Content-Length` framing are accepted. It supports `initialize` for older tool clients and [server discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) for revision `2026-07-28`.
+
+| Purpose | Tools |
+| --- | --- |
+| Launch and observe | `swarmory_check`, `swarmory_run`, `swarmory_runs`, `swarmory_status`, `swarmory_inspect` |
+| Change a live run | `swarmory_steer`, `swarmory_budget`, `swarmory_agent`, `swarmory_stop` |
+| Review the result | `swarmory_diff`, `swarmory_apply`, `swarmory_explain`, `swarmory_fork`, `swarmory_compare` |
+
+### Starting and stopping
+
+Try a local run without a model account. Each JSON line in the examples below is a separate request. The run directory is a placeholder for the absolute `run_dir` from the first result.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarmory_run","arguments":{"goal":"Try coordination","agents":"mock:mock=2","seconds":60}}}
+```
+
+- Set `agents` **or** `config`. A `path` with `swarmory.toml` can supply the roster. For local subscription work, use `"agents":"codex:gpt-6.3-astra=2","subscription":true`. AGY still requires a Google API key. A USD limit applies to estimated list-price usage.
+- Keep `run_id`, `run_dir` and `log_path`. `running` describes the child process. `ready` means authenticated status confirmed the expected run. When `wait_ready_seconds` expires, check that same run again. Retrying a launch creates another run. An early nonzero exit is a tool error with the log path and return code.
+- By default disconnecting stops the server's child runs. Set `detached:true` to reconnect later, with an explicit `seconds` limit. Run files are local to the MCP server. Keep `live.json` private.
+- Supply a stable `key` for each operator mutation, or `--key` from the shell. An identical retry returns the original event. Changing the request under a used key conflicts. An explicit `run` takes precedence over ambient credentials.
+
+### Following a run
+
+To try the workflow without model credentials, run `uv run pytest -q tests/test_mcp_events.py -k handoff` from the checkout. It starts a supervisor and two scripted workers. Each worker uses its own MCP server. An observer disconnects after the first issue opens and resumes from that event to verify the claim, close and final shutdown.
+
+Swarmory implements the [MCP Events beta extension](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) for **poll and push over stdio**. A host must implement this protocol to receive notifications. Tool-only clients can follow the same history with `swarmory_inspect`. The host decides which changes merit another model turn.
+
+1. Discover `io.modelcontextprotocol/events`. The operator offers `swarmory.run` with a required `run` directory. The worker offers `swarmory.inbox` with no run argument. It only includes events visible to that agent. Both accept exact `kinds` and an optional correlation sequence `on`.
+2. Start with `cursor:null` for changes from now on. For complete history, first obtain a checkpoint using `events/poll` or the stream's `active` notification, then fetch earlier events with `swarmory_inspect` from `after:0`. Deduplicate the overlap by run and sequence. Workers can use `swarmory_inbox(after=0)` for their history.
+3. Treat the returned cursor as opaque. Save it after processing. Reuse it with the same run, feed and filters. Poll again immediately while `hasMore` is true, otherwise respect `nextPollMs`. On `truncated:true` resync from a snapshot or history. `maxAgeMs` can deliberately skip older events.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"events/list","params":{}}
+{"jsonrpc":"2.0","id":4,"method":"events/poll","params":{"name":"swarmory.run","arguments":{"run":"/path/to/run","kinds":["git.landed","git.conflict","sys.end"]},"cursor":null,"maxEvents":25}}
+```
+
+For push delivery keep one request open. Read `notifications/events/active`, `notifications/events/event` and `notifications/events/heartbeat`. Match `params._meta["io.modelcontextprotocol/subscriptionId"]` to the request ID. Each occurrence has `eventId`, `timestamp` and `data`. Handle errors and terminal notifications. To unsubscribe, cancel the request by ID. Canceling the stream leaves the run active.
+
+```json
+{"jsonrpc":"2.0","id":"watch","method":"events/stream","params":{"name":"swarmory.run","arguments":{"run":"/path/to/run"},"heartbeatMs":5000}}
+{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"watch"}}
+```
+
+By default subscriptions omit ticks, heartbeats, turn ends, deliveries and charges. Specify `kinds` to request them. Neither delivery mode acknowledges the worker inbox, reserves an issue or starts a model call. The transport tails committed history in bounded pages. There is no extra event store or broker.
+
+### Following with tools alone
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"swarmory_inspect","arguments":{"run":"/path/to/run","what":"events","after":0,"limit":50,"wait_seconds":10}}}
+```
+
+The tool returns a **numeric** `cursor`, `has_more`, `truncated` and `last_seq`. Send the cursor as the next `after`, even when a filter returned an empty page. Jumping to `last_seq` can skip a partial page. This tool includes quiet events by default. It accepts the same filters as Events. Long polling is bounded to 25 seconds. Other `what` values are `summary`, `commits`, `commit`, `traces`, `agent_trace`, `brief` and `ext`.
+
+Check the landed tip and tests before stopping. A quiet board alone gives no completion guarantee.
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"swarmory_stop","arguments":{"run":"/path/to/run","reason":"accepted","key":"accept-1"}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"swarmory_status","arguments":{"run":"/path/to/run"}}}
+```
+
+Wait for `finalized` and inspect `failed`, `end_reason`, accounting and `git_summary`. Use `swarmory_diff` with `stat:false` for a text preview. Use `swarmory_apply` with `check_only:true` before applying the original patch bytes.

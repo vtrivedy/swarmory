@@ -1,24 +1,34 @@
 # Sandboxes and model proxy
 
-Swarmory routes every model call through its proxy so agents never hold API keys or OAuth tokens. Locally, the proxy runs inside the same Starlette process as the coordination server with zero loopback HTTP (`InProcessMeter`). On `--sandbox modal`, the coordinator and proxy run in separate ephemeral sandboxes with disjoint secrets (`HttpMeter`).
+Swarmory points the supported worker CLIs at a model proxy. It co-locates the proxy with the local coordinator or runs it in a separate Modal sandbox. Workers get session-bound tokens. The proxy signs upstream requests after the meter admits the call.
 
-## Model proxy (`swarmory/proxy/`)
+## Billing and credentials
 
-Every agent CLI points its provider base URL at Swarmory's proxy and receives a revocable proxy token (`<agent>.<session>.<hmac>`) instead of a real API key.
+| Harness | Default API credential | With `--subscription` |
+| --- | --- | --- |
+| `codex` | `OPENAI_API_KEY` | ChatGPT login from `~/.codex/auth.json` or `CODEX_AUTH_JSON` |
+| `claude-code` | `ANTHROPIC_API_KEY` | `CLAUDE_CODE_OAUTH_TOKEN` |
+| `agy` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | Still uses the Google API credential |
+| `mock` | None | None |
 
-- **Zero default mutations and `no_web`.** Native Anthropic, OpenAI, and Gemini requests pass through unchanged unless `no_web = true` or `--no-web` is set. When `no_web` is enabled, the proxy strips provider-side hosted web search and fetch tools. Because provider-side web search runs on the provider's servers via the proxy, it works even when agent containers sit behind an `ALLOWLIST` firewall when `no_web = false`.
-- **Static pricing with `[prices]` overrides.** The proxy extracts exact token counts (fresh input, cache read, 5-minute and 1-hour cache writes, output, reasoning, and >200k long-context tiers) from JSON and SSE streams. It prices them from an embedded static table (`FALLBACK_PRICES`, covering ~19 active Anthropic, OpenAI, and Gemini models) with zero network scraping. Override or add model rates per run under `[prices]` in `swarmory.toml`. Unknown models record `usd: null` and `unpriced: true` instead of guessing.
-- **Two-phase budget enforcement.** Before forwarding a call upstream, the proxy reserves a 300-second cost hold on the runtime across `run`, `team/<t>`, and `agent/<a>`. If `spent + held + estimate > limit`, the proxy returns `402 budget_exceeded` right away. Waiting agents sleep and wake when you raise the cap with `swarmory budget`.
-- **Subscriptions (`--subscription`).** Reuses `CLAUDE_CODE_OAUTH_TOKEN` (Anthropic) and local `~/.codex/auth.json` or `CODEX_AUTH_JSON` (OpenAI Codex) with single-flight token refresh.
-  - Default cap is 10 agents per provider. Override it with `--max-oauth-agents <n|none>`, `[limits] max_oauth_agents`, or `SWARMORY_MAX_OAUTH_AGENTS` (precedence: explicit CLI or `[limits]` value, then environment variable, then default 10; `0` or `none` means unlimited).
-  - `--budget` still counts list-price dollars so API and subscription runs stay comparable. Size `--budget` as you would for API keys, or pass `--budget none` to uncap.
-  - With a ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
-- **Custom upstreams (`--upstream-proxy <url>`).** Routes OpenAI-compatible requests to vLLM, LiteLLM, or OpenRouter (defaulting to `$0.00` for self-hosted models).
-- **Wire logging (`--record-llm`).** Opt-in flag that saves full raw HTTP request and response JSON to `runs/<run-id>/llm_calls/<agent>.jsonl`.
+**For subscription-only runs**, use only eligible Codex or Claude Code workers, pass `--subscription` and keep API credentials out of the process. Confirm model availability in the signed-in client. Model access can differ across accounts. The flag selects the supported login routes. It does not make AGY or a custom command free. Cloud sandbox charges are separate.
+
+- The default OAuth cap is 10 agents per provider. Override it with `--max-oauth-agents`, `[limits].max_oauth_agents` or `SWARMORY_MAX_OAUTH_AGENTS`, in that order. Zero disables the cap. The current roster is checked on live admission, including removals. Token refresh is shared across concurrent calls.
+- The Harbor agent adapter stages CLIs and credentials for the configured roster. Explicit subscription mode fails on missing OAuth credentials for eligible workers. With automatic selection, a mixed roster must support the same chosen mode for all OAuth-capable workers.
+- `--upstream-proxy` redirects the OpenAI-compatible route and treats it as self-hosted for metering. Swarmory records zero USD for that route even if its operator bills you. Codex preflight rejects combining a custom upstream with `--subscription`.
+- `--no-web` strips provider-hosted web tools while retaining local Swarmory MCP tools. A local subprocess has the host's OS permissions. Use a suitable sandbox for isolation. `--record-llm` stores full requests and responses. Treat those files and `live.json` as private.
+
+## Holds, charges and reports
+
+Before forwarding a model call, the proxy requests a reservation at run, team and agent scope. A hold includes the current session and turn, with a default expiry of 300 seconds. If the estimate does not fit, the meter reports budget pressure and the worker waits. Settlement, expiration and raising a cap can restore eligibility. Permanent provider failures remain distinct from meter pressure.
+
+The meter accounts for actual reported usage after the call. Output size, cache behavior and context tiers can make a charge larger than the estimate. Inspect `over_budget`, `unpriced`, `incomplete`, `unsettled_calls` and `service_errors` when assessing a run. A late charge counts toward spend once. Only the originating turn gets credit.
+
+`spent.usd` includes the estimated API-equivalent value of subscription calls. `subscription_usage.calls` and `subscription_usage.estimated_usd` break out that subset. These are budget estimates. For actual charges, consult the provider. The rate table is static and can be overridden. A USD limit requires known rates. Token-only runs flag unpriced usage.
 
 ### Customizing prices in `swarmory.toml`
 
-Add a `[prices]` table to override a built-in rate or price a new model:
+Add a `[prices]` table to override a built-in rate or price a new model. Both per-token rates must be finite and non-negative. These values are illustrative.
 
 ```toml
 [prices."my-new-model"]
@@ -34,7 +44,7 @@ A single `--sandbox` flag selects between local OS subprocesses and any of the 3
 | Aspect | `--sandbox local` | `--sandbox docker` or `podman` | `--sandbox modal` (or `daytona`, `e2b`, `gke`, `ec2`, ...) |
 | --- | --- | --- | --- |
 | Agent execution | Local OS subprocesses with isolated `HOME` and git clones (zero Docker) | Ephemeral local Harbor containers, one per agent | Ephemeral cloud Harbor containers, one per agent |
-| Network isolation | Host network (loopback-only proxy blackhole when `no_web = true`) | Harbor `NetworkPolicy(ALLOWLIST)` restricted to `host.docker.internal` | Harbor `NetworkPolicy(ALLOWLIST)` restricted to coordinator and proxy hosts |
+| Network isolation | Host network. Proxy settings alone cannot enforce isolation | Harbor `NetworkPolicy(ALLOWLIST)` restricted to `host.docker.internal` | Harbor `NetworkPolicy(ALLOWLIST)` restricted to coordinator and proxy hosts |
 | Secrets in agents | None (agent and proxy tokens only) | None (agent and proxy tokens only) | None (zero cloud secrets, zero LLM keys) |
 | Server and proxy | One co-located local Starlette server (`InProcessMeter`) | One co-located local Starlette server via `host.docker.internal` | Separate ephemeral Modal coordinator and proxy sandboxes (`HttpMeter`), or external `--server-url` and `--proxy-url` |
 

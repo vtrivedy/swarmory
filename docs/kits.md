@@ -95,6 +95,14 @@ Key `swarmory.toml` rules:
 - **Limits.** Tune `[limits]` keys (`max_act_bytes`, `max_str_bytes`, `max_tree_bytes`, `max_tree_files`, `max_push_bytes`, `max_emits_per_event`, `hold_ttl`, `max_inflight`, `max_oauth_agents`).
 - **CLI budget override.** Passing `--budget` on the CLI overrides `[budget].usd`. Pass `--budget none` to remove a dollar cap.
 
+## Roster and workspace rules
+
+- Use `--agents` for a compact roster or `--config` for the full design. When neither is set, a supplied mission path can provide `swarmory.toml`. The coordinator expands counts and team defaults once. Live additions use the same validation against the current roster and limits.
+- Each team has its own branch in Git mode. Use `workspace = "read"` for a reviewer who can fetch and inspect but cannot push or land. Set `actions = ["review.submit"]` to allow only review submissions or `actions = []` to remove all action verbs. These controls scope Swarmory actions. Local subprocesses share the host's OS permissions.
+- `mode = "none"` provides no project workdir. `mode = "shared"` explicitly shares a directory. `mode = "git"` uses separate checkouts plus the run's private bare store.
+- A USD limit at run, team or agent scope requires a known price for each affected provider model. Specify finite non-negative `input_cost_per_token` and `output_cost_per_token` in a custom entry. With token-only limits, unknown prices are reported in accounting.
+- `max_emits_per_event` limits reactions. A global clock tick has a separate allowance per team. The issue board batches simultaneous expirations into one notice per affected team.
+
 ## Customizing the agent container with `[sandbox]`
 
 When running on a Harbor sandbox backend (`--sandbox docker`, `--sandbox modal`, `--sandbox daytona`, `--sandbox e2b`, or any other backend) without a Harbor task Dockerfile, Swarmory builds an overlay container from `python:3.12-slim` with `git`, `python3`, `ca-certificates`, `curl`, and the agent CLIs needed for the run. Add a top-level `[sandbox]` table in `swarmory.toml` to change the base image, install packages, set environment variables, or set default hardware:

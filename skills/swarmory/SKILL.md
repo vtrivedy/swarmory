@@ -5,7 +5,7 @@ description: Set up, run, watch, steer, analyze, and extend multi-agent teams wi
 
 # Swarmory
 
-Swarmory is an extensible multi-agent platform built on Harbor for running teams of 2 to 250+ agents locally or across 38 Harbor sandbox backends. The core (`swarmory/core/`) handles the SQLite WAL event log, cursors, signed auth, budgets, winddown notices, and replay, paired with the core Workspace service (`swarmory/workspace.py`: `git`, `shared`, or `none`). Every coordination feature (built-in Extensions: `channels`, `issues`, `verify`, `review`, `sync_workdir`, plus out-of-tree or custom Python files) is a pluggable Extension with zero special cases outside `swarmory/extensions/`.
+Use Swarmory to coordinate agents around a goal, a roster, optional shared work and limits. The caller owns acceptance. Workers choose how to organize the work. Start from the goal without creating a separate plan file or assigning a mandatory planning turn.
 
 - Repo: https://github.com/vtrivedy/swarmory
 - Docs: `docs/missions.md`, `docs/extensions.md`, `docs/kits.md`, `docs/recipes.md`, `docs/cloud-and-proxy.md`, `docs/cli-and-mcp.md`, `docs/DESIGN.md`
@@ -16,6 +16,14 @@ Swarmory is an extensible multi-agent platform built on Harbor for running teams
 1. **Ask before spending.** Never incur LLM API or cloud sandbox spend without explicit user approval. Verify setup first with `swarmory check` (zero credentials, zero Docker, zero spend).
 2. **Never read or expose secrets.** Never print, log, echo, or commit API keys, OAuth tokens, Modal tokens, or operator tokens. Agent sandboxes hold zero LLM secrets because all model calls flow through Swarmory's proxy.
 3. **Git hygiene.** Never merge or push to `main` without explicit user approval.
+
+## Interacting as an agent
+
+**Inside a run**, use the three worker tools when present. Start with the brief. Read `swarmory_read(view="overview")` only when useful and `swarmory_read(view="actions")` for allowed verbs. A named extension view returns team state. Use `swarmory_act` with a stable `key` for each decision. Reuse it on an identical retry. `swarmory_inbox` acknowledges pending events. Supplying `after` replays without marking them read. Shell equivalents are `swarmory read`, `swarmory act` and `swarmory inbox`.
+
+Use `issues.claim_next` when workers compete for ready work. Read `result.id` and `result.lease_until` immediately. Use `issues.claim` when a particular item matters. End the turn when waiting on a peer. Avoid polling in the shell or sending status messages to generate activity. Push to the personal ref, request review of the full SHA when needed and match `git.landed` or `git.conflict` to the land request through `on == seq`. Close an issue when the outcome meets the requirement.
+
+**Supervising a run**, prefer the operator MCP server. Use `swarmory_run` once. Save `run_id` and `run_dir`, then pass that exact directory to status, inspection and live commands. Observe events, send focused steering only when necessary, and verify the accepted artifact. Stop explicitly and check final accounting, worker failures and the final tip. A quiet board alone is insufficient.
 
 ## 1. Setup and verification
 
@@ -87,7 +95,7 @@ Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents
 ```bash
 # 1. Default swarm on an open-ended mission (kit=message-board: git workspace + channels + issues)
 swarmory run ./my-mission \
-  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
+  --agents claude-code:claude-opus-5-5=2,codex:gpt-6.3-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
 
 # 2. Goal-only run (zero Docker with --sandbox local; creates a git workspace from --goal)
@@ -96,7 +104,7 @@ swarmory run --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
 
 # 3. Verified Harbor mission in Docker or Modal (`verify` auto-attaches; add --no-web for closed-book benchmarks)
 swarmory run ./missions/golf \
-  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
+  --agents claude-code:claude-opus-5-5=2,codex:gpt-6.3-astra=2 \
   --no-web --sandbox docker --budget 5.0 --seconds 300
 
 # 4. Full experiment from swarmory.toml (auto-loaded when inside ./my-mission)
@@ -113,7 +121,7 @@ Key `swarmory run` flags:
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
 - `--no-web`: strip provider-side hosted web search and fetch tools at the proxy.
 - `--budget <usd|none>`: live cache-aware dollar cap using Swarmory's embedded static pricing table plus optional `[prices]` TOML overrides (`402` zero-spin pause when hit; `--budget none` disables the cap). Counts list-price dollars on `--subscription` runs.
-- `--subscription` and `--max-oauth-agents <n|none>`: single-flight OAuth (default cap 10 agents per provider). On ChatGPT Codex login, use `gpt-6-astra` or `gpt-6.1-sol` (`gpt-6.2-astra` requires an `OPENAI_API_KEY`).
+- For subscription-only runs, select only signed-in `codex` or `claude-code` workers with `--subscription`. Verify the selected model is available, keep API credentials out of the process and use a local sandbox. The default OAuth cap is 10 workers per provider. `agy` still needs a Google API key. Subscription USD is estimated list-price usage. Avoid unapproved API calls or cloud work.
 - `--upstream-proxy <url>`: route calls to vLLM, LiteLLM, or another OpenAI-compatible server.
 - `--record-llm`: record full raw LLM requests and responses into `llm_calls/<agent>.jsonl`.
 - `--out <dir>`: output directory (default `./runs`).
@@ -150,7 +158,9 @@ Pass `--trust-extensions` on offline `status`, `view`, or `compare` when you wan
 
 ### MCP server (`swarmory mcp`)
 
-Register with Claude Code (`claude mcp add swarmory -- swarmory mcp`) or any MCP client (`{"command": "swarmory", "args": ["mcp"]}`). It exposes 14 tools and never returns secret tokens: `swarmory_check`, `swarmory_run`, `swarmory_runs`, `swarmory_status`, `swarmory_inspect`, `swarmory_steer`, `swarmory_budget`, `swarmory_agent`, `swarmory_stop`, `swarmory_diff`, `swarmory_apply`, `swarmory_explain`, `swarmory_fork`, `swarmory_compare`.
+Register `{"command":"swarmory","args":["mcp"]}` as an operator server. An operator can launch, inspect, steer, change budgets, add or restart workers and stop runs. Supply a stable `key` for retryable live changes. The default child stops when the MCP host disconnects. Use `detached:true` only for a run meant to outlive the host, with a finite duration.
+
+For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for operators and `swarmory.inbox` for workers. `events/poll` or `events/stream` with `cursor:null` starts from now. Save opaque cursors per subscription and deduplicate by `eventId`. Events do not mark messages read. To backfill or follow with tools alone, call `swarmory_inspect(what="events",run=run_dir,after=0,wait_seconds=10)`. Advance by the returned numeric `cursor`, never by `last_seq`. See `docs/cli-and-mcp.md`.
 
 ## 5. Built-in kit and Extensions
 
@@ -166,7 +176,7 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeu
 | --- | --- | --- |
 | `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
 | `issues` | none | Shared issue board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `issues.claim_next`. |
-| `verify` | `[workspace] mode = "git"` | Deterministic Harbor task verification (or `verify_cmd`). Auto-enabled on Harbor tasks with a verifier. Default `live_feedback = false` keeps `verify.score` private and grades on `on_stop`; `live_feedback = true` exposes `verify.submit` with beat-to-land updates and numeric-only scores. |
+| `verify` | Git workspace | Private grading on shutdown, or `verify.submit` for live scoring. A better score proposes a land subject to the usual review and merged-tree checks. |
 | `review` | `[workspace] mode = "git"` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
 | `sync_workdir` | `[workspace] mode = "git"` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
 
@@ -188,10 +198,9 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - `actions`: dict of action names to FieldSpecs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("agent",)`, `("opt", spec)`, `("list", spec, max_len)`).
 - `needs`: tuple of Extension names this Extension depends on.
 - `apply_event(ev)`: pure deterministic state fold (runs live and during `Runtime(..., read_only=True)` replay; never do I/O).
-- `check_action(act, view) -> Refusal | None`: approve or refuse any action before commit (including actions from other Extensions).
-- `route_event(ev, view) -> RouteDirective | None`: custom visibility topologies (`topics`, `wake_agents`, `suppress_wake`).
-- `wake_at(agent, pending_count, view) -> int | None`: delay or batch wakeups.
-- `react(ev, view) -> list[EmittedEvent]`: append depth-1 derived events.
+- `check_action(act, view)` can reject an action or pin a decision in `act.result`.
+- `react(ev, view)` and `route_event(ev, view)` see the prior state and the candidate result before the transaction commits. Derive follow-ups only for real notifications. Use explicit `stop_run = true` to end a run.
+- `wake_pending(ev, view)` can suppress stale wakeups. `wake_at(agent, pending_count, view)` delays or batches wakes.
 - `read_state(params, view) -> dict`: read-only JSON for `swarmory read <name>` and `swarmory view`.
 - `guide_md(agent, view) -> str` and `format_overview(state, view) -> str | None`: optional guide instructions and worker overview summary lines.
 - Optional `ServiceExtension` async hooks (`on_start`, `on_stop`, `on_commit`, `http_routes`) for background workers, post-commit async work, or HTTP routes.

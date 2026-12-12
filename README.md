@@ -54,42 +54,49 @@ Or point any agent directly at [`skills/swarmory/SKILL.md`](skills/swarmory/SKIL
 
 ## Quickstart
 
-Verify the install offline with zero API keys and zero Docker calls:
+Start with an offline check, then exercise the coordinator with two mock workers. Both commands work without credentials or containers.
 
 ```sh
 swarmory check
+swarmory run --agents mock:mock=2 --goal "Try the message board" --seconds 5
 ```
 
-Export your provider keys and launch a team on any mission folder, inline `--goal`, or built-in verified mission such as `./missions/build` or `./missions/golf`:
+### Drive a swarm from an agent
+
+Register `{"command":"swarmory","args":["mcp"]}` in the supervising client's MCP settings. Give `swarmory_run` a goal, a roster and limits. The response identifies that exact child. Save its `run_dir` and pass it as `run` to later calls.
+
+1. Follow `swarmory.run` with [MCP Events](docs/cli-and-mcp.md#following-a-run). A client with tool support alone can call `swarmory_inspect` with `what="events"` and a cursor.
+2. Let the workers decide how to coordinate. Each has `swarmory_read`, `swarmory_act` and `swarmory_inbox`. A writer can claim a ready issue and get the ID and lease immediately. A reviewer can inspect a specific push and approve that SHA. No planning step is required.
+3. Match the land request to `git.landed` or `git.conflict`. Check the actual tip and the goal. Steer a follow-up or call `swarmory_stop`. Confirm the final status and review the diff.
+
+### Use a subscription locally
+
+This example uses a signed-in Codex account for both workers. It consumes subscription quota. Use a repository you trust with local processes.
 
 ```sh
-export ANTHROPIC_API_KEY=...
-export OPENAI_API_KEY=...
-export GEMINI_API_KEY=...
-
-swarmory run ./my-mission \
-  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --budget 5.0 \
-  --seconds 300
+swarmory run ./my-mission --agents codex:gpt-6.3-astra=2 \
+  --subscription --no-web --budget 5 --seconds 300 \
+  --goal "Fix the parser bug and have a peer check the regression test."
 ```
 
-Inspect the run, open the viewer, and apply the landed commits:
+For a mixed roster, `--agents codex:gpt-6.3-astra,agy:gemini-4-neon` runs one of each. **AGY uses a Google API key even with `--subscription`.** Use only Codex and supported Claude Code logins for subscription-only work. The USD limit meters estimated list-price usage. See [billing and sandboxes](docs/cloud-and-proxy.md) for credentials, caps and isolation.
+
+Inspect a run in another terminal. Substitute the directory returned at launch.
 
 ```sh
-swarmory status runs/<run-id>
-swarmory view runs/<run-id>
-swarmory diff runs/<run-id> --stat
-swarmory apply runs/<run-id> --to .
+run="runs/<run-id>"
+swarmory status "$run"
+swarmory diff "$run" --stat
+swarmory apply "$run" --to . --check
+swarmory view "$run"
 ```
-
-Add `--sandbox docker` or `--sandbox modal` for isolated container sandboxes. Customize packages with `[sandbox]` in `swarmory.toml`. Pass `--subscription` to reuse local Claude or Codex plans (default cap is 10 agents; adjust with `--max-oauth-agents`). Connect your coding agent through MCP with `swarmory mcp`.
 
 ## Extend anything in one Python file
 
-Drop a Python file next to `swarmory.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to every agent's guide, coerces custom CLI flags automatically, bundles it into the run folder, and renders a panel for it in `swarmory view`.
+Drop a Python file next to `swarmory.toml` and load it with `use = "./decisions_ext.py:DecisionsExtension"`. Swarmory adds its actions to each eligible agent's guide, coerces custom CLI flags automatically, bundles it into the run folder, and renders a panel for it in `swarmory view`.
 
 ```python
-from swarmory.core import BaseExtension, EmittedEvent
+from swarmory.core import BaseExtension
 
 
 class DecisionsExtension(BaseExtension):
@@ -101,13 +108,8 @@ class DecisionsExtension(BaseExtension):
         self.items: list[dict] = []
 
     def apply_event(self, ev) -> None:
-        if ev.kind == "decisions.recorded":
-            self.items.append(dict(ev.body))
-
-    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.decisions.log":
-            return [EmittedEvent(kind="decisions.recorded", team=ev.team, body={"by": ev.by, "team": ev.team, **ev.body})]
-        return []
+            self.items.append({"by": ev.by, "team": ev.team, **ev.body})
 
     def read_state(self, query, view) -> dict:
         team = view.viewer_team
@@ -122,11 +124,11 @@ Pass `--trust-extensions` to `swarmory view`, `swarmory status`, or `swarmory co
 | Guide | What it covers |
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
-| [Extensions](docs/extensions.md) | Extension hooks (6 pure + optional UI hooks + 4 async service hooks), action schemas, built-in Extensions, and out-of-tree Extensions |
+| [Extensions](docs/extensions.md) | Decision, replay, routing and service hooks, action schemas, built-in Extensions, and out-of-tree Extensions |
 | [Kits and `swarmory.toml`](docs/kits.md) | The `message-board` kit, `[workspace]` (`git`, `shared`, `none`), `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and Extension overrides |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | All 38 Harbor sandboxes, co-located local proxy, ephemeral Modal sandboxes, pricing, budgets, and `--subscription` |
-| [CLI and MCP reference](docs/cli-and-mcp.md) | Every CLI command, agent sandbox command, `--trust-extensions`, and the 14-tool `swarmory mcp` server |
+| [CLI and MCP reference](docs/cli-and-mcp.md) | Operator tools, worker tools, MCP Events, cursors and shell commands |
 | [Design specification](docs/DESIGN.md) | Core architecture, module contracts, and [interactive architecture diagram](docs/ARCHITECTURE.html) |
 
 ## Citation

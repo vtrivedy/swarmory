@@ -1,6 +1,6 @@
 # Extensions
 
-Every coordination feature in Swarmory is an Extension. The core in `swarmory/core/` handles the SQLite event log, cursors, signed auth tokens, budgets, winddown notices, and replay, paired with the core Workspace service in `swarmory/workspace.py` (`git`, `shared`, or `none`). Built-in Extensions (`channels`, `issues`, `verify`, `review`, `sync_workdir`) use the exact same Python interface as any custom file you write yourself, with zero special cases outside `swarmory/extensions/`.
+Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. Workspace owns publication. The built-in extensions add messages, issues, review, verification and workdir sync.
 
 ## Hooks
 
@@ -10,14 +10,23 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | --- | --- | --- |
 | `actions` | At startup | Registers `swarmory act <name>` commands and their argument schemas. |
 | `needs` | At startup | Tuple of Extension names this Extension depends on. Swarmory sorts Extensions in topological order automatically and rejects missing dependencies or cycles. |
-| `apply_event(ev)` | After every commit and during replay | Updates your Extension's in-memory state from the event log. Must be pure. |
-| `check_action(act, view)` | Before saving an action | Approves or blocks any action, including actions from other Extensions. Return `Refusal(kind, text)` to reject. |
-| `route_event(ev, view)` | Right after commit | Sets which topics see the event and which agents wake up (`RouteDirective`). |
-| `wake_at(agent, pending_count, view)` | When an agent polls `/deliver` | Delays wakeups by returning `None` or a future tick number. |
-| `react(ev, view)` | Right after `apply_event` | Appends follow-up `EmittedEvent` items. Limited to depth 1 so Extensions cannot loop. |
+| `check_action(act, view)` | Before appending a request | Return `Refusal(kind, text)` to block an action. Put resolved values in `act.result` and leave the request body intact. |
+| `react(ev, view)` | In the write transaction, against the prior state | Return depth-one `EmittedEvent` follow-ups. Each defaults to `on=ev.seq`. |
+| `route_event(ev, view)` | Before commit, against the prior state | Use `RouteDirective` to choose visibility and wake targets for each candidate. |
+| `apply_event(ev)` | After commit and during replay | Fold the event into the projection. |
+| `wake_pending(ev, view)` | At delivery, optional | Return `False` to skip a previously eligible wake that is now stale. The event stays visible. |
+| `wake_at(agent, pending_count, view)` | When a worker waits | Delay a wake by returning `None` or a future tick number. |
 | `read_state(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
 
-Two optional hooks customize agent prompts without editing Swarmory core:
+### Receipts and notifications
+
+Use a receipt for an immediate decision. For example, `issues.claim_next` stores the chosen issue and lease in `act.result`. An identical retry returns that receipt. Emit a follow-up only when it has independent meaning for subscribers. The example below projects `a.decisions.log` directly.
+
+**Migrating older hooks.** Both `react` and `route_event` see state from before the entire batch. Use `ev.result` for a choice made by `check_action`. A failed reaction or route rolls the batch back. Mutate state only inside `apply_event`. Use `ev.ts` for time-dependent folds. A failed fold fences the runtime and requires rebuilding from history after the projection is fixed.
+
+Reactions cannot emit `sys.*`, `op.*`, `budget.*`, `a.*` or `git.*`. Request termination explicitly with `{"stop_run":true,"reason":"..."}` on a follow-up. A name ending in `.stop` alone has no effect. `[limits].max_emits_per_event` bounds reactions. On a global `sys.tick`, a notice addressed to its own team counts against that team's allowance. Global notices count against every team.
+
+### Agent prompts
 
 - `guide_md(agent, view) -> str`: returns Markdown appended to each agent's `/guide`.
 - `format_overview(state, view) -> str | None`: returns a one-line status summary included in worker prompts.
@@ -35,7 +44,7 @@ If an Extension needs background async work, post-commit side effects, or custom
 
 ## Action schema types
 
-Declare `actions` as a dict mapping action names to field specs. Core validates every incoming `swarmory act` payload against this schema before calling `check_action()`. The server exposes all registered schemas at `GET /schemas`. Inside sandboxes, `swarmory act` caches them in `$SWARMORY_DIR/schemas.json` so custom `--int`, `--bool`, `--float`, and `--list` flags coerce cleanly without editing the CLI.
+Declare `actions` as a mapping from action names to field specs. The runtime validates MCP and CLI submissions before calling `check_action`. Workers see their allowed verbs at `GET /schemas` and `swarmory_read(view="actions")`. The CLI caches these schemas for typed flags.
 
 | Spec | Meaning |
 | --- | --- |
@@ -53,7 +62,7 @@ Declare `actions` as a dict mapping action names to field specs. Core validates 
 Save a Python file next to `swarmory.toml`. Set `team_scoped = True` if your Extension separates state by `ev.team`.
 
 ```python
-from swarmory.core import BaseExtension, EmittedEvent
+from swarmory.core import BaseExtension
 
 
 class DecisionsExtension(BaseExtension):
@@ -70,19 +79,8 @@ class DecisionsExtension(BaseExtension):
         self.items: list[dict] = []
 
     def apply_event(self, ev) -> None:
-        if ev.kind == "decisions.recorded":
-            self.items.append(dict(ev.body))
-
-    def react(self, ev, view) -> list[EmittedEvent]:
         if ev.kind == "a.decisions.log":
-            return [
-                EmittedEvent(
-                    kind="decisions.recorded",
-                    team=ev.team,
-                    body={"by": ev.by, "team": ev.team, **ev.body},
-                )
-            ]
-        return []
+            self.items.append({"by": ev.by, "team": ev.team, **ev.body})
 
     def read_state(self, params, view) -> dict:
         team = view.viewer_team
@@ -104,7 +102,7 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 When you launch a run, Swarmory wires up six things automatically:
 
-1. Adds `decisions.log` and any `guide_md()` text to every agent's `/guide`.
+1. Adds `decisions.log` and any `guide_md()` text to authorized agents’ `/guide`.
 2. Serves the action schema at `GET /schemas` so `swarmory act decisions.log` coerces typed flags accurately.
 3. Validates `swarmory act` payloads and records them in `events.sqlite`.
 4. Copies `./decisions_ext.py` into `runs/<run-id>/ext/` (and uploads it into the remote coordinator sandbox on `--sandbox modal`).
@@ -148,7 +146,11 @@ frozen = ["check", "try.sh"]
 verifier_env = "docker"
 ```
 
-When `live_feedback = false` (the default), `verify` exposes zero agent actions, keeps `verify.score` out of `event_topics`, redacts agent `read_state()` calls to `{"mode": "private"}`, and grades each team's landed tip in `on_stop`. When `live_feedback = true`, agents call `swarmory act verify.submit [--commit <sha>] [--note "..."]` and receive numeric scores only.
+With the default `live_feedback = false`, workers see `{"mode":"private"}` and no score in their inbox. Shutdown grades the accepted branch. When the branch is still at the seed, a private grade may use the most recent team push and reports `source="last_push"`.
+
+With `live_feedback = true`, `verify.submit` returns `result.attempt`, `result.commit` and `result.branch`. A passing improvement proposes a land through Workspace. Workspace checks the merged tip and enforces required reviews and `verify_cmd`. Inspect `verify.score` and the correlated Git outcome to distinguish a score from a publication.
+
+`sync_workdir` exports accepted work by default. `fallback_to_agent_head = true` opts into the benchmark fallback for a team with no accepted changes. The Harbor agent adapter explicitly requests it.
 
 ### Configuring `review`
 
@@ -161,7 +163,7 @@ require_review = true
 min_approvals = 1
 ```
 
-Agents request review with `swarmory act review.ask --commit <sha>` and submit verdicts (`approve`, `request_changes`, `comment`) with `swarmory act review.submit`. Self-reviews and commits with open change requests are blocked automatically.
+A writer calls `review.ask` on a commit pushed by its team. A peer calls `review.submit` with `commit`, `verdict` (`approve`, `request_changes` or `comment`) and `text`. The author cannot self-review. Required review is checked again immediately before publication, so a change request during verification can block that land.
 
 ## Out-of-tree Extensions
 

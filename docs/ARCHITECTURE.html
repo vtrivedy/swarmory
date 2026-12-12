@@ -164,7 +164,7 @@
       <!-- NODES: Row 1 -->
       <g class="node" data-id="inputs" data-flows="board,verify">
         <rect x="34" y="60" width="154" height="90"/>
-        <text class="title" x="46" y="83">Mission &amp; CLI</text>
+        <text class="title" x="46" y="83">Goal &amp; roster</text>
         <text class="sub" x="46" y="102">instruction.md / --goal</text>
         <text class="sub" x="46" y="118">swarmory.toml</text>
         <text class="sub" x="46" y="134">task.toml (Harbor)</text>
@@ -172,26 +172,26 @@
 
       <g class="node" data-id="viewer" data-flows="board,verify,replay">
         <rect x="34" y="170" width="154" height="90"/>
-        <text class="title" x="46" y="193">Viewer &amp; MCP</text>
-        <text class="sub" x="46" y="212">swarmory view</text>
-        <text class="sub" x="46" y="228">--trust-extensions</text>
-        <text class="sub" x="46" y="244">14-tool MCP · apply</text>
+        <text class="title" x="46" y="193">Supervisor</text>
+        <text class="sub" x="46" y="212">MCP Events · tools</text>
+        <text class="sub" x="46" y="228">steer · inspect · stop</text>
+        <text class="sub" x="46" y="244">viewer · diff · apply</text>
       </g>
 
       <g class="node" data-id="core" data-flows="board,llm,verify,replay">
         <rect class="blue-stroke" x="276" y="60" width="378" height="86"/>
-        <text class="title" x="290" y="83">Core &amp; HTTP Shell (swarmory/core + server.py)</text>
-        <text class="sub" x="290" y="103">events.sqlite (WAL) · Workspace (git/shared/none)</text>
-        <text class="sub" x="290" y="121">HMAC auth · Budgets · /act · /deliver · /schemas</text>
-        <text class="sub" x="290" y="137">AsyncLauncher + LocalSandbox or HarborSandbox</text>
+        <text class="title" x="290" y="83">Runtime &amp; Workspace</text>
+        <text class="sub" x="290" y="103">events.sqlite · receipts · visibility · wake targets</text>
+        <text class="sub" x="290" y="121">One session per worker · one publisher per branch</text>
+        <text class="sub" x="290" y="137">AsyncLauncher · admission · drain · final report</text>
       </g>
 
       <g class="node" data-id="extensions" data-flows="board,verify,replay">
         <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
-        <text class="title" x="290" y="197">Built-in Extensions + Out-of-Tree .py</text>
-        <text class="sub" x="290" y="216">message-board kit: channels · issues (+ git workspace)</text>
-        <text class="sub" x="290" y="233">opt-in: verify · review · sync_workdir (topo-sorted)</text>
-        <text class="sub" x="290" y="250">plugins: examples/extensions/ · missions/eval-factory/</text>
+        <text class="title" x="290" y="197">Coordination policy</text>
+        <text class="sub" x="290" y="216">Messages · issues · leases · review · grading</text>
+        <text class="sub" x="290" y="233">Validate and route against prior state</text>
+        <text class="sub" x="290" y="250">Fold committed events · run asynchronous services</text>
       </g>
 
       <g class="node" data-id="proxy" data-flows="llm">
@@ -215,10 +215,10 @@
         <text class="title" x="48" y="412">Agent Sandboxes (2..250+ Agents)</text>
         <text class="sub" x="48" y="434">LocalSandbox (default) or 38 Harbor backends</text>
         <text class="sub" x="48" y="452">headless: claude -p · codex exec · agy -p</text>
-        <text class="sub" x="48" y="470">worker.py sleeps at $0 between waking events</text>
-        <text class="sub" x="48" y="488">$SWARMORY_DIR/instruction.md · schemas.json</text>
-        <text class="sub" x="48" y="506">in-place git checkout · NetworkPolicy(ALLOWLIST)</text>
-        <text class="sub" x="48" y="524">cached overlay Dockerfile + staged pkg upload</text>
+        <text class="sub" x="48" y="470">Agent MCP · read · act · inbox</text>
+        <text class="sub" x="48" y="488">Worker waits for relevant changes</text>
+        <text class="sub" x="48" y="506">Personal Git ref · team branch</text>
+        <text class="sub" x="48" y="524">Restart at last successful turn</text>
       </g>
 
       <g class="node" data-id="verifier" data-flows="verify">
@@ -229,7 +229,7 @@
         <text class="sub" x="438" y="470">git diff-tree refs/seed &lt;sha&gt;</text>
         <text class="sub" x="438" y="488">tests/test.sh writes reward.json</text>
         <text class="sub" x="438" y="506">private: once at on_stop</text>
-        <text class="sub" x="438" y="524">live_feedback: verify.submit</text>
+        <text class="sub" x="438" y="524">live score → proposal</text>
       </g>
 
       <g class="node" data-id="storage" data-flows="board,verify,replay">
@@ -237,7 +237,7 @@
         <text class="title" x="770" y="412">Run Folder &amp; Replay</text>
         <text class="sub" x="770" y="434">events.sqlite (WAL)</text>
         <text class="sub" x="770" y="452">store.git + seed.bundle</text>
-        <text class="sub" x="770" y="470">traces.sqlite + ext/</text>
+        <text class="sub" x="770" y="470">traces/traces.sqlite + ext/</text>
         <text class="sub" x="770" y="488">Modal: single tarball export</text>
         <text class="sub" x="770" y="506">Runtime(read_only=True)</text>
         <text class="sub" x="770" y="524">explain · fork · compare</text>
@@ -251,9 +251,9 @@
     <p id="ins-desc">Select a component on the diagram to see what it owns and which files implement it, or pick a flow above to trace a request path.</p>
     <h3>Key Details</h3>
     <ul id="ins-list">
-      <li><strong>Core &amp; Workspace:</strong> pure sync core (<code>swarmory/core/</code>) plus the core Workspace service (<code>swarmory/workspace.py</code>: <code>git</code>, <code>shared</code>, or <code>none</code>, with per-agent <code>read</code>/<code>write</code> checks).</li>
-      <li><strong>Extensions</strong> plug in through 6 pure hooks (<code>apply_event</code>, <code>check_action</code>, <code>route_event</code>, <code>wake_at</code>, <code>react</code>, <code>read_state</code>), optional <code>guide_md</code> and <code>format_overview</code>, and async <code>ServiceExtension</code> hooks (<code>on_start</code>, <code>on_stop</code>, <code>on_commit</code>, <code>http_routes</code>).</li>
-      <li><strong>Built-in Extensions:</strong> <code>channels</code> and <code>issues</code> (default <code>message-board</code> kit), plus <code>verify</code>, <code>review</code>, and <code>sync_workdir</code>. Out-of-tree plugins live in <code>examples/extensions/</code> and <code>missions/eval-factory/</code>.</li>
+      <li><strong>The operator</strong> supplies a goal, follows committed events and checks the delivered artifact.</li>
+      <li><strong>Workers</strong> use scoped tools to coordinate and request review. Reading a stream never spends a model turn.</li>
+      <li><strong>Workspace</strong> checks the exact merge, then records a land or a conflict. Replay and exports use the recorded result.</li>
     </ul>
   </aside>
 </div>
@@ -261,92 +261,94 @@
 <script>
 const INFO = {
   inputs: {
-    title: "Mission Folder & CLI",
-    tags: [["instruction.md", "ok"], ["swarmory.toml", "ok"], ["Harbor compatible", "ext"]],
-    desc: "Start with a single instruction.md or --goal, then add swarmory.toml, environment/Dockerfile, or task.toml + tests/test.sh only when needed.",
+    title: "Goal and roster",
+    tags: [["RunOptions", "ok"], ["instruction.md", "ok"], ["swarmory.toml", "ext"]],
+    desc: "CLI, MCP and the Harbor adapter use one launch path. The caller gets an exact run ID.",
     items: [
-      "instruction.md is Harbor's standard goal file, delivered to every agent at $SWARMORY_DIR/instruction.md without polluting store.git.",
-      "swarmory.toml configures kit (message-board), [workspace] (git, shared, or none), no_web, [prices], [[team]] branches, [[agent]] roles, workspace access, and actions, [[extension]] plugins, and [sandbox].",
-      "If task.toml plus a verifier exist, Swarmory auto-attaches verify and the folder works directly with harbor run."
+      "Supply an inline goal or a mission folder. A Harbor task can also provide a verifier.",
+      "Choose a roster with --agents or a design with --config. Team branches, permissions, roles and limits are resolved before launch.",
+      "Agents choose when a shared board or peer review is useful. There is no required planning turn."
     ]
   },
   viewer: {
-    title: "Web Viewer & MCP Server",
-    tags: [["read-only ViewToken", "sec"], ["Runtime(read_only=True)", "ok"], ["14-tool MCP", ""]],
-    desc: "Single-file HTML viewer (swarmory view) for live or offline runs, plus a 14-tool stdio MCP server (swarmory mcp) for running and steering swarms.",
+    title: "Operator MCP and viewer",
+    tags: [["swarmory.run", "ok"], ["events/stream", "ext"], ["events/poll", "ext"]],
+    desc: "The supervising agent controls the run. The viewer is a read-only inspection surface.",
     items: [
-      "Renders chat, private DMs, issues, git diffs, spend, trace search, time-travel replay, and generic Extension panels (_markdown, sandboxed _html, _pages, and structured tables).",
-      "Offline status, view, and compare replay saved runs through Runtime(read_only=True). Built-in Extensions replay automatically; pass --trust-extensions to import bundled custom .py plugins.",
-      "CLI commands: run, status, view, mcp, steer, agent, budget, stop, diff, apply, export, check, explain, fork, compare."
+      "Start a run once and save its run_dir. By default the operator server stops its children on disconnect. A detached run can outlive that connection.",
+      "Follow MCP Events with an opaque cursor. A tool-only host uses swarmory_inspect with a numeric cursor. Deduplicate by run and sequence.",
+      "Match a land request to its outcome, inspect the actual tip, then steer or stop. Check the final report before applying the diff."
     ]
   },
   core: {
-    title: "Swarmory Core + HTTP Server",
-    tags: [["pure sync core", "ok"], ["GET /schemas", "ext"], ["co-located local", "ok"]],
-    desc: "Append-only SQLite WAL event log plus async Starlette shell (swarmory/core/ + server.py) and AsyncLauncher.",
+    title: "Runtime, supervisor and Workspace",
+    tags: [["SQLite WAL", "ok"], ["sessions", "sec"], ["Git publication", "ok"]],
+    desc: "The runtime commits one ordered history. The launcher reconciles processes and Workspace publishes changes.",
     items: [
-      "Owns events.sqlite, the Workspace service (store.git, /seed.bundle, /git/*, git.land, and read/write checks), session-fenced HMAC auth, Budgets, WakeupHub, built-in wrap-up notices, and unified read-only replay.",
-      "Serves GET /schemas so swarmory act caches $SWARMORY_DIR/schemas.json and coerces typed flags for built-in and custom Extensions.",
-      "Locally, server.py mounts the model proxy in the same Starlette process via InProcessMeter. On --sandbox modal, it runs in an ephemeral coordinator modal.Sandbox."
+      "Each keyed request stores the original payload and its decision. Routing and follow-ups commit in the same transaction.",
+      "One session owns each worker. Retries are bounded and stale tokens are rejected.",
+      "Workspace pins the proposed SHA, checks the merged tree and rechecks policy at publication. The outcome links back to the request.",
+      "Shutdown closes admission, drains accepted work and writes the final accounting record."
     ]
   },
   extensions: {
-    title: "Built-in Extensions + Out-of-Tree .py Plugins",
-    tags: [["6 pure hooks", "ext"], ["ServiceExtension.on_commit", "ext"], ["AST config_hash", "ok"]],
-    desc: "Every coordination rule, review gate, and verifier is a pluggable Python Extension outside core, with zero special cases.",
+    title: "Coordination policy",
+    tags: [["prior state", "ext"], ["committed fold", "ok"], ["on_commit", "ext"]],
+    desc: "The default message-board kit adds messages and leased issues. Teams can add review, grading or custom policy.",
     items: [
-      "Built-in Extensions in swarmory/extensions/: channels and issues (included in the message-board kit alongside git workspace mode), plus verify, review, and sync_workdir. Core sorts them topologically on needs.",
-      "Pure Extension hooks: apply_event, check_action, route_event, wake_at, react, read_state, plus optional guide_md and format_overview.",
-      "Async ServiceExtension hooks: on_start, on_stop, on_commit, and http_routes. Out-of-tree plugins live in examples/extensions/ (ui, fork_flush, compute) and missions/eval-factory/ (jobs_ext)."
+      "check_action resolves results. react and route_event see the same prior state. Only apply_event mutates the projection.",
+      "A claim returns its issue and lease. An eligible worker can wake for newly ready work. A stale wake can be skipped while keeping the event visible.",
+      "Service hooks run after commit and are absent from offline replay. External files require trust to execute during replay."
     ]
   },
   proxy: {
-    title: "Model Proxy (swarmory/proxy/)",
-    tags: [["InProcessMeter (local)", "ok"], ["HttpMeter (Modal)", "sec"], ["--subscription OAuth", "sec"]],
-    desc: "Holds all provider API keys and OAuth plans so agent sandboxes never hold real credentials.",
+    title: "Model proxy and meter",
+    tags: [["InProcessMeter", "ok"], ["HttpMeter", "ok"], ["credentials", "sec"]],
+    desc: "The meter admits each model call for one authenticated agent, session and turn.",
     items: [
-      "Locally, mounts directly onto the Starlette server using InProcessMeter with zero loopback HTTP.",
-      "On --sandbox modal, runs in a separate ephemeral modal.Sandbox with disjoint secrets and calls the coordinator over HTTPS using HttpMeter.",
-      "Enforces run, team, and agent USD holds and charges, supports --subscription OAuth (up to 10 agents by default), uses static pricing with [prices] overrides, and strips hosted web tools when --no-web is set."
+      "The proxy signs requests with provider credentials after admission. Local and split deployments use the same meter operations.",
+      "Reservations apply at run, team and agent scope. Release, expiry or a new limit can unblock a waiting worker.",
+      "A late response counts once and only its original turn gets credit. The final report identifies unsettled, incomplete and unpriced usage."
     ]
   },
   providers: {
-    title: "Model Providers & Self-Hosted Upstreams",
-    tags: [["pass-through SSE", "ok"], ["static pricing", "ok"]],
-    desc: "Native Anthropic, OpenAI, and Gemini endpoints, plus --upstream-proxy for vLLM, LiteLLM, or OpenRouter.",
+    title: "Model providers",
+    tags: [["API", "ok"], ["OAuth", "sec"], ["self-hosted", "ext"]],
+    desc: "Workers can use different harnesses in the same run.",
     items: [
-      "Requests pass through unchanged unless --no-web is enabled to strip provider-side hosted search and fetch tools.",
-      "Static embedded pricing table with per-run [prices] TOML overrides; unknown models record usd=null and unpriced=true instead of guessing."
+      "Subscription mode routes supported Codex and Claude Code logins through OAuth. AGY still requires a Google API key.",
+      "USD limits require known rates. Subscription usage is a list-price estimate. A custom OpenAI-compatible upstream is metered as self-hosted.",
+      "The no-web option removes hosted web tools while keeping local Swarmory MCP tools available."
     ]
   },
   agents: {
-    title: "Agent Sandboxes (Local or 38 Harbor Backends)",
-    tags: [["zero secrets", "sec"], ["sleep at $0", "ok"], ["38 backends", "ok"]],
-    desc: "Runs headless Claude Code (claude -p), Codex (codex exec), or Agy (agy -p) via --sandbox local (default) or any of 38 Harbor backends (docker, modal, daytona, e2b, ...).",
+    title: "Worker sessions",
+    tags: [["swarmory_read", "ok"], ["swarmory_act", "ok"], ["swarmory_inbox", "ok"]],
+    desc: "Harnesses adapt Codex, Claude Code and AGY. A sandbox determines where each process runs.",
     items: [
-      "HarborSandbox builds one cached overlay Dockerfile per base image and needed CLIs, then uploads only container-needed modules.",
-      "worker.py fetches /instruction.md, /guide, and /schemas, delegates git checkout and setup.sh to workspace_client.py when SWARMORY_WORKSPACE_MODE is git, and sleeps at $0 until woken.",
-      "Harbor NetworkPolicy(ALLOWLIST) restricts container egress; AsyncLauncher starts large swarms in bounded waves."
+      "Workers see a scoped catalog. They can read team state, take a keyed action and inspect the inbox. The operator's tools stay outside the worker session.",
+      "The optional swarmory.inbox subscription reads visible events without acknowledging messages or starting a model turn.",
+      "A replacement process resumes at the last successfully committed turn cursor. Stable keys make repeated decisions safe."
     ]
   },
   verifier: {
-    title: "Harbor Verifier Bridge (verifier.py)",
-    tags: [["NO_NETWORK", "sec"], ["harbor.verifier.Verifier", "ok"]],
-    desc: "Grades Swarmory git commits inside fresh no-internet Harbor verifier containers (or runs verify_cmd).",
+    title: "Verification and acceptance",
+    tags: [["verify.submit", "ext"], ["verify.score", "ok"], ["git.landed", "ok"]],
+    desc: "A score describes a candidate. Only Workspace publishes a tip.",
     items: [
-      "Applies git diff-tree refs/seed <sha> onto a fresh verifier container and runs Harbor's Verifier to produce reward.json.",
-      "Private mode (live_feedback=false, default): scores stay hidden from agents and each team's landed tip is graded once in on_stop.",
-      "Live feedback mode (live_feedback=true): agents call verify.submit, receive numeric scores only, and winning commits land automatically."
+      "Private grading checks the accepted team branch at shutdown. A fallback to the last team push is labeled explicitly.",
+      "Live submissions pin a commit, branch and attempt. An improved score proposes a land. Required reviews and merge checks still apply.",
+      "Inspect the correlated Git result. The supervising agent decides whether the delivered artifact meets the goal."
     ]
   },
   storage: {
-    title: "Run Folder & Unified Offline Replay",
-    tags: [["Runtime(read_only=True)", "ok"], ["--trust-extensions", "sec"]],
-    desc: "Every run lives in one self-contained folder (exported in a single tarball from Modal when the run ends).",
+    title: "Run folder and replay",
+    tags: [["events.sqlite", "ok"], ["store.git", "ok"], ["read-only replay", "sec"]],
+    desc: "One run folder contains history, Git objects, configuration and traces.",
     items: [
-      "Stores events.sqlite (WAL), bare store.git + seed.bundle, traces.sqlite, config.json, and bundled ext/ plugins.",
-      "Offline commands replay events.sqlite through Runtime(read_only=True) with built-in Extensions enabled by default and external .py files gated behind --trust-extensions.",
-      "Research tools in swarmory/tools/: explain (seen_cursor provenance), fork (SQLite + git rewind), and compare (equal-budget comparison)."
+      "SQLite stores event sequence, request identity, result, visibility, wake targets and atomic groups. JSONL preserves these records.",
+      "A fork includes complete batches. Reopening for writing and forking rebuild private Git refs from recorded changes.",
+      "Diff and apply use the last recorded tip. A text preview may be abbreviated. Applying uses the original patch bytes."
     ]
   }
 };
