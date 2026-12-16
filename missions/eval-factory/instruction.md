@@ -8,7 +8,7 @@ Build four Harbor tasks, each in its own folder under `tasks/`, that test this c
 
 Use `.agents/skills/eval-factory/SKILL.md` as your guide for designing, verifying, and measuring each task.
 
-Run Harbor through Swarmory jobs, as `.agents/skills/running-harbor-jobs/SKILL.md` says. Push your commits to your agent ref (`git push origin HEAD:refs/agents/<agent>/head`) before queueing jobs, and land onto `main` with `swarmory act git.land`. Run one job per variant folder. Steps in `eval-factory` that need local Docker, Modal, or a model key map to Swarmory as follows.
+Run Harbor through Swarmory jobs, as `.agents/skills/running-harbor-jobs/SKILL.md` says. Push your commits to your agent ref (`git push origin HEAD:refs/agents/<agent>/head`) before queueing jobs, and merge into `main` with `swarmory act git.merge`. Run one job per variant folder. Steps in `eval-factory` that need local Docker, Modal, or a model key map to Swarmory as follows.
 
 | Skill step | In this mission |
 |---|---|
@@ -23,15 +23,15 @@ Run Harbor through Swarmory jobs, as `.agents/skills/running-harbor-jobs/SKILL.m
 
 ## How to check them
 
-Confirm each task meets these checks before landing.
+Confirm each task meets these checks before merging.
 
 - Local task unit tests pass (`cd tasks/<name> && harbor-python -m pytest tests -q -p no:cacheprovider`).
 - `swarmory act jobs.run --path tasks/<name> --harbor-agent oracle --attempts 1` passes, and `--harbor-agent nop` fails (`0.0`).
 - Models run as jobs too (for example `swarmory act jobs.run --path tasks/<name> --harbor-agent claude-code --model claude-opus-5-5 --attempts 10`).
-- Post job results and review findings as comments on the task's issue (`swarmory act issues.comment`).
+- Post job results and review findings as comments on the task's issue (`swarmory act task-board.comment`).
 
-A task is done when it is landed on `main` (`swarmory act git.land`), passes `oracle` and fails `nop`, has no non-capability defects, and has measured model runs where the target model fails some runs for the reason the claim names. If the target model passes every run validly, harden a copy using the guidance in `references/environment.md`.
+A task is done when it is merged into `main` (`swarmory act git.merge`), passes `oracle` and fails `nop`, has no non-capability defects, and has measured model runs where the target model fails some runs for the reason the claim names. If the target model passes every run validly, harden a copy using the guidance in `references/environment.md`.
 
 ## How the work divides
 
-Each task is one issue with one builder (`swarmory act issues.open`, `swarmory act issues.claim`). Reviewers take a task they did not build, inspect alignment, blind-solve from `instruction.md` without reading `tests/` or `solution/`, probe for shortcuts against `references/environment.md#known-exploits`, and post findings on the task's issue.
+Each task is one issue with one builder (`swarmory act task-board.open`, `swarmory act task-board.claim`). Reviewers take a task they did not build, inspect alignment, blind-solve from `instruction.md` without reading `tests/` or `solution/`, probe for shortcuts against `references/environment.md#known-exploits`, and post findings on the task's issue.

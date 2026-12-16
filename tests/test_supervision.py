@@ -10,7 +10,7 @@ import pytest
 from swarmory.reader import build_status_report
 from swarmory.config import ConfigError, load_design
 from swarmory.core import BaseExtension, Refusal, Runtime
-from swarmory.extensions import ChannelsExtension
+from swarmory.extensions import MessageBoard
 from swarmory.launcher import AsyncLauncher
 from swarmory.reader import iter_sqlite_events
 from swarmory.server import create_app
@@ -223,12 +223,12 @@ async def test_startup_failure_unwinds_and_shutdown_settles(tmp_path):
         async def on_stop(self, srt, reason):
             srt.rt.internal_charge({"agent": "ada", "call_id": "first", "usd": 0.1, "tokens": 1})
 
-    with Runtime(tmp_path / "good", CFG, SEC, [ChannelsExtension(), Settles()]) as rt:
+    with Runtime(tmp_path / "good", CFG, SEC, [MessageBoard(), Settles()]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             token = rt.proxy_token("ada")
             rt.internal_hold({"token": token, "call_id": "first", "est_usd": 0.4})
-            req = {"action": "channels.send", "body": {"text": "first"}, "key": "first"}
+            req = {"action": "message-board.send", "body": {"text": "first"}, "key": "first"}
             saved = rt.act("ada", json.dumps(req).encode())
             rt.op({"action": "stop", "reason": "enough", "key": "stop"})
             assert rt.ended and not rt.finalized

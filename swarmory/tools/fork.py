@@ -7,7 +7,7 @@ import sqlite3
 
 from swarmory.core.event_log import payload_hash
 from swarmory.reader import connect_sqlite_ro, ref_events
-from swarmory.workspace import Workspace
+from swarmory.extensions.git import Git
 
 
 def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None = None) -> Path:
@@ -67,9 +67,9 @@ def fork_run(src_folder: Path, at_seq: int, out_dir: Path, *, name: str | None =
 
     if (src / "store.git").is_dir():
         shutil.copytree(src / "store.git", dest / "store.git")
-        ws = Workspace()
+        git_ext = Git()
         for ev in ref_events(dest, include_pushes=True):
-            ws.apply_event(ev)
-        ws.restore_refs(dest / "store.git")
+            git_ext.apply_event(ev)
+        git_ext.restore_refs(dest / "store.git")
 
     return dest

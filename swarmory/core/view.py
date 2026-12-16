@@ -4,9 +4,14 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any, Generic, TypeVar
 
-from swarmory.core.extensions import BaseExtension, RunView
+from .extensions import BaseExtension, RunView
 
 T = TypeVar("T")
+
+
+def flag(params: dict[str, Any], key: str) -> bool:
+    """Read a boolean from a Python call or an HTTP query without coercing text filters."""
+    return str(params.get(key, "")).strip().lower() in ("true", "1", "yes", "on")
 
 
 def scope_team(view: RunView, requested: str | None = None) -> str | None:
@@ -74,7 +79,7 @@ class TeamScopedExtension(BaseExtension, Generic[T]):
 
 
 __all__ = [
-    "RunView",
+    "flag",
     "TeamScopedExtension",
     "scope_team",
     "agents_in_team",

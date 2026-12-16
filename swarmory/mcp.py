@@ -45,7 +45,7 @@ TOOLS: list[dict[str, Any]] = [
             "path": {"type": "string", "description": "Optional seed repository, instruction.md folder, or Harbor task directory."},
             "agents": {"type": "string", "description": "Agent spec, e.g. 'claude-code:claude-haiku-4-5=2,codex:gpt-5.4-mini=2' or 'mock:mock=2'."},
             "config": {"type": "string", "description": "Optional path to swarmory.toml (alternative to agents/kit)."},
-            "kit": {"type": "string", "default": "message-board", "description": "Topology kit preset (default: 'message-board' with channels+issues+git)."},
+            "kit": {"type": "string", "default": "team", "description": "Topology kit preset (default: 'team' with Message Board, Task Board and Git)."},
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to instruction.md."},
             "sandbox": {"type": "string", "default": "local", "description": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)."},
@@ -63,7 +63,7 @@ TOOLS: list[dict[str, Any]] = [
             "wait_ready_seconds": {"type": "number", "default": 4.0, "description": "Max seconds to wait for run folder and live.json."},
         }),
     },
-    {"name": "swarmory_runs", "description": "List Swarmory runs inside a directory with status, spend, agents, and git lands.", "inputSchema": _schema({"out": {"type": "string", "default": "./runs"}, "limit": {"type": "integer", "default": 20}})},
+    {"name": "swarmory_runs", "description": "List Swarmory runs inside a directory with status, spend, agents, and Git merges.", "inputSchema": _schema({"out": {"type": "string", "default": "./runs"}, "limit": {"type": "integer", "default": 20}})},
     {"name": "swarmory_status", "description": "Get self-explaining status, spend, git summary, and per-agent state for a run.", "inputSchema": _schema({"run": {"type": "string"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run"])},
     {
         "name": "swarmory_inspect",
@@ -96,15 +96,15 @@ TOOLS: list[dict[str, Any]] = [
          "action": {"type": "string", "enum": ["add", "restart", "remove"]}, "name": {"type": "string"},
          "team": {"type": "string", "default": "default"}, "harness": {"type": "string"}, "model": {"type": "string"},
          "role": {"type": "string"}, "actions": {"type": "array", "items": {"type": "string"}},
-         "workspace": {"type": "string", "enum": ["read", "write"]},
+         "git_access": {"type": "string", "enum": ["read", "write"]},
          "reset_to": {"type": "string", "description": "Git ref to reset to on restart."},
          "fresh_session": {"type": "boolean", "default": False},
      }, "action", "name")},
     {"name": "swarmory_stop", "description": "Gracefully stop a live run.", "inputSchema": _op_schema({
         "reason": {"type": "string", "default": "operator"},
     })},
-    {"name": "swarmory_diff", "description": "Inspect landed git diff for a run branch.", "inputSchema": _schema({"run": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "stat": {"type": "boolean", "default": True}}, ["run"])},
-    {"name": "swarmory_apply", "description": "Apply (or dry-run check) a run's landed git diff onto a target repository.", "inputSchema": _schema({"run": {"type": "string"}, "to": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "check_only": {"type": "boolean", "default": False}}, ["run", "to"])},
+    {"name": "swarmory_diff", "description": "Show the changes merged into a run branch.", "inputSchema": _schema({"run": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "stat": {"type": "boolean", "default": True}}, ["run"])},
+    {"name": "swarmory_apply", "description": "Apply the changes from a run branch to a target repository or check that they apply cleanly.", "inputSchema": _schema({"run": {"type": "string"}, "to": {"type": "string"}, "branch": {"type": "string", "default": "main"}, "check_only": {"type": "boolean", "default": False}}, ["run", "to"])},
     {"name": "swarmory_explain", "description": "Explain event visibility and refusals for an agent.", "inputSchema": _schema({"run": {"type": "string"}, "agent": {"type": "string"}, "seq": {"type": "integer", "description": "Optional specific event sequence number to explain."}}, ["run", "agent"])},
     {"name": "swarmory_fork", "description": "Create a deterministic fork of a run at an event sequence number.", "inputSchema": _schema({"run": {"type": "string"}, "at_seq": {"type": "integer"}, "out": {"type": "string", "default": "./forks"}}, ["run", "at_seq"])},
     {"name": "swarmory_compare", "description": "Compare two runs at equal USD budget.", "inputSchema": _schema({"run_a": {"type": "string"}, "run_b": {"type": "string"}, "budget_usd": {"type": "number"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run_a", "run_b"])},
@@ -246,7 +246,7 @@ class SwarmoryMCPServer(MCPServer):
                 st = build_status_report(d)
                 items.append({
                     "run_id": st["run_id"], "run_dir": str(d), "status": st["status"], "ended": st["ended"],
-                    "tick": st["tick"], "usd": st["spent"]["usd"], "agents": len(st["agents"]), "lands": st["git_summary"]["lands"],
+                    "tick": st["tick"], "usd": st["spent"]["usd"], "agents": len(st["agents"]), "merges": st["git_summary"]["merges"],
                     "subscription_usage": st["subscription_usage"], "end_reason": st["end_reason"], "failed": st["failed"],
                 })
             except Exception as exc:

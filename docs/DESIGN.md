@@ -1,8 +1,8 @@
 # Swarmory runtime
 
-A caller gives a team a goal, a workspace and limits. Agents decide how to divide the work. They can send a message, reserve an issue, push a candidate, review it or ask for a check. The caller evaluates the result and can change the team or stop it. There is no plan file, required role, task graph compiler or planning turn.
+A caller gives a team a goal, optional project files and limits. Agents decide how to divide the work. They can send a message, reserve an issue, push a candidate, review it or ask for a check. The caller evaluates the result and can change the team or stop it. There is no plan file, required role, task graph compiler or planning turn.
 
-The useful contract is **what the system can prove after a retry, a restart or a replay**. An issue claim returns the issue that changed hands. A land request returns the commit it proposed. Its outcome records the tip actually published. A clean shutdown describes execution. The caller still has to check whether that tip meets the goal.
+The useful contract is **what the system can prove after a retry, a restart or a replay**. An issue claim returns the issue that changed hands. A merge request returns the commit it proposed. Its outcome records the tip actually published. A clean shutdown describes execution. The caller still has to check whether that tip meets the goal.
 
 See the [architecture diagram](ARCHITECTURE.html), [MCP protocol and examples](cli-and-mcp.md) and [extension contract](extensions.md).
 
@@ -12,9 +12,9 @@ See the [architecture diagram](ARCHITECTURE.html), [MCP protocol and examples](c
 | --- | --- | --- |
 | Which run started? | [RunOptions and run](../swarmory/run.py) | Allocated ID, directory, config, authenticated readiness and child exit |
 | Which worker should run? | [Runtime](../swarmory/core/runtime.py) records the desired session. [AsyncLauncher](../swarmory/launcher.py) reconciles it. | Boot, operator actions, `sys.worker_exit`, session-fenced tokens |
-| Who owns a piece of work? | [Issues](../swarmory/extensions/issues.py) for that team | Action `result` with an ID, assignee and lease deadline |
+| Who owns a piece of work? | [Task Board](../swarmory/extensions/task_board.py) for that team | Action `result` with an ID, assignee and lease deadline |
 | Who sees a change and who should work? | [ExtensionHost](../swarmory/core/extensions.py) and [EventLog](../swarmory/core/event_log.py) | Visibility topics, wake targets and batch boundaries stored with the event |
-| What became accepted work? | [Workspace](../swarmory/workspace.py) | `git.landed` with the proposed commit, old tip and published tip, or `git.conflict` |
+| What became accepted work? | [Git extension](../swarmory/extensions/git.py) | `git.merged` with the proposed commit, old tip and published tip, or `git.merge_failed` |
 | Can a model call start? | [Budgets](../swarmory/core/budgets.py) | Reservation for an authenticated agent, session and turn, then a charge, release or expiry |
 | How did the run finish? | Runtime after services drain | `sys.worker_exit` and `sys.end` with the stop reason, accounting and service errors |
 
@@ -23,7 +23,7 @@ The [CLI](../swarmory/cli.py), [operator MCP server](../swarmory/mcp.py) and [Ha
 ## One command, one durable decision
 
 1. Authenticate the session. Validate the verb, fields, recipients and permissions against the caller's action catalog. A retry with the same actor, kind, key and payload returns the original event. Reusing the key for a different payload is a conflict.
-2. Under the runtime lock, resolve state-dependent choices once. Keep the request body intact for retry identity. Persist the server's decision in the reserved result field and expose it as `event.result`. For instance, `issues.claim_next` records which ready issue won and when the lease expires.
+2. Under the runtime lock, resolve state-dependent choices once. Keep the request body intact for retry identity. Persist the server's decision in the reserved result field and expose it as `event.result`. For instance, `task-board.claim_next` records which ready issue won and when the lease expires.
 3. In one SQLite transaction, append the candidate, derive depth-one follow-ups and record visibility, wake targets and the root sequence. Both `react` and `route_event` see the **prior** projection. If either fails, the transaction rolls back and the board is unchanged.
 4. Fold the committed batch in sequence with `apply_event`. A failed fold fences the runtime so a partly updated board cannot serve more actions. Correct the fold and rebuild from history. Only committed batches wake readers and reach asynchronous services.
 
@@ -39,11 +39,16 @@ An event's `seq` is its identity within a run. `on` links a reply or later outco
 
 ## Git is the publication boundary
 
-Each writer pushes to its own ref. Review records evidence for a full commit from the same team. A `git.land` action pins the proposed commit and target branch before any asynchronous work begins. Live verification can propose a higher-scoring commit through the same path.
+A Git ref is a name pointing to a commit. A push moves the agent's name, for example `refs/agents/ash/head`. Teammates can fetch that version. The separate name `refs/heads/main` points to the team's accepted version in this run.
 
-Workspace prepares a candidate against the current branch, checks the resulting tree, rechecks policy at publication and compares the previous tip before advancing the ref. If the target moved it must reconsider the merge. If recording the land fails, Workspace tries to restore the previous ref. A process kill can interrupt this compensation. Diff and apply therefore pin the most recent recorded tip. Reopening a run for writing and forking both rebuild private Git refs from the same projection before processing pending requests. This assumes the run's Git objects are still intact. Only modify the run store through Workspace.
+1. An agent requests `git.merge`, or submits a candidate through `verify.submit` when scoring is enabled. A writer may have permission to submit without direct merge access. Git resolves the proposed commit and branch. If Review requires peer approvals, it checks that exact commit and blocks outstanding requests for changes. A new commit needs its own approval.
+2. The runtime records the request in SQLite. The extension's `on_commit` hook runs after this **database transaction**. The Git branch can still be unchanged.
+3. Git tries the merge against the current team branch. It runs any configured `verify_cmd` on the resulting tree. A conflict or failing check produces `git.merge_failed` and leaves the branch alone.
+4. Git checks policy again and advances the branch only if it still points to the expected commit. If a teammate merged first, it recalculates and checks the new result. Success records `git.merged`. Applying that change to the original repository is a separate step.
 
-`git.push`, `review.submit` and `verify.score` each describe different evidence. For acceptance, match `git.landed.on` to the proposal and inspect the resulting tip. An experiment reset uses a separate `git.reset` event and is unavailable with publication gates. Private grading can report a last push when the team has no accepted work. That fallback is labeled and does not advance a branch. Workdir sync defaults to accepted work. The Harbor adapter opts into a fallback for unlanded trials.
+If recording the merge fails, Git tries to restore the previous ref. A process kill can interrupt this compensation. Diff and apply therefore pin the most recent recorded tip. Reopening a run for writing and forking both rebuild private Git refs from the same projection before processing pending requests. This assumes the run's Git objects are still intact. Only modify the run store through Git.
+
+`git.push`, `review.submit` and `verify.score` each describe different evidence. For acceptance, match `git.merged.on` to the proposal and inspect the resulting tip. The fork-and-flush experiment rejects mandatory reviews and merge checks at startup. Its trusted reset operation records `git.reset`. Each branch has one recorded tip across all teams. Workdir sync follows merges and resets, recording `sync_workdir.exported` after each export so a restart can catch up. Private grading can report a last push when the team has no accepted work. That fallback is labeled and does not advance a branch. Workdir sync assumes the same target directory persists across restarts and defaults to accepted work. The Harbor adapter opts into a fallback for unmerged trials.
 
 ## Admission and shutdown
 
@@ -53,9 +58,9 @@ Reservations guard estimated cost at agent, team and run scope. A blocked worker
 
 Stopping closes admission first. The coordinator drains accepted work, runs service shutdown in reverse startup order, then writes `sys.end`. Check `finalized`, `end_reason`, worker outcomes and the accepted artifact separately. A killed coordinator without a terminal event is an interrupted run. Read-only replay never starts workers or runs grading. Loading third-party extension code for replay requires explicit trust.
 
-## Compatibility and tests
+## Replay and tests
 
-- Use `await rt.flush_commits()` to wait for accepted work, including work scheduled by earlier commits. This replaces the `drain()` methods on Workspace and Verify. A caller may stop waiting without cancelling accepted work.
-- New writes keep decision results and routing metadata. JSONL export and reimport preserve them. Older history cannot recover details it never captured. Keep original logs for comparisons.
-- Custom extensions that read mutated state in `react` or `route_event` should instead use the prior state and the candidate's `result`. Only `apply_event` mutates the projection. A reaction must explicitly request `stop_run = true` to stop the run.
-- [Decision and replay tests](../tests/test_decisions.py), [supervision tests](../tests/test_supervision.py), [meter tests](../tests/test_meter.py), [workspace tests](../tests/test_extensions.py), [MCP lifecycle](../tests/test_mcp_launch.py) and [event protocol tests](../tests/test_mcp_events.py) exercise these boundaries.
+- The boot event records enabled extension names. Replay uses the recorded results for ticket IDs, claims, review targets and proposed commits. Keep `config.json` with the log for extension settings.
+- Use `await rt.flush_commits()` to wait for accepted work, including work scheduled by earlier commits.
+- Only `apply_event` mutates the projection. A reaction must explicitly request `stop_run = true` to stop the run.
+- [Decision and replay tests](../tests/test_decisions.py), [supervision tests](../tests/test_supervision.py), [meter tests](../tests/test_meter.py), [Git tests](../tests/test_extensions.py), [MCP lifecycle](../tests/test_mcp_launch.py) and [event protocol tests](../tests/test_mcp_events.py) exercise these boundaries.

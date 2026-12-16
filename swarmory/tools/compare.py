@@ -6,7 +6,7 @@ from swarmory.reader import fold_run_state
 
 
 def run_metrics(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False) -> dict[str, Any]:
-    """Compute equal-budget outcomes (`*.score`), spend, lands, and communication metrics for a run."""
+    """Compute equal-budget outcomes (`*.score`), spend, merges, and communication metrics for a run."""
     run = Path(run_dir).resolve()
     f = fold_run_state(run, max_usd=max_usd, trust_extensions=trust_extensions)
     agents = set(f["agents"])
@@ -17,7 +17,7 @@ def run_metrics(run_dir: Path, *, max_usd: float | None = None, trust_extensions
         "run": run.name, "path": str(run), "agents": n_agents,
         "usd": f["spent"]["usd"], "tokens": f["spent"]["tokens"], "unpriced": f["spent"]["unpriced"], "turns": f["turns"],
         "messages": f["messages"], "broadcasts": f["broadcasts"], "silent_agent_rate": silent_rate,
-        "lands": gs["lands"], "conflicts": gs["conflicts"],
+        "merges": gs["merges"], "failed_merges": gs["failed_merges"],
         "scores": f["scores"], "best_score": f["best_score"], "cutoff_seq": f["cutoff_seq"],
     }
 

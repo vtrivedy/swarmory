@@ -1,23 +1,17 @@
 """Built-in Swarmory O(1)-folded extensions registry."""
 from __future__ import annotations
 
-from .channels import ChannelsExtension
-from .issues import IssuesExtension
+from .git import Git
+from .message_board import MessageBoard
+from .task_board import TaskBoard
 from .review import ReviewExtension
 from .sync_workdir import SyncWorkdirExtension
 from .verify import VerifyExtension
-from .view import (
-    RunView,
-    TeamScopedExtension,
-    agents_in_team,
-    scope_team,
-    snapshot_teams,
-    unwrap_runtime,
-)
 
 BUILTIN_EXTENSIONS: dict[str, type] = {
-    "channels": ChannelsExtension,
-    "issues": IssuesExtension,
+    "git": Git,
+    "message-board": MessageBoard,
+    "task-board": TaskBoard,
     "verify": VerifyExtension,
     "review": ReviewExtension,
     "sync_workdir": SyncWorkdirExtension,
@@ -25,15 +19,10 @@ BUILTIN_EXTENSIONS: dict[str, type] = {
 
 __all__ = [
     "BUILTIN_EXTENSIONS",
-    "ChannelsExtension",
-    "IssuesExtension",
+    "Git",
+    "MessageBoard",
+    "TaskBoard",
     "VerifyExtension",
     "ReviewExtension",
     "SyncWorkdirExtension",
-    "RunView",
-    "TeamScopedExtension",
-    "scope_team",
-    "agents_in_team",
-    "snapshot_teams",
-    "unwrap_runtime",
 ]

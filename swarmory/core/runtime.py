@@ -17,7 +17,7 @@ from swarmory.models import is_model_snapshot, model_provider
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
-from .extensions import Act, ExtensionHost, RunView, actions_for
+from .extensions import Act, ExtensionHost, RunView
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,6 @@ class Runtime:
         secrets: dict[str, str] | None = None,
         extensions: list[Any] | None = None,
         *,
-        workspace: Any | None = None,
         on_commit: Callable[[list[Event], set[str], set[str]], None] | None = None,
         view_factory: Callable[..., Any] | None = None,
         read_only: bool = False,
@@ -73,12 +72,7 @@ class Runtime:
         self._service_rt: Any = None
         self._commit_tasks: set[asyncio.Task[Any]] = set()
         self._view_factory = view_factory or RunView
-        if workspace is None:
-            from swarmory.workspace import Workspace
-            self.workspace: Any = Workspace.from_config(self.config)
-        else:
-            self.workspace = workspace
-        self.exts = ExtensionHost(extensions or [], workspace=self.workspace)
+        self.exts = ExtensionHost(extensions or [])
         self.record_deliveries = bool(self.config.get("record_deliveries", False))
 
         self.tick_cfg = dict(self.config.get("tick") or {"driver": "timer", "interval_seconds": 30})
@@ -148,15 +142,13 @@ class Runtime:
             self._apply(ev)
             self.last_event_ts = ev.ts
 
-    def state_target(self, name: str) -> Any:
-        if name == "workspace" or (name == "git" and self.workspace.mode == "git"):
-            return self.workspace
+    def ext(self, name: str) -> Any:
         return self.exts.by_name.get(name)
 
     def action_schemas(self, agent: str | None = None) -> dict[str, dict[str, Any]]:
         if agent is None:
             return self.exts.actions
-        return actions_for(self.agents[agent], self.exts.actions)
+        return self.exts.catalog.for_agent(self.agents[agent])
 
     def bind_service_loop(self, loop: asyncio.AbstractEventLoop | None, srt: Any = None) -> None:
         """Bind an asyncio loop so `ServiceExtension.on_commit(events, srt)` runs asynchronously after commits."""
@@ -169,8 +161,7 @@ class Runtime:
         if not events or loop is None or loop.is_closed():
             return
         srt = self._service_rt if self._service_rt is not None else self
-        objs = ([self.workspace] if self.workspace is not None else []) + list(self.exts.list)
-        callbacks = [fn for obj in objs if (fn := getattr(obj, "on_commit", None)) is not None]
+        callbacks = [fn for obj in self.exts.list if (fn := getattr(obj, "on_commit", None)) is not None]
         if not callbacks:
             return
 
@@ -211,6 +202,7 @@ class Runtime:
     def _boot(self) -> None:
         agents = [dict(a) for a in (self.config.get("agents") or [])]
         all_teams = sorted((self.teams | {a.get("team", "default") for a in agents}) or {"default"})
+        team_specs = {team["name"]: team for team in self.config.get("teams", ())}
         self.append(
             "core",
             "sys.boot",
@@ -219,7 +211,11 @@ class Runtime:
                 "config_hash": self.config.get("config_hash", ""),
                 "rng_seed": self.config.get("rng_seed", "0"),
                 "agents": agents,
-                "teams": all_teams,
+                "teams": [team_specs.get(name, {"name": name}) for name in all_teams],
+                "extensions": {
+                    ext.name: {k: getattr(ext, k) for k in getattr(ext, "replay_fields", ())}
+                    for ext in self.exts.list
+                },
                 "budgets": self.budgets.limits,
                 "limits": self.config.get("limits") or {},
                 "tick": self.tick_cfg,
@@ -311,7 +307,7 @@ class Runtime:
             self.started_at = ev.ts
             if "budgets" in body:
                 self.budgets.limits = {scope: dict(caps) for scope, caps in body["budgets"].items()}
-            self.teams.update(body.get("teams") or ())
+            self.teams.update(t["name"] for t in body.get("teams") or ())
             for agent in body.get("agents") or ():
                 self._register_agent(agent)
         elif kind == "sys.session":  # Older logs recorded session changes separately.
@@ -373,14 +369,11 @@ class Runtime:
             )
             self.budgets.apply(ev, current_turn=current)
 
-        if self.workspace is not None:
-            self.workspace.apply_event(ev)
         self.exts.apply_event(ev)
 
     def _route_and_record(self, ev: Event, root: int) -> tuple[set[str], set[str]]:
-        extra = (self.workspace,) if self.workspace is not None else ()
         topics, wake_topics, wake_agents = self.exts.route_event(
-            ev, self.view(now=ev.ts), self.agents, self.teams, extra_routers=extra
+            ev, self.view(now=ev.ts), self.agents, self.teams
         )
         active = {a for a in self.agents if self.agent_states.get(a) in ("waiting", "working") and a != ev.by}
         if "all" in wake_topics:
@@ -477,7 +470,7 @@ class Runtime:
             team = info["team"]
             visible_agents = {a for a, i in self.agents.items() if i["team"] == team}
             parsed = parse_act(
-                raw, agent, team, info.get("actions"), self.exts.actions,
+                raw, team, self.exts.actions,
                 visible_agents, visible_agents | {team, "all"}, self.max_act_bytes, self.max_str_bytes,
             )
             if (prev := self.log.find_key(agent, parsed["kind"], parsed["key"])) is not None:
@@ -489,13 +482,11 @@ class Runtime:
                 raise Refusal("run_ended", "agent is no longer active", 409)
             action = Act(agent, parsed["action"], parsed["kind"], parsed["key"], parsed["to"], parsed["on"], team, parsed["body"], parsed["meta"])
             act_view = self.view(viewer_agent=agent)
-            refusal = self.workspace.check_action(action, act_view) if self.workspace is not None else None
-            if refusal is None:
-                refusal = self.exts.check_action(action, act_view)
+            refusal = self.exts.check_action(action, act_view)
             if refusal is not None:
                 self.append(
                     "core", "sys.refusal", {"agent": agent, "action": parsed["action"], "kind": refusal.kind, "text": refusal.text},
-                    key=f"#refusal:{agent}:{parsed['key']}", to=agent, team=team,
+                    to=agent, team=team,
                 )
                 raise refusal
 

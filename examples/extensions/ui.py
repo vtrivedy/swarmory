@@ -4,9 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, scope_team
+from swarmory.core import Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, scope_team
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 FACT_KINDS = ("metric", "finding", "decision", "risk", "artifact")
@@ -142,13 +140,12 @@ class UIExtension(TeamScopedExtension[_TeamUI]):
             st.pinned = slug
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        return "\n".join([
-            "## Review Interface",
-            "",
-            "- Inspect verified facts and published interfaces: `swarmory read ui`.",
-            '- Record a fact: `swarmory act ui.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--detail "..."] [--source "..."]`',
-            '- Publish an interface: `swarmory act ui.publish --slug review --title "<Title>" --format html|markdown --status live|needs_review|decision|final --body "..." [--summary "..."] [--pin]`',
-        ])
+        lines = ["## Review Interface", "", "- Inspect verified facts and published interfaces with `swarmory read ui`."]
+        if view.can_act(agent["name"], "ui.fact"):
+            lines.append('- Record a fact: `swarmory act ui.fact --id <slug> --kind metric|finding|decision|risk|artifact --label "<Label>" --value "<Value>" [--detail "..."] [--source "..."]`')
+        if view.can_act(agent["name"], "ui.publish"):
+            lines.append('- Publish an interface: `swarmory act ui.publish --slug review --title "<Title>" --format html|markdown --status live|needs_review|decision|final --body "..." [--summary "..."] [--pin]`')
+        return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         n_if, n_f = state.get("count", 0), state.get("facts_count", 0)

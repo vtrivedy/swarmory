@@ -10,7 +10,7 @@ In a Swarmory run with the `jobs` Extension enabled, the server runs Harbor for 
 ## Job flow
 
 1. **Build, commit, and push your task folder** (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`):
-   - Push to your agent ref (`git push origin HEAD:refs/agents/<agent>/head`), and land onto the team branch when ready (`swarmory act git.land`).
+   - Push to your agent ref (`git push origin HEAD:refs/agents/<agent>/head`), and merge onto the team branch when ready (`swarmory act git.merge`).
    - `jobs.run` pins to a specific commit (`--commit <sha>`, defaulting to your latest pushed agent commit or the team branch tip). Uncommitted local edits are never picked up.
 2. **Host-secret hygiene:**
    - **Blocked.** Host secret references (`${MODAL_*}`, `$MODAL_*`, `${SWARMORY_*}`, `$SWARMORY_*`) anywhere in `task.toml`, `docker-compose.yaml`, `docker-compose.yml`, or custom Harbor config files.

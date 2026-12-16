@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from swarmory.core import Runtime
-from swarmory.workspace import Workspace
+from swarmory.extensions.git import Git
 from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.launcher import AsyncLauncher, PreflightError, preflight
 from swarmory.registry import load_extension
@@ -589,7 +589,7 @@ async def test_verifier_metadata_delta_sync_and_verify_cmd_commit(tmp_path: Path
     (seed / "to_dir").write_text("was file\n", encoding="utf-8")
     (seed / "old_dir" / "nested.txt").write_text("nested\n", encoding="utf-8")
 
-    git_ext = Workspace(seed_path=seed)
+    git_ext = Git(seed_path=seed)
     seed_sha = git_ext.init_store(tmp_path / "run", teams=[{"name": "default", "branch": "main"}])
     cand_sha = _commit_files(
         git_ext.store_path,
@@ -1041,7 +1041,7 @@ async def test_modal_sandbox_ephemeral_deployment_disjoint_secrets_oauth_and_ext
             "run_id": "modal-r1",
             "agents": [{"name": "a1", "harness": "claude-code"}],
             "extension": [
-                {"use": "channels"},
+                {"use": "message-board"},
                 {"use": "./custom_ext.py:CustomExt"},
                 {"use": "my_pkg.custom:PkgExt"},
             ],
@@ -1226,7 +1226,7 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     assert events_order == ["launcher_done", "uvicorn_exiting", "lifespan_done", "rt_close"]
     assert not (run_root / "events.sqlite-wal").exists() or (run_root / "events.sqlite-wal").stat().st_size == 0
 
-    # Bootstrapped task seed (.seed-boot) must remain intact until Workspace.on_start() seeds store.git, then clean up.
+    # Bootstrapped task seed (.seed-boot) must remain intact until Git.on_start() seeds store.git, then clean up.
     seed_run_id = "coord-seed-boot"
     seed_root = work_dir / "runs" / seed_run_id
     (seed_root / "task" / "environment").mkdir(parents=True)
@@ -1234,7 +1234,7 @@ async def test_modal_coordinator_main_stops_uvicorn_before_wal_checkpoint(tmp_pa
     (seed_root / "config.json").write_text(json.dumps({
         "run_id": seed_run_id,
         "agents": [{"name": "a1", "team": "default", "harness": "mock"}],
-        "workspace": {"mode": "git"},
+        "extension": [{"use": "git"}],
         "seconds": 5,
     }), encoding="utf-8")
     monkeypatch.setenv("SWARMORY_RUN_ID", seed_run_id)

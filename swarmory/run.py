@@ -16,7 +16,7 @@ class RunOptions:
     goal: str | None = None
     config: str | None = None
     agents: str | None = None
-    kit: str = "message-board"
+    kit: str = "team"
     no_web: bool = False
     budget: float | str | None = None
     seconds: int | None = None
@@ -71,7 +71,7 @@ _SEED_SKIP_DIRS = frozenset({".git", "__pycache__", "runs", ".venv"})
 _HARBOR_TOP_SKIP = frozenset({"environment", "tests", "solution", "steps", "task.toml", "instruction.md", "swarmory.toml"})
 _AGENT_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _ENV_SAFE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
-_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path"})
+_CONFIG_HASH_EPHEMERAL_KEYS = frozenset({"run_id", "task_dir", "project_dir", "config_hash", "modal_app", "proxy_url", "server_url", "seed_path", "seed_bundle_path"})
 _VERIFY_META_KEYS = frozenset({"live_feedback", "metric", "better", "min_improvement", "frozen", "timeout", "verifier_env", "task_name"})
 
 
@@ -149,7 +149,7 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, strip_agent_docs: bool = 
 def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> PreparedRun:
     import re
     import tempfile
-    from swarmory.config import KITS_DIR, load_design, parse_agents_spec
+    from swarmory.config import KITS_DIR, has_git, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
     if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR)
@@ -221,11 +221,17 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
         cfg["brief"] = brief_text
     if task_dir is not None:
         cfg["task_dir"] = str(task_dir)
-    if seed_src is not None and seed_src.is_dir():
+    if (cfg.get("sandbox") or {}).get("shared_workdir"):
+        if args.sandbox != "local":
+            raise ValueError("sandbox.shared_workdir requires --sandbox local")
+        if mission_dir is None:
+            raise ValueError("sandbox.shared_workdir requires a project directory")
+        cfg["project_dir"] = str(mission_dir)
+    elif seed_src is not None:
         cfg["seed_path"] = str(seed_src)
 
     exts_list = list(cfg.get("extension") or ())
-    if task_dir is not None and has_harbor_verifier(task_dir) and "verify" not in set(design.get("disabled_extensions") or ()):
+    if has_git(cfg) and task_dir is not None and has_harbor_verifier(task_dir) and "verify" not in set(design.get("disabled_extensions") or ()):
         verify_defaults = {"task_dir": str(task_dir), **{k: v for k, v in sw_meta.items() if k in _VERIFY_META_KEYS}}
         v_idx = next((i for i, e in enumerate(exts_list) if isinstance(e, dict) and e.get("use") == "verify"), None)
         v_entry = {"use": "verify", **verify_defaults, **({k: v for k, v in exts_list.pop(v_idx).items() if k != "use"} if v_idx is not None else {})}
@@ -236,7 +242,7 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
         (run_dir / "instruction.md").write_text(brief_text, encoding="utf-8")
 
     staged_seed, eff_seed = None, seed_src
-    if (design.get("workspace") or {}).get("mode") == "git" and seed_src is not None and seed_src.is_dir():
+    if has_git(design) and seed_src is not None and seed_src.is_dir():
         staged_seed = Path(tempfile.mkdtemp(prefix="swarmory-seed-"))
         _copy_seed_tree(seed_src, staged_seed, strip_agent_docs=args.strip_agent_docs, skip_top=(skip_top if seed_src == mission_dir else frozenset()))
         eff_seed = staged_seed
@@ -311,9 +317,8 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
             raise ValueError("error: Modal sandbox requires the modal extra. Install with:\n  uv sync --extra modal")
 
         from swarmory.verifier import is_harbor_task
-        from swarmory.workspace import Workspace
-        is_git_ws = (cfg.get("workspace") or {}).get("mode") == "git"
-        if task_dir is not None and seed_path is None and not use_modal_cloud and (args.sandbox != "local" or is_harbor_task(task_dir)) and is_git_ws:
+        from swarmory.config import has_git
+        if task_dir is not None and seed_path is None and not use_modal_cloud and (args.sandbox != "local" or is_harbor_task(task_dir)) and has_git(cfg):
             boot_dir = run_dir / ".seed-boot"
             boot = await bootstrap_task_seed(task_dir, boot_dir, sandbox_kind=args.sandbox)
             if boot.get("bundle_path"): cfg["seed_bundle_path"] = str(boot["bundle_path"])
@@ -341,8 +346,9 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
 
         bind_host = "0.0.0.0" if (sys.platform == "linux" and args.sandbox in ("docker", "podman")) else "127.0.0.1"
         sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
-        ws = Workspace.from_config(saved_cfg, seed_path=seed_path)
-        rt = Runtime(run_dir, saved_cfg, sec, extensions=exts, workspace=ws)
+        if seed_path is not None:
+            saved_cfg["seed_path"] = str(seed_path)  # The live store consumes the staged, filtered tree.
+        rt = Runtime(run_dir, saved_cfg, sec, extensions=exts)
         try:
             bind_roster_validation(rt, sandbox_kind=args.sandbox, subscription=args.subscription,
                                    upstream_proxy=args.upstream_proxy, check_cli=args.sandbox == "local")

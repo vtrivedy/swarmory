@@ -22,12 +22,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, unwrap_runtime
+from swarmory.core import Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, unwrap_runtime
 from swarmory.gitutil import extract_tree_to_dir
 from swarmory.paths import check_path
-from swarmory.workspace import commit_error_refusal
+from swarmory.extensions.git import commit_error_refusal
 
 HARBOR_VERSION = "harbor[modal]==0.27.0"
 MODEL_FREE_AGENTS = frozenset({"oracle", "nop"})
@@ -524,19 +522,13 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
             team_st.active_model_jobs = max(0, team_st.active_model_jobs + delta)
             self._active_model_swarm = max(0, self._active_model_swarm + delta)
 
-    def _resolve_commit(self, agent: str, raw_commit: str | None, team: str | None, workspace: Any = None) -> tuple[str | None, str | None]:
-        ws = workspace if workspace is not None else (getattr(self._sync_rt, "workspace", None) if self._sync_rt else None)
-        if ws is None or getattr(ws, "mode", None) != "git":
-            return raw_commit, None
-        return ws.resolve_agent_commit(agent, raw_commit, team=team, fallback_to_branch=True)
-
     def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.jobs.run":
             st.counter += 1
             jid = f"j{st.counter}"
             is_mj = _is_model_job(body.get("harbor_agent"), body.get("model"), body.get("config"))
-            pinned_commit, _ = self._resolve_commit(ev.by, body.get("commit"), ev.team)
+            pinned_commit = ev.result.get("commit", body.get("commit"))
             tkey = ev.team or "_global"
             self._explicit_attempts[f"{tkey}:{jid}"] = body.get("attempts") is not None
             st.jobs[jid] = {
@@ -580,19 +572,14 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        allowed = set(agent["actions"]) if agent.get("actions") is not None else None
-        has = lambda v: allowed is None or v in allowed
-        lines = [
-            "## Verification Jobs",
-            "",
-            "- Commit and push your task before queueing a job (`jobs.run` executes against your pinned commit or landed branch).",
-        ]
-        if has("jobs.run"):
+        lines = ["## Verification Jobs", ""]
+        if view.can_act(agent["name"], "jobs.run"):
+            lines.append("- A job runs on the commit pinned at submission. Pass its SHA to select a specific push.")
             lines += [
                 "- Oracle or nop check: `swarmory act jobs.run --path tasks/my-task --harbor-agent oracle --attempts 1` (or `--harbor-agent nop`)",
                 "- Model trial or custom config: `swarmory act jobs.run --path tasks/my-task --harbor-agent claude-code --model claude-haiku-4-5 --attempts 3 [--env modal|docker]` or `--config configs/harbor.yaml`",
             ]
-        if has("jobs.cancel"):
+        if view.can_act(agent["name"], "jobs.cancel"):
             lines.append("- Cancel a queued or running job: `swarmory act jobs.cancel --job-id j1`")
         lines.append("- Inspect rollouts and artifacts: `swarmory read jobs [--job-id j1] [--rollout <id>] [--artifact <name> --tail 8000]`")
         return "\n".join(lines)
@@ -616,10 +603,11 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
                 check_path(_normalize_job_path(body["config"]))
             if body.get("cmd") and not self.allow_cmd:
                 return Refusal("unauthorized_action", "raw cmd execution is disabled on jobs; use Harbor agent/config", 403)
-            if body.get("commit") and getattr(view.workspace, "mode", None) == "git":
-                sha, err = self._resolve_commit(act.by, body.get("commit"), act.team, workspace=view.workspace)
+            if repo := view.ext("git"):
+                sha, err = repo.resolve_agent_commit(act.by, body.get("commit"), team=act.team, fallback_to_branch=True)
                 if sha is None:
                     return commit_error_refusal(err, body.get("commit"), act.by)
+                act.result["commit"] = sha
             if self._active_per_agent[act.by] >= self.max_concurrent_per_agent:
                 return Refusal("too_many_jobs", f"agent {act.by!r} reached max concurrent jobs ({self.max_concurrent_per_agent})", 429)
             if st.active_total >= self.max_concurrent_swarm:
@@ -658,11 +646,11 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
 
     def _prepare_workdir(self, job: dict[str, Any], dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
-        ws = getattr(self._sync_rt, "workspace", None) if self._sync_rt else None
-        if ws is not None and getattr(ws, "mode", None) == "git" and ws.maybe_store_path is not None:
-            ref_sha = job.get("commit") or self._resolve_commit(job["by"], None, job.get("team"), workspace=ws)[0]
+        repo = self._sync_rt.ext("git") if self._sync_rt else None
+        if repo is not None and repo.maybe_store_path is not None:
+            ref_sha = job.get("commit")
             if ref_sha:
-                extract_tree_to_dir(ws.store_path, ref_sha, dest)
+                extract_tree_to_dir(repo.store_path, ref_sha, dest)
 
     async def _list_rollouts_async(self, base: str, harbor_job_id: str) -> tuple[list[dict[str, Any]], bool]:
         assert self._http is not None
@@ -879,7 +867,6 @@ class JobsExtension(TeamScopedExtension[_TeamJobs]):
     async def on_start(self, rt: Any) -> None:
         self._sync_rt = unwrap_runtime(rt)
         self._loop = asyncio.get_running_loop()
-        self._sync_rt.bind_service_loop(self._loop, rt)
         self._swarm_sem = asyncio.Semaphore(self.max_concurrent_swarm)
         self._harbor_lock = asyncio.Lock()
         if self._http is None:

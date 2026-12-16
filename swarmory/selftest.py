@@ -30,10 +30,10 @@ async def run_checks() -> dict[str, Any]:
             "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
-        # 1. Default message-board kit with workspace disabled (channels + issues)
+        # 1. Default team kit with Git disabled (boards only)
         chat_design = load_design({
-            "kit": "message-board",
-            "workspace": {"mode": "none"},
+            "kit": "team",
+            "extension": [{"use": "git", "enabled": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
         }, kits_dir=KITS_DIR)
@@ -42,10 +42,10 @@ async def run_checks() -> dict[str, Any]:
         rt_chat = Runtime(chat_dir, {**chat_design, "run_id": "check-chat", "config_hash": compute_config_hash(chat_design, chat_hashes)}, sec, extensions=chat_exts)
         try:
             assert not (chat_dir / "store.git").exists()
-            rt_chat.act("alice", json.dumps({"action": "channels.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
-            rt_chat.act("alice", json.dumps({"action": "issues.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
-            rt_chat.act("bob", json.dumps({"action": "issues.claim_next", "key": "i2", "body": {}}).encode())
-            assert rt_chat.exts.by_name["issues"].read_state({}, rt_chat.view())["counts"]["claimed"] == 1
+            rt_chat.act("alice", json.dumps({"action": "message-board.send", "key": "c1", "body": {"channel": "general", "text": "hello @bob"}}).encode())
+            rt_chat.act("alice", json.dumps({"action": "task-board.open", "key": "i1", "body": {"title": "draft outline"}}).encode())
+            rt_chat.act("bob", json.dumps({"action": "task-board.claim_next", "key": "i2", "body": {}}).encode())
+            assert rt_chat.exts.by_name["task-board"].read_state({}, rt_chat.view())["counts"]["claimed"] == 1
             results.append({"name": "builtins_no_git", "ok": True, "events": rt_chat.log.last_seq()})
         finally:
             rt_chat.close()
@@ -55,10 +55,9 @@ async def run_checks() -> dict[str, Any]:
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         default_design = load_design({
-            "kit": "message-board",
+            "kit": "team",
             "no_web": True,
-            "workspace": {"mode": "git", "seed_path": str(seed_dir)},
-            "extension": [{"use": "review", "require_review": False}],
+            "extension": [{"use": "git", "seed_path": str(seed_dir)}, {"use": "review", "require_review": False}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [
                 {"name": "dev1", "team": "default", "model": "claude-sonnet-4-6"},
@@ -86,8 +85,8 @@ async def run_checks() -> dict[str, Any]:
         app_code = create_app(rt_code, proxy=proxy)
         try:
             async with app_code.router.lifespan_context(app_code):
-                ws = rt_code.workspace
-                seed_tip = ws.branch_tip("main")
+                git_ext = rt_code.ext("git")
+                seed_tip = git_ext.branch_tip("main")
                 work = root / "work_dev1"
                 subprocess.run(["git", "clone", str(code_dir / "store.git"), str(work)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "config", "user.email", "dev1@test"], check=True)
@@ -100,11 +99,11 @@ async def run_checks() -> dict[str, Any]:
                     ["git", "-C", str(work), "push", "origin", "HEAD:refs/agents/dev1/head"],
                     check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_AGENT": "dev1"},
                 )
-                ws.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
+                git_ext.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
                 rt_code.act("dev2", json.dumps({"action": "review.submit", "key": "rev-1", "body": {"commit": sha, "verdict": "approve", "text": "lgtm"}}).encode())
-                rt_code.act("dev1", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": sha, "branch": "main"}}).encode())
+                rt_code.act("dev1", json.dumps({"action": "git.merge", "key": "merge-1", "body": {"commit": sha, "branch": "main"}}).encode())
                 await rt_code.flush_commits()
-                new_tip = ws.branch_tip("main")
+                new_tip = git_ext.branch_tip("main")
                 assert new_tip and new_tip != seed_tip
                 diff_txt = subprocess.run(["git", "--git-dir", str(code_dir / "store.git"), "diff", "refs/seed..refs/heads/main"], capture_output=True, text=True, check=True).stdout
                 assert "VALUE = 2" in diff_txt
@@ -117,7 +116,7 @@ async def run_checks() -> dict[str, Any]:
                     )
                     assert resp.status_code == 200
                     assert rt_code.budgets.spent_of("agent/dev1", "tokens") == 150
-                results.append({"name": "git_review_and_inprocess_proxy", "ok": True, "landed": new_tip[:8]})
+                results.append({"name": "git_review_and_inprocess_proxy", "ok": True, "merged": new_tip[:8]})
         finally:
             rt_code.close()
 

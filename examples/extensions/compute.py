@@ -7,9 +7,9 @@ import logging
 import math
 from typing import Any
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
+from swarmory.core import (
+    Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, unwrap_runtime,
+)
 from swarmory.sandboxes.base import parse_resources
 
 logger = logging.getLogger(__name__)
@@ -156,6 +156,8 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
+        if not view.can_act(agent["name"], "compute.resize"):
+            return "## Hardware\n\n- Inspect current allocations with `swarmory read compute`."
         return "\n".join([
             "## Hardware",
             "",
@@ -172,7 +174,6 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
     async def on_start(self, rt: Any) -> None:
         self._server_rt = rt
         self._loop = asyncio.get_running_loop()
-        unwrap_runtime(rt).bind_service_loop(self._loop, rt)
 
     async def on_stop(self, rt: Any, reason: str) -> None:
         tasks = list(self._tasks)

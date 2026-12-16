@@ -1,4 +1,4 @@
-kit = "message-board"
+kit = "team"
 
 [sandbox]
 pip = ["harbor[modal]==0.27.0", "pytest"]

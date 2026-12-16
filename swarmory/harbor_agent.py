@@ -97,14 +97,14 @@ def build_local_swarm_toml(
         'branch = "main"',
         "",
         "[[extension]]",
-        'use = "channels"',
+        'use = "message-board"',
         f"allow_dms = {'true' if allow_dms else 'false'}",
         "",
     ]
     if use_git:
         lines += [
-            "[workspace]",
-            'mode = "git"',
+            "[[extension]]",
+            'use = "git"',
             'default_branch = "main"',
             "",
             "[[extension]]",
@@ -116,8 +116,12 @@ def build_local_swarm_toml(
         ]
     else:
         lines += [
-            "[workspace]",
-            'mode = "shared"',
+            "[[extension]]",
+            'use = "git"',
+            "enabled = false",
+            "",
+            "[sandbox]",
+            "shared_workdir = true",
             "",
         ]
 
@@ -143,7 +147,7 @@ class SwarmoryAgent(BaseAgent):
         *,
         count: int | str = 4,
         harness: str | None = None,
-        kit: str = "message-board",
+        kit: str = "team",
         git: bool | str = True,
         allow_dms: bool | str = False,
         midturn_inbox: bool | str = True,
@@ -159,7 +163,7 @@ class SwarmoryAgent(BaseAgent):
         self._model = strip_provider(model_name) or "claude-haiku-4-5"
         default = {"openai": "codex", "google": "agy"}.get(model_provider(model_name), "claude-code")
         self._harness = (harness or default).strip()
-        self._kit = str(kit or "message-board")
+        self._kit = str(kit or "team")
         self._use_git = _parse_bool(git, True)
         self._allow_dms = _parse_bool(allow_dms, False)
         self._midturn_inbox = _parse_bool(midturn_inbox, True)

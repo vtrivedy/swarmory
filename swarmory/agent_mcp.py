@@ -11,13 +11,13 @@ from swarmory.mcp_stdio import MCPServer
 class AgentMCPServer(MCPServer):
     event_name = "swarmory.inbox"
     tools = [
-        {"name": "swarmory_read", "description": "Read team state. Start with overview. Use actions for available verbs and body fields, or an extension name like issues, channels, review or git.",
+        {"name": "swarmory_read", "description": "Read team state. Start with overview. Use actions for available verbs and body fields, or a view like message-board, task-board, review or git.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
              "view": {"type": "string", "default": "overview"}, "params": {"type": "object"},
          }}},
         {"name": "swarmory_act", "description": "Submit one action. Reuse key only for the exact same request. Read result for IDs and leases. For asynchronous work, match follow-up events by on == seq.",
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action", "key"], "properties": {
-             "action": {"type": "string", "description": "Action name, e.g. issues.claim_next or channels.send."},
+             "action": {"type": "string", "description": "Action name, e.g. task-board.claim_next or message-board.send."},
              "key": {"type": "string", "description": "Unique, stable retry key."},
              "body": {"type": "object"}, "to": {"type": "string"}, "on": {"type": "integer"},
          }}},

@@ -10,7 +10,7 @@ import threading
 import time
 
 from swarmory.core import Runtime
-from swarmory.extensions import IssuesExtension
+from swarmory.extensions import TaskBoard
 from swarmory.mcp import SwarmoryMCPServer
 from swarmory.mcp_events import EXTENSION, SUBSCRIPTION
 from swarmory.mcp_stdio import PROTOCOL, VERSION
@@ -97,7 +97,7 @@ def rpc(server, method, **params):
 
 
 def test_correlation_and_pagination_use_the_consumed_position(tmp_path):
-    with Runtime(tmp_path, CFG, SEC, [IssuesExtension()]) as rt:
+    with Runtime(tmp_path, CFG, SEC, [TaskBoard()]) as rt:
         server = SwarmoryMCPServer()
         args = {"run": str(tmp_path)}
         sub = {"name": "swarmory.run", "arguments": args}
@@ -106,9 +106,9 @@ def test_correlation_and_pagination_use_the_consumed_position(tmp_path):
         rt.step_tick()
         start = poll()
         assert start == poll(cursor=None) and start["events"] == []
-        rt.act("ada", b'{"action":"issues.open","key":"a","body":{"title":"delivery"}}')
+        rt.act("ada", b'{"action":"task-board.open","key":"a","body":{"title":"delivery"}}')
         start = poll()
-        issue = rt.act("ada", b'{"action":"issues.claim_next","key":"claim","body":{}}')
+        issue = rt.act("ada", b'{"action":"task-board.claim_next","key":"claim","body":{}}')
         first = poll(cursor=start["cursor"], maxEvents=1)
         assert first["hasMore"] and first["events"][0]["data"]["result"]["id"] == issue.result["id"]
         second = poll(cursor=first["cursor"], maxEvents=1)
@@ -168,10 +168,10 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
     import os
     from test_harnesses import _LiveServer
 
-    cfg = {"agents": [{"name": "ada", "team": "red", "workspace": "read", "actions": ["issues.claim_next"]},
+    cfg = {"agents": [{"name": "ada", "team": "red", "git_access": "read", "actions": ["task-board.claim_next"]},
                       {"name": "bea", "team": "red"}, {"name": "cam", "team": "blue"}],
            "teams": [{"name": "red"}, {"name": "blue"}]}
-    with _LiveServer(Runtime(tmp_path, cfg, SEC, [IssuesExtension()])) as live:
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, [TaskBoard()])) as live:
         rt = live.rt
         env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("ada"),
                "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "worker")}
@@ -182,8 +182,8 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
             send("tools/list", 0)
             assert {t["name"] for t in recv()["result"]["tools"]} == {"swarmory_act", "swarmory_read", "swarmory_inbox"}
             assert call("swarmory_stop")["isError"]
-            assert set(call("swarmory_read", view="actions")["structuredContent"]) == {"issues.claim_next"}
-            assert call("swarmory_act", action="issues.open", key="nope", body={"title": "no"})["isError"]
+            assert set(call("swarmory_read", view="actions")["structuredContent"]) == {"task-board.claim_next"}
+            assert call("swarmory_act", action="task-board.open", key="nope", body={"title": "no"})["isError"]
             sub = {"name": "swarmory.inbox", "arguments": {}}
             send("events/poll", 2, **sub)
             cursor = recv()["result"]["cursor"]
@@ -197,8 +197,8 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
             assert not (tmp_path / "worker" / ".seen_cursor").exists()
             assert "visible" in json.dumps(call("swarmory_inbox"))
             assert (tmp_path / "worker" / ".seen_cursor").exists()
-            rt.act("bea", b'{"action":"issues.open","key":"item","body":{"title":"Task"}}')
-            req = {"action": "issues.claim_next", "key": "claim"}
+            rt.act("bea", b'{"action":"task-board.open","key":"item","body":{"title":"Task"}}')
+            req = {"action": "task-board.claim_next", "key": "claim"}
             result = call("swarmory_act", **req)["structuredContent"]
             assert result["result"]["id"] == "i1"
             assert result == call("swarmory_act", **req)["structuredContent"]
@@ -251,7 +251,7 @@ def test_stream_keeps_the_age_floor_across_internal_pages(tmp_path):
 def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
     config = tmp_path / "swarmory.toml"
     cmd = json.dumps(["{python}", str(Path(__file__).resolve())])
-    config.write_text('kit = "message-board"\n[workspace]\nmode = "none"\n' + "".join(
+    config.write_text('kit = "team"\n[[extension]]\nuse = "git"\nenabled = false\n' + "".join(
         f'[[agent]]\nname="{name}"\nharness="mock"\ncmd={cmd}\n' for name in ("ada", "bea")
     ))
     with pipe(timeout=15) as (send, recv):
@@ -263,7 +263,7 @@ def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
 
         launch = tool("swarmory_run", config=str(config), out=str(tmp_path), goal="Wait for work", seconds=30)
         run = launch["run_dir"]
-        kinds = ["a.issues.open", "a.issues.claim_next", "issues.claimed", "a.issues.close", "sys.end"]
+        kinds = ["a.task-board.open", "a.task-board.claim_next", "task-board.claimed", "a.task-board.close", "sys.end"]
         sub = {"name": "swarmory.run", "arguments": {"run": run, "kinds": kinds}}
         send("events/poll", "start", **sub)
         checkpoint = recv()["result"]["cursor"]
@@ -273,7 +273,7 @@ def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
             listen("events/stream", "first", cursor=checkpoint, **sub)
             assert read()["method"] == "notifications/events/active"
             first = read()["params"]
-            assert first["data"]["kind"] == "a.issues.open" and first["data"]["by"] == "ada"
+            assert first["data"]["kind"] == "a.task-board.open" and first["data"]["by"] == "ada"
 
         # The observer went away. A new process can resume even if the claim is already committed.
         with pipe(timeout=10) as (listen, read):
@@ -315,10 +315,10 @@ if __name__ == "__main__":
 
         def session(turn, prompt):
             if worker.agent == "ada" and "Hand off the parser" in prompt:
-                act("issues.open", title="Parse a record")
-            if worker.agent == "bea" and "ada a.issues.open]" in prompt:
-                issue = act("issues.claim_next")["result"]
-                act("issues.close", id=issue["id"])
+                act("task-board.open", title="Parse a record")
+            if worker.agent == "bea" and "ada a.task-board.open]" in prompt:
+                issue = act("task-board.claim_next")["result"]
+                act("task-board.close", id=issue["id"])
             return 0, [], None, ""
 
         worker.run_session = session

@@ -15,4 +15,4 @@ Implement six functions across `units/f1.py` through `units/f6.py` inside `/app`
 
 Run `sh try.sh f1` through `sh try.sh f6` to run the starter smoke tests. Do not modify `tests/` or `try.sh`.
 
-When working in a team, coordinate ownership with issues and land verified changes on the shared branch before the run stops. Grading runs privately against hidden tests after the run finishes.
+When working in a team, coordinate ownership with issues and merge verified changes on the shared branch before the run stops. Grading runs privately against hidden tests after the run finishes.

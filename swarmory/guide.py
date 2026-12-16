@@ -78,16 +78,19 @@ def _field_hint(name: str, spec: tuple[Any, ...]) -> str:
 class _MinimalGuideView:
     """Fallback RunView when `generate_guide` is called without a live Runtime."""
 
-    def __init__(self, agent: dict[str, Any], ext_list: list[Any], raw_agents: list[Any], workspace: Any = None) -> None:
+    def __init__(self, agent: dict[str, Any], ext_list: list[Any], raw_agents: list[Any], verbs: dict[str, Any]) -> None:
         self.viewer_agent = str(agent["name"])
+        self._verbs = verbs
         self.viewer_team = str(agent.get("team", "default"))
-        self.workspace = workspace
         self._exts = {getattr(e, "name", ""): e for e in ext_list}
         self.agents = tuple(sorted({
             a if isinstance(a, str) else str(a.get("name") or "")
             for a in raw_agents if (isinstance(a, str) and a) or (isinstance(a, dict) and a.get("name"))
         } | {self.viewer_agent}))
         self.teams = (self.viewer_team,)
+
+    def can_act(self, agent: str, action: str) -> bool:
+        return agent == self.viewer_agent and action in self._verbs
 
     def has_ext(self, name: str) -> bool:
         return name in self._exts
@@ -100,26 +103,23 @@ def generate_guide(
     agent: dict[str, Any],
     *,
     extensions: Iterable[Any] = (),
-    workspace: Any = None,
-    actions: dict[str, dict[str, Any]] | None = None,
     design: dict[str, Any] | None = None,
     agents: Iterable[dict[str, Any] | str] | None = None,
     skills: Iterable[tuple[str, str, str]] | None = None,
     view: Any = None,
 ) -> str:
-    """Render a concise Markdown agent guide by delegating to workspace and each extension's `guide_md(agent, view)`."""
-    from swarmory.core.extensions import action_catalog, actions_for
+    """Render a concise Markdown agent guide by delegating to each extension's `guide_md(agent, view)`."""
+    from swarmory.core.extensions import ActionCatalog
 
     ext_list = list(extensions)
-    eff_ws = workspace if workspace is not None else getattr(view, "workspace", None)
-    enabled_verbs = actions_for(agent, actions if actions is not None else action_catalog(ext_list, eff_ws))
+    enabled_verbs = view.action_schemas(agent["name"]) if view is not None else ActionCatalog(ext_list).for_agent(agent)
 
     name, team = str(agent["name"]), str(agent.get("team", "default"))
     raw_agents = list(agents) if agents is not None else list((design or {}).get("agents") or (design or {}).get("agent") or ())
     teams = {team} | {str(t["name"]) if isinstance(t, dict) else str(t) for t in ((design or {}).get("teams") or (design or {}).get("team") or ()) if t}
     teams |= {str(a["team"]) for a in raw_agents if isinstance(a, dict) and a.get("team")}
     multi_team = len(teams) > 1
-    eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents, workspace=eff_ws)
+    eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents, enabled_verbs)
 
     lines = [f"# Swarmory Agent Guide: {name}", ""]
     if multi_team:
@@ -160,10 +160,14 @@ def generate_guide(
     else:
         lines.append("- This session has no action verbs. Use `swarmory_read` and `swarmory_inbox` to inspect the run.")
 
+    if ((design or {}).get("sandbox") or {}).get("shared_workdir"):
+        lines += ["", "## Shared directory", "",
+                  "All agents edit the same project files directly. Coordinate edits with teammates before writing."]
+
     if private_prompt := (agent.get("private_prompt") or "").strip():
         lines += ["", "## Private Instructions", "", private_prompt]
 
-    for provider in (eff_ws, *ext_list):
+    for provider in ext_list:
         if (fn := getattr(provider, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
             lines += ["", md]
     if enabled_verbs:

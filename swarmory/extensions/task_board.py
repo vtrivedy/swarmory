@@ -1,23 +1,23 @@
-"""Issues extension: pure event-sourced log-time leased claims, atomic claim_next, needs DAG, and tags."""
+"""Task Board: pure event-sourced log-time leased claims, atomic claim_next, needs DAG, and tags."""
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, EmittedEvent, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team
+from swarmory.core import (
+    Act, EmittedEvent, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, flag,
+)
 
 RESOLUTIONS = ("done", "wontfix", "duplicate")
 _QUIET_ISSUE_KINDS = frozenset({
-    "issues.claimed",
-    "a.issues.claim",
-    "a.issues.claim_next",
-    "a.issues.close",
+    "task-board.claimed",
+    "a.task-board.claim",
+    "a.task-board.claim_next",
+    "a.task-board.close",
 })
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 _READY_KINDS = frozenset({
-    "a.issues.open", "a.issues.release", "a.issues.reopen", "issues.unblocked", "issues.lease_expired",
+    "a.task-board.open", "a.task-board.release", "a.task-board.reopen", "task-board.unblocked", "task-board.lease_expired",
 })
 
 
@@ -76,10 +76,11 @@ class _TeamIssues:
         return min(cands)[2] if cands else None
 
 
-class IssuesExtension(TeamScopedExtension[_TeamIssues]):
+class TaskBoard(TeamScopedExtension[_TeamIssues]):
     """Leased issue tracker with pure event-sourced log-time leases, atomic claim_next, needs DAG, and tags."""
 
-    name = "issues"
+    name = "task-board"
+    replay_fields = ("lease_seconds",)
     needs: tuple[str, ...] = ()
 
     def __init__(self, lease_seconds: float = 300.0, max_bytes: int = 4096) -> None:
@@ -87,13 +88,13 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         self.lease_seconds = float(lease_seconds)
         self.max_bytes = int(max_bytes)
         self.actions = {
-            "issues.open": {"title": ("str", 200), "body": ("opt", ("str", self.max_bytes)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
-            "issues.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
-            "issues.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
-            "issues.release": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
-            "issues.comment": {"id": ("str", 64), "text": ("str", self.max_bytes)},
-            "issues.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", RESOLUTIONS))},
-            "issues.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
+            "task-board.open": {"title": ("str", 200), "body": ("opt", ("str", self.max_bytes)), "tags": ("opt", ("list", ("str", 32), 16)), "needs": ("opt", ("list", ("str", 64), 32)), "priority": ("opt", ("int", 0, 100))},
+            "task-board.claim": {"id": ("str", 64), "lease_seconds": ("opt", ("int", 10, 3600))},
+            "task-board.claim_next": {"tags": ("opt", ("list", ("str", 32), 16)), "lease_seconds": ("opt", ("int", 10, 3600))},
+            "task-board.release": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
+            "task-board.comment": {"id": ("str", 64), "text": ("str", self.max_bytes)},
+            "task-board.close": {"id": ("str", 64), "note": ("opt", ("str", 1024)), "resolution": ("opt", ("enum", RESOLUTIONS))},
+            "task-board.reopen": {"id": ("str", 64), "note": ("opt", ("str", 1024))},
         }
 
     def apply_event(self, ev: Event) -> None:
@@ -119,8 +120,8 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
 
         st, body, by = self._team(ev.team), ev.body, ev.by
         st.renew_agent(by, now)
-        if kind == "a.issues.open":
-            iid = ev.result.get("id") or f"i{len(st.issues) + 1}"
+        if kind == "a.task-board.open":
+            iid = ev.result["id"]
             needs, tags = list(dict.fromkeys(body.get("needs") or ())), list(dict.fromkeys(body.get("tags") or ()))
             unmet = 0
             for dep in needs:
@@ -136,20 +137,15 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             }
             if unmet == 0:
                 st.ready_set.add(iid)
-        elif kind in ("a.issues.claim", "a.issues.claim_next"):
-            iid = ev.result.get("id") or body.get("id")
-            if not iid:  # Logs written before action results were recorded.
-                iid = st.pick_next_ready(tuple(body.get("tags") or ()), now)
-            if iid in st.issues:
-                ttl = ev.result.get("lease_seconds") or body.get("lease_seconds") or self.lease_seconds
-                st.assign_lease(iid, by, now, float(ttl))
-        elif kind == "a.issues.release" and (iss := st.issues.get(body["id"])):
+        elif kind in ("a.task-board.claim", "a.task-board.claim_next"):
+            st.assign_lease(ev.result["id"], by, now, ev.result["lease_seconds"])
+        elif kind == "a.task-board.release" and (iss := st.issues.get(body["id"])):
             st._clear_assignee(body["id"])
             if body.get("note"):
                 iss["comments"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "text": f"[release] {body['note']}"})
-        elif kind == "a.issues.comment" and (iss := st.issues.get(body["id"])):
+        elif kind == "a.task-board.comment" and (iss := st.issues.get(body["id"])):
             iss["comments"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "text": body["text"]})
-        elif kind == "a.issues.close" and (iss := st.issues.get(body["id"])) and iss["status"] != "closed":
+        elif kind == "a.task-board.close" and (iss := st.issues.get(body["id"])) and iss["status"] != "closed":
             iid = body["id"]
             iss["status"], iss["resolution"] = "closed", body.get("resolution") or "done"
             st._clear_assignee(iid)
@@ -163,7 +159,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 if cur == 0 and c_iss is not None and c_iss["status"] == "open":
                     if c_iss["assignee"] is None:
                         st.ready_set.add(child)
-        elif kind == "a.issues.reopen" and (iss := st.issues.get(body["id"])) and iss["status"] == "closed":
+        elif kind == "a.task-board.reopen" and (iss := st.issues.get(body["id"])) and iss["status"] == "closed":
             iid = body["id"]
             iss["status"], iss["resolution"] = "open", None
             if st.unmet_count.get(iid, 0) == 0 and iss["assignee"] is None:
@@ -172,30 +168,31 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
                 iss["comments"].append({"seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "text": f"[reopen] {body['note']}"})
             for child in st.dependents.get(iid, ()):
                 st.unmet_count[child] = st.unmet_count.get(child, 0) + 1
+                st._clear_assignee(child)
                 st.ready_set.discard(child)
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         kind = act.kind
-        if not kind.startswith("a.issues."):
+        if not kind.startswith("a.task-board."):
             return None
         st, body = self._team(act.team), act.body
-        if kind == "a.issues.open":
+        if kind == "a.task-board.open":
             for dep in body.get("needs") or ():
                 if dep not in st.issues:
                     return Refusal("not_found", f"unknown dependency issue {dep!r}", 404)
             act.result["id"] = f"i{len(st.issues) + 1}"
             return None
         iid = body.get("id")
-        if kind == "a.issues.claim_next":
+        if kind == "a.task-board.claim_next":
             iid = st.pick_next_ready(tuple(body.get("tags") or ()), view.now)
             if not iid:
                 return Refusal("no_ready_issue", "no ready unclaimed issue available", 404)
         iss = st.issues.get(iid)
         if iss is None:
             known = sorted(st.issues)[-10:]
-            hint = f" (known: {', '.join(known)}; run `swarmory read issues`)" if known else " (no issues open yet)"
+            hint = f" (known: {', '.join(known)}; run `swarmory read task-board`)" if known else " (no issues open yet)"
             return Refusal("not_found", f"unknown issue {iid!r}{hint}", 404)
-        if kind in ("a.issues.claim", "a.issues.claim_next"):
+        if kind in ("a.task-board.claim", "a.task-board.claim_next"):
             if iss["status"] != "open":
                 return Refusal("bad_state", f"issue {iid} is {iss['status']}", 409)
             if st.unmet_count.get(iid, 0) > 0:
@@ -206,14 +203,17 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             ttl = float(body.get("lease_seconds") or self.lease_seconds)
             act.result.update(id=iid, title=iss["title"], assignee=act.by, tags=list(iss["tags"]),
                               lease_seconds=ttl, lease_until=view.now + ttl)
-        elif kind == "a.issues.release":
+        elif kind == "a.task-board.release":
             if iss["assignee"] is None or st.is_lease_expired(iss, view.now):
                 return Refusal("bad_state", f"issue {iid} is not claimed", 409)
             if iss["assignee"] != act.by:
                 return Refusal("unauthorized_action", f"only {iss['assignee']} may release {iid}", 403)
-        elif kind == "a.issues.close" and iss["status"] == "closed":
-            return Refusal("bad_state", f"issue {iid} is already closed", 409)
-        elif kind == "a.issues.reopen" and iss["status"] != "closed":
+        elif kind == "a.task-board.close":
+            if iss["status"] == "closed":
+                return Refusal("bad_state", f"issue {iid} is already closed", 409)
+            if st.unmet_count[iid] and (body.get("resolution") or "done") == "done":
+                return Refusal("blocked", f"issue {iid} still has open prerequisites", 409)
+        elif kind == "a.task-board.reopen" and iss["status"] != "closed":
             return Refusal("bad_state", f"issue {iid} is not closed", 409)
         return None
 
@@ -223,14 +223,14 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             return _SILENT
         if kind in _READY_KINDS:
             st = self._team(team)
-            if kind == "a.issues.open" and any(st.issues[dep]["status"] == "open" for dep in (ev.body.get("needs") or ())):
+            if kind == "a.task-board.open" and any(st.issues[dep]["status"] == "open" for dep in (ev.body.get("needs") or ())):
                 return _SILENT
-            if kind in ("a.issues.release", "a.issues.reopen") and st.unmet_count.get(ev.body["id"], 0):
+            if kind in ("a.task-board.release", "a.task-board.reopen") and st.unmet_count.get(ev.body["id"], 0):
                 return _SILENT
             eligible = tuple(a for a in agents_in_team(view, team)
-                             if view.can_act(a, "issues.claim") or view.can_act(a, "issues.claim_next"))
+                             if view.can_act(a, "task-board.claim") or view.can_act(a, "task-board.claim_next"))
             return RouteDirective(wake_topics=(), wake_agents=eligible)
-        if kind == "a.issues.comment":
+        if kind == "a.task-board.comment":
             st = self._team(team)
             if iss := st.issues.get(ev.body.get("id", "")):
                 team_agents = set(agents_in_team(view, team))
@@ -244,21 +244,21 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         if ev.kind not in _READY_KINDS:
             return True
         ready = self._team(ev.team).ready_set
-        if ev.kind == "issues.unblocked":
+        if ev.kind == "task-board.unblocked":
             return not ready.isdisjoint(ev.body["unblocked"])
-        if ev.kind == "issues.lease_expired":
-            return any(item["id"] in ready for item in ev.body.get("expired", [ev.body]))
+        if ev.kind == "task-board.lease_expired":
+            return any(item["id"] in ready for item in ev.body["expired"])
         return (ev.result.get("id") or ev.body.get("id")) in ready
 
     def react(self, ev: Event, view: RunView) -> list[EmittedEvent]:
-        if ev.kind == "a.issues.claim_next" and ev.result:
-            return [EmittedEvent("issues.claimed", ev.result, to=ev.by)]
-        if ev.kind == "a.issues.close":
+        if ev.kind == "a.task-board.claim_next":
+            return [EmittedEvent("task-board.claimed", ev.result, to=ev.by)]
+        if ev.kind == "a.task-board.close":
             st, iid = self._team(ev.team), ev.body["id"]
             unblocked = sorted(child for child in st.dependents.get(iid, ())
                                if st.unmet_count[child] == 1 and st.issues[child]["status"] == "open")
             if unblocked:
-                return [EmittedEvent("issues.unblocked", {"by_issue": iid, "unblocked": unblocked}, to=ev.team)]
+                return [EmittedEvent("task-board.unblocked", {"by_issue": iid, "unblocked": unblocked}, to=ev.team)]
         if ev.kind not in ("sys.tick", "op.remove"):
             return []
 
@@ -270,26 +270,25 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
             if ids:
                 expired = [{"id": iid, "previous_assignee": st.issues[iid]["assignee"]} for iid in ids]
                 # One wake per team even when an entire queue expires together.
-                body = expired[0] if len(expired) == 1 else {"expired": expired}
-                out.append(EmittedEvent("issues.lease_expired", body, to=team, team=team))
+                body = {"expired": expired}
+                out.append(EmittedEvent("task-board.lease_expired", body, to=team, team=team))
         return out
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        allowed = agent.get("actions")
-        if allowed is not None and not {"issues.claim", "issues.claim_next"}.intersection(allowed):
+        if not any(view.can_act(agent["name"], verb) for verb in ("task-board.claim", "task-board.claim_next")):
             return ""
-        return ("## Issues\n\n- Reserve overlapping work before editing. Read `result.id` and `result.lease_until`. "
-                "Leases renew on actions and turn completion. Dependencies must close before work becomes ready.")
+        return ("## Task Board\n\n- Reserve overlapping work before editing. Read `result.id` and `result.lease_until`. "
+                "Leases renew on actions and turn completion. Open prerequisites block claims and completion. Reopening one releases dependent leases.")
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         c = state.get("counts") or {}
         if not c.get("total"):
             return None
-        return f"issues: {c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, {c.get('blocked', 0)} blocked, {c.get('closed', 0)} closed"
+        return f"task-board: {c.get('ready', 0)} ready, {c.get('claimed', 0)} claimed, {c.get('blocked', 0)} blocked, {c.get('closed', 0)} closed"
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
-        compact = bool(params.get("compact"))
+        compact = flag(params, "compact")
         if target_team is not None:
             return self._snapshot_team(target_team, view.now, compact, params)
         return {"teams": {t: self._snapshot_team(t, view.now, compact, params) for t in teams}}
@@ -298,7 +297,7 @@ class IssuesExtension(TeamScopedExtension[_TeamIssues]):
         st = self._team(team)
         counts = {"total": len(st.issues), "open": 0, "ready": 0, "claimed": 0, "blocked": 0, "closed": 0}
         items: list[dict[str, Any]] = []
-        s_flt, t_flt, a_flt, r_only = params.get("status"), params.get("tag"), params.get("assignee"), bool(params.get("ready_only"))
+        s_flt, t_flt, a_flt, r_only = params.get("status"), params.get("tag"), params.get("assignee"), flag(params, "ready_only")
         for iid, iss in st.issues.items():
             unmet = st.unmet_count.get(iid, 0)
             expired = st.is_lease_expired(iss, now)

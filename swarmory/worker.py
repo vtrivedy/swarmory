@@ -19,7 +19,7 @@ from typing import Any
 from swarmory.client import AgentClient
 from swarmory.guide import SKILL_SEARCH_ROOTS, discover_skills, format_skills_section
 from swarmory.harnesses import Endpoint, get_harness
-from swarmory.workspace_client import REBASE_WARNING, git_in_progress, setup_agent_workspace
+from swarmory.git_client import REBASE_WARNING, git_in_progress, setup_git_checkout
 
 RETRY_BASE_S, KILL_GRACE_S, STDERR_TAIL_BYTES = 60.0, 30.0, 8192
 SKILL_DIRS = (".agents/skills", ".claude/skills", ".gemini/config/skills")
@@ -111,7 +111,7 @@ def format_events(events: list[dict[str, Any]]) -> str:
     for ev in events:
         seq, by, kind = ev.get("seq"), ev.get("by"), ev.get("kind") or ""
         body = ev.get("body") or {}
-        if kind == "a.channels.send" and isinstance(body, dict):
+        if kind == "a.message-board.send" and isinstance(body, dict):
             ch = body.get("channel") or "general"
             tid = f" thread={body['thread_id']}" if body.get("thread_id") else ""
             to = ev.get("to")
@@ -161,11 +161,9 @@ class AgentWorker:
         self.client = client or AgentClient.from_env(self.env)
         self.agent = getattr(self.client, "agent", "") or self.env.get("SWARMORY_AGENT") or ""
         self.harness = get_harness(self.env["SWARMORY_HARNESS"])
-        raw_ws = (self.env.get("SWARMORY_WORKSPACE_MODE") or "").strip().lower()
-        self.workspace_mode = raw_ws if raw_ws in ("git", "shared", "none") else "none"
-        self.has_git = self.workspace_mode == "git"
+        self.has_git = _env_bool(self.env, "SWARMORY_HAS_GIT")
         self.dir = Path(self.env.get("SWARMORY_DIR") or os.getcwd())
-        raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip() if self.workspace_mode != "none" else ""
+        raw_workdir = (self.env.get("SWARMORY_WORKDIR") or "").strip()
         self.in_place_work = bool(raw_workdir)
         self.work = Path(raw_workdir) if raw_workdir else (self.dir / "work")
         self.sessions, self.resumable = self.dir / "sessions", self.dir / "resumable"
@@ -298,14 +296,14 @@ class AgentWorker:
     def _set_running(self, proc: subprocess.Popen[Any] | None) -> None:
         self.running = proc
 
-    def setup_workspace(self) -> str:
+    def setup_workdir(self) -> str:
         self.sessions.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         self._agent_home().mkdir(parents=True, exist_ok=True)
         self._ensure_token_file()
         err = ""
-        if self.workspace_mode == "git":
-            err = setup_agent_workspace(
+        if self.has_git:
+            err = setup_git_checkout(
                 self.work, self.dir, self.client,
                 env=self._subproc_env(), clean_env=_clean_env(self.env),
                 branch=self.env.get("SWARMORY_BRANCH") or "main",
@@ -355,7 +353,7 @@ class AgentWorker:
     def run_session(self, turn: int, prompt: str) -> tuple[int, list[dict[str, Any]], str | None, str]:
         """Run one harness turn with live normalized trace streaming and stderr capture."""
         was_resumed = self.allow_resume and self.started()
-        if self.workspace_mode == "git" and git_in_progress(self.work):
+        if self.has_git and git_in_progress(self.work):
             prompt = f"{REBASE_WARNING}\n\n{prompt}"
 
         llm = Endpoint(self.proxy_url, self.proxy_token)
@@ -449,7 +447,7 @@ class AgentWorker:
     def live(self) -> None:
         if "SWARMORY_LAST_CURSOR" in self.env:
             self.client.restore_cursor(int(self.env["SWARMORY_LAST_CURSOR"]))
-        failed_setup = self.setup_workspace()
+        failed_setup = self.setup_workdir()
         fresh_note = self.set_aside("restart requested fresh session") if self.fresh_on_start else ""
         extra = "\n\n".join(x for x in (failed_setup, fresh_note) if x)
         pauses = 0

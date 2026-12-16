@@ -3,20 +3,19 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from dataclasses import replace
 import inspect
 import os
 from pathlib import Path
 import time
 from typing import Any, Callable
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team, unwrap_runtime
+from swarmory.core import (
+    Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, flag, unwrap_runtime,
+)
 from swarmory.gitutil import run_git, validate_tree_entries
 from swarmory.paths import in_paths
-from swarmory.verifier import VerifyResult, has_harbor_verifier, read_swarmory_metadata, verify_cmd_commit, verify_commit
-from swarmory.workspace import commit_error_refusal
+from swarmory.verifier import VerifyResult, grading_target, has_harbor_verifier, read_swarmory_metadata, verify_cmd_commit, verify_commit
+from swarmory.extensions.git import Git, commit_error_refusal
 
 _SILENT = RouteDirective(wake_topics=(), suppress_wake=True)
 
@@ -31,14 +30,16 @@ class _TeamVerifyState:
         self.attempts: dict[str, dict[str, Any]] = {}
         self.verdicts: dict[str, dict[str, Any]] = {}
         self.best: dict[str, dict[str, Any]] = {}
-        self.verified_shas: dict[tuple[str, str], dict[str, Any]] = {}
+        self.published_scores: dict[tuple[str, str], dict[str, Any] | None] = {}
 
 
 class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
     """Harbor verifier extension supporting private end-of-run scoring and live optimization submissions."""
 
     name = "verify"
-    needs: tuple[str, ...] = ()
+    replay_fields = ("live_feedback", "better", "metric")
+    needs = ("git",)
+    allows_action = staticmethod(Git.allows_action)
 
     def __init__(
         self,
@@ -70,11 +71,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         self.verify_fn = verify_fn
         self.task_name = str(task_name) if task_name else None
 
-        self._team_branches: dict[str, str] = {}
         self._seed_cache: tuple[str, dict[str, tuple[str, str, int]]] | None = None
         self._grading = asyncio.Lock()
         self._sync_rt: Any = None
-        self._ws: Any = None
+        self._git: Any = None
         self._sandbox_kind: str = "local"
         self._sandbox_cfg: dict[str, Any] | None = None
         self._sha_results: dict[str, VerifyResult] = {}
@@ -100,11 +100,6 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
 
     def _effective_verifier_env(self) -> str:
         return self.verifier_env or ("docker" if self._sandbox_kind == "local" else self._sandbox_kind)
-
-    def _resolve_branch(self, team: str | None) -> str:
-        if self._ws is not None and getattr(self._ws, "mode", None) == "git":
-            return self._ws.team_branch(team)
-        return self._team_branches[team] if (team and team in self._team_branches) else ("main" if team in (None, "default") else team)
 
     def _seed_tree(self, store_path: Path) -> tuple[str, dict[str, tuple[str, str, int]]]:
         if self._seed_cache is None:
@@ -169,13 +164,13 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
 
     def _score_body(
         self, *, attempt_id: str | None, branch: str, by: str, commit: str, ok: bool, score: float | None,
-        rewards: dict[str, float], landed: bool, tip: str | None, state: str, reason: str | None, seconds: float, private: bool, final: bool,
+        rewards: dict[str, float], merged: bool, tip: str | None, state: str, reason: str | None, seconds: float, private: bool, final: bool,
     ) -> dict[str, Any]:
         # Never emit test.sh or verifier stdout into verify.score.
         return {
             "attempt": attempt_id, "target": self._target_name(), "branch": branch, "by": by, "commit": commit,
             "ok": bool(ok), "score": score, "rewards": rewards, "metric": self.metric, "better": self.better,
-            "landed": bool(landed), "tip": tip, "state": state, "reason": reason,
+            "merged": bool(merged), "tip": tip, "state": state, "reason": reason,
             "seconds": round(float(seconds), 3), "private": bool(private), "final": bool(final),
         }
 
@@ -189,13 +184,13 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         if frozen_err := await self._check_frozen(store_path, commit_sha):
             return self._score_body(
                 attempt_id=attempt_id, branch=branch, by=by, commit=commit_sha, ok=False, score=None, rewards={},
-                landed=False, tip=None, state="refused", reason=frozen_err, seconds=0.0, private=private, final=final,
+                merged=False, tip=None, state="refused", reason=frozen_err, seconds=0.0, private=private, final=final,
             )
         res = await self._run_verify(store_path, commit_sha)
         state = "error" if res.error is not None else ("passed" if res.ok else "failed")
         return self._score_body(
             attempt_id=attempt_id, branch=branch, by=by, commit=commit_sha, ok=res.ok, score=res.reward,
-            rewards=dict(res.rewards), landed=False, tip=(commit_sha if (final and res.error is None) else None),
+            rewards=dict(res.rewards), merged=False, tip=(commit_sha if (final and res.error is None) else None),
             state=state, reason=res.error, seconds=res.seconds, private=private, final=final,
         )
 
@@ -205,9 +200,9 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         final: bool = False, on_seq: int | None = None, key: str | None = None,
     ) -> dict[str, Any]:
         """Record evidence for exactly one commit without publishing it."""
-        assert self._sync_rt is not None and self._ws is not None
+        assert self._sync_rt is not None and self._git is not None
         body = await self._eval_commit(
-            self._ws.store_path, commit_sha, attempt_id=attempt_id, branch=branch or self._resolve_branch(team),
+            self._git.store_path, commit_sha, attempt_id=attempt_id, branch=branch or self._git.team_branch(team),
             by=by, private=not self.live_feedback if private is None else private, final=final,
         )
         if source:
@@ -220,58 +215,76 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         async with self._grading:
             if aid in self._team(ev.team).verdicts:
                 return
-            try:
-                body = await self._eval_commit(self._ws.store_path, commit, **params)
-                if body["state"] not in ("error", "refused"):
-                    if reason := self._decline(ev.team, branch, body):
-                        body.update(state="scored", reason=reason)
-                    else:
-                        async def check_tip(tip: str) -> str | None:
-                            nonlocal body
-                            if tip != body["commit"]:
-                                body = await self._eval_commit(self._ws.store_path, tip, **params)
-                                body["candidate"] = commit
-                            return body["reason"] or self._decline(ev.team, branch, body)
+            # The receipt identifies the exact tree that decided the outcome,
+            # including after a restart or a retry against a newer branch.
+            checked: dict[str, dict[str, Any]] = {}
 
-                        result = await self._ws.land_commit_async(self._sync_rt, ev, check_tip=check_tip)
-                        if result.kind == "git.landed":
-                            tip = result.body["tip"]
-                            if tip != body["commit"]:  # Recovered land with a missing score event.
-                                await check_tip(tip)
-                            body.update(landed=True, tip=tip, state="passed")
-                        else:
-                            body.update(state="scored", reason=result.body["reason"])
+            async def grade(sha: str) -> dict[str, Any]:
+                if sha not in checked:
+                    checked[sha] = await self._eval_commit(self._git.store_path, sha, **params)
+                return checked[sha]
+
+            async def check_tip(tip: str) -> str | None:
+                result = await grade(tip)
+                return result["reason"] or self._decline(ev.team, branch, result)
+
+            outcome = self._git.merge_outcome(self._sync_rt, ev.seq)
+            tested, published, reason = commit, False, None
+            try:
+                if outcome is None:
+                    reason = await check_tip(commit)
+                    if not reason:
+                        outcome = await self._git.merge_commit_async(self._sync_rt, ev, check_tip=check_tip)
+                if outcome:
+                    published = outcome.kind == "git.merged"
+                    tested = outcome.body["tip"] if published else outcome.body.get("rejected_tip", commit)
+                    reason = outcome.body.get("reason")
+                body = await grade(tested)
+                if reason and body["state"] not in ("error", "refused"):
+                    body.update(state="scored", reason=reason)
             except Exception as exc:
-                body = self._score_body(commit=commit, ok=False, score=None, rewards={}, landed=False, tip=None,
-                                        state="error", reason=f"verify error: {exc}", seconds=0.0, **params)
+                body = self._score_body(commit=tested, ok=False, score=None, rewards={},
+                                        merged=False, tip=None, state="error",
+                                        reason=f"verify error: {exc}", seconds=0.0, **params)
+            if published:
+                body.update(merged=True, tip=tested)
+            if tested != commit:
+                body["candidate"] = commit
             self._emit_event(body, team=ev.team, on_seq=ev.seq, key=f"#verify:{ev.team}:{ev.seq}")
 
     def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "a.verify.submit":
             number = len(st.attempts) + 1
-            aid = ev.result.get("attempt", f"v{number}")
+            aid = ev.result["attempt"]
             st.attempts[aid] = {
                 "id": aid, "n": number, "seq": ev.seq, "ts": ev.ts, "tick": ev.tick,
-                "by": ev.by, "team": ev.team, "branch": ev.result.get("branch") or self._resolve_branch(ev.team),
-                "commit": ev.result.get("commit") or body.get("commit") or "", "note": body.get("note"),
+                "by": ev.by, "team": ev.team, "branch": ev.result["branch"],
+                "commit": ev.result["commit"], "note": body.get("note"),
             }
+        elif kind == "git.reset":
+            branch = body["branch"]
+            for state in self._teams.values():
+                state.best.pop(branch, None)
+                if prior := state.published_scores.get((branch, body["tip"])):
+                    state.best[branch] = prior
         elif kind == "verify.score":
-            aid, br = body.get("attempt") or f"s{ev.seq}", body.get("branch") or self._resolve_branch(ev.team)
-            if ev.team and br:
-                self._team_branches[ev.team] = br
+            aid, br = body.get("attempt") or f"s{ev.seq}", body["branch"]
             st.verdicts[aid] = dict(body)
-            if csha := body.get("commit"):
-                st.verified_shas[(br, str(csha))] = dict(body)
-            if body.get("landed") and (tsha := body.get("tip")):
-                st.verified_shas[(br, str(tsha))] = dict(body)
-            if body.get("landed") or (body.get("ok") and body.get("score") is not None and (body.get("final") or not self.live_feedback)):
-                prev, sc = st.best.get(br), body.get("score")
-                if prev is None or prev.get("score") is None or (sc is not None and beats(float(sc), float(prev["score"]), self.better, 0.0)):
-                    st.best[br] = {"attempt": aid, "tip": body.get("tip") or body.get("commit"), "score": sc, "rewards": dict(body.get("rewards") or {}), "by": body.get("by"), "tick": ev.tick}
+            tip = body.get("tip") or body["commit"]
+            score = body.get("score")
+            record = None
+            if score is not None and (body.get("merged") or (body.get("ok") and (body.get("final") or not self.live_feedback))):
+                record = {"attempt": aid, "tip": tip, "score": score, "rewards": dict(body.get("rewards") or {}),
+                          "by": body.get("by"), "tick": ev.tick}
+                prev = st.best.get(br)
+                if prev is None or beats(float(score), float(prev["score"]), self.better, 0.0):
+                    st.best[br] = record
+            if body.get("merged") or body.get("final"):
+                st.published_scores[(br, tip)] = record
 
     async def on_commit(self, events: list[Event], srt: Any) -> None:
-        if self._ws is not None:
+        if self._git is not None:
             for ev in events:
                 if ev.kind == "a.verify.submit":
                     await self._grade_submission(ev)
@@ -279,15 +292,11 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if act.kind != "a.verify.submit":
             return None
-        if not self.live_feedback:
-            return Refusal("unauthorized_action", "verify.submit is disabled in private verification mode", 403)
-        ws = view.workspace if getattr(view.workspace, "mode", None) == "git" else self._ws
-        if ws is None:
-            return Refusal("bad_schema", "verify.submit requires a Git workspace")
-        resolved, err = ws.resolve_agent_commit(act.by, act.body.get("commit"), team=act.team)
+        git_ext = view.ext("git")
+        resolved, err = git_ext.resolve_agent_commit(act.by, act.body.get("commit"), team=act.team)
         if resolved is None:
             return commit_error_refusal(err, act.body.get("commit"), act.by)
-        act.result.update(commit=resolved, branch=ws.team_branch(act.team), attempt=f"v{len(self._team(act.team).attempts) + 1}")
+        act.result.update(commit=resolved, branch=git_ext.team_branch(act.team), attempt=f"v{len(self._team(act.team).attempts) + 1}")
         return None
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
@@ -302,10 +311,10 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        if not self.live_feedback or (agent.get("actions") is not None and "verify.submit" not in agent["actions"]):
+        if not view.can_act(agent["name"], "verify.submit"):
             return ""
-        return ("## Verification\n\n- Use `verify.submit` on a pushed commit. A better score proposes a land. "
-                "Review and merge checks still apply. Check `verify.score` and `git.landed`.")
+        return ("## Verification\n\n- Use `verify.submit` on a pushed commit. A better score proposes a merge. "
+                "Review and merge checks still apply. Check `verify.score` and `git.merged`.")
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         if state.get("mode") == "private":
@@ -323,35 +332,28 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             self.task_dir = Path(config["task_dir"]).resolve()
         self._sandbox_kind = str(config.get("sandbox_kind") or ("modal" if os.environ.get("SWARMORY_MODAL_APP") else "local"))
         self._sandbox_cfg = dict(config["sandbox"]) if isinstance(config.get("sandbox"), dict) else None
-        self._ws = getattr(self._sync_rt, "workspace", None)
-        if self._ws is None or getattr(self._ws, "mode", None) != "git":
-            raise RuntimeError("verify extension requires [workspace] mode = 'git'")
-        self._sync_rt.bind_service_loop(asyncio.get_running_loop(), rt)
+        self._git = self._sync_rt.ext("git")
         for st in list(self._teams.values()):
             for aid, attempt in list(st.attempts.items()):
                 if aid not in st.verdicts:
                     ev = self._sync_rt.log.get(attempt["seq"])
-                    if not ev.result:
-                        result = {"attempt": aid, "commit": attempt["commit"], "branch": attempt["branch"]}
-                        ev = replace(ev, meta={**ev.meta, "result": result})
                     await self._grade_submission(ev)
 
     async def on_stop(self, rt: Any, reason: str) -> None:
-        if self._sync_rt is None or self._ws is None or not self.has_verifier or self._sync_rt.log._closed:
+        if self._sync_rt is None or self._git is None or not self.has_verifier or self._sync_rt.log._closed:
             return
         await self._sync_rt.flush_commits()
         teams = sorted(self._sync_rt.teams) if getattr(self._sync_rt, "teams", None) else ["default"]
         seen_branches: set[str] = set()
         for tm in teams:
-            br = self._ws.team_branch(tm)
+            br = self._git.team_branch(tm)
             if br in seen_branches:
                 continue
             seen_branches.add(br)
-            cand_sha, source = self._ws.grading_target(tm, fallback=not self.live_feedback)
+            cand_sha, source = grading_target(self._git, tm, fallback=not self.live_feedback)
             if not cand_sha:
                 continue
-            prev = self._team(tm).verified_shas.get((br, cand_sha))
-            if prev is not None and (prev.get("landed") or prev.get("final")):
+            if (br, cand_sha) in self._team(tm).published_scores:
                 continue
             await self.verify_commit_now(
                 cand_sha, team=tm, branch=br, by="verify", source=source,
@@ -362,7 +364,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         if not self.live_feedback and view.viewer_agent is not None:
             return {"mode": "private"}
         target_team, teams = self._snapshot_teams(params, view)
-        compact = bool(params.get("compact"))
+        compact = flag(params, "compact")
         if target_team is not None:
             out = self._snapshot_team(target_team, compact)
             if view.viewer_agent is None and "_global" in self._teams and not params.get("team"):

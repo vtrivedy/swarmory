@@ -71,7 +71,6 @@ class ServiceTestExt(BaseExtension):
         self.committed_kinds: list[str] = []
     async def on_start(self, rt) -> None:
         self.started = True
-        rt.rt.bind_service_loop(asyncio.get_running_loop(), rt)
     async def on_commit(self, events: list[Event], srt) -> None:
         self.committed_kinds.extend(ev.kind for ev in events)
     async def on_stop(self, rt, reason: str) -> None:
@@ -86,7 +85,7 @@ class ServiceTestExt(BaseExtension):
 
 def test_core_import_boundary():
     py_files = sorted(CORE_DIR.glob("*.py"))
-    assert {p.name for p in py_files} == {"__init__.py", "auth.py", "budgets.py", "event_log.py", "extensions.py", "runtime.py"}
+    assert {p.name for p in py_files} == {"__init__.py", "auth.py", "budgets.py", "event_log.py", "extensions.py", "runtime.py", "view.py"}
     forbidden = {"git", "verify", "harbor", "starlette", "uvicorn", "httpx", "launcher", "pricing"}
     for p in py_files:
         src = p.read_text(encoding="utf-8")
@@ -289,35 +288,39 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
     assert load_object("./scorer.py:Scorer", base_dir=tmp_path)[1] == h1 and len(compute_config_hash({"agent": []}, {"s3": h1})) == 16
 
     kit_cfg = load_design({
-        "kit": "message-board",
-        "workspace": {"mode": "none"},
+        "kit": "team",
         "agent": [{"harness": "mock", "model": "mock", "private_prompt": "Be concise.", "resources": {"cpu": [1, 4], "memory": 2048, "gpu": "A10G"}}],
-        "extension": [{"use": "review", "require_review": True}],
+        "extension": [{"use": "git", "enabled": False}, {"use": "review", "require_review": True}],
         "limits": {"max_oauth_agents": 12},
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses == ["channels", "issues", "review"] and kit_cfg["workspace"]["mode"] == "none" and kit_cfg["limits"]["max_oauth_agents"] == 12
+    assert uses == ["message-board", "task-board", "review"] and "workspace" not in kit_cfg and kit_cfg["limits"]["max_oauth_agents"] == 12
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
 
-    # `[workspace]` modes + agent access validate cleanly; legacy `use = "git"` is rejected.
-    git_cfg = load_design({"workspace": {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}, "agent": [{"name": "a1", "workspace": "read"}]})
-    assert git_cfg["extension"] == [] and git_cfg["workspace"] == {"mode": "git", "default_branch": "dev", "max_push_bytes": 1024}
-    assert git_cfg["agents"][0]["workspace"] == "read"
-    shared_cfg = load_design({"kit": "message-board", "workspace": {"mode": "shared"}, "agent": [{"name": "a1"}]})
-    assert shared_cfg["workspace"]["mode"] == "shared" and [e["use"] for e in shared_cfg["extension"]] == ["channels", "issues"]
+    # Git is configured only as an extension. Access belongs to each agent.
+    git_cfg = load_design({"extension": [{"use": "git", "default_branch": "dev", "max_push_bytes": 1024}], "agent": [{"name": "a1", "git_access": "read"}]})
+    assert git_cfg["extension"] == [{"use": "git", "default_branch": "dev", "max_push_bytes": 1024}]
+    assert git_cfg["agents"][0]["git_access"] == "read"
+    shared_cfg = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}], "sandbox": {"shared_workdir": True}, "agent": [{"name": "a1"}]})
+    assert shared_cfg["sandbox"]["shared_workdir"] is True and [e["use"] for e in shared_cfg["extension"]] == ["message-board", "task-board"]
     none_cfg = load_design({"agent": [{"name": "a1"}]})
-    assert none_cfg["workspace"] == {"mode": "none"}
+    assert none_cfg["extension"] == []
     for bad_ws in (
-        {"workspace": {"mode": "bogus"}},
+        {"kit": "message-board", "agent": [{"name": "a1"}]},
+        {"workspace": {"mode": "git"}, "agent": [{"name": "a1"}]},
+        {"extension": [{"use": "git", "mode": "none"}]},
+        {"extension": [{"use": "git", "mode": "bogus"}]},
         {"workspace": "git"},
         {"agent": [{"name": "a1", "workspace": "admin"}]},
-        {"extension": [{"use": "git"}]},
-        {"kit": "message-board", "extension": [{"use": "git", "enabled": False}]},
+        {"agent": [{"name": "a1", "git_access": "admin"}]},
+        {"extension": [{"use": "git", "mode": "git"}]},
+        {"sandbox": {"shared_workdir": "yes"}},
+        {"kit": "team", "sandbox": {"shared_workdir": True}},
     ):
         with pytest.raises(ConfigError):
             load_design(bad_ws)
 
-    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="message-board", no_web=True))
+    no_web_cfg = load_design(parse_agents_spec("mock:mock=3", kit="team", no_web=True))
     assert no_web_cfg["no_web"] is True and len({a["name"] for a in no_web_cfg["agents"]}) == 3
     names = [a["name"] for a in expand_agents({"agent": [{"name": "ada"}, {"count": 5}, {"count": 5}]})]
     assert names[0] == "ada" and len(set(names)) == 11 and all(n in NAMES for n in names[1:])
@@ -454,10 +457,11 @@ def test_sandbox_config_midturn_inbox_and_zero_limits(tmp_path: Path):
             load_sandbox(bad)
 
     dt = tmp_path / "swarmory.toml"
-    dt.write_text('kit = "message-board"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
+    dt.write_text('kit = "team"\nmidturn_inbox = true\n[budget]\nseconds = 420\n[sandbox]\nimage = "python:3.12-slim"\npip = ["scipy"]\nenv = { FOO = "bar" }\n[[agent]]\nname = "ada"\nharness = "mock"\nargs = ["--verbose"]\n', encoding="utf-8")
     d = load_design(dt)
     assert d["midturn_inbox"] is True and d["sandbox"]["pip"] == ["scipy"] and d["agents"][0]["args"] == {"cli_args": ["--verbose"]}
-    assert load_limits({"max_tree_bytes": 0, "max_push_bytes": 0}).max_tree_bytes == 0
+    with pytest.raises(ConfigError, match="unknown key"):
+        load_limits({"max_tree_bytes": 0})
 
 
 def test_traces_store_ro_live_agents_and_malformed_turn_ts(tmp_path: Path):
@@ -480,7 +484,7 @@ def test_traces_store_ro_live_agents_and_malformed_turn_ts(tmp_path: Path):
 
 
 def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
-    from swarmory.extensions.channels import ChannelsExtension
+    from swarmory.extensions.message_board import MessageBoard
     from swarmory.guide import generate_guide
     from swarmory.viewer.server import ViewerState
 
@@ -506,8 +510,8 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
     finally:
         rt.close()
 
-    guide = generate_guide({"name": "ada", "team": "default"}, extensions=[ChannelsExtension(), PingExt()])
-    assert "`channels.create` name, about?, members?[]" in guide and "Topic channels wake" in guide
+    guide = generate_guide({"name": "ada", "team": "default"}, extensions=[MessageBoard(), PingExt()])
+    assert "`message-board.create` name, about?, members?[]" in guide and "Topic channels wake" in guide
     assert "`ping.say` text" in guide and "swarmory_act" in guide
 
 

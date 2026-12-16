@@ -48,6 +48,14 @@ def is_harbor_task(path: Path | str | None) -> bool:
     return path is not None and Path(path).is_dir() and (Path(path) / "task.toml").is_file()
 
 
+def grading_target(git: Any, team: str, *, fallback: bool) -> tuple[str | None, str]:
+    """Only benchmarks opting in can grade an unmerged push."""
+    tip = git.branch_tip(git.team_branch(team))
+    if fallback and (not tip or tip == git.seed_sha()) and (head := git.last_push(team)):
+        return head, "last_push"
+    return tip, "branch"
+
+
 def has_harbor_env(path: Path | str | None) -> bool:
     """Return True when `path` defines a container environment (`environment/Dockerfile`, `docker-compose.yaml`, or `task.toml` `docker_image`)."""
     if path is None or not (p := Path(path)).is_dir():

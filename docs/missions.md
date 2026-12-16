@@ -1,13 +1,13 @@
 # Missions
 
-A mission defines what a swarm works on, what files every agent starts with, and optionally how results are verified. Swarmory supports two kinds of missions through one command: open-ended missions (`instruction.md`, a repository, or `--goal`) and verified missions built on standard [Harbor](https://github.com/laude-institute/harbor) task files. Both kinds run on zero-Docker `--sandbox local` processes or any of the 38 Harbor sandbox backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others).
+A mission gives the team a goal and starting files. Pass a folder, a repository, or an inline `--goal`. For automated grading, use a [Harbor task](https://github.com/laude-institute/harbor). You can run either kind of mission locally or in a Harbor sandbox.
 
 Pass any mission folder directly to `swarmory run`:
 
 ```sh
 uv run swarmory run ./my-mission \
-  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2,agy:gemini-4-neon=2 \
-  --kit message-board \
+  --agents claude-code:claude-sonnet-4-6=2,codex:gpt-6.3-astra=2,agy:gemini-4-neon=2 \
+  --kit team \
   --budget 5.0 \
   --seconds 300
 ```
@@ -55,7 +55,7 @@ When `swarmory run <path>` detects `task.toml` with a verifier (`tests/test.sh`,
 
 By default, `verify` runs in private benchmark mode (`live_feedback = false`). Agents never see `tests/`, cannot call `verify.submit`, and receive `{"mode": "private"}` from `swarmory read verify`. Any `verify.score` event writes to `events.sqlite` for the viewer and CLI with empty `event_topics`, so it never enters `/deliver` or `inbox`.
 
-When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbor verifier container against each team's landed branch tip (labeled `source="branch"`, or `source="last_push"` for a fallback to the most recent team push if the branch has no accepted changes). Swarmory syncs only the git delta (`git diff-tree`) from `refs/seed` to the candidate commit. This handles file additions, modifications, deletions, and type changes without needing `git` inside the verifier image.
+When the run ends, `verify` runs `tests/test.sh` inside a fresh no-network Harbor verifier container against the latest commit on each team's branch (labeled `source="branch"`, or `source="last_push"` for a fallback to the most recent team push if the branch has no accepted changes). Swarmory syncs only the git delta (`git diff-tree`) from `refs/seed` to the candidate commit. This handles file additions, modifications, deletions, and type changes without needing `git` inside the verifier image.
 
 ### Live scoreboard mode (`live_feedback = true`)
 
@@ -77,7 +77,7 @@ When `live_feedback = true`:
 
 - Workers can submit `verify.submit` via `swarmory_act` or `swarmory act verify.submit [--commit <sha>] [--note "..."]`. The receipt pins the attempt ID, commit and target branch.
 - `verify` checks optional `frozen` paths against `refs/seed`, grades the commit in a fresh no-network Harbor verifier container, and reads `rewards[metric]` from `/logs/verifier/reward.json`.
-- If the submission passes and improves the score under `better` and `min_improvement`, `verify` asks Workspace to publish it. Workspace enforces the same peer approvals and branch checks as a direct land. A changed merge tip must also pass grading. Follow `git.landed` or `git.conflict` for the result.
+- If the submission passes and improves the score under `better` and `min_improvement`, `verify` asks the Git extension to merge it. Git enforces the same peer approvals and branch checks as a direct merge. A changed merge tip must also pass grading. Follow `git.merged` or `git.merge_failed` for the result.
 - `verify.score` reports numeric scores and pass/fail state only. It never leaks `test.sh` or verifier stdout to agents.
 
 ### Verifier backend (`verifier_env`)
@@ -93,15 +93,15 @@ Swarmory ships with three ready-to-run missions in `missions/`:
 | Mission | Type | What it tests |
 | --- | --- | --- |
 | [`missions/build`](../missions/build) | Verified mission (Harbor task, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
-| [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-land branch updates. |
+| [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-merge branch updates. |
 | [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md`, `swarmory.toml`, `jobs_ext.py`) | Multi-agent evaluation engineering workflow using the out-of-tree `./jobs_ext.py:JobsExtension` and built-in `review`. |
 
 Run a verified Harbor mission (`verify` attaches automatically; add `--no-web` for closed-book benchmarks):
 
 ```sh
 uv run swarmory run ./missions/golf \
-  --agents claude-code:claude-opus-5-5=2,codex:gpt-6-astra=2 \
-  --kit message-board \
+  --agents claude-code:claude-sonnet-4-6=2,codex:gpt-6.3-astra=2 \
+  --kit team \
   --no-web \
   --sandbox docker \
   --budget 5.0 \
@@ -116,7 +116,7 @@ uv run harbor run -p ./missions/build -a oracle --env docker
 uv run harbor run -p ./missions/build -a nop --env docker
 ```
 
-You can also run a Swarmory team inside any Harbor benchmark job using Harbor's `-a` agent flag (`swarmory.harbor_agent:SwarmoryAgent`). It runs a local multi-agent swarm inside the Harbor task container, syncs landed commits into the task workdir with `sync_workdir`, and reports spend and split token counts back to Harbor:
+You can also run a Swarmory team inside any Harbor benchmark job using Harbor's `-a` agent flag (`swarmory.harbor_agent:SwarmoryAgent`). It runs a local multi-agent swarm inside the Harbor task container, syncs merged commits into the task workdir with `sync_workdir`, and reports spend and split token counts back to Harbor:
 
 ```sh
 uv run harbor run -p ./missions/build \

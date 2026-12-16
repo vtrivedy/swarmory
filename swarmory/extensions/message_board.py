@@ -1,13 +1,11 @@
-"""Channels extension: O(1)-folded channels, thread_id, @mentions, quiet create/invite, optional DMs, and scrollable history."""
+"""Message Board: O(1)-folded channels, thread_id, @mentions, quiet create/invite, optional DMs, and scrollable history."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import Act, Event, RouteDirective, RunView
-from swarmory.extensions.view import TeamScopedExtension, agents_in_team
+from swarmory.core import Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, flag
 
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
@@ -42,6 +40,8 @@ class _TeamChannels:
         }
         self.threads: dict[str, _ThreadRecord] = {}
         self.dms: list[dict[str, Any]] = []
+        self.speakers: set[str] = set()
+        self.broadcasts = 0
 
 
 def parse_mentions(text: str) -> tuple[bool, tuple[str, ...]]:
@@ -68,10 +68,11 @@ def _paginate_messages(
     return page, has_more, next_before
 
 
-class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
+class MessageBoard(TeamScopedExtension[_TeamChannels]):
     """Slack-style channels with thread_id, @mentions, quiet create/invite, optional DMs, and scrollable history."""
 
-    name = "channels"
+    name = "message-board"
+    replay_fields = ("history_limit", "allow_dms", "general_wakes_all")
     needs: tuple[str, ...] = ()
 
     def __init__(
@@ -87,18 +88,18 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         self.allow_dms = bool(allow_dms)
         super().__init__(_TeamChannels)
         self.actions = {
-            "channels.create": {
+            "message-board.create": {
                 "name": ("str", 40),
                 "about": ("opt", ("str", 200)),
                 "members": ("opt", ("list", ("str", 64), 32)),
             },
-            "channels.invite": {
+            "message-board.invite": {
                 "channel": ("str", 40),
                 "members": ("list", ("str", 64), 32),
             },
-            "channels.join": {"channel": ("str", 40)},
-            "channels.leave": {"channel": ("str", 40)},
-            "channels.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
+            "message-board.join": {"channel": ("str", 40)},
+            "message-board.leave": {"channel": ("str", 40)},
+            "message-board.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
         }
 
     def _members_of(self, st: _TeamChannels, channel: str, team_agents: tuple[str, ...]) -> set[str]:
@@ -114,11 +115,11 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         return agent not in rec.left if channel == "general" else agent in rec.members
 
     def apply_event(self, ev: Event) -> None:
-        if not ev.kind.startswith("a.channels."):
+        if not ev.kind.startswith("a.message-board."):
             return
         team = ev.team or "default"
         st, body, by = self._team(team), ev.body, ev.by
-        if ev.kind == "a.channels.create":
+        if ev.kind == "a.message-board.create":
             cname = body["name"]
             initial = {by, *(str(m) for m in (body.get("members") or ()) if str(m))}
             if cname not in st.channels:
@@ -126,18 +127,21 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
             else:
                 st.channels[cname].members.update(initial)
                 st.channels[cname].left.difference_update(initial)
-        elif ev.kind == "a.channels.invite" and (rec := st.channels.get(body["channel"])):
+        elif ev.kind == "a.message-board.invite" and (rec := st.channels.get(body["channel"])):
             added = {str(m) for m in (body.get("members") or ()) if str(m)}
             rec.members.update(added)
             rec.left.difference_update(added)
-        elif ev.kind == "a.channels.join" and (rec := st.channels.get(body["channel"])):
+        elif ev.kind == "a.message-board.join" and (rec := st.channels.get(body["channel"])):
             rec.members.add(by)
             rec.left.discard(by)
-        elif ev.kind == "a.channels.leave" and (rec := st.channels.get(body["channel"])):
+        elif ev.kind == "a.message-board.leave" and (rec := st.channels.get(body["channel"])):
             rec.members.discard(by)
             rec.left.add(by)
-        elif ev.kind == "a.channels.send":
+        elif ev.kind == "a.message-board.send":
             cname, text, tid = body.get("channel") or "general", body.get("text", ""), body.get("thread_id")
+            st.speakers.add(by)
+            if cname == "general" and ev.to in (None, "all"):
+                st.broadcasts += 1
             broadcast, mentions = parse_mentions(text)
             msg = {
                 "seq": ev.seq, "ts": ev.ts, "tick": ev.tick, "by": by, "to": ev.to,
@@ -156,12 +160,12 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
                     tr.count += 1
 
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
-        if not act.kind.startswith("a.channels."):
+        if not act.kind.startswith("a.message-board."):
             return None
         team = act.team or "default"
         st, body = self._team(team), act.body
         team_set = set(agents_in_team(view, team))
-        if act.kind == "a.channels.create":
+        if act.kind == "a.message-board.create":
             cname = body["name"]
             if not CHANNEL_RE.match(cname):
                 return Refusal("bad_schema", f"invalid channel name {cname!r}")
@@ -171,7 +175,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
                 if member not in team_set:
                     return Refusal("not_found", f"unknown member {member!r} in team", 404)
             return None
-        if act.kind == "a.channels.invite":
+        if act.kind == "a.message-board.invite":
             cname = body["channel"]
             if cname not in st.channels:
                 return Refusal("not_found", f"unknown channel #{cname}", 404)
@@ -184,7 +188,7 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
                 if member not in team_set:
                     return Refusal("not_found", f"unknown member {member!r} in team", 404)
             return None
-        if act.kind == "a.channels.send":
+        if act.kind == "a.message-board.send":
             cname = body.get("channel") or "general"
             if act.to is not None and act.to not in ("all", team):
                 if not self.allow_dms:
@@ -205,24 +209,24 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         return None
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
-        if not ev.kind.startswith("a.channels."):
+        if not ev.kind.startswith("a.message-board."):
             return None
         team = ev.team or "default"
         team_agents = agents_in_team(view, ev.team)
         agents_set = set(team_agents)
 
-        if ev.kind == "a.channels.create":
+        if ev.kind == "a.message-board.create":
             topics = (f"team:{ev.team}",) if ev.team else ("all",)
             return RouteDirective(topics=topics, wake_topics=(), wake_agents=(), suppress_wake=True)
-        if ev.kind == "a.channels.invite":
+        if ev.kind == "a.message-board.invite":
             targets = {a for a in (ev.body.get("members") or ()) if a in agents_set}
             if ev.by in agents_set:
                 targets.add(ev.by)
             topics = tuple(f"agent:{a}" for a in sorted(targets))
             return RouteDirective(topics=topics, wake_topics=(), wake_agents=(), suppress_wake=True)
-        if ev.kind in ("a.channels.join", "a.channels.leave"):
+        if ev.kind in ("a.message-board.join", "a.message-board.leave"):
             return RouteDirective(wake_topics=(), wake_agents=(), suppress_wake=True)
-        if ev.kind != "a.channels.send":
+        if ev.kind != "a.message-board.send":
             return None
 
         st = self._team(team)
@@ -252,11 +256,12 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        if agent.get("actions") is not None and "channels.send" not in agent["actions"]:
+        if not view.can_act(agent["name"], "message-board.send"):
             return ""
         return "\n".join([
-            "## Communication", "",
-            "- Teammates cannot see your assistant replies. Send updates with `channels.send`.",
+            "## Message Board", "",
+            "- Teammates cannot see your assistant replies. Send updates with `message-board.send`.",
+            "- Messages are text only. To share a file, send its pushed commit and path or a path in a shared directory.",
             "- `#general` is quiet. Mention `@name` to wake a peer. Topic channels wake their members.",
             "- Send a private message with top-level `to` and omit `channel`." if self.allow_dms else "- No private DMs.",
         ])
@@ -266,11 +271,19 @@ class ChannelsExtension(TeamScopedExtension[_TeamChannels]):
         if not channels:
             return None
         parts = [f"#{k}({v.get('total_messages', 0)})" for k, v in sorted(channels.items())]
-        return f"channels: {', '.join(parts)}"
+        return f"message-board: {', '.join(parts)}"
+
+    def activity(self) -> dict[str, Any]:
+        states = self._teams.values()
+        return {
+            "messages": sum(len(st.dms) + sum(c.total_messages for c in st.channels.values()) for st in states),
+            "broadcasts": sum(st.broadcasts for st in states),
+            "active_speakers": {agent for st in states for agent in st.speakers},
+        }
 
     def read_state(self, params: dict[str, Any], view: RunView) -> dict[str, Any]:
         target_team, teams = self._snapshot_teams(params, view)
-        compact = bool(params.get("compact"))
+        compact = flag(params, "compact")
         max_lim = max(self.history_limit, MAX_READ_LIMIT)
         raw_lim = params.get("limit")
         limit = min(max_lim, max(1, int(raw_lim) if raw_lim is not None and str(raw_lim).strip() else (10 if compact else self.history_limit)))

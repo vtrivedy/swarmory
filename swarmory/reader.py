@@ -1,7 +1,6 @@
 """Unified read-only SQLite/JSONL/live event reader & single-pass offline replay via `Runtime(..., read_only=True)`."""
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import closing, contextmanager
 import json
 from pathlib import Path
@@ -15,7 +14,7 @@ from swarmory.core.extensions import BaseExtension
 from swarmory.core.runtime import Runtime
 from swarmory.registry import get_extensions_registry, load_extension
 
-_CORE_NS = frozenset({"sys", "op", "budget", "git"})
+_CORE_NS = frozenset({"sys", "op", "budget"})
 
 
 def _fetch_live_events(run_dir: Path, *, after: int = 0, limit: int | None = None) -> tuple[list[Event], int]:
@@ -81,7 +80,7 @@ def iter_sqlite_events(run_dir: Path, *, after: int = 0, limit: int | None = Non
 
 def ref_events(run_dir: Path, *, include_pushes: bool = False) -> list[Event]:
     """Return only committed ref movements, including when a run was interrupted."""
-    kinds = ("git.landed", "git.reset") + (("git.push",) if include_pushes else ())
+    kinds = ("git.merged", "git.reset") + (("git.push",) if include_pushes else ())
     db = Path(run_dir) / "events.sqlite"
     if db.is_file():
         with closing(EventLog(db, read_only=True)) as log:
@@ -105,14 +104,8 @@ def _event_ns(kind: str) -> str:
     return kind.split(".", 2)[1] if kind.startswith("a.") and "." in kind[2:] else kind.split(".", 1)[0]
 
 
-def _load_offline_extensions(run: Path, cfg: dict[str, Any], events: list[Event], *, trust_extensions: bool) -> list[Any]:
-    reg, entries, loaded, seen = get_extensions_registry(), list(cfg.get("extension") or ()), [], set()
-    if not entries:
-        seen_ns = {_event_ns(ev.kind) for ev in events}
-        to_add = [ns for ns in ("channels", "issues", "verify", "review") if ns in seen_ns and ns in reg]
-        for ns in list(to_add):
-            to_add.extend(dep for dep in (getattr(reg[ns], "needs", ()) or ()) if dep in reg and dep not in to_add)
-        entries = [{"use": ns} for ns in to_add]
+def _load_offline_extensions(run: Path, cfg: dict[str, Any], *, trust_extensions: bool) -> list[Any]:
+    reg, entries, loaded, seen = get_extensions_registry(), cfg.get("extension", ()), [], set()
     for entry in entries:
         if isinstance(entry, dict) and entry.get("use"):
             try:
@@ -137,8 +130,8 @@ class _MetricsFold(BaseExtension):
 
     def __init__(self, run_id: str, config_hash: str, loaded_names: set[str]) -> None:
         self.run_id, self.config_hash, self.loaded_names = run_id, config_hash, loaded_names
-        self.agents, self.speakers, self.counts = set(), set(), Counter()
-        self.last_error, self.last_act_ts, self.paused_until, self.tips = {}, {}, {}, {}
+        self.agents, self.turns = set(), 0
+        self.last_error, self.last_act_ts, self.paused_until = {}, {}, {}
         self.scores, self.best_score, self.ext_activity = [], {}, {}
         self.token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
 
@@ -150,7 +143,7 @@ class _MetricsFold(BaseExtension):
         elif kind == "op.add" and isinstance(ag := b.get("agent"), dict) and ag.get("name"):
             self.agents.add(ag["name"])
         elif kind == "sys.turn.end":
-            self.counts["turns"] += 1
+            self.turns += 1
             if (an := b.get("agent")) in self.agents:
                 self.last_act_ts[an] = ev.ts
                 if b.get("status", "ok") == "ok" and max(self.paused_until.get(None, 0.0), self.paused_until.get(an, 0.0)) <= ev.ts:
@@ -169,23 +162,13 @@ class _MetricsFold(BaseExtension):
                         self.token_usage[uk] += int(uval)
             if (an := b.get("agent")) in self.agents:
                 self.last_act_ts[an] = ev.ts
-        elif kind in ("git.push", "git.landed", "git.conflict", "git.reset"):
-            self.counts[kind] += 1
-            if kind in ("git.landed", "git.reset") and b.get("branch") and b.get("tip"):
-                self.tips[b["branch"]] = b["tip"]
-        elif kind.startswith("a."):
-            if ev.by in self.agents:
-                self.last_act_ts[ev.by] = ev.ts
-            if kind == "a.channels.send":
-                self.counts["messages"] += 1
-                self.speakers.add(ev.by)
-                if ev.to in (None, "all") and b.get("channel", "general") == "general":
-                    self.counts["broadcasts"] += 1
+        elif kind.startswith("a.") and ev.by in self.agents:
+            self.last_act_ts[ev.by] = ev.ts
 
         if kind.endswith(".score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
-            tid, better, landed, is_final = str(b.get("target") or kind), b.get("better"), bool(b.get("landed", True)), bool(b.get("final", False))
-            self.scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "team": ev.team, "branch": b.get("branch"), "landed": landed, "final": is_final})
-            if landed or is_final:
+            tid, better, merged, is_final = str(b.get("target") or kind), b.get("better"), bool(b.get("merged", True)), bool(b.get("final", False))
+            self.scores.append({"seq": ev.seq, "tick": ev.tick, "kind": kind, "target": tid, "score": float(val), "better": better, "by": b.get("by") or b.get("agent") or ev.by, "team": ev.team, "branch": b.get("branch"), "merged": merged, "final": is_final})
+            if merged or is_final:
                 self.best_score[tid] = float(val) if tid not in self.best_score else (min if better == "lower" else max)(self.best_score[tid], float(val))
 
         ns = _event_ns(kind)
@@ -203,10 +186,24 @@ def replay(run_dir: Path, *, max_usd: float | None = None, trust_extensions: boo
     """Reconstruct a view without starting services or importing untrusted code."""
     run, cfg = Path(run_dir).resolve(), load_run_config(run_dir)
     events, last_seq = iter_sqlite_events(run)
-    valid_exts = _load_offline_extensions(run, cfg, events, trust_extensions=trust_extensions)
+    if events and events[0].kind == "sys.boot" and "extensions" not in events[0].body:
+        raise ValueError("Unsupported run format. The boot event has no extension list.")
+    if "extension" not in cfg and events and events[0].kind == "sys.boot":
+        # Remote viewers and standalone event exports have no config file.
+        from swarmory.extensions import BUILTIN_EXTENSIONS
+        boot = events[0].body
+        cfg["teams"] = boot["teams"]
+        cfg["extension"] = [{"use": name, **settings} for name, settings in boot["extensions"].items()
+                            if name in BUILTIN_EXTENSIONS]
+    valid_exts = _load_offline_extensions(run, cfg, trust_extensions=trust_extensions)
     m = _MetricsFold(cfg.get("run_id") or run.name, cfg.get("config_hash", ""), {getattr(e, "name", "") for e in valid_exts})
     with Runtime(run, cfg, extensions=[*valid_exts, m], read_only=True, max_usd=max_usd, events=events) as rt:
         yield rt, m, last_seq
+
+
+def git_summary(rt: Runtime) -> dict[str, Any]:
+    git = rt.ext("git")
+    return git.summary() if git else {"tips": {}, "merges": 0, "pushes": 0, "failed_merges": 0}
 
 
 def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False) -> dict[str, Any]:
@@ -223,13 +220,10 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
             } for an, info in rt.agents.items()
         }
         view = rt.view(now=rt.last_event_ts if rt.last_event_ts is not None else time.time())
-        sections = {ext.name: snap for ext in rt.exts.list if ext is not m and (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
-        if rt.workspace is not None and rt.workspace.mode == "git" and (ws_snap := rt.workspace.read_state({}, view)):
-            sections["git"] = ws_snap
+        sections = {name: snap for name, ext in rt.exts.by_name.items() if ext is not m and (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
         sections.update(m.ext_activity)
-        git_summary = {"tips": m.tips, "lands": m.counts["git.landed"], "pushes": m.counts["git.push"], "conflicts": m.counts["git.conflict"]}
-        if "git" not in sections and any(git_summary.values()):
-            sections["git"] = {"tips": m.tips, "total_lands": git_summary["lands"], "total_pushes": git_summary["pushes"], "conflicts": git_summary["conflicts"]}
+        board = rt.ext("message-board")
+        activity = board.activity() if board else {"messages": 0, "broadcasts": 0, "active_speakers": set()}
         limits = {k: dict(v) for k, v in rt.budgets.limits.items()}
         accounting = rt.budgets.accounting()
         accounting["spent"].update(tokens=int(accounting["spent"].get("tokens", 0)), unpriced=accounting["unpriced"])
@@ -240,8 +234,8 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
             "last_seq": last_seq, "teams": sorted(rt.teams), "has_git": (run / "store.git").is_dir(),
             **accounting,
             "token_usage": dict(m.token_usage),
-            "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary, "sections": sections,
-            "turns": m.counts["turns"], "messages": m.counts["messages"], "broadcasts": m.counts["broadcasts"], "active_speakers": m.speakers,
+            "limits": limits, "budget_usd": limits.get("run", {}).get("usd"), "agents": agents_out, "git_summary": git_summary(rt), "sections": sections,
+            "turns": m.turns, **activity,
             "scores": m.scores, "best_score": m.best_score, "cutoff_seq": rt.cutoff_seq,
         }
 
@@ -281,8 +275,8 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
     summary.extend(f["service_errors"])
     if f["incomplete"]: summary.append(f"{f['incomplete']} incomplete call(s)")
     if f["unsettled_calls"]: summary.append(f"{f['unsettled_calls']} unsettled call(s)")
-    if gs["lands"]: summary.append(f"{gs['lands']} landed commit(s)")
-    if gs["conflicts"]: summary.append(f"{gs['conflicts']} merge conflict(s)")
+    if gs["merges"]: summary.append(f"{gs['merges']} successful merge(s)")
+    if gs["failed_merges"]: summary.append(f"{gs['failed_merges']} failed merge(s)")
     if f.get("best_score"): summary.append("scores: " + ", ".join(f"{k}={v}" for k, v in sorted(f["best_score"].items())))
     return {
         "run_id": f["run_id"], "status": status, "summary": summary, "tick": f["tick"], "ended": f["ended"],

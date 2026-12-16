@@ -11,7 +11,7 @@ from .event_log import Event
 
 FieldSpec = tuple[Any, ...]
 
-FORBIDDEN_EMIT = RESERVED_NS + ("a.", "git.")
+FORBIDDEN_EMIT = RESERVED_NS + ("a.",)
 
 INTERNAL_KINDS = frozenset({
     "sys.boot",
@@ -33,25 +33,29 @@ INTERNAL_KINDS = frozenset({
 })
 
 
-def action_catalog(extensions: list[Any], workspace: Any = None) -> dict[str, dict[str, FieldSpec]]:
-    """Build one verb table shared by validation, discovery and the agent guide."""
-    catalog: dict[str, dict[str, FieldSpec]] = {}
-    for provider in (workspace, *extensions):
-        for name, fields in (getattr(provider, "actions", None) or {}).items():
-            verb = name if "." in name else f"{provider.name}.{name}"
-            if verb.startswith(RESERVED_NS) or verb in catalog:
-                raise ValueError(f"reserved or duplicate action: {verb!r}")
-            catalog[verb] = dict(fields)
-    return catalog
+class ActionCatalog:
+    """Resolve short names once and keep each schema with its owner."""
 
+    def __init__(self, extensions: list[Any]):
+        self.schemas: dict[str, dict[str, FieldSpec]] = {}
+        self.owners: dict[str, Any] = {}
+        for ext in extensions:
+            for name, fields in (getattr(ext, "actions", None) or {}).items():
+                verb = name if "." in name else f"{ext.name}.{name}"
+                if not verb.startswith(f"{ext.name}.") or verb.startswith(RESERVED_NS) or verb in self.schemas:
+                    raise ValueError(f"invalid, reserved or duplicate action: {verb!r}")
+                self.schemas[verb] = dict(fields)
+                self.owners[verb] = ext
 
-def permits(agent: dict[str, Any], action: str) -> bool:
-    allowed = agent.get("actions")
-    return (allowed is None or action in allowed) and (action != "git.land" or agent.get("workspace", "write") == "write")
+    def permits(self, agent: dict[str, Any], action: str) -> bool:
+        allowed = agent.get("actions")
+        if action not in self.owners or (allowed is not None and action not in allowed):
+            return False
+        check = getattr(self.owners[action], "allows_action", None)
+        return check is None or check(agent, action)
 
-
-def actions_for(agent: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
-    return {name: spec for name, spec in catalog.items() if permits(agent, name)}
+    def for_agent(self, agent: dict[str, Any]) -> dict[str, Any]:
+        return {name: spec for name, spec in self.schemas.items() if self.permits(agent, name)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +238,10 @@ class RunView:
 
     def can_act(self, agent: str, action: str) -> bool:
         """Static capability for routing. State-dependent policy is checked on submission."""
-        return action in self._rt.exts.actions and permits(self._check_agent(agent), action)
+        return self._rt.exts.catalog.permits(self._check_agent(agent), action)
+
+    def action_schemas(self, agent: str) -> dict[str, Any]:
+        return self._rt.exts.catalog.for_agent(self._check_agent(agent))
 
     def agent_state(self, agent: str) -> str:
         return self._rt.agent_states.get(self._check_agent(agent)["name"], "waiting")
@@ -248,12 +255,8 @@ class RunView:
     def turn(self, agent: str) -> int:
         return self._rt.turns.get(self._check_agent(agent)["name"], 0)
 
-    @property
-    def workspace(self) -> Any:
-        return getattr(self._rt, "workspace", None)
-
     def ext(self, name: str) -> Any:
-        return self._rt.exts.by_name.get(name)
+        return self._rt.ext(name)
 
     def has_ext(self, name: str) -> bool:
         return name in self._rt.exts.by_name
@@ -326,18 +329,19 @@ def _topo_sort(extensions: list[Any], by_name: dict[str, Any]) -> list[Any]:
 class ExtensionHost:
     """Registers extensions, topologically sorts dependencies, validates actions, and dispatches hooks."""
 
-    def __init__(self, extensions: list[Any], *, workspace: Any = None):
+    def __init__(self, extensions: list[Any]):
         raw_list = list(extensions)
         self.by_name: dict[str, Any] = {}
 
         for ext in raw_list:
             name = getattr(ext, "name", "")
-            if not name or name in self.by_name:
+            if not name or "." in name or name == "core" or f"{name}." in RESERVED_NS or name in self.by_name:
                 raise ValueError(f"invalid or duplicate extension name: {name!r}")
             self.by_name[name] = ext
 
         self.list: list[Any] = _topo_sort(raw_list, self.by_name)
-        self.actions = action_catalog(self.list, workspace)
+        self.catalog = ActionCatalog(self.list)
+        self.actions = self.catalog.schemas
         self._wake_checks = [ext.wake_pending for ext in self.list if hasattr(ext, "wake_pending")]
 
     def wake_pending(self, ev: Event, view: RunView) -> bool:
@@ -350,18 +354,20 @@ class ExtensionHost:
             if fn is not None:
                 fn(ev)
 
-    def check_action(self, act: Act, view: RunView) -> Refusal | None:
-        refusals: list[Refusal] = []
+    def check_action(self, act: Act, view: RunView, *, requested: str | None = None) -> Refusal | None:
+        # An effect can recheck the original permission against a different action’s policies.
+        verb = requested or act.action
+        if not view.can_act(act.by, verb):
+            return Refusal("unauthorized_action", f"agent {act.by!r} may not call {verb}", 403)
+        owner = self.catalog.owners[act.action]
+        if check := getattr(owner, "check_action", None):
+            if refusal := check(act, view):
+                return refusal
         for ext in self.list:
-            fn = getattr(ext, "check_action", None)
-            if fn is None:
-                continue
-            ref = fn(act, view)
-            if ref is not None:
-                refusals.append(ref)
-        if not refusals:
-            return None
-        return min(refusals, key=lambda r: (r.kind, r.text, r.status))
+            if ext is not owner and (check := getattr(ext, "check_action", None)):
+                if refusal := check(act, view):
+                    return refusal
+        return None
 
     def route_event(
         self,
@@ -369,8 +375,6 @@ class ExtensionHost:
         view: RunView,
         agents: dict[str, dict[str, Any]],
         teams: set[str],
-        *,
-        extra_routers: tuple[Any, ...] = (),
     ) -> tuple[list[str], set[str], set[str]]:
         if ev.kind in INTERNAL_KINDS:
             return [], set(), set()
@@ -393,7 +397,7 @@ class ExtensionHost:
         suppress_wake = False
         topics_suppressed = False
 
-        for ext in (*extra_routers, *self.list):
+        for ext in self.list:
             fn = getattr(ext, "route_event", None)
             if fn is None:
                 continue
@@ -446,7 +450,8 @@ class ExtensionHost:
             if fn is None:
                 continue
             for item in fn(ev, view) or ():
-                if not isinstance(item, EmittedEvent) or item.kind.startswith(FORBIDDEN_EMIT):
+                if (not isinstance(item, EmittedEvent) or item.kind.startswith(FORBIDDEN_EMIT)
+                        or not item.kind.startswith(f"{ext.name}.")):
                     raise ValueError("invalid emitted event")
                 if item.team in teams and item.team == item.to:
                     per_team[item.team] = per_team.get(item.team, 0) + 1

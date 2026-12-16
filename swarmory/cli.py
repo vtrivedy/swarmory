@@ -49,7 +49,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     gs = r["git_summary"]
     print(f"{r['run_id']}  status={r['status']}  tick={r['tick']}  {format_usage(r)}")
     print(f"  summary: {'; '.join(r['summary'])}")
-    print(f"  git: {gs['lands']} lands, {gs['pushes']} pushes, {gs['conflicts']} conflicts ({' '.join(f'{b}:{s[:8]}' for b, s in gs['tips'].items()) or 'none'})")
+    print(f"  git: {gs['merges']} merges, {gs['pushes']} pushes, {gs['failed_merges']} failed merges ({' '.join(f'{b}:{s[:8]}' for b, s in gs['tips'].items()) or 'none'})")
     if r.get("best_score"):
         print(f"  scores: {' '.join(f'{k}={v}' for k, v in sorted(r['best_score'].items()))}")
     teams = {info["team"] for info in r["agents"].values()}
@@ -140,7 +140,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     cap_s = f"${res['budget_usd']:.4f}" if res["budget_usd"] is not None else "uncapped"
     print(f"compare (budget={cap_s})")
     for r in res["runs"]:
-        print(f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_agent_rate']:.0%} lands={r['lands']} scores={r['best_score']}")
+        print(f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_agent_rate']:.0%} merges={r['merges']} scores={r['best_score']}")
     return 0
 
 
@@ -356,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--goal", {"help": "Inline mission goal text or path to an instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "message-board", "help": "Topology kit preset when using --agents (default: 'message-board')"}),
+        ("--kit", {"default": "team", "help": "Topology kit preset when using --agents (default: 'team')"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
@@ -413,9 +413,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--model", help="Model identifier")
             p.add_argument("--role", help="Role in the team's instructions")
             p.add_argument("--actions", nargs="*", help="Allowed action names. Supply no names for read-only access")
-            p.add_argument("--workspace", choices=("read", "write"), help="Agent workspace permissions")
+            p.add_argument("--git-access", choices=("read", "write"), help="Agent Git permissions")
         elif sc == "restart":
-            p.add_argument("--reset-to", default=None, help="Git ref or SHA to reset workspace to")
+            p.add_argument("--reset-to", default=None, help="Git ref or SHA to reset checkout to")
             p.add_argument("--fresh-session", action="store_true", help="Start a fresh session")
         p.set_defaults(fn=_cmd_op_simple)
 
@@ -426,7 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     _op_flags(pb)
     pb.set_defaults(fn=_cmd_op_simple)
 
-    for nm, nhelp in (("diff", "Show landed git diff from seed"), ("apply", "Apply landed git diff onto a target repository")):
+    for nm, nhelp in (("diff", "Show changes merged into the team branch since the run began"), ("apply", "Apply the team branch changes to a target repository")):
         p = sub.add_parser(nm, help=nhelp)
         p.add_argument("run", help="Path to run directory")
         p.add_argument("--branch", default="main", help="Branch to diff/apply (default: main)")
@@ -468,19 +468,19 @@ def build_parser() -> argparse.ArgumentParser:
     pt.set_defaults(fn=_cmd_check)
 
     pa = sub.add_parser("act", help="Agent CLI: submit a coordination action")
-    pa.add_argument("action", help="Action name, e.g. channels.send, issues.claim_next, git.land")
+    pa.add_argument("action", help="Action name, e.g. message-board.send, task-board.claim_next, git.merge")
     for f, kw in (
         ("--to", {"help": "Optional target agent or team"}),
         ("--reply-to", {"type": int, "dest": "reply_to", "help": "Optional referenced event sequence number"}),
         ("--key", {"help": "Optional idempotency key"}),
         ("--json", {"dest": "json_payload", "help": "Optional raw JSON object payload (merged with extra --field flags)"}),
-        ("--body", {"help": "Action body text field (e.g. for issues.open, ui.publish)"}),
+        ("--body", {"help": "Action body text field (e.g. for task-board.open, ui.publish)"}),
         ("--body-file", {"dest": "body_file", "help": "Read action body text from a local UTF-8 file"}),
     ): pa.add_argument(f, **kw)
     pa.set_defaults(fn=_cmd_act, accept_extra=True)
 
     prd = sub.add_parser("read", help="Agent CLI: read extension state (GET /state/<ext> or /state/overview)")
-    prd.add_argument("ext", help="Extension name (issues, channels, review, git, verify, overview, or custom)")
+    prd.add_argument("ext", help="Extension name (task-board, message-board, review, git, verify, overview, or custom)")
     prd.set_defaults(fn=_cmd_read, accept_extra=True)
 
     pgc = sub.add_parser("git-credential", help="Agent CLI: git credential helper")

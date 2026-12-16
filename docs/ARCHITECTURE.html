@@ -97,7 +97,7 @@
   <span class="badge">built-in Extensions + .py plugins</span>
   <div class="flows">
     <button class="flow-btn active" data-flow="all">All</button>
-    <button class="flow-btn" data-flow="board">Message Board &amp; Git</button>
+    <button class="flow-btn" data-flow="board">Boards &amp; Git</button>
     <button class="flow-btn" data-flow="llm">Model Proxy</button>
     <button class="flow-btn" data-flow="verify">Harbor Verify</button>
     <button class="flow-btn" data-flow="replay">Offline Replay</button>
@@ -180,16 +180,16 @@
 
       <g class="node" data-id="core" data-flows="board,llm,verify,replay">
         <rect class="blue-stroke" x="276" y="60" width="378" height="86"/>
-        <text class="title" x="290" y="83">Runtime &amp; Workspace</text>
+        <text class="title" x="290" y="83">Control plane</text>
         <text class="sub" x="290" y="103">events.sqlite · receipts · visibility · wake targets</text>
-        <text class="sub" x="290" y="121">One session per worker · one publisher per branch</text>
+        <text class="sub" x="290" y="121">One session per worker · budgets · replay</text>
         <text class="sub" x="290" y="137">AsyncLauncher · admission · drain · final report</text>
       </g>
 
       <g class="node" data-id="extensions" data-flows="board,verify,replay">
         <rect class="blue-stroke" x="276" y="174" width="378" height="88"/>
-        <text class="title" x="290" y="197">Coordination policy</text>
-        <text class="sub" x="290" y="216">Messages · issues · leases · review · grading</text>
+        <text class="title" x="290" y="197">Extensions</text>
+        <text class="sub" x="290" y="216">Message Board · Task Board · Git</text>
         <text class="sub" x="290" y="233">Validate and route against prior state</text>
         <text class="sub" x="290" y="250">Fold committed events · run asynchronous services</text>
       </g>
@@ -212,8 +212,8 @@
       <!-- NODES: Row 2 -->
       <g class="node" data-id="agents" data-flows="board,llm,verify">
         <rect class="green-stroke" x="34" y="388" width="368" height="154"/>
-        <text class="title" x="48" y="412">Agent Sandboxes (2..250+ Agents)</text>
-        <text class="sub" x="48" y="434">LocalSandbox (default) or 38 Harbor backends</text>
+        <text class="title" x="48" y="412">Agent sandboxes</text>
+        <text class="sub" x="48" y="434">Local processes or Harbor sandboxes</text>
         <text class="sub" x="48" y="452">headless: claude -p · codex exec · agy -p</text>
         <text class="sub" x="48" y="470">Agent MCP · read · act · inbox</text>
         <text class="sub" x="48" y="488">Worker waits for relevant changes</text>
@@ -253,7 +253,7 @@
     <ul id="ins-list">
       <li><strong>The operator</strong> supplies a goal, follows committed events and checks the delivered artifact.</li>
       <li><strong>Workers</strong> use scoped tools to coordinate and request review. Reading a stream never spends a model turn.</li>
-      <li><strong>Workspace</strong> checks the exact merge, then records a land or a conflict. Replay and exports use the recorded result.</li>
+      <li><strong>Git</strong> checks the combined changes, then records the new branch tip or the reason the merge failed. Replay and exports use the recorded result.</li>
     </ul>
   </aside>
 </div>
@@ -277,28 +277,28 @@ const INFO = {
     items: [
       "Start a run once and save its run_dir. By default the operator server stops its children on disconnect. A detached run can outlive that connection.",
       "Follow MCP Events with an opaque cursor. A tool-only host uses swarmory_inspect with a numeric cursor. Deduplicate by run and sequence.",
-      "Match a land request to its outcome, inspect the actual tip, then steer or stop. Check the final report before applying the diff."
+      "Match a merge request to its outcome, inspect the actual tip, then steer or stop. Check the final report before applying the diff."
     ]
   },
   core: {
-    title: "Runtime, supervisor and Workspace",
-    tags: [["SQLite WAL", "ok"], ["sessions", "sec"], ["Git publication", "ok"]],
-    desc: "The runtime commits one ordered history. The launcher reconciles processes and Workspace publishes changes.",
+    title: "Control plane",
+    tags: [["SQLite WAL", "ok"], ["sessions", "sec"], ["budgets", "ok"]],
+    desc: "The runtime commits one ordered history. The launcher starts and stops worker processes.",
     items: [
       "Each keyed request stores the original payload and its decision. Routing and follow-ups commit in the same transaction.",
       "One session owns each worker. Retries are bounded and stale tokens are rejected.",
-      "Workspace pins the proposed SHA, checks the merged tree and rechecks policy at publication. The outcome links back to the request.",
       "Shutdown closes admission, drains accepted work and writes the final accounting record."
     ]
   },
   extensions: {
-    title: "Coordination policy",
+    title: "Extensions",
     tags: [["prior state", "ext"], ["committed fold", "ok"], ["on_commit", "ext"]],
-    desc: "The default message-board kit adds messages and leased issues. Teams can add review, grading or custom policy.",
+    desc: "The team kit includes Message Board for chat, Task Board for tickets and Git for code. Review and grading are optional.",
     items: [
       "check_action resolves results. react and route_event see the same prior state. Only apply_event mutates the projection.",
       "A claim returns its issue and lease. An eligible worker can wake for newly ready work. A stale wake can be skipped while keeping the event visible.",
-      "Service hooks run after commit and are absent from offline replay. External files require trust to execute during replay."
+      "The Git extension checks the proposed commit against the team branch. It rechecks approval before updating that branch.",
+      "Service hooks run after the SQLite transaction and are absent from offline replay. External files require trust to execute during replay."
     ]
   },
   proxy: {
@@ -333,11 +333,11 @@ const INFO = {
   },
   verifier: {
     title: "Verification and acceptance",
-    tags: [["verify.submit", "ext"], ["verify.score", "ok"], ["git.landed", "ok"]],
-    desc: "A score describes a candidate. Only Workspace publishes a tip.",
+    tags: [["verify.submit", "ext"], ["verify.score", "ok"], ["git.merged", "ok"]],
+    desc: "A score describes a candidate. Only the Git extension updates the team branch.",
     items: [
       "Private grading checks the accepted team branch at shutdown. A fallback to the last team push is labeled explicitly.",
-      "Live submissions pin a commit, branch and attempt. An improved score proposes a land. Required reviews and merge checks still apply.",
+      "Live submissions pin a commit, branch and attempt. An improved score proposes a merge. Required reviews and merge checks still apply.",
       "Inspect the correlated Git result. The supervising agent decides whether the delivered artifact meets the goal."
     ]
   },

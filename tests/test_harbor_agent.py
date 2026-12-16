@@ -21,7 +21,7 @@ from swarmory.config import KITS_DIR, load_design
 from swarmory.core import Runtime
 from swarmory.core.event_log import Event
 from swarmory.extensions import BUILTIN_EXTENSIONS
-from swarmory.extensions.channels import ChannelsExtension
+from swarmory.extensions.message_board import MessageBoard
 from swarmory.extensions.sync_workdir import SyncWorkdirExtension, sync_commit_to_dir
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.guide import generate_guide
@@ -29,7 +29,7 @@ from swarmory.harbor_agent import SwarmoryAgent, build_local_swarm_toml
 from swarmory.launcher import AsyncLauncher
 from swarmory.registry import load_extensions
 from swarmory.sandboxes.local import LocalSandbox
-from swarmory.workspace import Workspace
+from swarmory.extensions.git import Git
 
 
 def _secrets() -> dict[str, str]:
@@ -46,7 +46,7 @@ def _make_commit(store: Path, parent: str, files: dict[str, bytes], msg: str, au
 
 
 @pytest.mark.asyncio
-async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Path):
+async def test_sync_workdir_extension_async_merge_and_stop_fallback(tmp_path: Path):
     from swarmory.server import create_app
 
     target_app = tmp_path / "app"
@@ -54,13 +54,13 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
     (target_app / "keep.txt").write_text("seed\n", encoding="utf-8")
     (target_app / "obsolete.txt").write_text("old\n", encoding="utf-8")
 
-    git_ext = Workspace(seed_path=target_app)
+    git_ext = Git(seed_path=target_app)
     sync_ext = SyncWorkdirExtension(target_dir=str(target_app))
     cfg = {
         "teams": [{"name": "default", "branch": "main"}],
         "agents": [{"name": "alice", "team": "default"}],
     }
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             store = git_ext.store_path
@@ -69,7 +69,7 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
             run_git(store, "update-ref", "refs/agents/alice/head", c1)
             git_ext.record_push(rt, "alice", c1, "refs/agents/alice/head", nbytes=64)
 
-            rt.act("alice", json.dumps({"action": "git.land", "key": "land-1", "body": {"commit": c1, "branch": "main"}}).encode())
+            rt.act("alice", json.dumps({"action": "git.merge", "key": "merge-1", "body": {"commit": c1, "branch": "main"}}).encode())
             for _ in range(40):
                 if (target_app / "cracker.py").is_file():
                     break
@@ -79,20 +79,21 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
             assert (target_app / "keep.txt").read_text(encoding="utf-8") == "seed\n"
 
             guide = sync_ext.guide_md({"name": "alice"}, rt.view(viewer_agent="alice"))
-            assert str(target_app) in guide and "git.land" in guide
+            assert str(target_app) in guide and "automatically syncs" in guide
 
-    # Unlanded work falls back to latest pushed agent head on stop.
+    # Unmerged work falls back to latest pushed agent head on stop.
     target_app2 = tmp_path / "app2"
     target_app2.mkdir()
     (target_app2 / "seed.txt").write_text("ok\n", encoding="utf-8")
-    git_ext2 = Workspace(seed_path=target_app2)
+    git_ext2 = Git(seed_path=target_app2)
     sync_ext2 = SyncWorkdirExtension(target_dir=str(target_app2), fallback_to_agent_head=True)
-    with closing(Runtime(tmp_path / "run2", cfg, _secrets(), extensions=[sync_ext2], workspace=git_ext2)) as rt2:
+    with closing(Runtime(tmp_path / "run2", cfg, _secrets(), extensions=[git_ext2, sync_ext2])) as rt2:
+        rt2.bind_service_loop(asyncio.get_running_loop())
         await git_ext2.on_start(rt2)
         await sync_ext2.on_start(rt2)
         store2 = git_ext2.store_path
         seed2 = str(run_git(store2, "rev-parse", "refs/seed"))
-        c2 = _make_commit(store2, seed2, {"seed.txt": b"ok\n", "out.py": b"print('fallback')\n"}, "unlanded")
+        c2 = _make_commit(store2, seed2, {"seed.txt": b"ok\n", "out.py": b"print('fallback')\n"}, "unmerged")
         run_git(store2, "update-ref", "refs/agents/alice/head", c2)
         git_ext2.record_push(rt2, "alice", c2, "refs/agents/alice/head")
         await sync_ext2.on_stop(rt2, "timeout")
@@ -101,13 +102,13 @@ async def test_sync_workdir_extension_async_land_and_stop_fallback(tmp_path: Pat
 
 
 def test_sync_workdir_apply_event_is_noop_during_replay(tmp_path: Path):
-    """Offline replay of git.landed must never write or delete files on disk."""
+    """Offline replay of git.merged must never write or delete files on disk."""
     target_app = tmp_path / "untouched"
     target_app.mkdir()
     (target_app / "keep.txt").write_text("original\n", encoding="utf-8")
 
     sync_ext = SyncWorkdirExtension(target_dir=str(target_app))
-    ev = Event(seq=5, ts=1.0, tick=1, by="git", kind="git.landed", key="", on=None, to=None, team="default", body={"branch": "main", "tip": "deadbeef" * 5}, meta={})
+    ev = Event(seq=5, ts=1.0, tick=1, by="git", kind="git.merged", key="", on=None, to=None, team="default", body={"branch": "main", "tip": "deadbeef" * 5}, meta={})
     sync_ext.apply_event(ev)
     assert [p.name for p in target_app.iterdir()] == ["keep.txt"]
     assert (target_app / "keep.txt").read_text(encoding="utf-8") == "original\n"
@@ -119,7 +120,7 @@ def test_build_local_swarm_toml_uses_builtin_sync_workdir(tmp_path: Path):
             model="claude-haiku-4-5",
             harness="claude-code",
             count=4,
-            kit="message-board",
+            kit="team",
             use_git=use_git,
             workdir="/app",
             allow_dms=False,
@@ -134,14 +135,13 @@ def test_build_local_swarm_toml_uses_builtin_sync_workdir(tmp_path: Path):
         assert design["no_web"] is True and design["midturn_inbox"] is True
         ext_names = [e["use"] for e in design["extension"]]
         if use_git:
-            assert design["workspace"]["mode"] == "git"
-            assert "sync_workdir" in ext_names and "git" not in ext_names
+            assert {"git", "sync_workdir"} <= set(ext_names)
+            assert not design.get("sandbox", {}).get("shared_workdir")
             exts, _ = load_extensions(design["extension"])
             assert any(getattr(e, "name", "") == "sync_workdir" for e in exts)
         else:
-            assert design["workspace"]["mode"] == "shared"
-            assert "git" not in ext_names
-            assert "sync_workdir" not in ext_names
+            assert design["sandbox"]["shared_workdir"]
+            assert set(ext_names) == {"message-board", "task-board"}
 
 
 def test_swarmory_agent_populate_context_post_run_reads_local_logs(tmp_path: Path):
@@ -216,12 +216,12 @@ def test_swarmory_agent_resolve_credentials_codex_and_claude(tmp_path: Path, mon
     assert SwarmoryAgent(logs_dir=tmp_path, harness="mock")._resolve_credentials() == ({}, False)
 
 
-def test_only_explicit_shared_mode_exposes_local_workdir(tmp_path: Path):
+def test_only_explicit_shared_workdir_exposes_project_files(tmp_path: Path):
     seed_app = tmp_path / "app"
     seed_app.mkdir()
     (seed_app / "data.txt").write_text("hello\n", encoding="utf-8")
     (seed_app / "swarmory.toml").write_text(
-        'kit = "message-board"\n\n[workspace]\nmode = "none"\n\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
+        'kit = "team"\n\n[[extension]]\nuse = "git"\nenabled = false\n\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
         encoding="utf-8",
     )
     parser = build_parser()
@@ -232,14 +232,17 @@ def test_only_explicit_shared_mode_exposes_local_workdir(tmp_path: Path):
         launcher = AsyncLauncher(rt, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
         spec = launcher.build_agent_spec(cfg["agents"][0])
         assert "SWARMORY_WORKDIR" not in spec["env"]
-        assert spec["env"]["SWARMORY_WORKSPACE_MODE"] == "none"
+        assert spec["env"]["SWARMORY_HAS_GIT"] == "0"
 
-    shared_cfg = {**cfg, "workspace": {"mode": "shared", "seed_path": str(seed_app.resolve())}}
+    with (seed_app / "swarmory.toml").open("a") as f:
+        f.write("\n[sandbox]\nshared_workdir = true\n")
+    shared_cfg = prepare_run_config(RunOptions(path=str(seed_app), out=str(tmp_path / "runs"))).config
+    assert shared_cfg["project_dir"] == str(seed_app.resolve()) and "seed_path" not in shared_cfg
     with closing(Runtime(tmp_path / "run-sh", shared_cfg, _secrets(), extensions=[])) as rt_sh:
         launcher_sh = AsyncLauncher(rt_sh, LocalSandbox(), server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
         spec_sh = launcher_sh.build_agent_spec(shared_cfg["agents"][0])
         assert spec_sh["env"]["SWARMORY_WORKDIR"] == str(seed_app.resolve())
-        assert spec_sh["env"]["SWARMORY_WORKSPACE_MODE"] == "shared" and "SWARMORY_HAS_GIT" not in spec_sh["env"]
+        assert spec_sh["env"]["SWARMORY_HAS_GIT"] == "0" and spec_sh["cwd"] == str(seed_app.resolve())
 
 
 def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
@@ -247,8 +250,7 @@ def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
 
     guide = generate_guide(
         {"name": "linus", "team": "default", "model": "claude-haiku-4-5"},
-        extensions=[BUILTIN_EXTENSIONS["channels"](allow_dms=False)],
-        actions=BUILTIN_EXTENSIONS["channels"](allow_dms=False).actions,
+        extensions=[BUILTIN_EXTENSIONS["message-board"](allow_dms=False)],
         agents=[
             {"name": "linus", "team": "default", "model": "claude-haiku-4-5"},
             {"name": "wren", "team": "default", "model": "claude-haiku-4-5"},
@@ -286,8 +288,8 @@ def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_sync_workdir_multi_land_revert_delete_and_dir_to_file_swap(tmp_path: Path):
-    """Multi-land delta sync must diff from last synced commit, prune empty dirs, and survive dir->file swaps."""
+async def test_sync_workdir_multi_merge_revert_delete_and_dir_to_file_swap(tmp_path: Path):
+    """Multi-merge delta sync must diff from last synced commit, prune empty dirs, and survive dir->file swaps."""
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "keep.txt").write_text("seed\n", encoding="utf-8")
@@ -295,21 +297,22 @@ async def test_sync_workdir_multi_land_revert_delete_and_dir_to_file_swap(tmp_pa
     live_dir = tmp_path / "live_app"
     shutil.copytree(seed, live_dir)
 
-    git_ext = Workspace(seed_path=seed)
+    git_ext = Git(seed_path=seed)
     sync_ext = SyncWorkdirExtension(target_dir=str(live_dir), branch="main")
     cfg = {"agents": [{"name": "a1", "team": "default"}]}
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
+        rt.bind_service_loop(asyncio.get_running_loop())
         await git_ext.on_start(rt)
         await sync_ext.on_start(rt)
         store = git_ext.store_path
 
-        # Land 1: modify keep.txt, add temp.txt and sub/nested.txt
+        # Merge 1: modify keep.txt, add temp.txt and sub/nested.txt
         seed_sha = str(run_git(store, "rev-parse", "refs/seed"))
         c1 = _make_commit(store, seed_sha, {"keep.txt": b"modified-in-c1\n", "temp.txt": b"ephemeral\n", "sub/nested.txt": b"nested\n"}, "c1")
         run_git(store, "update-ref", "refs/heads/main", c1)
-        rt.append("git", "git.landed", {"branch": "main", "tip": c1, "by": "a1"}, key="land-1", team="default")
+        rt.append("git", "git.merged", {"branch": "main", "tip": c1, "by": "a1"}, key="merge-1", team="default")
 
-        # Wait for land 1 to sync via on_commit
+        # Wait for merge 1 to sync via on_commit
         for _ in range(50):
             if (live_dir / "temp.txt").is_file():
                 break
@@ -317,10 +320,10 @@ async def test_sync_workdir_multi_land_revert_delete_and_dir_to_file_swap(tmp_pa
         assert (live_dir / "keep.txt").read_text(encoding="utf-8") == "modified-in-c1\n"
         assert (live_dir / "sub" / "nested.txt").is_file()
 
-        # Land 2: revert keep.txt to seed, delete temp.txt, replace dir sub/ with regular file sub
+        # Merge 2: revert keep.txt to seed, delete temp.txt, replace dir sub/ with regular file sub
         c2 = _make_commit(store, c1, {"keep.txt": b"seed\n", "sub": b"now-a-file\n"}, "c2")
         run_git(store, "update-ref", "refs/heads/main", c2)
-        rt.append("git", "git.landed", {"branch": "main", "tip": c2, "by": "a1"}, key="land-2", team="default")
+        rt.append("git", "git.merged", {"branch": "main", "tip": c2, "by": "a1"}, key="merge-2", team="default")
 
         await sync_ext.on_stop(rt, "completed")
         await git_ext.on_stop(rt, "completed")
@@ -366,33 +369,34 @@ def test_sync_workdir_symlink_deletion_preserves_target(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_sync_workdir_on_stop_drains_inflight_git_land(tmp_path: Path):
-    """sync_workdir.on_stop runs before git.on_stop in reversed order; it must drain in-flight lands first."""
+async def test_sync_workdir_on_stop_drains_inflight_git_merge(tmp_path: Path):
+    """sync_workdir.on_stop runs before git.on_stop in reversed order; it must drain in-flight merges first."""
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "base.txt").write_text("v0\n", encoding="utf-8")
     live_dir = tmp_path / "live_app"
     shutil.copytree(seed, live_dir)
 
-    git_ext = Workspace(seed_path=seed, verify_cmd=["python3", "-c", "import time; time.sleep(0.25)"])
+    git_ext = Git(seed_path=seed, verify_cmd=["python3", "-c", "import time; time.sleep(0.25)"])
     sync_ext = SyncWorkdirExtension(target_dir=str(live_dir), branch="main")
     cfg = {"agents": [{"name": "a1", "team": "default"}]}
-    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[sync_ext], workspace=git_ext)) as rt:
+    with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[git_ext, sync_ext])) as rt:
+        rt.bind_service_loop(asyncio.get_running_loop())
         await git_ext.on_start(rt)
         await sync_ext.on_start(rt)
         store = git_ext.store_path
 
         seed_sha = str(run_git(store, "rev-parse", "refs/seed"))
-        sha = _make_commit(store, seed_sha, {"base.txt": b"v0\n", "late.txt": b"landed-during-shutdown\n"}, "late")
+        sha = _make_commit(store, seed_sha, {"base.txt": b"v0\n", "late.txt": b"merged-during-shutdown\n"}, "late")
         run_git(store, "update-ref", "refs/agents/a1/head", sha)
         git_ext.record_push(rt, "a1", sha, "refs/agents/a1/head", nbytes=64)
 
-        rt.act("a1", json.dumps({"action": "git.land", "key": "l1", "body": {"branch": "main", "commit": sha}}).encode())
+        rt.act("a1", json.dumps({"action": "git.merge", "key": "l1", "body": {"branch": "main", "commit": sha}}).encode())
         # Immediately stop in server.py's reversed order: sync_workdir BEFORE git.
         await sync_ext.on_stop(rt, "completed")
         await git_ext.on_stop(rt, "completed")
 
-    assert (live_dir / "late.txt").read_text(encoding="utf-8") == "landed-during-shutdown\n"
+    assert (live_dir / "late.txt").read_text(encoding="utf-8") == "merged-during-shutdown\n"
 
 
 def test_harbor_context_matches_explicit_id_and_refuses_ambiguous_logs(tmp_path: Path):
@@ -454,16 +458,16 @@ def test_guide_team_workflow_omits_general_without_channels():
         {"name": "w1", "team": "default", "role": "worker"},
         {"name": "w2", "team": "default", "role": "worker"},
     ]
-    guide = generate_guide(agents[0], extensions=[], actions={}, design={}, agents=agents)
+    guide = generate_guide(agents[0], extensions=[], design={}, agents=agents)
     assert "## Team Workflow" in guide
     assert "#general" not in guide
 
 
 def test_channels_before_signed_and_invalid_ints(tmp_path: Path):
-    ch = ChannelsExtension()
+    ch = MessageBoard()
     cfg = {"agents": [{"name": "a1", "team": "default"}]}
     with closing(Runtime(tmp_path / "run", cfg, _secrets(), extensions=[ch])) as rt:
-        rt.act("a1", json.dumps({"action": "channels.send", "key": "m1", "body": {"channel": "general", "text": "hello"}}).encode())
+        rt.act("a1", json.dumps({"action": "message-board.send", "key": "m1", "body": {"channel": "general", "text": "hello"}}).encode())
         snap_neg = ch.read_state({"channel": "general", "before": -5}, rt.view(viewer_agent="a1"))
         assert snap_neg["messages"] == []
         with pytest.raises(ValueError):
@@ -489,7 +493,7 @@ async def test_verify_commit_prepares_verifier_dir_for_non_root_user(tmp_path: P
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
-    git_ext = Workspace(seed_path=seed)
+    git_ext = Git(seed_path=seed)
     store_root = tmp_path / "store"
     seed_sha = git_ext.init_store(store_root)
     c1 = _make_commit(git_ext.store_path, seed_sha, {"app.py": b"x = 2\n"}, "update")

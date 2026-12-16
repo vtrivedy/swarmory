@@ -1,4 +1,4 @@
-"""SyncWorkdir ServiceExtension: asynchronously syncs landed trunk commits back into a live directory."""
+"""SyncWorkdir ServiceExtension: asynchronously syncs merged trunk commits back into a live directory."""
 from __future__ import annotations
 
 import asyncio
@@ -6,12 +6,10 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from swarmory.core.auth import Refusal
-from swarmory.core.extensions import BaseExtension, Event, RouteDirective, RunView
-from swarmory.extensions.view import unwrap_runtime
+from swarmory.core import BaseExtension, Event, Refusal, RouteDirective, RunView, unwrap_runtime
 from swarmory.gitutil import extract_tree_to_dir, run_git
 from swarmory.paths import check_path
-from swarmory.verifier import compute_commit_delta
+from swarmory.verifier import compute_commit_delta, grading_target
 
 
 def _safe_unresolved_child(target: Path, rel: str) -> Path | None:
@@ -78,10 +76,11 @@ def sync_commit_to_dir(
 
 
 class SyncWorkdirExtension(BaseExtension):
-    """Syncs landed commits from `branch` into `target_dir` in commit order."""
+    """Syncs merged commits from `branch` into `target_dir` in commit order."""
 
     name = "sync_workdir"
-    needs: tuple[str, ...] = ()
+    replay_fields = ("branch",)
+    needs = ("git",)
 
     def __init__(
         self,
@@ -94,49 +93,58 @@ class SyncWorkdirExtension(BaseExtension):
         self.fallback_to_agent_head = bool(fallback_to_agent_head)
         self._store_path: Path | None = None
         self._last_synced: str | None = None
+        self._desired_tip: str | None = None
         self._lock = asyncio.Lock()
 
-    def _do_sync(self, store: Path, sha: str) -> None:
-        if not sha or sha == self._last_synced:
-            return
-        sync_commit_to_dir(store, sha, Path(self.target_dir), base_ref=self._last_synced or "refs/seed")
-        self._last_synced = sha
+    def apply_event(self, ev: Event) -> None:
+        if ev.kind in ("git.merged", "git.reset") and ev.body["branch"] == self.branch:
+            self._desired_tip = ev.body["tip"]
+        elif ev.kind == "sync_workdir.exported" and ev.body["branch"] == self.branch:
+            self._last_synced = ev.body["commit"]
+
+    async def _sync(self, rt: Any, *, fallback: str | None = None, source: str = "branch") -> None:
+        # A callback can run late. Always export the newest committed state.
+        async with self._lock:
+            target = fallback or self._desired_tip
+            if not self._store_path or not target or target == self._last_synced:
+                return
+            await asyncio.to_thread(sync_commit_to_dir, self._store_path, target, Path(self.target_dir),
+                                    base_ref=self._last_synced or "refs/seed")
+            git = rt.ext("git")
+            team = next((t for t in sorted(rt.teams) if git.team_branch(t) == self.branch), None)
+            rt.append(self.name, "sync_workdir.exported",
+                      {"branch": self.branch, "commit": target, "source": source}, team=team)
 
     async def on_start(self, rt_or_srv: Any) -> None:
         rt = unwrap_runtime(rt_or_srv)
-        if not rt.workspace.is_git:
-            raise RuntimeError("sync_workdir requires a Git workspace")
-        self._store_path = rt.workspace.store_path
-        rt.bind_service_loop(asyncio.get_running_loop(), rt_or_srv)
+        git = rt.ext("git")
+        self._last_synced = self._last_synced or git.seed_sha()
+        self._store_path = git.store_path
+        await self._sync(rt)
 
     async def on_commit(self, events: list[Event], srt: Any) -> None:
-        for ev in events:
-            if ev.kind == "git.landed" and ev.body["branch"] == self.branch and self._store_path:
-                async with self._lock:
-                    await asyncio.to_thread(self._do_sync, self._store_path, ev.body["tip"])
+        if any(ev.kind in ("git.merged", "git.reset") and ev.body["branch"] == self.branch for ev in events):
+            await self._sync(unwrap_runtime(srt))
 
     async def on_stop(self, rt_or_srv: Any, reason: str) -> None:
         rt = unwrap_runtime(rt_or_srv)
         await rt.flush_commits()
-        ws = rt.workspace
-        team = next((t for t in rt.teams if ws.team_branch(t) == self.branch), None)
-        if team:
-            target, source = ws.grading_target(team, fallback=self.fallback_to_agent_head)
+        git = rt.ext("git")
+        team = next((t for t in sorted(rt.teams) if git.team_branch(t) == self.branch), None)
+        if team and self.fallback_to_agent_head:
+            target, source = grading_target(git, team, fallback=True)
+            await self._sync(rt, fallback=target, source=source)
         else:
-            target, source = ws.branch_tip(self.branch), "branch"
-        if target and target != ws.seed_sha():
-            await asyncio.to_thread(self._do_sync, ws.store_path, target)
-            rt.append("sync_workdir", "sync_workdir.exported",
-                      {"branch": self.branch, "commit": target, "source": source}, team=team)
+            await self._sync(rt)
 
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         return RouteDirective(topics=()) if ev.kind == "sync_workdir.exported" else None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         return "\n".join([
-            f"## Task Workspace Sync (`{self.target_dir}`)",
+            f"## Task directory sync (`{self.target_dir}`)",
             "",
             f"- Your current working directory is an isolated git clone of `{self.target_dir}`.",
             f"- Create and edit files here using relative paths (never write straight to `{self.target_dir}`) so teammates do not overwrite each other.",
-            f"- Commit, push, and run `swarmory act git.land` as soon as you have a working version or improvement. Every land onto `{self.branch}` automatically syncs into `{self.target_dir}` for final grading.",
+            f"- Every accepted change on `{self.branch}` automatically syncs into `{self.target_dir}` for final grading.",
         ])

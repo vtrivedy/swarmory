@@ -13,7 +13,7 @@ EXTENSION = "io.modelcontextprotocol/events"
 SUBSCRIPTION = "io.modelcontextprotocol/subscriptionId"
 FILTERS = {
     "kinds": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 64,
-              "description": "Exact event kinds, for example git.landed and git.conflict."},
+              "description": "Exact event kinds, for example git.merged and git.merge_failed."},
     "on": {"type": "integer", "minimum": 1, "description": "Only replies to this action sequence."},
 }
 QUIET = frozenset({"sys.tick", "sys.deliver", "sys.heartbeat", "sys.turn.end", "budget.charge"})
@@ -109,7 +109,7 @@ class Feed:
             data["body"] = {"run_id": self.run_id}
         elif row["kind"] == "op.add":
             agent = row["body"]["agent"]
-            public = ("name", "team", "model", "harness", "role", "actions", "workspace")
+            public = ("name", "team", "model", "harness", "role", "actions", "git_access")
             data["body"] = {"agent": {k: agent[k] for k in public if k in agent}}
         return data
 

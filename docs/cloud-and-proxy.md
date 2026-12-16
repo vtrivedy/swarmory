@@ -39,7 +39,7 @@ cache_read_input_token_cost = 0.0000002
 
 ## Sandbox backends (`--sandbox`)
 
-A single `--sandbox` flag selects between local OS subprocesses and any of the 38 execution backends registered in Harbor's `EnvironmentFactory`:
+Use `--sandbox local` for local processes. To use a container, select a backend registered with Harbor.
 
 | Aspect | `--sandbox local` | `--sandbox docker` or `podman` | `--sandbox modal` (or `daytona`, `e2b`, `gke`, `ec2`, ...) |
 | --- | --- | --- | --- |

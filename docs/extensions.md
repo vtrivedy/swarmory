@@ -1,6 +1,6 @@
 # Extensions
 
-Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. Workspace owns publication. The built-in extensions add messages, issues, review, verification and workdir sync.
+Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. The default team uses three extensions for chat, tickets and code. Review, verification and workdir sync depend on Git.
 
 ## Hooks
 
@@ -10,6 +10,8 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | --- | --- | --- |
 | `actions` | At startup | Registers `swarmory act <name>` commands and their argument schemas. |
 | `needs` | At startup | Tuple of Extension names this Extension depends on. Swarmory sorts Extensions in topological order automatically and rejects missing dependencies or cycles. |
+| `allows_action(agent, action)` | When listing or authorizing actions | Return whether this agent can use a verb owned by your extension. The runtime also enforces the agent’s allowlist. Use `view.can_act(name, verb)` for guide text and wake targets. |
+| `replay_fields` | When recording `sys.boot` | Optional tuple of public constructor settings that an event-only reader needs. Never include credentials, paths or callables. |
 | `check_action(act, view)` | Before appending a request | Return `Refusal(kind, text)` to block an action. Put resolved values in `act.result` and leave the request body intact. |
 | `react(ev, view)` | In the write transaction, against the prior state | Return depth-one `EmittedEvent` follow-ups. Each defaults to `on=ev.seq`. |
 | `route_event(ev, view)` | Before commit, against the prior state | Use `RouteDirective` to choose visibility and wake targets for each candidate. |
@@ -20,11 +22,11 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 
 ### Receipts and notifications
 
-Use a receipt for an immediate decision. For example, `issues.claim_next` stores the chosen issue and lease in `act.result`. An identical retry returns that receipt. Emit a follow-up only when it has independent meaning for subscribers. The example below projects `a.decisions.log` directly.
+Use a receipt for an immediate decision. For example, `task-board.claim_next` stores the chosen issue and lease in `act.result`. An identical retry returns that receipt. Emit a follow-up only when it has independent meaning for subscribers. The example below projects `a.decisions.log` directly.
 
-**Migrating older hooks.** Both `react` and `route_event` see state from before the entire batch. Use `ev.result` for a choice made by `check_action`. A failed reaction or route rolls the batch back. Mutate state only inside `apply_event`. Use `ev.ts` for time-dependent folds. A failed fold fences the runtime and requires rebuilding from history after the projection is fixed.
+**Hook ordering.** Both `react` and `route_event` see state from before the entire batch. Use `ev.result` for a choice made by `check_action`. A failed reaction or route rolls the batch back. Mutate state only inside `apply_event`. Use `ev.ts` for time-dependent folds. A failed fold fences the runtime and requires rebuilding from history after the projection is fixed.
 
-Reactions cannot emit `sys.*`, `op.*`, `budget.*`, `a.*` or `git.*`. Request termination explicitly with `{"stop_run":true,"reason":"..."}` on a follow-up. A name ending in `.stop` alone has no effect. `[limits].max_emits_per_event` bounds reactions. On a global `sys.tick`, a notice addressed to its own team counts against that team's allowance. Global notices count against every team.
+Each extension can emit reactions only in its own namespace. For example, `decisions` can emit `decisions.recorded`. The runtime reserves `sys.*`, `op.*`, `budget.*` and `a.*`. Request termination explicitly with `{"stop_run":true,"reason":"..."}` on a follow-up. A name ending in `.stop` alone has no effect. `[limits].max_emits_per_event` bounds reactions. On a global `sys.tick`, a notice addressed to its own team counts against that team's allowance. Global notices count against every team.
 
 ### Agent prompts
 
@@ -39,12 +41,12 @@ If an Extension needs background async work, post-commit side effects, or custom
 
 - `async def on_start(self, rt) -> None`: start background workers or initialize disk state.
 - `async def on_stop(self, rt, reason) -> None`: drain queues, run end-of-run grading, or clean up.
-- `async def on_commit(self, events, srt) -> None`: react asynchronously after committed events land in SQLite (called only during live runs, never during offline replay).
+- `async def on_commit(self, events, srt) -> None` runs after the transaction succeeds. The server binds the event loop. Callbacks can overlap, so read current state before writing to an external system. Use `on_start` to resume unfinished work after a restart. Offline readers call only the fold and read hooks.
 - `def http_routes(self, rt) -> list[Route]`: mount extra Starlette routes onto the server.
 
 ## Action schema types
 
-Declare `actions` as a mapping from action names to field specs. The runtime validates MCP and CLI submissions before calling `check_action`. Workers see their allowed verbs at `GET /schemas` and `swarmory_read(view="actions")`. The CLI caches these schemas for typed flags.
+Declare `actions` as a mapping from local names to field specs. For example, `log` on `decisions` registers `decisions.log`. Fully qualified names must belong to the same extension. The owner validates an action first. Its refusal ends the request. Other extensions then check the resolved proposal in dependency order. The runtime validates MCP and CLI submissions before calling `check_action`. Workers see their allowed verbs at `GET /schemas` and `swarmory_read(view="actions")`. The CLI caches these schemas for typed flags.
 
 | Spec | Meaning |
 | --- | --- |
@@ -57,61 +59,58 @@ Declare `actions` as a mapping from action names to field specs. The runtime val
 | `("opt", inner_spec)` | Optional field matching `inner_spec` or `None`. |
 | `("list", scalar_spec, max_len)` | List of up to `max_len` items (at most 256). |
 
-## Write and load a custom Extension
+## Write and load a custom extension
 
-Save a Python file next to `swarmory.toml`. Set `team_scoped = True` if your Extension separates state by `ev.team`.
+Save a Python file next to `swarmory.toml`. Import shared helpers from `swarmory.core`. For a separate data structure per team, subclass `TeamScopedExtension` and pass a state factory to its constructor.
 
 ```python
 from swarmory.core import BaseExtension
 
 
 class DecisionsExtension(BaseExtension):
-    name = "decisions"
-    team_scoped = True
-    actions = {
-        "decisions.log": {
-            "topic": ("str", 120),
-            "decision": ("str", 1000),
-        }
-    }
+	name = "decisions"
+	team_scoped = True
+	actions = {
+		"log": {
+			"topic": ("str", 120),
+			"decision": ("str", 1000),
+		}
+	}
 
-    def __init__(self) -> None:
-        self.items: list[dict] = []
+	def __init__(self) -> None:
+		self.items: list[dict] = []
 
-    def apply_event(self, ev) -> None:
-        if ev.kind == "a.decisions.log":
-            self.items.append({"by": ev.by, "team": ev.team, **ev.body})
+	def apply_event(self, ev) -> None:
+		if ev.kind == "a.decisions.log":
+			self.items.append({"by": ev.by, "team": ev.team, **ev.body})
 
-    def read_state(self, params, view) -> dict:
-        team = view.viewer_team
-        items = [x for x in self.items if team is None or x.get("team") == team]
-        return {"count": len(items), "items": items}
+	def read_state(self, params, view) -> dict:
+		team = view.viewer_team
+		items = [x for x in self.items if team is None or x.get("team") == team]
+		return {"count": len(items), "items": items}
 
-    def format_overview(self, state, view) -> str | None:
-        return f"decisions: {state.get('count', 0)} recorded" if state.get("count") else None
+	def format_overview(self, state, view) -> str | None:
+		return f"decisions: {state.get('count', 0)} recorded" if state.get("count") else None
 ```
 
 Reference it in `swarmory.toml` using `<path>:<ClassName>`. Extra keys in the `[[extension]]` block pass as keyword arguments to `__init__`.
 
 ```toml
-kit = "message-board"
+kit = "team"
 
 [[extension]]
 use = "./decisions_ext.py:DecisionsExtension"
 ```
 
-When you launch a run, Swarmory wires up six things automatically:
+Swarmory copies the extension into the run directory. On Modal, it also uploads the file to the coordinator. The configuration hash includes the Python syntax tree.
 
-1. Adds `decisions.log` and any `guide_md()` text to authorized agents’ `/guide`.
-2. Serves the action schema at `GET /schemas` so `swarmory act decisions.log` coerces typed flags accurately.
-3. Validates `swarmory act` payloads and records them in `events.sqlite`.
-4. Copies `./decisions_ext.py` into `runs/<run-id>/ext/` (and uploads it into the remote coordinator sandbox on `--sandbox modal`).
-5. Hashes the file's Python AST into `config_hash` for reproducibility.
-6. Renders a `decisions` tab in `swarmory view` backed by `read_state()`.
+Workers with access to `decisions.log` see the action in their guide. They can inspect the schema with `swarmory_read` and submit a decision with `swarmory_act`. The viewer reads the same decisions through `read_state`.
 
 ### Safe offline replay (`--trust-extensions`)
 
-Offline commands (`swarmory status`, `swarmory view`, `swarmory compare`) replay saved runs through `Runtime(..., read_only=True)`. By default, Swarmory replays built-in Extensions and refuses to import arbitrary `.py` files from a run folder, showing generic event counts by namespace instead. Pass `--trust-extensions` when you trust the run directory and want full custom Extension state during offline replay:
+An event-only archive records the team branches, enabled extension names and public replay settings in `sys.boot`. The reader can rebuild built-in views from this record alone. Custom code still needs a trusted configuration and its source.
+
+Offline commands (`swarmory status`, `swarmory view`, `swarmory compare`) replay saved runs through `Runtime(..., read_only=True)`. By default, Swarmory replays built-in extensions and refuses to import arbitrary `.py` files from a run folder, showing generic event counts by namespace instead. Pass `--trust-extensions` when you trust the run directory and want full custom Extension state during offline replay:
 
 ```sh
 swarmory view runs/<run-id> --trust-extensions
@@ -119,17 +118,20 @@ swarmory status runs/<run-id> --trust-extensions
 swarmory compare runs/<run-a> runs/<run-b> --trust-extensions
 ```
 
-## Built-in Extensions
+## Built-in extensions
 
-Swarmory ships with lean built-in Extensions in `swarmory/extensions/`:
+The [registry](../swarmory/extensions/__init__.py) loads these built-ins.
 
 | Name | Requires | Role |
 | --- | --- | --- |
-| `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private 1-to-1 DMs (`allow_dms = false` by default). |
-| `issues` | none | Shared issue board with 300-second log-time leases, atomic `issues.claim_next`, tags, and `needs` dependencies. |
-| `verify` | `[workspace] mode = "git"` | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
-| `review` | `[workspace] mode = "git"` | Peer commit review (`review.ask`, `review.submit`) that gates `git.land` when `require_review = true`. |
-| `sync_workdir` | `[workspace] mode = "git"` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback, used by `SwarmoryAgent` inside Harbor containers. |
+| [Git](../swarmory/extensions/git.py) (`git`) | none | Serve a private remote and merge approved changes into team branches. |
+| Message Board (`message-board`) | none | Public text channels, quiet `message-board.create --members` and `message-board.invite`, threads (`--thread-id`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private 1-to-1 DMs (`allow_dms = false` by default). |
+| Task Board (`task-board`) | none | Tickets with 300-second log-time leases, atomic `task-board.claim_next`, tags, and `needs` dependencies. |
+| `verify` | Git | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
+| `review` | Git | Peer commit review (`review.ask`, `review.submit`) that gates `git.merge` when `require_review = true`. |
+| `sync_workdir` | Git | Syncs merges and resets on `branch` into a live directory (`target_dir`, default `/app`) and records each completed export, used by `SwarmoryAgent` inside Harbor containers. |
+
+Use the same extension name in `use`, `needs`, `view.ext()`, state reads and actions. For example, a merge policy declares `needs = ("git",)` and checks `git.merge`. The Git extension resolves the full commit before the policy runs. See [how publication works](DESIGN.md#git-is-the-publication-boundary).
 
 ### Configuring `verify`
 
@@ -148,13 +150,15 @@ verifier_env = "docker"
 
 With the default `live_feedback = false`, workers see `{"mode":"private"}` and no score in their inbox. Shutdown grades the accepted branch. When the branch is still at the seed, a private grade may use the most recent team push and reports `source="last_push"`.
 
-With `live_feedback = true`, `verify.submit` returns `result.attempt`, `result.commit` and `result.branch`. A passing improvement proposes a land through Workspace. Workspace checks the merged tip and enforces required reviews and `verify_cmd`. Inspect `verify.score` and the correlated Git outcome to distinguish a score from a publication.
+With `live_feedback = true`, `verify.submit` returns `result.attempt`, `result.commit` and `result.branch`. A passing improvement proposes a merge through Git. Git checks the merged tip and enforces required reviews and `verify_cmd`. Inspect `verify.score` and the correlated Git outcome to distinguish a score from a publication. If a combined tree fails grading, `git.merge_failed.rejected_tip` identifies it. The score records that tree in `commit` and the original proposal in `candidate`. The branch stays at its previous tip.
 
 `sync_workdir` exports accepted work by default. `fallback_to_agent_head = true` opts into the benchmark fallback for a team with no accepted changes. The Harbor agent adapter explicitly requests it.
 
+To require scored submissions, give the writer Git write access and include `verify.submit` in its allowed actions while omitting `git.merge`. The writer can push and submit. Git rechecks the original permission, review policy and branch tip before publishing. A read-only reviewer can fetch and approve without being able to push, submit for scoring or merge.
+
 ### Configuring `review`
 
-Add `review` in `swarmory.toml` to require peer approval before commits land on `main`:
+Add `review` in `swarmory.toml` to require peer approval before merging into `main`.
 
 ```toml
 [[extension]]
@@ -163,9 +167,9 @@ require_review = true
 min_approvals = 1
 ```
 
-A writer calls `review.ask` on a commit pushed by its team. A peer calls `review.submit` with `commit`, `verdict` (`approve`, `request_changes` or `comment`) and `text`. The author cannot self-review. Required review is checked again immediately before publication, so a change request during verification can block that land.
+A writer calls `review.ask` on a commit pushed by its team. A peer calls `review.submit` with `commit`, `verdict` (`approve`, `request_changes` or `comment`) and `text`. The author cannot self-review. Required review is checked again immediately before publication, so a change request during verification can block that merge.
 
-## Out-of-tree Extensions
+## External extensions
 
 Specialized out-of-tree Extensions live outside `swarmory/extensions/` as regular Python files loaded via `<path>:<ClassName>`:
 
@@ -179,7 +183,7 @@ Specialized out-of-tree Extensions live outside `swarmory/extensions/` as regula
 ### Example: enabling Review Interfaces (`ui.py`)
 
 ```toml
-kit = "message-board"
+kit = "team"
 
 [[extension]]
 use = "./examples/extensions/ui.py:UIExtension"
@@ -195,7 +199,7 @@ swarmory act ui.publish --slug summary --title "Run summary" --format markdown -
 ### Example: enabling live compute resizes (`compute.py`)
 
 ```toml
-kit = "message-board"
+kit = "team"
 
 [[extension]]
 use = "./examples/extensions/compute.py:ComputeExtension"

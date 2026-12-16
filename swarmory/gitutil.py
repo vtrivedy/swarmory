@@ -88,7 +88,7 @@ def validate_tree_entries(
     return by_path, (non_frozen if ff else total)
 
 
-def validate_land_tree(repo: Path, old_tip: str, tree_sha: str, max_files: int, max_bytes: int) -> None:
+def validate_merge_tree(repo: Path, old_tip: str, tree_sha: str, max_files: int, max_bytes: int) -> None:
     """Validate modes/paths/collisions on entries added or modified relative to `old_tip`, plus whole-tree caps."""
     raw = run_git(repo, "diff-tree", "-r", "-z", "--no-renames", old_tip, tree_sha, text=False, check=True) or b""
     parts = raw.split(b"\x00")

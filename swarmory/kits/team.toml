@@ -1,0 +1,11 @@
+# Default team. Each extension can be configured or disabled independently.
+[[extension]]
+use = "git"
+default_branch = "main"
+
+[[extension]]
+use = "message-board"
+
+[[extension]]
+use = "task-board"
+lease_seconds = 300

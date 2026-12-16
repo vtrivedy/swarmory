@@ -7,14 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from swarmory.core import Runtime
-from swarmory.extensions.channels import ChannelsExtension
+from swarmory.extensions.message_board import MessageBoard
 from swarmory.extensions.verify import VerifyExtension
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.reader import fold_run_state, read_event_topics
 from swarmory.registry import load_extension, load_object
 from swarmory.server import ServerRuntime
 from swarmory.verifier import VerifyResult
-from swarmory.workspace import Workspace
+from swarmory.extensions.git import Git
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FF_PATH = REPO_ROOT / "examples" / "extensions" / "fork_flush.py"
@@ -30,7 +30,13 @@ UIExtension, _ = load_object(UI_SPEC)
 SECRETS = {"secret": "test-secret", "op": "op-tok", "view": "view-tok", "proxy": "px-tok"}
 
 
-def _make_commit(git_ext: Workspace, parent: str, filename: str, content: str, author: str) -> str:
+def _push(rt: Runtime, git: Git, agent: str, sha: str) -> None:
+    ref = f"refs/agents/{agent}/head"
+    run_git(git.store_path, "update-ref", ref, sha)
+    git.record_push(rt, agent, sha, ref)
+
+
+def _make_commit(git_ext: Git, parent: str, filename: str, content: str, author: str) -> str:
     store = git_ext.store_path
     blob = str(run_git(store, "hash-object", "-w", "--stdin", input=content))
     entries = {filename: ("100644", blob, len(content))}
@@ -47,8 +53,7 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_time",
         {"run_id": "r_time", "seconds": 100, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[ff],
-        workspace=Workspace(),
+        extensions=[Git(), ff],
     )
     try:
         rt_time.started_at -= 40.0
@@ -61,8 +66,7 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_usd",
         {"run_id": "r_usd", "seconds": 1000, "budget": {"usd": 1.0}, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[ff],
-        workspace=Workspace(),
+        extensions=[Git(), ff],
     )
     try:
         rt_usd.internal_charge({"call_id": "c2", "agent": "a1", "usd": 0.40, "tokens": 1000})
@@ -75,8 +79,7 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
         tmp_path / "r_tok",
         {"run_id": "r_tok", "seconds": 10000, "budget": {"tokens": 2000}, "agents": [{"name": "a1", "team": "default"}]},
         SECRETS,
-        extensions=[ff],
-        workspace=Workspace(),
+        extensions=[Git(), ff],
     )
     try:
         rt_tok.internal_charge({"call_id": "c3", "agent": "a1", "usd": 0.0, "tokens": 1200})
@@ -103,7 +106,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "sol.txt").write_text("base\n", encoding="utf-8")
 
-    git_ext = Workspace(seed_path=seed_dir)
+    git_ext = Git(seed_path=seed_dir)
     verify_ext = VerifyExtension(live_feedback=True, metric="reward", better="higher", verify_fn=fake_verify, task_name="opt")
     ff = ForkFlushExtension(
         triggers=(0.33, 0.67),
@@ -116,29 +119,26 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
     cfg = {
         "run_id": "ff-verify",
         "seconds": 300,
-        "workspace": {"mode": "git"},
         "teams": [{"name": "b1", "branch": "b1"}, {"name": "b2", "branch": "b2"}, {"name": "b3", "branch": "b3"}],
         "agents": [
             {"name": "a1", "team": "b1", "branch": "b1"},
             {"name": "a2", "team": "b2", "branch": "b2"},
             {"name": "a3", "team": "b3", "branch": "b3"},
         ],
-        "extension": [{"use": "verify", "live_feedback": True}, {"use": FF_SPEC}],
+        "extension": [{"use": "git"}, {"use": "verify", "live_feedback": True}, {"use": FF_SPEC}],
     }
-    rt = Runtime(tmp_path / "run", cfg, SECRETS, extensions=[ChannelsExtension(), verify_ext, ff], workspace=git_ext)
+    rt = Runtime(tmp_path / "run", cfg, SECRETS, extensions=[git_ext, MessageBoard(), verify_ext, ff])
     restarted_ops: list[dict[str, Any]] = []
     srt = ServerRuntime(rt, op_callback=lambda ev: restarted_ops.append(dict(ev.body)) if ev.kind == "op.restart" else None)
 
-    await git_ext.on_start(srt)
-    await verify_ext.on_start(srt)
-    await ff.on_start(srt)
+    await srt.start_extensions()
     try:
         seed = git_ext.seed_sha()
         assert seed is not None
 
         for ag, val in (("a1", "v1"), ("a2", "v2"), ("a3", "v3")):
             sha = _make_commit(git_ext, seed, "sol.txt", val, ag)
-            git_ext.record_push(rt, ag, sha, f"refs/agents/{ag}/head")
+            _push(rt, git_ext, ag, sha)
             rt.act(ag, f'{{"action":"verify.submit","key":"s0-{ag}","body":{{"commit":"{sha}"}}}}'.encode())
         await rt.flush_commits()
 
@@ -160,11 +160,11 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
 
         # During serial TRUNK, leader b2 deepens solution to 0.88
         trunk_sha = _make_commit(git_ext, win0, "sol.txt", "v2_trunk", "a2")
-        git_ext.record_push(rt, "a2", trunk_sha, "refs/agents/a2/head")
+        _push(rt, git_ext, "a2", trunk_sha)
         rt.act("a2", f'{{"action":"verify.submit","key":"s-trunk","body":{{"commit":"{trunk_sha}"}}}}'.encode())
         await rt.flush_commits()
 
-        # Trigger 1 fires at 0.33 -> promotes 0.88 trunk, resets all branches & agent heads, emits git.landed
+        # Trigger 1 fires at 0.33 -> promotes 0.88 trunk, resets all branches & agent heads, emits git.merged
         clock_state["prog"] = 0.34
         assert await ff.step_once() == "forked"
         assert git_ext.branch_tip("main") == trunk_sha
@@ -177,7 +177,7 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
 
         # Round 1: b1 submits weaker 0.70 -> incumbent 0.88 stays protected on main
         weak_sha = _make_commit(git_ext, trunk_sha, "sol.txt", "v_weak", "a1")
-        git_ext.record_push(rt, "a1", weak_sha, "refs/agents/a1/head")
+        _push(rt, git_ext, "a1", weak_sha)
         rt.act("a1", f'{{"action":"verify.submit","key":"s1-a1","body":{{"commit":"{weak_sha}"}}}}'.encode())
         await rt.flush_commits()
 
@@ -198,9 +198,8 @@ async def _run_verify_lifecycle(tmp_path: Path) -> None:
         assert len(trusted["sections"]["fork_flush"]["rounds"]) == 2
         assert trusted["sections"]["fork_flush"]["rounds"][1]["incumbent_protected"] is True
     finally:
-        await ff.on_stop(srt, "test")
-        await verify_ext.on_stop(srt, "test")
-        await git_ext.on_stop(srt, "test")
+        await srt.stop_extensions("test")
+        assert not srt.rt.service_errors
         rt.close()
 
 
@@ -222,7 +221,7 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "ans.txt").write_text("init\n", encoding="utf-8")
 
-    git_ext = Workspace(seed_path=seed_dir)
+    git_ext = Git(seed_path=seed_dir)
     verify_ext = VerifyExtension(live_feedback=False, verify_fn=fake_verify, task_name="priv-bench")
     ff = ForkFlushExtension(
         triggers=(0.50,),
@@ -237,18 +236,16 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
         "teams": [{"name": "b1", "branch": "b1"}, {"name": "b2", "branch": "b2"}],
         "agents": [{"name": "a1", "team": "b1", "branch": "b1"}, {"name": "a2", "team": "b2", "branch": "b2"}],
     }
-    rt = Runtime(tmp_path / "run_priv", cfg, SECRETS, extensions=[ChannelsExtension(), verify_ext, ff], workspace=git_ext)
+    rt = Runtime(tmp_path / "run_priv", cfg, SECRETS, extensions=[git_ext, MessageBoard(), verify_ext, ff])
     srt = ServerRuntime(rt)
-    await git_ext.on_start(srt)
-    await verify_ext.on_start(srt)
-    await ff.on_start(srt)
+    await srt.start_extensions()
     try:
         seed = git_ext.seed_sha()
         assert seed is not None
         c1 = _make_commit(git_ext, seed, "ans.txt", "wrong", "a1")
         c2 = _make_commit(git_ext, seed, "ans.txt", "correct", "a2")
-        git_ext.record_push(rt, "a1", c1, "refs/agents/a1/head")
-        git_ext.record_push(rt, "a2", c2, "refs/agents/a2/head")
+        _push(rt, git_ext, "a1", c1)
+        _push(rt, git_ext, "a2", c2)
 
         clock_state["prog"] = 0.20
         assert await ff.step_once() == "selected"
@@ -276,9 +273,8 @@ async def _run_verify_ungraded_private(tmp_path: Path) -> None:
         round_evs = [e for e in rt.log.iter_events() if e.kind == "fork_flush.round"]
         assert round_evs and all(e.body["incumbent_score"] is None and "score=" not in e.body["text"] for e in round_evs)
     finally:
-        await ff.on_stop(srt, "test")
-        await verify_ext.on_stop(srt, "test")
-        await git_ext.on_stop(srt, "test")
+        await srt.stop_extensions("test")
+        assert not srt.rt.service_errors
         rt.close()
 
 
@@ -302,7 +298,7 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
     seed_dir.mkdir()
     (seed_dir / "app.py").write_text("def solve(): return 0\n", encoding="utf-8")
 
-    git_ext = Workspace(seed_path=seed_dir)
+    git_ext = Git(seed_path=seed_dir)
     ui_ext = UIExtension()
     ff = ForkFlushExtension(
         triggers=(0.35,),
@@ -325,11 +321,10 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
             {"name": "a5", "team": "t3", "branch": "t3"}, {"name": "a6", "team": "t3", "branch": "t3"},
         ],
     }
-    rt = Runtime(tmp_path / "run_mini", cfg, SECRETS, extensions=[ChannelsExtension(), ui_ext, ff], workspace=git_ext)
+    rt = Runtime(tmp_path / "run_mini", cfg, SECRETS, extensions=[git_ext, MessageBoard(), ui_ext, ff])
     restarted: list[dict[str, Any]] = []
     srt = ServerRuntime(rt, op_callback=lambda ev: restarted.append(dict(ev.body)) if ev.kind == "op.restart" else None)
-    await git_ext.on_start(srt)
-    await ff.on_start(srt)
+    await srt.start_extensions()
     try:
         seed = git_ext.seed_sha()
         assert seed is not None
@@ -339,9 +334,9 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         c1 = _make_commit(git_ext, seed, "app.py", "# SLOW_ALGO\ndef solve(): return 1\n", "a1")
         c2 = _make_commit(git_ext, seed, "app.py", "# FAST_ALGO\ndef solve(): return 2\n", "a3")
         c3 = _make_commit(git_ext, seed, "app.py", "# BRUTE_ALGO\ndef solve(): return 3\n", "a5")
-        git_ext.record_push(rt, "a1", c1, "refs/agents/a1/head")
-        git_ext.record_push(rt, "a3", c2, "refs/agents/a3/head")
-        git_ext.record_push(rt, "a5", c3, "refs/agents/a5/head")
+        _push(rt, git_ext, "a1", c1)
+        _push(rt, git_ext, "a3", c2)
+        _push(rt, git_ext, "a5", c3)
         rt.act("a3", b'{"action":"ui.fact","key":"f1","body":{"id":"perf","kind":"metric","label":"Speed","value":"10x faster"}}')
 
         clock_state["prog"] = 0.25
@@ -355,19 +350,19 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         assert snap["leader"] == "t2" and git_ext.branch_tip("main") == c2 and set(snap["parked_teams"]) == {"t1", "t3"}
 
         c_late = _make_commit(git_ext, seed, "app.py", "# FAST_ALGO SUPER_FAST_ALGO\ndef solve(): return 99\n", "a5")
-        git_ext.record_push(rt, "a5", c_late, "refs/agents/a5/head")
+        _push(rt, git_ext, "a5", c_late)
         clock_state["prog"] = 0.36
         assert await ff.step_once() == "forked"
         assert len(restarted) == 6
         assert all(op["reset_to"] == c_late and op["fresh_session"] is False for op in restarted)
         assert git_ext.branch_tip("main") == c_late
     finally:
-        await ff.on_stop(srt, "test")
-        await git_ext.on_stop(srt, "test")
+        await srt.stop_extensions("test")
+        assert not srt.rt.service_errors
         rt.close()
 
     # Flush-only ablation (fork=False, flush=True)
-    git2 = Workspace(seed_path=seed_dir)
+    git2 = Git(seed_path=seed_dir)
     ff2 = ForkFlushExtension(
         triggers=(0.30,),
         fork=False,
@@ -379,21 +374,19 @@ async def _run_llm_and_ablations(tmp_path: Path) -> None:
         tmp_path / "run_flush_only",
         {"run_id": "ff-flush", "seconds": 100, "teams": [{"name": "b1", "branch": "b1"}], "agents": [{"name": "a1", "team": "b1", "branch": "b1"}]},
         SECRETS,
-        extensions=[ff2],
-        workspace=git2,
+        extensions=[git2, ff2],
     )
     ops2: list[dict[str, Any]] = []
     srt2 = ServerRuntime(rt2, op_callback=lambda ev: ops2.append(dict(ev.body)) if ev.kind == "op.restart" else None)
-    await git2.on_start(srt2)
-    await ff2.on_start(srt2)
+    await srt2.start_extensions()
     try:
         clock_state["prog"] = 0.35
         assert await ff2.step_once() == "forked"
         assert len(ops2) == 1
         assert ops2[0]["reset_to"] is None and ops2[0]["fresh_session"] is True
     finally:
-        await ff2.on_stop(srt2, "test")
-        await git2.on_stop(srt2, "test")
+        await srt2.stop_extensions("test")
+        assert not srt2.rt.service_errors
         rt2.close()
 
 
@@ -407,7 +400,7 @@ def test_verdict_parser_model_tier_and_no_leak_after_end(tmp_path: Path) -> None
         seed = tmp_path / "seed_nl"
         seed.mkdir()
         (seed / "app.py").write_text("def solve(): return 0\n", encoding="utf-8")
-        git_ext = Workspace(seed_path=seed)
+        git_ext = Git(seed_path=seed)
         clock_state = {"prog": 0.0}
         ff = ForkFlushExtension(
             triggers=(0.35, 0.70),
@@ -426,20 +419,18 @@ def test_verdict_parser_model_tier_and_no_leak_after_end(tmp_path: Path) -> None
                 "agents": [{"name": "a1", "team": "b1", "branch": "b1"}, {"name": "a2", "team": "b2", "branch": "b2"}],
             },
             SECRETS,
-            extensions=[ff],
-            workspace=git_ext,
+            extensions=[git_ext, ff],
         )
         ops: list[dict[str, Any]] = []
         srt = ServerRuntime(rt, op_callback=lambda ev: ops.append(dict(ev.body)) if ev.kind == "op.restart" else None)
-        await git_ext.on_start(srt)
-        await ff.on_start(srt)
+        await srt.start_extensions()
         try:
             seed_sha = git_ext.seed_sha()
             assert seed_sha is not None
             c1 = _make_commit(git_ext, seed_sha, "app.py", "def solve(): return 1\n", "a1")
             c2 = _make_commit(git_ext, seed_sha, "app.py", "def solve(): return 2\n", "a2")
-            git_ext.record_push(rt, "a1", c1, "refs/agents/a1/head")
-            git_ext.record_push(rt, "a2", c2, "refs/agents/a2/head")
+            _push(rt, git_ext, "a1", c1)
+            _push(rt, git_ext, "a2", c2)
             clock_state["prog"] = 0.52
             assert await ff.step_once() == "selected"
             topics_map = read_event_topics(run_dir)
@@ -456,8 +447,8 @@ def test_verdict_parser_model_tier_and_no_leak_after_end(tmp_path: Path) -> None
             assert ops == []
             assert not any(e.kind == "fork_flush.round" for e in rt.log.iter_events())
         finally:
-            await ff.on_stop(srt, "test")
-            await git_ext.on_stop(srt, "test")
+            await srt.stop_extensions("test")
+            assert not srt.rt.service_errors
             rt.close()
 
     asyncio.run(_run())

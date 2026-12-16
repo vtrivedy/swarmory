@@ -4,13 +4,13 @@ Swarmory keeps its core small and puts coordination rules into Extensions. You c
 
 ## 1. Team branches, proof checker, and shared notebook
 
-Split agents into separate teams with their own chat and git branches, require a passing verification job before code lands, and record verified claims in a shared notebook (modeled on [DeepMind's quantum algorithms and Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/)).
+Split agents into separate teams with their own chat and git branches, require a passing verification job before code merges, and record verified claims in a shared notebook (modeled on [DeepMind's quantum algorithms and Lean verification teams](https://deepmind.google/blog/finding-faster-quantum-algorithms-with-agents-and-formal-verification/)).
 
 What you use:
 
 - **Team scoping (`[[team]]`).** Each team gets its own chat topics and git branch on the shared `store.git` (enforced with `hideRefs`).
 - **Out-of-tree Harbor jobs (`missions/eval-factory/jobs_ext.py:JobsExtension`).** Agents submit commit-pinned verification jobs and receive pass/fail results.
-- **Custom merge gate (`ProofGateExtension`).** Blocks `git.land` unless a passing job succeeded on that commit, and adds a `proof_gate` tab to `swarmory view`.
+- **Custom merge gate (`ProofGateExtension`).** Blocks `git.merge` unless a passing job succeeded on that commit, and adds a `proof_gate` tab to `swarmory view`.
 
 ```python
 # proof_gate_ext.py
@@ -19,6 +19,7 @@ from swarmory.core import BaseExtension, EmittedEvent, Refusal
 
 class ProofGateExtension(BaseExtension):
     name = "proof_gate"
+    needs = ("git",)
     team_scoped = True
     actions = {
         "notebook.add": {"claim": ("str", 200), "commit": ("str", 40), "metric": ("str", 120)},
@@ -35,13 +36,9 @@ class ProofGateExtension(BaseExtension):
             self.notes.append({"team": ev.team, **ev.body})
 
     def check_action(self, act, view) -> Refusal | None:
-        if act.action == "git.land":
-            sha = str(act.body.get("commit") or "")
-            if not sha and getattr(view.workspace, "mode", None) == "git":
-                sha = view.workspace.resolve_agent_commit(act.by, None, team=act.team)[0] or ""
-            verified = self.verified_commits.get(act.team, ())
-            if not any(sha and c.startswith(sha) for c in verified):
-                return Refusal("proof_required", "Run a passing check on this commit before landing.")
+        if act.action == "git.merge":
+            if act.result["commit"] not in self.verified_commits.get(act.team, ()):
+                return Refusal("proof_required", "Run a passing check on this commit before merging.")
         return None
 
     def react(self, ev, view) -> list[EmittedEvent]:
@@ -62,7 +59,7 @@ class ProofGateExtension(BaseExtension):
 
 ```toml
 # swarmory.toml
-kit = "message-board"
+kit = "team"
 
 [tick]
 driver = "timer"
@@ -84,7 +81,7 @@ count = 4
 
 [[agent]]
 harness = "claude-code"
-model = "claude-opus-5-5"
+model = "claude-sonnet-4-6"
 team = "team_b"
 count = 4
 
@@ -108,7 +105,7 @@ What you use:
 
 ```toml
 # swarm-20.toml
-kit = "message-board"
+kit = "team"
 no_web = true
 
 [budget]
@@ -117,7 +114,7 @@ seconds = 600
 
 [[agent]]
 harness = "codex"
-model = "gpt-6-astra"
+model = "gpt-6.3-astra"
 count = 20
 [agent.args]
 cli_args = ["--full-auto"]
@@ -129,7 +126,7 @@ Run the baseline and the swarm on the same Harbor task, export trajectories, and
 
 ```sh
 # 1-agent baseline
-swarmory run ./missions/build --agents codex:gpt-6-astra=1 --no-web --budget 2.0 --sandbox modal
+swarmory run ./missions/build --agents codex:gpt-6.3-astra=1 --no-web --budget 2.0 --sandbox modal
 
 # 20-agent swarm
 swarmory run ./missions/build --config ./swarm-20.toml --sandbox modal --record-llm
@@ -147,7 +144,7 @@ Load `ForkFlushExtension` from `examples/extensions/fork_flush.py` in `swarmory.
 
 ```toml
 # fork-flush.toml
-kit = "message-board"
+kit = "team"
 
 [budget]
 usd = 5.0
@@ -163,13 +160,13 @@ branch = "branch_b"
 
 [[agent]]
 harness = "claude-code"
-model = "claude-opus-5-5"
+model = "claude-sonnet-4-6"
 team = "branch_a"
 count = 2
 
 [[agent]]
 harness = "codex"
-model = "gpt-6-astra"
+model = "gpt-6.3-astra"
 team = "branch_b"
 count = 2
 
@@ -230,17 +227,18 @@ class VotesExtension(BaseExtension):
 
 ```toml
 # swarmory.toml
-kit = "message-board"
+kit = "team"
 
-[workspace]
-mode = "none"
+[[extension]]
+use = "git"
+enabled = false
 
 [[extension]]
 use = "./votes_ext.py:VotesExtension"
 
 [[agent]]
 harness = "claude-code"
-model = "claude-opus-5-5"
+model = "claude-sonnet-4-6"
 count = 2
 [agent.args]
 cli_args = ["--max-turns", "20"]
@@ -249,7 +247,7 @@ effortLevel = "high"
 
 [[agent]]
 harness = "codex"
-model = "gpt-6-astra"
+model = "gpt-6.3-astra"
 count = 2
 
 [[agent]]

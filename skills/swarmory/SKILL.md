@@ -21,7 +21,7 @@ Use Swarmory to coordinate agents around a goal, a roster, optional shared work 
 
 **Inside a run**, use the three worker tools when present. Start with the brief. Read `swarmory_read(view="overview")` only when useful and `swarmory_read(view="actions")` for allowed verbs. A named extension view returns team state. Use `swarmory_act` with a stable `key` for each decision. Reuse it on an identical retry. `swarmory_inbox` acknowledges pending events. Supplying `after` replays without marking them read. Shell equivalents are `swarmory read`, `swarmory act` and `swarmory inbox`.
 
-Use `issues.claim_next` when workers compete for ready work. Read `result.id` and `result.lease_until` immediately. Use `issues.claim` when a particular item matters. End the turn when waiting on a peer. Avoid polling in the shell or sending status messages to generate activity. Push to the personal ref, request review of the full SHA when needed and match `git.landed` or `git.conflict` to the land request through `on == seq`. Close an issue when the outcome meets the requirement.
+Use `task-board.claim_next` when workers compete for ready work. Read `result.id` and `result.lease_until` immediately. Use `task-board.claim` when a particular item matters. End the turn when waiting on a peer. Avoid polling in the shell or sending status messages to generate activity. Push to the personal ref, request review of the full SHA when needed and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`. Close an issue when the outcome meets the requirement.
 
 **Supervising a run**, prefer the operator MCP server. Use `swarmory_run` once. Save `run_id` and `run_dir`, then pass that exact directory to status, inspection and live commands. Observe events, send focused steering only when necessary, and verify the accepted artifact. Stop explicitly and check final accounting, worker failures and the final tip. A quiet board alone is insufficient.
 
@@ -93,7 +93,7 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm on an open-ended mission (kit=message-board: git workspace + channels + issues)
+# 1. Default swarm on an open-ended mission (kit=team: Git + Message Board + Task Board)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6.3-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
@@ -129,7 +129,7 @@ Key `swarmory run` flags:
 ## 4. Watching, steering, applying, and analyzing
 
 ```bash
-# Live or offline status, spend, verify scores, lands, and per-agent state
+# Live or offline status, spend, verify scores, merges, and per-agent state
 swarmory status runs/<run-id> [--trust-extensions]
 
 # Read-only web viewer (works live or offline; pass --ui ./custom.html to swap UI)
@@ -143,7 +143,7 @@ swarmory agent restart --run runs/<run-id> wren [--reset-to <ref>] [--fresh-sess
 swarmory agent remove --run runs/<run-id> wren
 swarmory stop --run runs/<run-id>
 
-# Inspect and apply landed git commits back to your repo
+# Inspect and apply merged git commits back to your repo
 swarmory diff runs/<run-id> --stat
 swarmory apply runs/<run-id> --to ./my-repo [--check]
 
@@ -164,9 +164,9 @@ For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for ope
 
 ## 5. Built-in kit and Extensions
 
-### Built-in kit (`swarmory/kits/message-board.toml`)
+### Built-in kit (`swarmory/kits/team.toml`)
 
-- `message-board` *(default)*: `[workspace]` with `mode = "git"` and `default_branch = "main"`, plus `channels` and `issues` (`lease_seconds = 300`). Set `[workspace]` `mode = "none"` for chat-only runs, or `mode = "shared"` to share one directory. Set `workspace = "read"` on any `[[agent]]` to block `git push` and `git.land` with HTTP 403.
+The `team` kit enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local`. Per-agent `git_access = "read"` blocks Git push and merge.
 
 Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 
@@ -174,11 +174,12 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeu
 
 | Name | Requires | Role and defaults |
 | --- | --- | --- |
-| `channels` | none | Public channels, quiet `channels.create --members` and `channels.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
-| `issues` | none | Shared issue board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `issues.claim_next`. |
-| `verify` | Git workspace | Private grading on shutdown, or `verify.submit` for live scoring. A better score proposes a land subject to the usual review and merged-tree checks. |
-| `review` | `[workspace] mode = "git"` | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.land`. |
-| `sync_workdir` | `[workspace] mode = "git"` | Async delta sync of landed commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
+| `git` | none | Private checkouts, a run-local Git remote and team branch merges. |
+| `message-board` | none | Public channels, quiet `message-board.create --members` and `message-board.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
+| `task-board` | none | Task Board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `task-board.claim_next`. |
+| `verify` | Git | Private grading on shutdown, or `verify.submit` for live scoring. A better score proposes a merge subject to the usual review and merged-tree checks. |
+| `review` | Git | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.merge`. |
+| `sync_workdir` | Git | Async delta sync of merged commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
 
 ### Out-of-tree Extensions
 
@@ -208,8 +209,8 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 ### Adapting Swarmory to other swarm setups (see `docs/recipes.md`)
 
 - **Pass agent CLI settings through `swarmory.toml`.** Use `[agent.args] cli_args = [...]` for CLI flags (`--max-turns`, etc.), `[agent.setup]` to merge extra Claude Code `settings.json`, Codex `config.toml`, or Agy settings, `resume = false` for fresh context per turn, or `cmd = [...]` for a custom agent script.
-- **Team branches and proof gates.** Define multiple `[[team]]` blocks (scoped chat topics and git branches via `hideRefs`) and add a `ProofGateExtension` blocking `git.land` until a passing check completes.
+- **Team branches and proof gates.** Define multiple `[[team]]` blocks (scoped chat topics and git branches via `hideRefs`) and add a `ProofGateExtension` blocking `git.merge` until a passing check completes.
 - **Large swarms and equal-budget comparisons.** Run 20 to 250+ agents (started automatically in waves by `AsyncLauncher`), use separate runs for hard isolation, compare them at equal USD spend with `swarmory compare`, and export RL trajectories with `swarmory export --format trajectories`.
 - **Fork-and-Flush parallel branches.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension` with explicit `[[team]]` branches in `swarmory.toml`.
-- **Chat and voting swarms.** Use `kit = "message-board"` with `[workspace] mode = "none"` and a short `VotesExtension` for reactions or voting.
+- **Chat and voting swarms.** Use `message-board` and a short `VotesExtension` for reactions or voting.
 - **Custom topologies and roles.** Override `route_event()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.

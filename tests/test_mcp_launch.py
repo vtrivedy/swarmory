@@ -126,10 +126,10 @@ def test_cli_and_mcp_share_keys_and_respect_explicit_targets(tmp_path, monkeypat
                 timeout=10, text=True))
 
         add = {"run": run, "action": "add", "name": "reader", "harness": "mock", "model": "mock",
-               "workspace": "read", "actions": ["issues.claim_next"], "role": "Reviewer", "key": "add-reader"}
+               "git_access": "read", "actions": ["task-board.claim_next"], "role": "Reviewer", "key": "add-reader"}
         one = server.call_tool("swarmory_agent", add)
         assert one["seq"] == cli("agent", "add", "reader", "--harness", "mock", "--model", "mock",
-                                 "--role", "Reviewer", "--workspace", "read", "--actions", "issues.claim_next",
+                                 "--role", "Reviewer", "--git-access", "read", "--actions", "task-board.claim_next",
                                  "--key", "add-reader")["seq"]
         restart = cli("agent", "restart", "reader", "--key", "twice")
         retry = server.call_tool("swarmory_agent", {"run": run, "action": "restart", "name": "reader", "key": "twice"})

@@ -113,7 +113,10 @@ class ServerRuntime:
         return ev
 
     async def start_extensions(self) -> None:
-        for service in (self.rt.workspace, *self.rt.exts.list):
+        loop = asyncio.get_running_loop()
+        self.hub.bind_loop(loop)
+        self.rt.bind_service_loop(loop, self)
+        for service in self.rt.exts.list:
             if fn := getattr(service, "on_start", None):
                 await fn(self)
             self._services.append(service)
@@ -137,16 +140,11 @@ class ServerRuntime:
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
     sections: dict[str, Any] = {}
     formatted: dict[str, str] = {}
-    if (ws := getattr(rt, "workspace", None)) is not None and getattr(ws, "mode", "none") == "git":
-        if snap := ws.read_state({"compact": True}, view):
-            sections["git"] = snap
-            if line := ws.format_overview(snap, view):
-                formatted["git"] = str(line)
-    for ext in rt.exts.list:
+    for name, ext in rt.exts.by_name.items():
         if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view)):
-            sections[ext.name] = snap
+            sections[name] = snap
             if (fmt := getattr(ext, "format_overview", None)) and (line := fmt(snap, view)):
-                formatted[ext.name] = str(line)
+                formatted[name] = str(line)
     return {
         "tick": view.tick,
         "last_seq": view.last_seq,
@@ -179,9 +177,6 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        loop = asyncio.get_running_loop()
-        srt.hub.bind_loop(loop)
-        runtime.bind_service_loop(loop, srt)
         ttask = None
         try:
             try:
@@ -251,23 +246,25 @@ def create_app(
     async def handle_state_ext(req: Request) -> Response:
         ai = srt.auth_view(req)
         name = req.path_params["ext"]
-        ext = runtime.state_target(name)
+        ext = runtime.ext(name)
         if ext is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
-        view = runtime.view(viewer_agent=ai["name"] if ai else None)
-        if fn := getattr(ext, "async_read_state", None):
-            return JSONResponse(await fn(dict(req.query_params), view))
-        return JSONResponse(ext.read_state(dict(req.query_params), view) if hasattr(ext, "read_state") else {})
+        with runtime.lock:
+            view = runtime.view(viewer_agent=ai["name"] if ai else None)
+            if not (fn := getattr(ext, "async_read_state", None)):
+                return JSONResponse(ext.read_state(dict(req.query_params), view) if hasattr(ext, "read_state") else {})
+        return JSONResponse(await fn(dict(req.query_params), view))
 
     async def handle_guide(req: Request) -> Response:
         from swarmory.guide import generate_guide
         ai = srt.auth_agent(req)
-        v = runtime.view(viewer_agent=ai["name"])
-        vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
-        text = generate_guide(
-            ai, extensions=runtime.exts.list, workspace=runtime.workspace,
-            actions=runtime.exts.actions, design=runtime.config, agents=vis_agents, view=v,
-        )
+        with runtime.lock:
+            v = runtime.view(viewer_agent=ai["name"])
+            vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
+            text = generate_guide(
+                ai, extensions=runtime.exts.list,
+                design=runtime.config, agents=vis_agents, view=v,
+            )
         return Response(content=text, media_type="text/markdown; charset=utf-8")
 
     async def handle_schemas(req: Request) -> Response:
@@ -312,7 +309,8 @@ def create_app(
 
     async def handle_state_overview(req: Request) -> Response:
         ai = srt.auth_view(req)
-        return JSONResponse(build_overview(runtime, runtime.view(viewer_agent=ai["name"] if ai else None)))
+        with runtime.lock:
+            return JSONResponse(build_overview(runtime, runtime.view(viewer_agent=ai["name"] if ai else None)))
 
     routes: list[Route] = [
         *viewer_routes(srt.viewer),
@@ -334,8 +332,6 @@ def create_app(
         Route("/internal/charge", _proxy_call(runtime.internal_charge), methods=["POST"]),
         Route("/internal/pause", _proxy_call(runtime.internal_pause), methods=["POST"]),
     ]
-    if (ws := getattr(runtime, "workspace", None)) is not None and (fn := getattr(ws, "http_routes", None)):
-        routes.extend(fn(srt) or ())
     for ext in runtime.exts.list:
         if fn := getattr(ext, "http_routes", None):
             routes.extend(fn(srt) or ())

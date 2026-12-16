@@ -104,9 +104,7 @@ def parse_field(val: Any, spec: tuple[Any, ...], agents: set[str], max_str_bytes
 
 def parse_act(
     raw: bytes,
-    agent: str,
     team: str,
-    agent_actions: Any,
     actions: dict[str, dict[str, tuple[Any, ...]]],
     agents: set[str],
     audiences: set[str],
@@ -134,8 +132,6 @@ def parse_act(
         raise Refusal("reserved_namespace", f"{action} is reserved to core", 403)
     if action not in actions:
         raise Refusal("unknown_action", f"unknown action {action}")
-    if agent_actions is not None and action not in agent_actions:
-        raise Refusal("unauthorized_action", f"agent {agent} may not call {action}", 403)
 
     to = req.get("to")
     on = req.get("on")

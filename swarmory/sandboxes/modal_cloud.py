@@ -139,6 +139,7 @@ async def run_coordinator_main() -> None:
     import uvicorn
     from swarmory.core import Runtime
     from swarmory.launcher import AsyncLauncher, bind_roster_validation
+    from swarmory.config import has_git
     from swarmory.registry import load_extensions
     from swarmory.sandboxes.harbor import HarborSandbox, bootstrap_task_seed
     from swarmory.server import create_app
@@ -153,11 +154,11 @@ async def run_coordinator_main() -> None:
     config.setdefault("sandbox_kind", "modal")
     seed_boot_dir: Path | None = None
     try:
-        if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and (config.get("workspace") or {}).get("mode") == "git":
+        if config.get("task_dir") and not config.get("seed_path") and not config.get("seed_bundle_path") and not (work_run / "store.git").exists() and has_git(config):
             boot = await bootstrap_task_seed(Path(config["task_dir"]), seed_boot_dir := work_run / ".seed-boot", sandbox_kind="modal")
             for k in ("bundle_path", "seed_path"):
                 if boot.get(k): config["seed_bundle_path" if k == "bundle_path" else "seed_path"] = str(boot[k]); break
-        exts, _ = load_extensions(config.get("extension") or [], base_dir=work_run)
+        exts, _ = load_extensions(config.get("extension", []), base_dir=work_run)
         rt = Runtime(work_run, config, {k: os.environ[ev] for k, ev in (("secret", "SWARMORY_SECRET"), ("op", "SWARMORY_OP_TOKEN"), ("view", "SWARMORY_VIEW_TOKEN"), ("proxy", "SWARMORY_PROXY_AUTH"))}, extensions=exts)
         bind_roster_validation(rt, sandbox_kind="modal", env=os.environ,
                                proxy_routes=json.loads(os.environ.get("SWARMORY_PROXY_ROUTES", "{}")))

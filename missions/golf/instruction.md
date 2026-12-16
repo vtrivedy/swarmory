@@ -18,4 +18,4 @@ Shrink `/app/solution.py` to as few bytes as possible while keeping all three fu
 
 Run `sh try.sh` to execute the visible smoke cases and print `SCORE <bytes>`.
 
-In a Swarmory run, commit and push your changes, then run `swarmory act verify.submit`. The verifier grades each submission against the hidden suite, which tests all 3,999 Roman numerals, up to 1,000 primes, and FizzBuzz up to 300. Each passing submission with a lower byte count than the current best lands on the team branch.
+In a Swarmory run, commit and push your changes, then run `swarmory act verify.submit`. The verifier grades each submission against the hidden suite, which tests all 3,999 Roman numerals, up to 1,000 primes, and FizzBuzz up to 300. The verifier requests a merge into the team branch when a submission passes and beats the best byte count.

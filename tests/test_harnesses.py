@@ -220,19 +220,19 @@ def test_cursor_store_flock_concurrent_threads_and_processes(tmp_path: Path):
 
 
 def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Path):
-    rt = Runtime(tmp_path / "server", {"run_id": "chat-run", "agents": [{"name": "alice", "team": "t1", "model": "mock/chat", "harness": "mock"}], "budget": {"usd": 5.0}}, SECRETS, extensions=[BUILTIN_EXTENSIONS["channels"](), BUILTIN_EXTENSIONS["issues"]()])
+    rt = Runtime(tmp_path / "server", {"run_id": "chat-run", "agents": [{"name": "alice", "team": "t1", "model": "mock/chat", "harness": "mock"}], "budget": {"usd": 5.0}}, SECRETS, extensions=[BUILTIN_EXTENSIONS["message-board"](), BUILTIN_EXTENSIONS["task-board"]()])
     (tmp_path / "server" / "instruction.md").write_text("# Mission\nBuild parser.\n", encoding="utf-8")
     rt.op({"action": "steer", "key": "k-start", "text": "Start discussing."})
 
     with _LiveServer(rt) as srv:
         agent_dir = tmp_path / "agent-alice"
-        script = [{"say": "hello", "sleep": 0.12, "act": {"action": "channels.send", "body": {"channel": "general", "text": "hi team"}, "key": "c1"}, "tokens": {"input": 120, "output": 30}}, {"say": "t2", "tokens": {"input": 50, "output": 10}}]
-        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("alice"), "SWARMORY_AGENT": "alice", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "none", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15), "SWARMORY_MOCK_SCRIPT": json.dumps(script)}
+        script = [{"say": "hello", "sleep": 0.12, "act": {"action": "message-board.send", "body": {"channel": "general", "text": "hi team"}, "key": "c1"}, "tokens": {"input": 120, "output": 30}}, {"say": "t2", "tokens": {"input": 50, "output": 10}}]
+        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("alice"), "SWARMORY_AGENT": "alice", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "0", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15), "SWARMORY_MOCK_SCRIPT": json.dumps(script)}
         t = threading.Thread(target=AgentWorker(env=env, heartbeat_interval=0.1, trace_flush_interval=0.05).live, daemon=True)
         t.start()
         deadline, sent_ev = time.monotonic() + 8.0, None
         while time.monotonic() < deadline and sent_ev is None:
-            sent_ev = next((ev for ev in rt.log.iter_events() if ev.kind == "a.channels.send" and ev.by == "alice"), None)
+            sent_ev = next((ev for ev in rt.log.iter_events() if ev.kind == "a.message-board.send" and ev.by == "alice"), None)
             if sent_ev is None:
                 time.sleep(0.05)
         assert sent_ev is not None and sent_ev.meta.get("seen_cursor", 0) >= 1 and sent_ev.meta.get("turn") == 1 and rt.heartbeats.get("alice") is not None
@@ -245,9 +245,9 @@ def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Pat
 
     wc = _FakeClient([
         {"status": "ok", "events": []},
-        {"status": "ok", "wake": True, "events": [{"seq": 2, "by": "ada", "kind": "a.channels.send", "body": {"channel": "general", "text": "self post"}}]},
-        {"status": "ok", "wake": False, "events": [{"seq": 3, "by": "grace", "kind": "a.channels.send", "body": {"channel": "general", "text": "quiet fyi"}}]},
-        {"status": "ok", "wake": True, "events": [{"seq": 4, "by": "grace", "to": "ada", "kind": "a.channels.send", "body": {"channel": "general", "text": "direct ping"}}]},
+        {"status": "ok", "wake": True, "events": [{"seq": 2, "by": "ada", "kind": "a.message-board.send", "body": {"channel": "general", "text": "self post"}}]},
+        {"status": "ok", "wake": False, "events": [{"seq": 3, "by": "grace", "kind": "a.message-board.send", "body": {"channel": "general", "text": "quiet fyi"}}]},
+        {"status": "ok", "wake": True, "events": [{"seq": 4, "by": "grace", "to": "ada", "kind": "a.message-board.send", "body": {"channel": "general", "text": "direct ping"}}]},
         {"status": "ended"},
     ])
     wdir = tmp_path / "agent-wake"
@@ -261,15 +261,15 @@ def test_worker_git_free_chat_traces_heartbeats_and_zero_cost_idle(tmp_path: Pat
 
 
 def test_worker_git_seed_clone_and_fallback_no_token_leak(tmp_path: Path):
-    from swarmory.workspace import Workspace
-    from swarmory.workspace_client import REBASE_WARNING, git_in_progress
+    from swarmory.extensions.git import Git
+    from swarmory.git_client import REBASE_WARNING, git_in_progress
 
     seed_src = _init_git_seed(tmp_path, {"README.md": "hello seed\n"})
-    rt = Runtime(tmp_path / "server", {"run_id": "git-run", "agents": [{"name": "dev1", "team": "t1", "model": "mock/code", "harness": "mock"}]}, SECRETS, workspace=Workspace(seed_path=str(seed_src)))
+    rt = Runtime(tmp_path / "server", {"run_id": "git-run", "agents": [{"name": "dev1", "team": "t1", "model": "mock/code", "harness": "mock"}]}, SECRETS, extensions=[Git(seed_path=str(seed_src))])
     with _LiveServer(rt) as srv:
         agent_dir = tmp_path / "agent-dev1"
-        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("dev1"), "SWARMORY_AGENT": "dev1", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "git", "SWARMORY_DIR": str(agent_dir)}
-        assert AgentWorker(env=env).setup_workspace() == ""
+        env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("dev1"), "SWARMORY_AGENT": "dev1", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "1", "SWARMORY_DIR": str(agent_dir)}
+        assert AgentWorker(env=env).setup_workdir() == ""
         assert not (agent_dir / "seed.bundle").exists() and (agent_dir / "work" / "README.md").read_text() == "hello seed\n"
         assert (agent_dir / ".agent_token").read_text(encoding="utf-8").strip() == rt.agent_token("dev1")
         assert subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=agent_dir / "work", text=True).strip() == f"{srv.url}/git"
@@ -277,12 +277,12 @@ def test_worker_git_seed_clone_and_fallback_no_token_leak(tmp_path: Path):
         (agent_dir / "work" / ".git" / "MERGE_HEAD").write_text("deadbeef\n", encoding="utf-8")
         assert git_in_progress(agent_dir / "work") is True and "rebase or merge" in REBASE_WARNING
 
-        # Non-git workspace modes ("shared" / "none") skip git cloning completely.
+        # An explicit workdir does not imply a Git checkout.
         shared_dir = tmp_path / "shared-dir"
         shared_dir.mkdir()
         (shared_dir / "note.txt").write_text("shared\n", encoding="utf-8")
-        sh_w = AgentWorker(env={**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("dev1"), "SWARMORY_AGENT": "dev1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "shared", "SWARMORY_DIR": str(tmp_path / "sh-agent"), "SWARMORY_WORKDIR": str(shared_dir)})
-        assert sh_w.workspace_mode == "shared" and sh_w.has_git is False and sh_w.setup_workspace() == ""
+        sh_w = AgentWorker(env={**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("dev1"), "SWARMORY_AGENT": "dev1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "0", "SWARMORY_DIR": str(tmp_path / "sh-agent"), "SWARMORY_WORKDIR": str(shared_dir)})
+        assert sh_w.has_git is False and sh_w.setup_workdir() == ""
         assert not (shared_dir / ".git").exists() and (shared_dir / "note.txt").read_text() == "shared\n"
 
     bare = tmp_path / "remote.git"
@@ -298,8 +298,8 @@ def test_worker_git_seed_clone_and_fallback_no_token_leak(tmp_path: Path):
             return str(bare)
 
     fb_dir = tmp_path / "agent-fb"
-    fb_w = AgentWorker(env={**os.environ, "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "git", "SWARMORY_DIR": str(fb_dir), "SWARMORY_AGENT": "ada"}, client=_FallbackClient())  # type: ignore[arg-type]
-    assert fb_w.setup_workspace() == "" and fb_w.setup_workspace() == "" and (fb_dir / "work" / "README.md").read_text() == "hello seed\n"
+    fb_w = AgentWorker(env={**os.environ, "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "1", "SWARMORY_DIR": str(fb_dir), "SWARMORY_AGENT": "ada"}, client=_FallbackClient())  # type: ignore[arg-type]
+    assert fb_w.setup_workdir() == "" and fb_w.setup_workdir() == "" and (fb_dir / "work" / "README.md").read_text() == "hello seed\n"
     git_cfg = (fb_dir / "work" / ".git" / "config").read_text()
     assert "SUPER_SECRET_BEARER_TOKEN" not in git_cfg and "extraHeader" not in git_cfg and "!swarmory git-credential" in git_cfg
 
@@ -308,10 +308,10 @@ def test_worker_smart_resume_outage_pause_401_and_budget_402(tmp_path: Path):
     rt = Runtime(tmp_path / "server", {"run_id": "res", "agents": [{"name": "bob", "team": "t1", "model": "mock/t", "harness": "mock"}], "budget": {"usd": 5.0}}, SECRETS)
     with _LiveServer(rt) as srv:
         agent_dir = tmp_path / "agent-bob"
-        base_env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("bob"), "SWARMORY_AGENT": "bob", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_WORKSPACE_MODE": "none", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15)}
+        base_env = {**os.environ, "SWARMORY_SERVER_URL": srv.url, "SWARMORY_TOKEN": rt.agent_token("bob"), "SWARMORY_AGENT": "bob", "SWARMORY_TEAM": "t1", "SWARMORY_HARNESS": "mock", "SWARMORY_HAS_GIT": "0", "SWARMORY_DIR": str(agent_dir), "SWARMORY_DEADLINE": str(time.time() + 15)}
 
         w1 = AgentWorker(env={**base_env, "SWARMORY_MOCK_SCRIPT": json.dumps({"exit": 1, "stderr": "fatal boot panic", "tokens": {}})}, trace_flush_interval=0.05)
-        w1.setup_workspace()
+        w1.setup_workdir()
         code, _, _, tail = w1.run_session(1, "p1")
         assert code == 1 and "fatal boot panic" in tail and w1.started() is False
 
@@ -401,8 +401,8 @@ def test_s2_skills_linking_discovery_and_overview_formatting(tmp_path: Path):
 
     overview = format_overview({
         "tick": 3, "last_seq": 12, "agents": ["ada", "grace"],
-        "formatted": {"issues": "issues: 1 ready, 0 claimed, 0 blocked, 0 closed", "channels": "channels: #general (2 msgs)"},
-        "sections": {"issues": {"counts": {"total": 1}}, "channels": {"channels": {"general": {"total_messages": 2}}}, "custom": {"score": 0.9}},
+        "formatted": {"task-board": "issues: 1 ready, 0 claimed, 0 blocked, 0 closed", "message-board": "channels: #general (2 msgs)"},
+        "sections": {"task-board": {"counts": {"total": 1}}, "message-board": {"channels": {"general": {"total_messages": 2}}}, "custom": {"score": 0.9}},
     })
     assert "issues: 1 ready" in overview and "channels: #general (2 msgs)" in overview and '"score": 0.9' in overview
 
@@ -418,36 +418,44 @@ def test_s2_skills_linking_discovery_and_overview_formatting(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_generate_guide_extensions_and_http(tmp_path: Path):
     from swarmory.registry import load_extension
-    from swarmory.workspace import Workspace
+    from swarmory.extensions.git import Git
     repo_root = Path(__file__).resolve().parents[1]
-    channels, issues = (BUILTIN_EXTENSIONS[k]() for k in ("channels", "issues"))
-    ws_git = Workspace(mode="git")
+    channels, issues = (BUILTIN_EXTENSIONS[k]() for k in ("message-board", "task-board"))
+    ws_git = Git()
     ui_ext, _ = load_extension({"use": f"{repo_root / 'examples' / 'extensions' / 'ui.py'}:UIExtension"})
     compute, _ = load_extension({"use": f"{repo_root / 'examples' / 'extensions' / 'compute.py'}:ComputeExtension"})
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
-    chat_guide = generate_guide(agent, extensions=[channels, issues], workspace=Workspace(mode="none"), actions={**channels.actions, "score.submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}, agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("## Git", "git.land", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`"))
+    from swarmory.core import BaseExtension
+
+    class Score(BaseExtension):
+        name = "score"
+        actions = {"submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}
+
+    chat_guide = generate_guide(agent, extensions=[channels, issues, Score()], agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
+    assert all(x not in chat_guide for x in ("## Git", "git.merge", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`"))
     assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "No private DMs", "swarmory_read", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
-    dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["channels"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
+    dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["message-board"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
     assert "top-level `to`" in dm_guide
 
     multi = generate_guide(
-        agent, extensions=[channels, ui_ext, compute], workspace=ws_git,
+        agent, extensions=[ws_git, channels, ui_ext, compute],
         agents=[agent, {"name": "grace", "team": "alpha"}, {"name": "other-team-agent", "team": "beta"}],
     )
     assert "- Team: `alpha`" in multi and "other-team-agent" not in multi
-    assert all(x in multi for x in ("refs/agents/researcher-1/head", "`git.land` commit?, branch?, message?", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute"))
+    assert all(x in multi for x in ("refs/agents/researcher-1/head", "`git.merge` commit?, branch?, message?", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute"))
 
-    ro_guide = generate_guide({**agent, "workspace": "read"}, extensions=[channels], workspace=ws_git)
-    assert "read-only workspace access" in ro_guide and "git push origin" not in ro_guide and "git.land" not in ro_guide
-    scoped = generate_guide({**agent, "workspace": "read", "actions": ["channels.send"]},
-                            extensions=[channels, issues], workspace=ws_git)
-    assert "`channels.send` channel?, text, thread_id?" in scoped
-    assert all(x not in scoped for x in ("issues.claim", "channels.invite", "git.land", "git push origin"))
+    observer = generate_guide({**agent, "actions": ["ui.fact"]}, extensions=[ui_ext, compute])
+    assert "ui.fact" in observer and "ui.publish" not in observer and "compute.resize" not in observer
+    ro_guide = generate_guide({**agent, "git_access": "read"}, extensions=[ws_git, channels])
+    assert "read-only Git access" in ro_guide and "git push origin" not in ro_guide and "git.merge" not in ro_guide
+    scoped = generate_guide({**agent, "git_access": "read", "actions": ["message-board.send"]},
+                            extensions=[ws_git, channels, issues])
+    assert "`message-board.send` channel?, text, thread_id?" in scoped
+    assert all(x not in scoped for x in ("task-board.claim", "message-board.invite", "git.merge", "git push origin"))
     assert "swarmory_act" in scoped and "swarmory_inbox" in scoped
-    sh_guide = generate_guide(agent, extensions=[channels], workspace=Workspace(mode="shared"))
-    assert "## Shared Workspace" in sh_guide and "git.land" not in sh_guide
+    sh_guide = generate_guide(agent, design={"sandbox": {"shared_workdir": True}}, extensions=[channels])
+    assert "## Shared directory" in sh_guide and "git.merge" not in sh_guide
 
     rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}]}, SECRETS, extensions=[channels, ui_ext, compute])
     app = create_app(rt)
@@ -457,9 +465,9 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
                 ga = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('alice')}"})).text
                 gb = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('bob')}"})).text
                 assert "ui.publish" in ga and "ui.fact" in ga and "compute.resize" in ga
-                assert "git.land" not in gb and "## Git" not in gb
+                assert "git.merge" not in gb and "## Git" not in gb
                 schemas = (await client.get("/schemas", headers={"Authorization": f"Bearer {rt.agent_token('alice')}"})).json()
-                assert "channels.send" in schemas and "ui.publish" in schemas and "compute.resize" in schemas
+                assert "message-board.send" in schemas and "ui.publish" in schemas and "compute.resize" in schemas
     finally:
         rt.close()
 
@@ -468,7 +476,7 @@ def test_agent_name_reservation_and_unique_generation():
     assert len(NAMES) >= 80 and len(set(NAMES)) == len(NAMES) and not (set(NAMES) & RESERVED_AGENT_NAMES) and all(AGENT_NAME_RE.match(n) for n in NAMES)
     big = pick_agent_names(len(NAMES) + 12, seed=42)
     assert len(big) == len(NAMES) + 12 and len(set(big)) == len(big) and all(n.endswith("-2") for n in big[len(NAMES):])
-    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit = "message-board", seed=7)["agent"]]
+    names = [a["name"] for a in parse_agents_spec("claude-code:claude-sonnet-4-6=2,codex:gpt-5.4-mini=2", kit = "team", seed=7)["agent"]]
     assert len(names) == 4 and len(set(names)) == 4 and all(n in NAMES for n in names)
     assert [a["name"] for a in expand_agents({"agent": [{"name": "lead", "harness": "claude-code"}, {"name": "coder", "count": 2}]})] == ["lead", "coder-1", "coder-2"]
     for bad in (*sorted(RESERVED_AGENT_NAMES), "ALL", "Channel", "Operator"):
@@ -477,14 +485,14 @@ def test_agent_name_reservation_and_unique_generation():
 
 
 def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Path):
-    from swarmory.workspace import Workspace
+    from swarmory.extensions.git import Git
     seed_src = _init_git_seed(tmp_path, {"app.py": "VAL = 1\n"})
-    ws = Workspace(seed_path=str(seed_src))
+    ws = Git(seed_path=str(seed_src))
     rt = Runtime(
         tmp_path / "server",
         {"run_id": "inplace-run", "agents": [{"name": "dev1", "team": "default", "model": "mock/code", "harness": "mock"}]},
         SECRETS,
-        workspace=ws,
+        extensions=[ws],
     )
     (tmp_path / "server" / "instruction.md").write_text("# Task\nUpdate app.py.\n", encoding="utf-8")
     with _LiveServer(rt) as srv:
@@ -504,12 +512,12 @@ def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Pat
             "SWARMORY_TEAM": "default",
             "SWARMORY_BRANCH": "main",
             "SWARMORY_HARNESS": "mock",
-            "SWARMORY_WORKSPACE_MODE": "git",
+            "SWARMORY_HAS_GIT": "1",
             "SWARMORY_DIR": str(agent_dir),
             "SWARMORY_WORKDIR": str(workdir),
         }
         worker = AgentWorker(env=env)
-        assert worker.setup_workspace() == ""
+        assert worker.setup_workdir() == ""
         clean_env = worker._subproc_env(clean=True)
         git_env = worker._subproc_env(clean=False)
         assert "SWARMORY_TOKEN" not in clean_env and clean_env.get("SWARMORY_TOKEN_FILE") == str(agent_dir / ".agent_token")
@@ -523,7 +531,7 @@ def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Pat
         # Agent creates a stray untracked file and modifies app.py; reset_to runs git clean -fd
         (workdir / "scratch.tmp").write_text("temp\n", encoding="utf-8")
         (workdir / "app.py").write_text("VAL = 999\n", encoding="utf-8")
-        assert AgentWorker(env={**env, "SWARMORY_RESET_TO": seed_sha}).setup_workspace() == ""
+        assert AgentWorker(env={**env, "SWARMORY_RESET_TO": seed_sha}).setup_workdir() == ""
         assert (workdir / "app.py").read_text(encoding="utf-8") == "VAL = 1\n"
         assert not (workdir / "scratch.tmp").exists()
         assert (workdir / ".venv" / "bin" / "python").is_file()

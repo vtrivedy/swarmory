@@ -391,7 +391,7 @@ button.drow:hover { background: var(--hover); }
 #track .tb, #track .tf { position: absolute; left: 0; right: 0; top: 12px; height: 4px; border-radius: 2px; background: var(--line); pointer-events: none; }
 #track .tf { right: auto; background: var(--accent); }
 #track .mk { position: absolute; top: 7px; width: 4px; height: 14px; border-radius: 2px; pointer-events: none; transform: translateX(-2px); }
-#track .mk.land { background: var(--done); }
+#track .mk.merge { background: var(--done); }
 #track .mk.conf { background: var(--canceled); }
 #track .mk.priv { background: var(--priv); top: 10px; height: 8px; }
 #thumb { position: absolute; top: 7px; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); border: 2px solid var(--bg); box-shadow: 0 1px 4px rgba(0,0,0,.3); transform: translateX(-7px); pointer-events: none; }
@@ -472,8 +472,8 @@ button.drow:hover { background: var(--hover); }
     <div class="sm-bar">
       <div class="seg" id="searchScopePills">
         <button class="on" data-sscope="all">All</button>
-        <button data-sscope="messages">Messages</button>
-        <button data-sscope="issues">Issues</button>
+        <button data-sscope="messages">Message Board</button>
+        <button data-sscope="issues">Task Board</button>
         <button data-sscope="commits">Commits</button>
         <button data-sscope="traces">Traces</button>
       </div>
@@ -688,7 +688,7 @@ button.drow:hover { background: var(--hover); }
 
   /* ---------- model projection at cursorTs + teamFilter ---------- */
   function isPrivateMsg(ev, agentSet) {
-    if (ev.kind !== "a.channels.send") return false;
+    if (ev.kind !== "a.message-board.send") return false;
     return !!(ev.to && ev.to !== "all" && ev.to !== ev.team && agentSet.has(ev.to));
   }
   function dmKey(a, b) { return [a, b].sort().join("\u2194"); }
@@ -725,7 +725,7 @@ button.drow:hover { background: var(--hover); }
           name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
           state: a.state || "waiting", turn: Number(a.turn || 0), usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
           pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
-          pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+          pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
           activeSpans: [], markers: [], lastTs: 0,
         });
       }
@@ -741,7 +741,7 @@ button.drow:hover { background: var(--hover); }
               name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
               state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
               pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
-              pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+              pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
               activeSpans: [], markers: [], lastTs: 0,
             });
           }
@@ -754,7 +754,7 @@ button.drow:hover { background: var(--hover); }
             name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
             state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
             pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
-            pushes: 0, lands: 0, conflicts: 0, refusals: 0,
+            pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
             activeSpans: [], markers: [], lastTs: 0,
           });
         }
@@ -776,7 +776,6 @@ button.drow:hover { background: var(--hover); }
     const threads = new Map(); // thread_id -> { id, channel, messages: [] }
     const allMessages = [];
     const issues = new Map();
-    const issueCounters = new Map();
     const issueIds = new Set();
     const knownShas = new Set();
     if (S.commitsData && Array.isArray(S.commitsData.commits)) {
@@ -796,9 +795,9 @@ button.drow:hover { background: var(--hover); }
     };
     const issueHistory = []; // { ts, open, claimed, blocked, closed }
     const spendPoints = []; // { ts, totalUsd, agent, agentUsd }
-    const lands = [];
+    const merges = [];
     const pushes = [];
-    const conflicts = [];
+    const failedMerges = [];
     const refusals = [];
     const feedEvents = []; // events <= cut matching teamFilter
     const commMatrix = { all: new Map(), public: new Map(), private: new Map() };
@@ -921,18 +920,18 @@ button.drow:hover { background: var(--hover); }
           agentsMap.get(agent).refusals++;
           agentsMap.get(agent).markers.push({ ts: ev.ts, type: "err", label: `${b.action}: ${b.kind}` });
         }
-      } else if (ev.kind === "a.channels.create") {
+      } else if (ev.kind === "a.message-board.create") {
         const cname = b.name || "channel";
         if (!channels.has(cname)) channels.set(cname, { name: cname, about: b.about || "", messages: [], members: new Set() });
         if (allAgentSet.has(ev.by)) channels.get(cname).members.add(ev.by);
         for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(cname).members.add(m); }
-      } else if (ev.kind === "a.channels.invite" && b.channel && channels.has(b.channel)) {
+      } else if (ev.kind === "a.message-board.invite" && b.channel && channels.has(b.channel)) {
         for (const m of (b.members || [])) { if (allAgentSet.has(m)) channels.get(b.channel).members.add(m); }
-      } else if (ev.kind === "a.channels.join" && b.channel && channels.has(b.channel)) {
+      } else if (ev.kind === "a.message-board.join" && b.channel && channels.has(b.channel)) {
         if (allAgentSet.has(ev.by)) channels.get(b.channel).members.add(ev.by);
-      } else if (ev.kind === "a.channels.leave" && b.channel && channels.has(b.channel)) {
+      } else if (ev.kind === "a.message-board.leave" && b.channel && channels.has(b.channel)) {
         channels.get(b.channel).members.delete(ev.by);
-      } else if (ev.kind === "a.channels.send") {
+      } else if (ev.kind === "a.message-board.send") {
         const cname = b.channel || "general";
         const text = b.text || "";
         const tid = b.thread_id || null;
@@ -986,11 +985,8 @@ button.drow:hover { background: var(--hover); }
           if (!threads.has(tid)) threads.set(tid, { id: tid, channel: cname, messages: [] });
           threads.get(tid).messages.push(msg);
         }
-      } else if (ev.kind === "a.issues.open") {
-        const tKey = evTeam || "_global";
-        const nextNum = (issueCounters.get(tKey) || 0) + 1;
-        issueCounters.set(tKey, nextNum);
-        const iid = "i" + nextNum;
+      } else if (ev.kind === "a.task-board.open") {
+        const iid = ev.result.id;
         const key = issKey(evTeam, iid);
         issueIds.add(iid);
         const iss = {
@@ -1002,26 +998,18 @@ button.drow:hover { background: var(--hover); }
         issues.set(key, iss);
         if (agentsMap.has(ev.by)) { agentsMap.get(ev.by).issuesOpened++; touchActive(ev.by, ev.ts, 2); }
         snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.claim" && b.id) {
-        const iss = findIssue(evTeam, b.id);
+      } else if (ev.kind === "a.task-board.claim" || ev.kind === "a.task-board.claim_next") {
+        const { id, assignee } = ev.result;
+        const iss = findIssue(evTeam, id);
         if (iss) {
           if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-          iss.assignee = ev.by;
-          iss.spans.push({ state: "doing", by: ev.by, start: ev.ts, end: null });
-          if (agentsMap.has(ev.by)) { agentsMap.get(ev.by).issuesClaimed++; touchActive(ev.by, ev.ts, 2); }
+          iss.assignee = assignee;
+          iss.spans.push({ state: "doing", by: assignee, start: ev.ts, end: null });
+          if (agentsMap.has(assignee)) { agentsMap.get(assignee).issuesClaimed++; touchActive(assignee, ev.ts, 2); }
           snapshotBoardCounts(ev.ts);
         }
-      } else if (ev.kind === "issues.claimed" && b.id) {
-        const iss = findIssue(evTeam, b.id);
-        if (iss) {
-          if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
-          iss.assignee = b.assignee || ev.to;
-          iss.spans.push({ state: "doing", by: iss.assignee, start: ev.ts, end: null });
-          if (iss.assignee && agentsMap.has(iss.assignee)) { agentsMap.get(iss.assignee).issuesClaimed++; touchActive(iss.assignee, ev.ts, 2); }
-          snapshotBoardCounts(ev.ts);
-        }
-      } else if (ev.kind === "issues.lease_expired") {
-        for (const lease of b.expired || [b]) {
+      } else if (ev.kind === "task-board.lease_expired") {
+        for (const lease of b.expired) {
           const iss = findIssue(evTeam, lease.id);
           if (!iss || iss.assignee !== lease.previous_assignee) continue;
           if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
@@ -1029,7 +1017,7 @@ button.drow:hover { background: var(--hover); }
           iss.spans.push({ state: "open", by: "sys", start: ev.ts, end: null });
         }
         snapshotBoardCounts(ev.ts);
-      } else if (ev.kind === "a.issues.release" && b.id) {
+      } else if (ev.kind === "a.task-board.release" && b.id) {
         const iss = findIssue(evTeam, b.id);
         if (iss) {
           if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
@@ -1038,14 +1026,14 @@ button.drow:hover { background: var(--hover); }
           if (b.note) iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: `[release] ${b.note}` });
           snapshotBoardCounts(ev.ts);
         }
-      } else if (ev.kind === "a.issues.comment" && b.id) {
+      } else if (ev.kind === "a.task-board.comment" && b.id) {
         const iss = findIssue(evTeam, b.id);
         if (iss) {
           iss.comments.push({ seq: ev.seq, ts: ev.ts, by: ev.by, text: b.text || "" });
           if (iss.assignee && iss.assignee !== ev.by) bumpMatrix("public", ev.by, iss.assignee);
           else if (iss.author && iss.author !== ev.by) bumpMatrix("public", ev.by, iss.author);
         }
-      } else if (ev.kind === "a.issues.close" && b.id) {
+      } else if (ev.kind === "a.task-board.close" && b.id) {
         const iss = findIssue(evTeam, b.id);
         if (iss) {
           if (iss.spans.length) iss.spans[iss.spans.length - 1].end = ev.ts;
@@ -1057,7 +1045,7 @@ button.drow:hover { background: var(--hover); }
           if (agentsMap.has(ev.by)) { agentsMap.get(ev.by).issuesClosed++; touchActive(ev.by, ev.ts, 2); }
           snapshotBoardCounts(ev.ts);
         }
-      } else if (ev.kind === "a.issues.reopen" && b.id) {
+      } else if (ev.kind === "a.task-board.reopen" && b.id) {
         const iss = findIssue(evTeam, b.id);
         if (iss) {
           iss.status = "open";
@@ -1074,23 +1062,23 @@ button.drow:hover { background: var(--hover); }
           agentsMap.get(agent).markers.push({ ts: ev.ts, type: "push", label: `push ${(b.sha || "").slice(0, 8)}` });
           touchActive(agent, ev.ts, 2);
         }
-      } else if (ev.kind === "git.landed") {
+      } else if (ev.kind === "git.merged") {
         const agent = b.by || ev.by;
         if (b.tip) knownShas.add(String(b.tip).slice(0, 8));
         if (b.commit) knownShas.add(String(b.commit).slice(0, 8));
-        lands.push({ seq: ev.seq, ts: ev.ts, by: agent, branch: b.branch || "main", commit: b.commit || "", tip: b.tip || "", old_tip: b.old_tip || "" });
+        merges.push({ seq: ev.seq, ts: ev.ts, by: agent, branch: b.branch || "main", commit: b.commit || "", tip: b.tip || "", old_tip: b.old_tip || "" });
         if (agent && agentsMap.has(agent)) {
-          agentsMap.get(agent).lands++;
-          agentsMap.get(agent).markers.push({ ts: ev.ts, type: "land", label: `land ${(b.tip || b.commit || "").slice(0, 8)}` });
+          agentsMap.get(agent).merges++;
+          agentsMap.get(agent).markers.push({ ts: ev.ts, type: "merge", label: `merge ${(b.tip || b.commit || "").slice(0, 8)}` });
           touchActive(agent, ev.ts, 2);
         }
-      } else if (ev.kind === "git.conflict") {
+      } else if (ev.kind === "git.merge_failed") {
         const agent = b.by || ev.by;
         if (b.commit) knownShas.add(String(b.commit).slice(0, 8));
-        conflicts.push({ seq: ev.seq, ts: ev.ts, by: agent, branch: b.branch || "main", commit: b.commit || "", reason: b.reason || "conflict", conflicts: b.conflicts || [] });
+        failedMerges.push({ seq: ev.seq, ts: ev.ts, by: agent, branch: b.branch || "main", commit: b.commit || "", reason: b.reason || "merge failed", conflicts: b.conflicts || [] });
         if (agent && agentsMap.has(agent)) {
-          agentsMap.get(agent).conflicts++;
-          agentsMap.get(agent).markers.push({ ts: ev.ts, type: "err", label: `conflict (${b.reason || ""})` });
+          agentsMap.get(agent).failedMerges++;
+          agentsMap.get(agent).markers.push({ ts: ev.ts, type: "err", label: `merge failed (${b.reason || ""})` });
           touchActive(agent, ev.ts, 2);
         }
       }
@@ -1098,7 +1086,7 @@ button.drow:hover { background: var(--hover); }
 
     const effT = Math.min(cut, S.tMax || S.t0);
     // Discover extra/custom extensions from summary.sections + event namespaces
-    const CORE_NS = new Set(["sys", "op", "budget", "channels", "issues", "git"]);
+    const CORE_NS = new Set(["sys", "op", "budget", "message-board", "task-board", "git"]);
     const extEvents = new Map();
     const sections = (S.summary && S.summary.sections) || {};
     for (const k of Object.keys(sections)) {
@@ -1133,9 +1121,9 @@ button.drow:hover { background: var(--hover); }
       findIssue,
       issueHistory,
       spendPoints,
-      lands,
+      merges,
       pushes,
-      conflicts,
+      failedMerges,
       refusals,
       feedEvents,
       extEvents,
@@ -1304,14 +1292,14 @@ button.drow:hover { background: var(--hover); }
       tp.innerHTML = "";
     }
 
-    const hasGit = !!((S.meta && S.meta.has_git) || M.lands.length || M.pushes.length);
+    const hasGit = !!((S.meta && S.meta.has_git) || M.merges.length || M.pushes.length);
     const extraExts = getExtraExtensions(M);
 
     const tabs = [
       { type: "overview", lb: "Overview", cnt: "" },
-      { type: "issues", lb: "Issues", cnt: M.issues.size || "" },
-      ...(hasGit ? [{ type: "code", lb: "Code", cnt: M.lands.length || "" }] : []),
-      { type: "messages", lb: "Messages", cnt: M.allMessages.length || "" },
+      ...(M.sections["task-board"] ? [{ type: "issues", lb: "Task Board", cnt: M.issues.size || "" }] : []),
+      ...(hasGit ? [{ type: "code", lb: "Code", cnt: M.merges.length || "" }] : []),
+      ...(M.sections["message-board"] ? [{ type: "messages", lb: "Message Board", cnt: M.allMessages.length || "" }] : []),
       { type: "agents", lb: "Agents", cnt: M.visibleAgents.length },
       { type: "metrics", lb: "Metrics", cnt: fmtUsd(M.totals.usd) },
       ...extraExts.map(([ename, evs]) => ({
@@ -1420,7 +1408,7 @@ button.drow:hover { background: var(--hover); }
     $("#subrail").innerHTML = html || `<div class="none" style="padding:10px">No agents found</div>`;
   }
 
-  /* ---------- VIEW 0: Overview (Always lands here first — calm, one-glance summary) ---------- */
+  /* ---------- VIEW 0: Overview ---------- */
   function renderOverview(M) {
     $("#headMain").innerHTML = `<h1>Overview</h1><span class="hsub">${S.teamFilter === "ALL" ? (M.teams.length > 1 ? `Comparing ${M.teams.length} teams across ${M.visibleAgents.length} agents` : `${M.visibleAgents.length} agents`) : `Filtered to team ${esc(S.teamFilter)}`}</span>`;
     $("#headRight").innerHTML = "";
@@ -1435,7 +1423,7 @@ button.drow:hover { background: var(--hover); }
       const cards = M.teams.map(tm => {
         const tAgents = M.visibleAgents.map(n => M.agentsMap.get(n)).filter(a => a && a.team === tm);
         const tUsd = tAgents.reduce((s, a) => s + a.usd, 0);
-        const tLands = tAgents.reduce((s, a) => s + a.lands, 0);
+        const tMerges = tAgents.reduce((s, a) => s + a.merges, 0);
         const tPushes = tAgents.reduce((s, a) => s + a.pushes, 0);
         const tPub = tAgents.reduce((s, a) => s + a.pubMsgs, 0);
         const tPriv = tAgents.reduce((s, a) => s + a.privMsgs, 0);
@@ -1454,7 +1442,7 @@ button.drow:hover { background: var(--hover); }
           </div>
           <div class="tcard-stats">
             <div class="tcard-stat"><div class="k">Spend</div><div class="v">${fmtUsd(tUsd)}</div></div>
-            <div class="tcard-stat"><div class="k">Landed / Pushed</div><div class="v">${tLands}<span style="font-size:13px;color:var(--text-3)"> / ${tPushes}</span></div></div>
+            <div class="tcard-stat"><div class="k">Merged / Pushed</div><div class="v">${tMerges}<span style="font-size:13px;color:var(--text-3)"> / ${tPushes}</span></div></div>
             <div class="tcard-stat"><div class="k">Issues Done</div><div class="v">${tClosed}<span style="font-size:13px;color:var(--text-3)"> / ${tIssues.length}</span></div></div>
             <div class="tcard-stat"><div class="k">Messages</div><div class="v">${tPub + tPriv}</div></div>
           </div>
@@ -1469,7 +1457,7 @@ button.drow:hover { background: var(--hover); }
       </section>`;
     }
 
-    // Recent Landed Commits
+    // Recent Merges
     const cd = S.commitsData || { commits: [] };
     const visSet = new Set(M.visibleAgents);
     const recentCommits = (cd.commits || []).filter(c => S.teamFilter === "ALL" || visSet.has(c.author) || (c.branches || [c.branch]).includes(S.teamFilter)).slice(0, 6);
@@ -1479,7 +1467,7 @@ button.drow:hover { background: var(--hover); }
         <span class="csha">${esc(c.short)}</span>
         <span class="what"><b>${esc(c.subject)}</b> <span class="cap">by ${esc(c.author)} · ${esc((c.branches || [c.branch]).join(", "))}</span></span>
         <span class="add">+${c.add}</span><span class="del">-${c.del}</span>
-      </button>`).join("") : `<div class="none">No landed commits yet.</div>`;
+      </button>`).join("") : `<div class="none">No merged commits yet.</div>`;
 
     // Latest Messages
     const recentMsgs = M.allMessages.slice(-6).reverse();
@@ -1503,7 +1491,7 @@ button.drow:hover { background: var(--hover); }
         <div class="agent-chips">
           ${M.visibleAgents.map(n => {
             const a = M.agentsMap.get(n);
-            const gitStat = a.lands ? `${a.lands} landed` : (a.pushes ? `${a.pushes} pushed` : "0 landed");
+            const gitStat = a.merges ? `${a.merges} merged` : (a.pushes ? `${a.pushes} pushed` : "0 merged");
             return `<button class="achip" data-open-agent="${esc(n)}">${av(n, "s20", M.allAgentNames)}<span>${esc(n)}</span><span class="cap tnum">${fmtUsd(a.usd)} · ${gitStat}</span></button>`;
           }).join("")}
         </div>
@@ -1512,7 +1500,7 @@ button.drow:hover { background: var(--hover); }
     $("#pane").innerHTML = `<div class="page">
       <div class="tiles">
         <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
-        <div class="tile"><div class="k">Git Activity</div><div class="v">${M.lands.length} <span style="font-size:15px;color:var(--text-3)">landed</span></div><div class="s">${M.pushes.length} pushed · ${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Git Activity</div><div class="v">${M.merges.length} <span style="font-size:15px;color:var(--text-3)">merged</span></div><div class="s">${M.pushes.length} pushed · ${M.failedMerges.length} failed merge${M.failedMerges.length === 1 ? "" : "s"}</div></div>
         <div class="tile"><div class="k">Issues</div><div class="v">${closedIssues} <span style="font-size:15px;color:var(--text-3)">/ ${M.issues.size} done</span></div><div class="s">${openIssues} remaining</div></div>
         <div class="tile"><div class="k">Messages</div><div class="v">${M.totals.pub + M.totals.priv}</div><div class="s">${M.totals.pub} public · ${M.totals.priv} private DM</div></div>
       </div>
@@ -1522,7 +1510,7 @@ button.drow:hover { background: var(--hover); }
 
       <div class="split">
         <section class="card g2">
-          <div class="sh"><h2>Recent Landed Commits</h2><button class="lk" data-nav="code">All code →</button></div>
+          <div class="sh"><h2>Recent Merges</h2><button class="lk" data-nav="code">All code →</button></div>
           <div style="display:flex;flex-direction:column;gap:6px">${commitsHtml}</div>
         </section>
         <section class="card g2">
@@ -1578,7 +1566,7 @@ button.drow:hover { background: var(--hover); }
 
     const agents = M.visibleAgents.map(n => M.agentsMap.get(n));
     const multiTeam = M.teams.length > 1 && S.teamFilter === "ALL";
-    const byAct = (a, b) => (b.pubMsgs + b.privMsgs + b.pushes + b.lands + b.calls) - (a.pubMsgs + a.privMsgs + a.pushes + a.lands + a.calls);
+    const byAct = (a, b) => (b.pubMsgs + b.privMsgs + b.pushes + b.merges + b.calls) - (a.pubMsgs + a.privMsgs + a.pushes + a.merges + a.calls);
     const topAgents = multiTeam
       ? [...agents].sort((a, b) => (a.team || "").localeCompare(b.team || "") || byAct(a, b)).slice(0, 24)
       : [...agents].sort(byAct).slice(0, 24);
@@ -1607,16 +1595,16 @@ button.drow:hover { background: var(--hover); }
         const frac = Math.min(1, busy / bDur);
         const pubIn = st.markers.filter(mk => mk.type === "pub" && mk.ts >= b0 && mk.ts < b1).length;
         const privIn = st.markers.filter(mk => mk.type === "priv" && mk.ts >= b0 && mk.ts < b1).length;
-        const landIn = st.markers.filter(mk => mk.type === "land" && mk.ts >= b0 && mk.ts < b1).length;
+        const mergesIn = st.markers.filter(mk => mk.type === "merge" && mk.ts >= b0 && mk.ts < b1).length;
         const errIn = st.markers.filter(mk => mk.type === "err" && mk.ts >= b0 && mk.ts < b1).length;
         const bg = frac > 0.02 ? `color-mix(in srgb, ${agentColor(st.name, M.allAgentNames)} ${Math.round(14 + frac * 62)}%, var(--cell))` : "var(--cell)";
         const dots = [
           pubIn ? `<i class="mdot" style="width:${Math.min(10, 5 + pubIn)}px;height:${Math.min(10, 5 + pubIn)}px;background:var(--bg);box-shadow:0 0 0 1.5px var(--pub)" title="${pubIn} public msg"></i>` : "",
           privIn ? `<i class="mdot" style="width:${Math.min(10, 5 + privIn)}px;height:${Math.min(10, 5 + privIn)}px;background:var(--priv)" title="${privIn} private DM"></i>` : "",
-          landIn ? `<i class="mdot" style="width:7px;height:7px;background:var(--done)" title="${landIn} land"></i>` : "",
-          errIn ? `<i class="mdot" style="width:6px;height:6px;background:var(--canceled)" title="${errIn} conflict/refusal"></i>` : "",
+          mergesIn ? `<i class="mdot" style="width:7px;height:7px;background:var(--done)" title="${mergesIn} merge"></i>` : "",
+          errIn ? `<i class="mdot" style="width:6px;height:6px;background:var(--canceled)" title="${errIn} failed merge/refusal"></i>` : "",
         ].join("");
-        heatHtml += `<div class="c" style="background:${bg}" title="${esc(st.name)} · ${fmtRel(b0)}–${fmtRel(b1)} · active ${Math.round(frac * 100)}%${pubIn ? ` · ${pubIn} pub` : ""}${privIn ? ` · ${privIn} dm` : ""}${landIn ? ` · ${landIn} land` : ""}">${dots}</div>`;
+        heatHtml += `<div class="c" style="background:${bg}" title="${esc(st.name)} · ${fmtRel(b0)}–${fmtRel(b1)} · active ${Math.round(frac * 100)}%${pubIn ? ` · ${pubIn} pub` : ""}${privIn ? ` · ${privIn} dm` : ""}${mergesIn ? ` · ${mergesIn} merge` : ""}">${dots}</div>`;
       }
     }
     heatHtml += `</div><div class="heat ax" style="--n:${buckets};--lab:130px"><span></span>${Array.from({ length: buckets }, (_, i) => `<span>${i % 4 === 0 || i === buckets - 1 ? fmtRel(S.t0 + i * bDur) : ""}</span>`).join("")}</div>`;
@@ -1668,8 +1656,8 @@ button.drow:hover { background: var(--hover); }
         <td><span class="${st.privMsgs ? "badge priv" : "cap"}">${st.privMsgs}</span></td>
         <td>${st.issuesOpened} / ${st.issuesClaimed} / ${st.issuesClosed}</td>
         <td>${st.pushes}</td>
-        <td><span class="${st.lands ? "badge ok" : "cap"}">${st.lands}</span></td>
-        <td><span class="${st.conflicts + st.refusals ? "badge bad" : "cap"}">${st.conflicts} / ${st.refusals}</span></td>
+        <td><span class="${st.merges ? "badge ok" : "cap"}">${st.merges}</span></td>
+        <td><span class="${st.failedMerges + st.refusals ? "badge bad" : "cap"}">${st.failedMerges} / ${st.refusals}</span></td>
         <td><b>${fmtUsd(st.usd)}</b></td>
       </tr>`).join("");
 
@@ -1684,25 +1672,25 @@ button.drow:hover { background: var(--hover); }
 
     // Leaders
     const topBy = fn => [...agents].sort((a, b) => fn(b) - fn(a))[0];
-    const lPub = topBy(s => s.pubMsgs), lPriv = topBy(s => s.privMsgs), lCode = topBy(s => s.lands * 10 + s.pushes), lSpend = topBy(s => s.usd);
+    const lPub = topBy(s => s.pubMsgs), lPriv = topBy(s => s.privMsgs), lCode = topBy(s => s.merges * 10 + s.pushes), lSpend = topBy(s => s.usd);
 
     $("#pane").innerHTML = `<div class="page">
       <div class="tiles">
         <div class="tile"><div class="k">Total Spend</div><div class="v">${fmtUsd(M.totals.usd)}</div><div class="s">${M.budgetUsd ? `${Math.round((M.totals.usd / M.budgetUsd) * 100)}% of ${fmtUsd(M.budgetUsd)} cap` : `${fmtTok(M.totals.tokens)} tokens`}</div></div>
         <div class="tile"><div class="k">Public Messages</div><div class="v" style="color:var(--pub-ink)">${M.totals.pub}</div><div class="s">across ${M.channels.size} channel${M.channels.size === 1 ? "" : "s"}</div></div>
         <div class="tile"><div class="k">Private DMs</div><div class="v" style="color:var(--priv-ink)">${M.totals.priv}</div><div class="s">${privShare}% of comms · ${M.dms.size} pair${M.dms.size === 1 ? "" : "s"}</div></div>
-        <div class="tile"><div class="k">Git Lands / Pushes</div><div class="v">${M.lands.length} <span style="font-size:16px;color:var(--text-3)">/ ${M.pushes.length}</span></div><div class="s">${M.conflicts.length} conflict${M.conflicts.length === 1 ? "" : "s"} · ${M.refusals.length} refusal${M.refusals.length === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Git Merges / Pushes</div><div class="v">${M.merges.length} <span style="font-size:16px;color:var(--text-3)">/ ${M.pushes.length}</span></div><div class="s">${M.failedMerges.length} failed merge${M.failedMerges.length === 1 ? "" : "s"} · ${M.refusals.length} refusal${M.refusals.length === 1 ? "" : "s"}</div></div>
         <div class="tile"><div class="k">Issues</div><div class="v">${M.issues.size}</div><div class="s">${[...M.issues.values()].filter(i => i.status === "closed").length} closed · ${[...M.issues.values()].filter(i => i.status === "open" && i.assignee).length} claimed</div></div>
       </div>
 
       <section class="card">
         <div class="sh">
-          <div class="sh-l"><h2>Who Was Busy When (Activity + Comms + Lands)</h2><span class="cap">Click any agent to open its individual perspective &amp; trace</span></div>
+          <div class="sh-l"><h2>Who Was Busy When (Activity + Comms + Merges)</h2><span class="cap">Click any agent to open its individual perspective &amp; trace</span></div>
           <div class="key">
             <span><i class="sw" style="background:var(--pub);border-radius:50%"></i>Public msg</span>
             <span><i class="sw" style="background:var(--priv);border-radius:50%"></i>Private DM</span>
-            <span><i class="sw" style="background:var(--done);border-radius:50%"></i>Git land</span>
-            <span><i class="sw" style="background:var(--canceled);border-radius:50%"></i>Conflict/refusal</span>
+            <span><i class="sw" style="background:var(--done);border-radius:50%"></i>Git merge</span>
+            <span><i class="sw" style="background:var(--canceled);border-radius:50%"></i>Failed merge/refusal</span>
           </div>
         </div>
         <div class="ox">${heatHtml}</div>
@@ -1731,7 +1719,7 @@ button.drow:hover { background: var(--hover); }
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:10px;border-top:1px solid var(--line-2)">
             ${lPub && lPub.pubMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most public msgs</span><button class="lk" data-open-agent="${esc(lPub.name)}">${esc(lPub.name)} (${lPub.pubMsgs})</button></div>` : ""}
             ${lPriv && lPriv.privMsgs ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Most private DMs</span><button class="lk" data-open-agent="${esc(lPriv.name)}">${esc(lPriv.name)} (${lPriv.privMsgs})</button></div>` : ""}
-            ${lCode && (lCode.lands || lCode.pushes) ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Top code shipper</span><button class="lk" data-open-agent="${esc(lCode.name)}">${esc(lCode.name)} (${lCode.lands} landed · ${lCode.pushes} pushed)</button></div>` : ""}
+            ${lCode && (lCode.merges || lCode.pushes) ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Top code shipper</span><button class="lk" data-open-agent="${esc(lCode.name)}">${esc(lCode.name)} (${lCode.merges} merged · ${lCode.pushes} pushed)</button></div>` : ""}
             ${lSpend ? `<div style="display:flex;justify-content:space-between;align-items:center"><span class="cap">Highest spend</span><button class="lk" data-open-agent="${esc(lSpend.name)}">${esc(lSpend.name)} (${fmtUsd(lSpend.usd)})</button></div>` : ""}
           </div>
         </section>
@@ -1745,7 +1733,7 @@ button.drow:hover { background: var(--hover); }
         <div class="ox">
           <table class="tbl">
             <thead><tr>
-              <th>Agent</th><th>Model</th><th>🌐 Public</th><th>🔒 Private DMs</th><th>Issues (Open / Claimed / Done)</th><th>Pushes</th><th>Lands</th><th>Conflicts / Refusals</th><th>Spend</th>
+              <th>Agent</th><th>Model</th><th>🌐 Public</th><th>🔒 Private DMs</th><th>Issues (Open / Claimed / Done)</th><th>Pushes</th><th>Merges</th><th>Failed merges / Refusals</th><th>Spend</th>
             </tr></thead>
             <tbody>${actionRows}</tbody>
           </table>
@@ -1754,9 +1742,9 @@ button.drow:hover { background: var(--hover); }
     </div>`;
   }
 
-  /* ---------- VIEW 2: All Communication (Unified Public + Private stream) ---------- */
+  /* ---------- VIEW 2: Message Board (Unified Public + Private stream) ---------- */
   function renderComms(M) {
-    $("#headMain").innerHTML = `<h1>All Communication</h1><span class="hsub">Unified public channels &amp; private DM stream</span>`;
+    $("#headMain").innerHTML = `<h1>Message Board</h1><span class="hsub">Unified public channels &amp; private DM stream</span>`;
     $("#headRight").innerHTML = `
       <div class="seg">
         <button class="${S.commsFilter === "all" ? "on" : ""}" data-cf="all">All (${M.allMessages.length})</button>
@@ -1835,7 +1823,7 @@ button.drow:hover { background: var(--hover); }
       return `<i class="span" style="left:${l}%;width:${Math.max(0.6, r - l)}%;background:${agentColor(name, M.allAgentNames)}" title="${fmtRel(sp.start)}–${fmtRel(sp.end)}"></i>`;
     }).join("");
     const stripMarks = st.markers.map(mk => {
-      const col = mk.type === "priv" ? "var(--priv)" : mk.type === "pub" ? "var(--pub)" : mk.type === "land" ? "var(--done)" : mk.type === "err" ? "var(--canceled)" : "var(--accent)";
+      const col = mk.type === "priv" ? "var(--priv)" : mk.type === "pub" ? "var(--pub)" : mk.type === "merge" ? "var(--done)" : mk.type === "err" ? "var(--canceled)" : "var(--accent)";
       return `<i class="mk" style="left:${pctX(mk.ts)}%;background:${col}" title="${fmtRel(mk.ts)} · ${esc(mk.label)}"></i>`;
     }).join("");
 
@@ -1859,20 +1847,20 @@ button.drow:hover { background: var(--hover); }
       const items = [];
       for (const ev of M.feedEvents) {
         const b = ev.body || {};
-        if (ev.kind === "a.channels.send" && ev.by === name) {
+        if (ev.kind === "a.message-board.send" && ev.by === name) {
           const priv = isPrivateMsg(ev, M.allAgentSet);
           const peer = priv ? (ev.to || "") : "";
           items.push({ ts: ev.ts, cat: priv ? "private" : "public", priv, kdCls: priv ? "priv" : "pub", kd: priv ? `🔒 DM → ${peer}` : `🌐 #${b.channel || "general"}`, html: fmtText(b.text || "") });
         } else if (ev.kind === "git.push" && (b.agent || ev.by) === name) {
           items.push({ ts: ev.ts, cat: "git", kdCls: "", kd: "git push", html: `<button class="sha csha" data-open-commit="${esc(b.sha || "")}">${esc((b.sha || "").slice(0, 8))}</button> <span class="cap">(${Math.round((b.bytes || 0) / 1024)} KB)</span>` });
-        } else if (ev.kind === "git.landed" && b.by === name) {
-          items.push({ ts: ev.ts, cat: "git", kdCls: "good", kd: "✓ landed", html: `Landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> onto <code>${esc(b.branch || "main")}</code>` });
-        } else if (ev.kind === "git.conflict" && b.by === name) {
-          items.push({ ts: ev.ts, cat: "git", kdCls: "bad", kd: "✕ conflict", html: `${esc(b.reason || "merge conflict")} on <code>${esc(b.branch || "main")}</code> (${(b.conflicts || []).length} files)` });
-        } else if (ev.kind.startsWith("a.issues.") && ev.by === name) {
-          const action = ev.kind.replace("a.issues.", "");
+        } else if (ev.kind === "git.merged" && b.by === name) {
+          items.push({ ts: ev.ts, cat: "git", kdCls: "good", kd: "✓ merged", html: `Merged <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> onto <code>${esc(b.branch || "main")}</code>` });
+        } else if (ev.kind === "git.merge_failed" && b.by === name) {
+          items.push({ ts: ev.ts, cat: "git", kdCls: "bad", kd: "✕ merge failed", html: `${esc(b.reason || "merge failed")} on <code>${esc(b.branch || "main")}</code> (${(b.conflicts || []).length} files)` });
+        } else if (ev.kind.startsWith("a.task-board.") && ev.by === name) {
+          const action = ev.kind.replace("a.task-board.", "");
           items.push({ ts: ev.ts, cat: "issues", kdCls: "", kd: `issue ${action}`, html: `${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || b.note || (b.tags ? "tags: " + b.tags.join(", ") : ""))}` });
-        } else if (ev.kind === "issues.claimed" && b.assignee === name) {
+        } else if (ev.kind === "task-board.claimed" && b.assignee === name) {
           items.push({ ts: ev.ts, cat: "issues", kdCls: "good", kd: "claimed", html: `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ${esc(b.title || "")}` });
         } else if (ev.kind === "sys.refusal" && (b.agent || ev.to) === name) {
           items.push({ ts: ev.ts, cat: "refusals", kdCls: "bad", kd: `refused`, html: `<code>${esc(b.action || "")}</code> — ${esc(b.kind || "")}: ${esc(b.text || "")}` });
@@ -1898,7 +1886,7 @@ button.drow:hover { background: var(--hover); }
       const rows = seenEvs.map(ev => {
         const b = ev.body || {};
         const isSelf = ev.by === name;
-        const priv = ev.kind === "a.channels.send"
+        const priv = ev.kind === "a.message-board.send"
           ? isPrivateMsg(ev, M.allAgentSet)
           : !!(ev.to && ev.to !== "all" && ev.to !== ev.team && M.allAgentSet.has(ev.to));
         const visBadge = isSelf
@@ -1907,16 +1895,16 @@ button.drow:hover { background: var(--hover); }
             ? `<span class="badge priv">🔒 Private to ${esc(name)}</span>`
             : `<span class="badge pub">🌐 Public${M.multiTeam ? ` (${esc(st.team)})` : ""}</span>`;
         let summary = "";
-        if (ev.kind === "a.channels.send") summary = priv
+        if (ev.kind === "a.message-board.send") summary = priv
           ? `<b>${esc(ev.by)}</b> → <b>${esc(ev.to || "")}</b> <span class="cap">(DM)</span>: ${fmtText(b.text || "", M)}`
           : `<b>${esc(ev.by)}</b> in <code>#${esc(b.channel || "general")}</code>: ${fmtText(b.text || "", M)}`;
         else if (ev.kind === "op.steer") summary = `<b>Operator steer:</b> ${fmtText(b.text || "", M)}`;
-        else if (ev.kind === "a.git.land") summary = `<b>${esc(ev.by)}</b> requested land of <button class="sha csha" data-open-commit="${esc(b.commit || "")}">${esc((b.commit || "HEAD").slice(0, 8))}</button> → <code>${esc(b.branch || "main")}</code>`;
-        else if (ev.kind === "git.landed") summary = `<b>${esc(b.by)}</b> landed <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> on <code>${esc(b.branch || "main")}</code>`;
-        else if (ev.kind === "git.conflict") summary = `<b>${esc(b.by)}</b> merge conflict (${esc(b.reason || "")})`;
+        else if (ev.kind === "a.git.merge") summary = `<b>${esc(ev.by)}</b> requested merge of <button class="sha csha" data-open-commit="${esc(b.commit || "")}">${esc((b.commit || "HEAD").slice(0, 8))}</button> → <code>${esc(b.branch || "main")}</code>`;
+        else if (ev.kind === "git.merged") summary = `<b>${esc(b.by)}</b> merged <button class="sha csha" data-open-commit="${esc(b.tip || b.commit || "")}">${esc((b.tip || b.commit || "").slice(0, 8))}</button> on <code>${esc(b.branch || "main")}</code>`;
+        else if (ev.kind === "git.merge_failed") summary = `<b>${esc(b.by)}</b> merge failed (${esc(b.reason || "")})`;
         else if (ev.kind === "git.push") summary = `<b>${esc(b.agent || ev.by)}</b> pushed <button class="sha csha" data-open-commit="${esc(b.sha || "")}">${esc((b.sha || "").slice(0, 8))}</button>`;
-        else if (ev.kind.startsWith("a.issues.")) summary = `<b>${esc(ev.by)}</b> ${esc(ev.kind.replace("a.issues.", "issue "))} ${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || "")}`;
-        else if (ev.kind === "issues.claimed") summary = `Assigned <button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> (${esc(b.title || "")})`;
+        else if (ev.kind.startsWith("a.task-board.")) summary = `<b>${esc(ev.by)}</b> ${esc(ev.kind.replace("a.task-board.", "issue "))} ${b.id ? `<button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> ` : ""}${esc(b.title || b.text || "")}`;
+        else if (ev.kind === "task-board.claimed") summary = `Assigned <button class="iref" data-open-issue="${esc(b.id)}">${esc(b.id)}</button> (${esc(b.title || "")})`;
         else if (ev.kind === "sys.winddown") summary = `<b>Wrap-up:</b> ${esc(b.text || "")}`;
         else if (ev.kind === "sys.refusal") summary = `<b>Refused</b> <code>${esc(b.action || "")}</code>: ${esc(b.text || "")}`;
         else summary = `<code>${esc(ev.kind)}</code> ${esc(JSON.stringify(b).slice(0, 160))}`;
@@ -1933,7 +1921,7 @@ button.drow:hover { background: var(--hover); }
     }
 
     const agentIssues = [...M.issues.values()].filter(i => i.author === name || i.assignee === name);
-    const agentLands = M.lands.filter(l => l.by === name);
+    const agentMerges = M.merges.filter(l => l.by === name);
 
     $("#pane").innerHTML = `<div class="page">
       <div class="tiles">
@@ -1941,7 +1929,7 @@ button.drow:hover { background: var(--hover); }
         <div class="tile"><div class="k">Tokens In</div><div class="v">${fmtTok(st.inTok + st.cachedTok)}</div><div class="s">${cachePct}% cache hit</div></div>
         <div class="tile"><div class="k">Tokens Out</div><div class="v">${fmtTok(st.outTok)}</div><div class="s">avg ${st.calls ? Math.round(st.totalMs / st.calls) : 0} ms/call</div></div>
         <div class="tile"><div class="k">Comms Split</div><div class="v">${st.pubMsgs} <span style="font-size:15px;color:var(--priv-ink)">/ ${st.privMsgs} DM</span></div><div class="s">public vs. private</div></div>
-        <div class="tile"><div class="k">Git</div><div class="v">${st.lands} <span style="font-size:15px;color:var(--text-3)">/ ${st.pushes} pushed</span></div><div class="s">${st.conflicts} conflict${st.conflicts === 1 ? "" : "s"}</div></div>
+        <div class="tile"><div class="k">Git</div><div class="v">${st.merges} <span style="font-size:15px;color:var(--text-3)">/ ${st.pushes} pushed</span></div><div class="s">${st.failedMerges} failed merge${st.failedMerges === 1 ? "" : "s"}</div></div>
         <div class="tile"><div class="k">Issues</div><div class="v">${st.issuesClaimed}</div><div class="s">${st.issuesOpened} opened · ${st.issuesClosed} closed</div></div>
       </div>
 
@@ -1951,8 +1939,8 @@ button.drow:hover { background: var(--hover); }
           <div class="key">
             <span><i class="sw" style="background:var(--pub)"></i>Public msg</span>
             <span><i class="sw" style="background:var(--priv)"></i>Private DM</span>
-            <span><i class="sw" style="background:var(--done)"></i>Land</span>
-            <span><i class="sw" style="background:var(--canceled)"></i>Conflict/refusal</span>
+            <span><i class="sw" style="background:var(--done)"></i>Merge</span>
+            <span><i class="sw" style="background:var(--canceled)"></i>Failed merge/refusal</span>
           </div>
         </div>
         <div class="strip">${stripSpans}${stripMarks}</div>
@@ -1979,8 +1967,8 @@ button.drow:hover { background: var(--hover); }
           </section>
 
           <section class="card">
-            <h2>Landed Commits (${agentLands.length})</h2>
-            ${agentLands.length ? agentLands.map(l => `<button class="qcard done" data-open-commit="${esc(l.tip || l.commit)}"><span class="csha">${esc((l.tip || l.commit).slice(0, 8))}</span><span class="what">${esc(l.branch)}</span><span class="cap">${fmtRel(l.ts)}</span></button>`).join("") : `<div class="none">No landed commits yet.</div>`}
+            <h2>Merged Commits (${agentMerges.length})</h2>
+            ${agentMerges.length ? agentMerges.map(l => `<button class="qcard done" data-open-commit="${esc(l.tip || l.commit)}"><span class="csha">${esc((l.tip || l.commit).slice(0, 8))}</span><span class="what">${esc(l.branch)}</span><span class="cap">${fmtRel(l.ts)}</span></button>`).join("") : `<div class="none">No merged commits yet.</div>`}
           </section>
 
           <section class="card">
@@ -2072,7 +2060,7 @@ button.drow:hover { background: var(--hover); }
     mount.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">${html}</div>`;
   }
 
-  /* ---------- VIEW 6: Issues Board + Stacked Area + Issue Gantt ---------- */
+  /* ---------- VIEW 6: Task Board + Stacked Area + Issue Gantt ---------- */
   function renderBoard(M) {
     const all = [...M.issues.values()];
     const doing = [], ready = [], blocked = [], closed = [];
@@ -2082,7 +2070,7 @@ button.drow:hover { background: var(--hover); }
       else if (iss.assignee) doing.push(iss);
       else ready.push(iss);
     }
-    $("#headMain").innerHTML = `<h1>Issues</h1><span class="hsub">${all.length} issues · ${doing.length} claimed · ${ready.length} ready · ${closed.length} closed</span>`;
+    $("#headMain").innerHTML = `<h1>Task Board</h1><span class="hsub">${all.length} issues · ${doing.length} claimed · ${ready.length} ready · ${closed.length} closed</span>`;
     $("#headRight").innerHTML = "";
 
     const multiTeamAll = M.teams.length > 1 && S.teamFilter === "ALL";
@@ -2236,7 +2224,7 @@ button.drow:hover { background: var(--hover); }
     const commits = (cd.commits || []).filter(c => tf === "ALL" || activeAgents.has(c.author) || (c.branches || [c.branch]).includes(tf));
     const branches = Object.entries(cd.branches || {}).filter(([b]) => tf === "ALL" || b === tf);
     const agentHeads = Object.entries(cd.agent_heads || {}).filter(([agent]) => tf === "ALL" || activeAgents.has(agent));
-    $("#headMain").innerHTML = `<h1>Code</h1><span class="hsub">${commits.length} landed commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} pushes · ${M.conflicts.length} conflicts</span>`;
+    $("#headMain").innerHTML = `<h1>Code</h1><span class="hsub">${commits.length} merged commit${commits.length === 1 ? "" : "s"} · ${M.pushes.length} push${M.pushes.length === 1 ? "" : "es"} · ${M.failedMerges.length} failed merge${M.failedMerges.length === 1 ? "" : "s"}</span>`;
     $("#headRight").innerHTML = branches.map(([b, s]) => `<button class="hchip" data-open-commit="${esc(s)}">⎇ ${esc(b)} <span class="csha">${esc(s.slice(0, 7))}</span></button>`).join("");
 
     const commitRows = commits.map(c => `
@@ -2244,12 +2232,12 @@ button.drow:hover { background: var(--hover); }
         ${av(c.author, "s26", M.allAgentNames)}
         <span class="csha">${esc(c.short)}</span>
         <span class="what"><b>${esc(c.subject)}</b> <span class="cap">by ${esc(c.author)} on ${esc((c.branches || [c.branch]).join(", "))}</span></span>
-        <span class="cap">${c.files} files</span>
+        <span class="cap">${c.files} file${c.files === 1 ? "" : "s"}</span>
         <span class="add">+${c.add}</span>
         <span class="del">-${c.del}</span>
       </button>`).join("");
 
-    const conflictRows = M.conflicts.map(cf => `
+    const failureRows = M.failedMerges.map(cf => `
       <button class="qcard failed" style="max-width:none" data-open-commit="${esc(cf.commit)}">
         ${av(cf.by, "s26", M.allAgentNames)}
         <span class="csha">${esc((cf.commit || "").slice(0, 8))}</span>
@@ -2267,8 +2255,8 @@ button.drow:hover { background: var(--hover); }
 
     $("#pane").innerHTML = `<div class="page">
       <section class="card">
-        <div class="sh"><h2>Landed Commits (${commits.length})</h2><span class="cap">Click any commit to inspect full syntax-highlighted diff</span></div>
-        <div style="display:flex;flex-direction:column;gap:6px">${commitRows || `<div class="none">No landed commits on branch yet.</div>`}</div>
+        <div class="sh"><h2>Merged Commits (${commits.length})</h2><span class="cap">Select a commit to see the diff</span></div>
+        <div style="display:flex;flex-direction:column;gap:6px">${commitRows || `<div class="none">No merged commits on branch yet.</div>`}</div>
       </section>
       <div class="split">
         <section class="card g2">
@@ -2276,8 +2264,8 @@ button.drow:hover { background: var(--hover); }
           <div style="display:flex;flex-direction:column;gap:6px">${agentHeadRows || `<div class="none">No agent pushes recorded.</div>`}</div>
         </section>
         <section class="card g2">
-          <h2>Merge Conflicts &amp; Refused Lands (${M.conflicts.length})</h2>
-          <div style="display:flex;flex-direction:column;gap:6px">${conflictRows || `<div class="none">Zero merge conflicts!</div>`}</div>
+          <h2>Failed Merges (${M.failedMerges.length})</h2>
+          <div style="display:flex;flex-direction:column;gap:6px">${failureRows || `<div class="none">No failed merges.</div>`}</div>
         </section>
       </div>
     </div>`;
@@ -2383,7 +2371,7 @@ button.drow:hover { background: var(--hover); }
             <div><span class="csha">${esc(c.short)}</span> <b>${esc(c.subject)}</b></div>
             <div class="cap">by ${esc(c.author)} · ${esc((c.branches || [c.branch]).join(", "))} · +${c.add} -${c.del}</div>
           </div>
-          <span class="cap tnum">${c.files} files</span>
+          <span class="cap tnum">${c.files} file${c.files === 1 ? "" : "s"}</span>
         </button>`);
       }
     }
@@ -2636,12 +2624,12 @@ button.drow:hover { background: var(--hover); }
     lb.classList.toggle("live", atEnd && !ended);
     $("#liveLbl").textContent = atEnd ? (ended ? "At end" : "Live") : (ended ? "Jump to end" : "Back to live");
 
-    // Draw markers for lands, conflicts, private DMs across the full run
+    // Draw markers for merges, failures and private DMs across the full run
     const marks = [];
     for (const ev of S.events) {
-      if (ev.kind === "git.landed") marks.push({ ts: ev.ts, cls: "land", t: `Land by ${(ev.body && ev.body.by) || ""}` });
-      else if (ev.kind === "git.conflict") marks.push({ ts: ev.ts, cls: "conf", t: `Conflict by ${(ev.body && ev.body.by) || ""}` });
-      else if (ev.kind === "a.channels.send" && isPrivateMsg(ev, M.allAgentSet)) marks.push({ ts: ev.ts, cls: "priv", t: `Private DM` });
+      if (ev.kind === "git.merged") marks.push({ ts: ev.ts, cls: "merge", t: `Merge by ${(ev.body && ev.body.by) || ""}` });
+      else if (ev.kind === "git.merge_failed") marks.push({ ts: ev.ts, cls: "conf", t: `Failed merge by ${(ev.body && ev.body.by) || ""}` });
+      else if (ev.kind === "a.message-board.send" && isPrivateMsg(ev, M.allAgentSet)) marks.push({ ts: ev.ts, cls: "priv", t: `Private DM` });
     }
     $("#tmarks").innerHTML = marks.slice(0, 200).map(mk => `<div class="mk ${mk.cls}" style="left:${Math.max(0, Math.min(100, ((mk.ts - S.t0) / span) * 100)).toFixed(2)}%" title="${esc(mk.t)} at ${fmtRel(mk.ts)}"></div>`).join("");
   }

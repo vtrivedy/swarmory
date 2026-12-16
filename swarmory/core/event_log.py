@@ -202,7 +202,8 @@ class EventLog:
                 self._batch_depth -= 1
 
     def last_seq(self) -> int:
-        return self._last_seq
+        with self.lock:
+            return self._last_seq
 
     def has_topics(self) -> bool:
         with self.lock:

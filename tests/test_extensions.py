@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import asyncio, contextlib, json, socket, subprocess, sys, time
+import asyncio, contextlib, json, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator
 
-import httpx, pytest, uvicorn
+import httpx, pytest
 
 from swarmory.config import load_design
 from swarmory.core import Refusal, Runtime
 from swarmory.extensions import (
     BUILTIN_EXTENSIONS,
-    ChannelsExtension,
-    IssuesExtension,
+    MessageBoard,
+    TaskBoard,
     ReviewExtension,
     SyncWorkdirExtension,
     VerifyExtension,
@@ -20,9 +20,10 @@ from swarmory.extensions import (
 from swarmory.gitutil import build_tree, commit_tree, ls_tree_entries, run_git
 from swarmory.reader import fold_run_state
 from swarmory.registry import load_extensions, load_object
+from swarmory.run import _start_local_uvicorn
 from swarmory.server import create_app
 from swarmory.tools.fork import fork_run
-from swarmory.workspace import Workspace
+from swarmory.extensions.git import Git
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 JOBS_EXT_SPEC = str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":JobsExtension"
@@ -41,8 +42,8 @@ SECRETS = {"secret": "test-hmac-secret-ext", "op": "op-tok", "view": "view-tok",
 
 
 @contextlib.contextmanager
-def open_rt(folder: Path, cfg: dict[str, Any], extensions: list[Any], *, workspace: Workspace | None = None) -> Iterator[Runtime]:
-    rt = Runtime(folder, cfg, SECRETS, extensions=extensions, workspace=workspace)
+def open_rt(folder: Path, cfg: dict[str, Any], extensions: list[Any]) -> Iterator[Runtime]:
+    rt = Runtime(folder, cfg, SECRETS, extensions=extensions)
     try:
         yield rt
     finally:
@@ -76,7 +77,7 @@ def make_commit(store: Path, parent: str, updates: dict[str, bytes], *, mode: st
     return commit_tree(store, build_tree(store, entries), [parent], "edit", author=author)
 
 
-def push_commit(rt: Runtime, ws: Workspace, agent: str, sha: str) -> None:
+def push_commit(rt: Runtime, ws: Git, agent: str, sha: str) -> None:
     ref = f"refs/agents/{agent}/head"
     run_git(ws.store_path, "update-ref", ref, sha)
     ws.record_push(rt, agent, sha, ref, nbytes=128)
@@ -96,41 +97,41 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 
 def test_builtin_extension_registry_is_lean():
-    assert set(BUILTIN_EXTENSIONS) == {"channels", "issues", "verify", "review", "sync_workdir"}
+    assert set(BUILTIN_EXTENSIONS) == {"message-board", "task-board", "git", "verify", "review", "sync_workdir"}
 
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "message-board", "workspace": {"mode": "none"}, "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             assert not (rt.folder / "store.git").exists() and not (rt.folder / "task.toml").exists()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 ah, bh = {"Authorization": f"Bearer {rt.agent_token('alice')}"}, {"Authorization": f"Bearer {rt.agent_token('bob')}"}
-                assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k1", {"text": "FYI"}))).json()["woke_count"] == 0
-                assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k2", {"channel": "general", "text": "ping @bob"}))).json()["woke_count"] == 1
-                assert (await client.post("/act", headers=ah, content=act_bytes("channels.send", "k3", {"channel": "general", "text": "@all sync"}))).json()["woke_count"] == 2
-                assert (await client.post("/act", headers=ah, content=act_bytes("issues.open", "k4", {"title": "Draft", "tags": ["w"]}))).status_code == 200
-                assert (await client.post("/act", headers=bh, content=act_bytes("issues.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
-                assert (await client.get("/state/issues", headers=bh)).json()["counts"]["claimed"] == 1
+                assert (await client.post("/act", headers=ah, content=act_bytes("message-board.send", "k1", {"text": "FYI"}))).json()["woke_count"] == 0
+                assert (await client.post("/act", headers=ah, content=act_bytes("message-board.send", "k2", {"channel": "general", "text": "ping @bob"}))).json()["woke_count"] == 1
+                assert (await client.post("/act", headers=ah, content=act_bytes("message-board.send", "k3", {"channel": "general", "text": "@all sync"}))).json()["woke_count"] == 2
+                assert (await client.post("/act", headers=ah, content=act_bytes("task-board.open", "k4", {"title": "Draft", "tags": ["w"]}))).status_code == 200
+                assert (await client.post("/act", headers=bh, content=act_bytes("task-board.claim_next", "k5", {"tags": ["w"]}))).status_code == 200
+                assert (await client.get("/state/task-board", headers=bh)).json()["counts"]["claimed"] == 1
                 sections = (await client.get("/state/overview", headers=ah)).json()["sections"]
-                assert set(sections) == {"channels", "issues"}
+                assert set(sections) == {"message-board", "task-board"}
 
 
 def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
-    ch_ext = ChannelsExtension(history_limit=5, allow_dms=True)
+    ch_ext = MessageBoard(history_limit=5, allow_dms=True)
     with open_rt(tmp_path / "ch-run", base_cfg(["alice", "bob", "carol"]), [ch_ext]) as rt:
-        assert rt.woke_count(rt.act("alice", act_bytes("channels.send", "m1", {"channel": "general", "text": "start", "thread_id": "t-1"})).seq) == 0
-        assert rt.woke_count(rt.act("bob", act_bytes("channels.send", "m2", {"channel": "general", "text": "reply", "thread_id": "t-1"})).seq) == 1
+        assert rt.woke_count(rt.act("alice", act_bytes("message-board.send", "m1", {"channel": "general", "text": "start", "thread_id": "t-1"})).seq) == 0
+        assert rt.woke_count(rt.act("bob", act_bytes("message-board.send", "m2", {"channel": "general", "text": "reply", "thread_id": "t-1"})).seq) == 1
 
-        rt.act("alice", act_bytes("channels.create", "c1", {"name": "eng", "about": "Eng"}))
-        assert_refusal(rt, "carol", "channels.send", "bad", {"channel": "eng", "text": "nope"}, "not_member")
-        assert_refusal(rt, "alice", "channels.send", "bad-th", {"channel": "eng", "text": "x", "thread_id": "t-1"})
+        rt.act("alice", act_bytes("message-board.create", "c1", {"name": "eng", "about": "Eng"}))
+        assert_refusal(rt, "carol", "message-board.send", "bad", {"channel": "eng", "text": "nope"}, "not_member")
+        assert_refusal(rt, "alice", "message-board.send", "bad-th", {"channel": "eng", "text": "x", "thread_id": "t-1"})
 
         for i in range(8):
-            rt.act("alice", act_bytes("channels.send", f"eng-{i}", {"channel": "eng", "text": f"msg {i}"}))
-        rt.act("carol", act_bytes("channels.join", "j1", {"channel": "eng"}))
+            rt.act("alice", act_bytes("message-board.send", f"eng-{i}", {"channel": "eng", "text": f"msg {i}"}))
+        rt.act("carol", act_bytes("message-board.join", "j1", {"channel": "eng"}))
         snap = ch_ext.read_state({"channel": "eng"}, rt.view(viewer_agent="carol"))
         assert snap["found"] is True and snap["total_messages"] == 8 and [m["text"] for m in snap["messages"]] == [f"msg {i}" for i in range(3, 8)]
         assert snap["has_more"] is True and snap["next_before"] == snap["messages"][0]["seq"]
@@ -139,7 +140,7 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
         assert older["has_more"] is False and older["next_before"] is None
         assert [m["text"] for m in older["messages"]] == ["msg 0", "msg 1", "msg 2"]
 
-        e_dm = rt.act("alice", act_bytes("channels.send", "dm-1", {"text": "secret dm", "thread_id": "dm-th"}, to="bob"))
+        e_dm = rt.act("alice", act_bytes("message-board.send", "dm-1", {"text": "secret dm", "thread_id": "dm-th"}, to="bob"))
         assert rt.woke_count(e_dm.seq) == 1
         assert any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("bob", after=0, limit=100)["events"])
         assert not any(ev["body"].get("text") == "secret dm" for ev in rt.deliver("carol", after=0, limit=100)["events"])
@@ -150,41 +151,41 @@ def test_channels_threads_custom_history_and_dm_privacy(tmp_path: Path):
 def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
     from swarmory.guide import generate_guide
 
-    ch_ext = ChannelsExtension(history_limit=3)
+    ch_ext = MessageBoard(history_limit=3)
     assert ch_ext.allow_dms is False
     cfg = base_cfg(["alice", "bob", "carol"])
     with open_rt(tmp_path / "ch-nodm", cfg, [ch_ext]) as rt:
         # Private DMs are banned by default; guide reflects this
-        assert_refusal(rt, "alice", "channels.send", "dm-no", {"text": "psst"}, "dms_disabled", to="bob")
+        assert_refusal(rt, "alice", "message-board.send", "dm-no", {"text": "psst"}, "dms_disabled", to="bob")
         guide = generate_guide(cfg["agents"][0], extensions=[ch_ext], view=rt.view(viewer_agent="alice"))
-        assert "No private DMs" in guide and "Private 1-to-1 DMs" not in guide and "channels.invite" in guide
+        assert "No private DMs" in guide and "Private 1-to-1 DMs" not in guide and "message-board.invite" in guide
 
         # Creating a channel with --members is quiet (wakes nobody) and enrolls bob immediately
-        assert_refusal(rt, "alice", "channels.create", "c-bad", {"name": "eng", "members": ["ghost"]}, "not_found")
-        e_create = rt.act("alice", act_bytes("channels.create", "c1", {"name": "eng", "about": "Eng", "members": ["bob"]}))
+        assert_refusal(rt, "alice", "message-board.create", "c-bad", {"name": "eng", "members": ["ghost"]}, "not_found")
+        e_create = rt.act("alice", act_bytes("message-board.create", "c1", {"name": "eng", "about": "Eng", "members": ["bob"]}))
         assert rt.woke_count(e_create.seq) == 0
 
         # First message in #eng wakes only bob (not carol)
-        e_msg = rt.act("alice", act_bytes("channels.send", "m1", {"channel": "eng", "text": "kickoff", "thread_id": "th1"}))
+        e_msg = rt.act("alice", act_bytes("message-board.send", "m1", {"channel": "eng", "text": "kickoff", "thread_id": "th1"}))
         assert rt.woke_count(e_msg.seq) == 1
         assert rt.log.wake_targets([e_msg.seq])[e_msg.seq] == {"bob"}
 
         # Non-member cannot invite; member invite is quiet and adds carol
-        assert_refusal(rt, "carol", "channels.invite", "inv-bad", {"channel": "eng", "members": ["carol"]}, "not_member")
-        assert_refusal(rt, "alice", "channels.invite", "inv-empty", {"channel": "eng", "members": []}, "bad_schema")
-        assert_refusal(rt, "alice", "channels.invite", "inv-ghost", {"channel": "eng", "members": ["ghost"]}, "not_found")
-        e_inv = rt.act("alice", act_bytes("channels.invite", "inv-1", {"channel": "eng", "members": ["carol"]}))
+        assert_refusal(rt, "carol", "message-board.invite", "inv-bad", {"channel": "eng", "members": ["carol"]}, "not_member")
+        assert_refusal(rt, "alice", "message-board.invite", "inv-empty", {"channel": "eng", "members": []}, "bad_schema")
+        assert_refusal(rt, "alice", "message-board.invite", "inv-ghost", {"channel": "eng", "members": ["ghost"]}, "not_found")
+        e_inv = rt.act("alice", act_bytes("message-board.invite", "inv-1", {"channel": "eng", "members": ["carol"]}))
         assert rt.woke_count(e_inv.seq) == 0
 
         # Now carol is a member, wakes on sends, and can post directly; leave/join stay quiet
-        e_msg2 = rt.act("bob", act_bytes("channels.send", "m2", {"channel": "eng", "text": "welcome", "thread_id": "th1"}))
+        e_msg2 = rt.act("bob", act_bytes("message-board.send", "m2", {"channel": "eng", "text": "welcome", "thread_id": "th1"}))
         assert rt.log.wake_targets([e_msg2.seq])[e_msg2.seq] == {"alice", "carol"}
-        assert rt.woke_count(rt.act("carol", act_bytes("channels.leave", "lv1", {"channel": "eng"})).seq) == 0
-        assert rt.woke_count(rt.act("carol", act_bytes("channels.join", "jn1", {"channel": "eng"})).seq) == 0
+        assert rt.woke_count(rt.act("carol", act_bytes("message-board.leave", "lv1", {"channel": "eng"})).seq) == 0
+        assert rt.woke_count(rt.act("carol", act_bytes("message-board.join", "jn1", {"channel": "eng"})).seq) == 0
 
         # Thread scrolling with --before works cleanly past history_limit=3
         for i in range(3, 7):
-            rt.act("carol", act_bytes("channels.send", f"m{i}", {"channel": "eng", "text": f"t-{i}", "thread_id": "th1"}))
+            rt.act("carol", act_bytes("message-board.send", f"m{i}", {"channel": "eng", "text": f"t-{i}", "thread_id": "th1"}))
         p1 = ch_ext.read_state({"thread_id": "th1"}, rt.view(viewer_agent="alice"))
         assert p1["found"] is True and p1["count"] == 6 and p1["has_more"] is True
         assert [m["text"] for m in p1["messages"]] == ["t-4", "t-5", "t-6"]
@@ -193,18 +194,20 @@ def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
         assert [m["text"] for m in p2["messages"]] == ["kickoff", "welcome", "t-3"]
 
 
-def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path):
+def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     agents = [{"name": f"worker-{i}", "team": "default"} for i in range(25)]
-    issues_ext = IssuesExtension(lease_seconds=0.06)
+    issues_ext = TaskBoard(lease_seconds=60)
     with open_rt(tmp_path / "issues-run", base_cfg(agents), [issues_ext]) as rt:
         for i in range(8):
-            rt.act("worker-0", act_bytes("issues.open", f"o-{i}", {"title": f"Task {i}", "tags": ["core"], "priority": i}))
-        rt.act("worker-0", act_bytes("issues.open", "o-dep", {"title": "Final", "tags": ["core"], "needs": ["i1", "i2"]}))
-        assert_refusal(rt, "worker-0", "issues.claim", "c-blk", {"id": "i9"}, "blocked")
+            rt.act("worker-0", act_bytes("task-board.open", f"o-{i}", {"title": f"Task {i}", "tags": ["core"], "priority": i}))
+        rt.act("worker-0", act_bytes("task-board.open", "o-dep", {"title": "Final", "tags": ["core"], "needs": ["i1", "i2"]}))
+        assert_refusal(rt, "worker-0", "task-board.claim", "c-blk", {"id": "i9"}, "blocked")
 
         def race(idx: int) -> tuple[str | None, str | None]:
             try:
-                ev = rt.act(f"worker-{idx}", act_bytes("issues.claim_next", f"r-{idx}", {"tags": ["core"]}))
+                ev = rt.act(f"worker-{idx}", act_bytes("task-board.claim_next", f"r-{idx}", {"tags": ["core"]}))
                 return ev.result["id"], None
             except Refusal as ref:
                 return None, ref.kind
@@ -215,76 +218,69 @@ def test_issues_concurrency_dag_log_time_leases_and_quiet_routing(tmp_path: Path
         assert len(winners) == 8 and set(winners) == {f"i{n}" for n in range(1, 9)} and losers == ["no_ready_issue"] * 17
 
         # Quiet routing: claim/close do not wake; comment wakes only author/assignee
-        rt.act("worker-0", act_bytes("issues.close", "cl-1", {"id": "i1"}))
-        assert_refusal(rt, "worker-0", "issues.claim", "c-blk2", {"id": "i9"}, "blocked")
-        rt.act("worker-0", act_bytes("issues.close", "cl-2", {"id": "i2"}))
-        assert any(e.kind == "issues.unblocked" and "i9" in e.body["unblocked"] for e in rt.log.iter_events())
+        rt.act("worker-0", act_bytes("task-board.close", "cl-1", {"id": "i1"}))
+        assert_refusal(rt, "worker-0", "task-board.claim", "c-blk2", {"id": "i9"}, "blocked")
+        rt.act("worker-0", act_bytes("task-board.close", "cl-2", {"id": "i2"}))
+        assert any(e.kind == "task-board.unblocked" and "i9" in e.body["unblocked"] for e in rt.log.iter_events())
 
-        rt.act("worker-0", act_bytes("issues.reopen", "ro-2", {"id": "i2"}))
-        assert_refusal(rt, "worker-0", "issues.claim", "c-blk3", {"id": "i9"}, "blocked")
-        rt.act("worker-0", act_bytes("issues.close", "cl-2b", {"id": "i2"}))
+        rt.act("worker-2", act_bytes("task-board.claim", "claim-dependent", {"id": "i9"}))
+        rt.act("worker-0", act_bytes("task-board.reopen", "ro-2", {"id": "i2"}))
+        assert_refusal(rt, "worker-2", "task-board.close", "close-blocked", {"id": "i9"}, "blocked")
+        assert_refusal(rt, "worker-0", "task-board.claim", "c-blk3", {"id": "i9"}, "blocked")
+        rt.act("worker-0", act_bytes("task-board.close", "cl-2b", {"id": "i2"}))
 
-        e_cl = rt.act("worker-1", act_bytes("issues.claim", "c-i9", {"id": "i9"}))
+        e_cl = rt.act("worker-1", act_bytes("task-board.claim", "c-i9", {"id": "i9"}))
         assert rt.woke_count(e_cl.seq) == 0
-        e_cmt = rt.act("worker-1", act_bytes("issues.comment", "cm-i9", {"id": "i9", "text": "starting"}))
+        e_cmt = rt.act("worker-1", act_bytes("task-board.comment", "cm-i9", {"id": "i9", "text": "starting"}))
         assert rt.woke_count(e_cmt.seq) == 1
         assert rt.deliver("worker-0", after=e_cmt.seq - 1)["wake"] is True
         assert rt.deliver("worker-2", after=e_cmt.seq - 1)["wake"] is False
 
-        # Pure log-time lease renewal via logged turn_end, then expiry via sys.tick
-        time.sleep(0.03)
+        # Advance past the original deadline but stay inside the renewed lease.
+        now += 30
         rt.turn_end("worker-1")
-        assert_refusal(rt, "worker-2", "issues.claim", "steal", {"id": "i9"}, "already_claimed")
+        now += 31
+        assert_refusal(rt, "worker-2", "task-board.claim", "steal", {"id": "i9"}, "already_claimed")
 
-        time.sleep(0.09)
+        now += 30
         rt.step_tick()
-        assert any({"id": "i9", "previous_assignee": "worker-1"} in e.body.get("expired", [e.body])
-                   for e in rt.log.iter_events() if e.kind == "issues.lease_expired")
+        assert any({"id": "i9", "previous_assignee": "worker-1"} in e.body["expired"]
+                   for e in rt.log.iter_events() if e.kind == "task-board.lease_expired")
 
-        rt.act("worker-2", act_bytes("issues.claim", "c-i9-w2", {"id": "i9"}))
+        rt.act("worker-2", act_bytes("task-board.claim", "c-i9-w2", {"id": "i9"}))
         rt.op({"action": "remove", "key": "rm-w2", "agent": "worker-2"})
         iss9 = next(i for i in issues_ext.read_state({}, rt.view())["issues"] if i["id"] == "i9")
         assert iss9["assignee"] is None and iss9["ready"] is True
 
 
 @pytest.mark.asyncio
-async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
+async def test_code_kit_git_merge_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
     design = load_design({
-        "kit": "message-board",
+        "kit": "team",
         "extension": [{"use": "review", "require_review": False}],
         "team": [{"name": "default", "branch": "main"}],
-        "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "reader", "workspace": "read"}],
+        "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "reader", "git_access": "read"}],
     })
     design["seed_path"] = str(seed_dir)
     exts = load_extensions(design["extension"])[0]
     review_ext = next(e for e in exts if e.name == "review")
 
     with open_rt(tmp_path / "code-run", design, exts) as rt:
-        git_ext = rt.workspace
-        assert git_ext.mode == "git" and rt.view().workspace is git_ext
+        git_ext = rt.ext("git")
+        assert isinstance(git_ext, Git) and rt.view().ext("git") is git_ext
 
-        async def land_new(agent: str, parent: str, updates: dict[str, bytes], key: str, *, mode: str = "100644") -> str:
+        async def merge_new(agent: str, parent: str, updates: dict[str, bytes], key: str, *, mode: str = "100644") -> str:
             sha = make_commit(git_ext.store_path, parent, updates, mode=mode, author=agent)
             push_commit(rt, git_ext, agent, sha)
-            rt.act(agent, act_bytes("git.land", key, {"commit": sha}))
+            rt.act(agent, act_bytes("git.merge", key, {"commit": sha}))
             await rt.flush_commits()
             return sha
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(rt), host="127.0.0.1", port=port, log_level="error"))
-        srv_task = asyncio.create_task(server.serve())
+        server, srv_task, url = await _start_local_uvicorn(create_app(rt))
         try:
-            for _ in range(100):
-                if server.started:
-                    break
-                await asyncio.sleep(0.03)
-            assert server.started
-
             work = tmp_path / "alice-clone"
-            git_url = f"http://alice:{rt.agent_token('alice')}@127.0.0.1:{port}/git"
+            git_url = url.replace("://", f"://alice:{rt.agent_token('alice')}@") + "/git"
             assert (await asyncio.to_thread(subprocess.run, ["git", "clone", "-q", git_url, str(work)], capture_output=True)).returncode == 0
             (work / "alice.txt").write_text("from alice\n", encoding="utf-8")
             gcfg = ["git", "-C", str(work), "-c", "user.name=alice", "-c", "user.email=alice@swarmory"]
@@ -297,16 +293,16 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
                 assert (rc == 0) is ok
             assert git_ext.has_push("alice", sha_a, team="default")
 
-            # Read-only agent (`workspace = "read"`) can clone/fetch, but HTTP git-receive-pack and git.land return 403 unauthorized_action.
+            # Read-only agent (`git_access = "read"`) can clone/fetch, but HTTP git-receive-pack and git.merge return 403 unauthorized_action.
             ro_work = tmp_path / "reader-clone"
-            ro_url = f"http://reader:{rt.agent_token('reader')}@127.0.0.1:{port}/git"
+            ro_url = url.replace("://", f"://reader:{rt.agent_token('reader')}@") + "/git"
             assert (await asyncio.to_thread(subprocess.run, ["git", "clone", "-q", ro_url, str(ro_work)], capture_output=True)).returncode == 0
             (ro_work / "ro.txt").write_text("nope\n", encoding="utf-8")
             ro_cfg = ["git", "-C", str(ro_work), "-c", "user.name=reader", "-c", "user.email=reader@swarmory"]
             subprocess.run([*ro_cfg, "add", "ro.txt"], check=True)
             subprocess.run([*ro_cfg, "commit", "-q", "-m", "ro attempt"], check=True)
             assert (await asyncio.to_thread(subprocess.run, ["git", "-C", str(ro_work), "push", "-q", "origin", "HEAD:refs/agents/reader/head"], capture_output=True)).returncode != 0
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as hc:
+            async with httpx.AsyncClient(base_url=url) as hc:
                 rh = {"Authorization": f"Bearer {rt.agent_token('reader')}"}
                 r_refs = await hc.get("/git/info/refs?service=git-receive-pack", headers=rh)
                 assert r_refs.status_code == 403 and r_refs.json()["error"] == "unauthorized_action"
@@ -314,7 +310,7 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
                 assert r_push.status_code == 403 and r_push.json()["error"] == "unauthorized_action"
                 r_up = await hc.get("/git/info/refs?service=git-upload-pack", headers=rh)
                 assert r_up.status_code == 200
-            assert_refusal(rt, "reader", "git.land", "l-ro", {"commit": sha_a}, "unauthorized_action", status=403)
+            assert_refusal(rt, "reader", "git.merge", "l-ro", {"commit": sha_a}, "unauthorized_action", status=403)
 
             git_ext.max_push_bytes = 0
             (work / "zero_cap.txt").write_text("ok\n", encoding="utf-8")
@@ -324,50 +320,54 @@ async def test_code_kit_git_land_conflict_review_and_guards(tmp_path: Path):
 
             base_tip = git_ext.branch_tip("main")
             assert base_tip is not None
-            assert_refusal(rt, "bob", "git.land", "l-unp", {"commit": make_commit(git_ext.store_path, base_tip, {"x.txt": b"x\n"}, author="bob")}, "not_pushed")
+            assert_refusal(rt, "bob", "git.merge", "l-unp", {"commit": make_commit(git_ext.store_path, base_tip, {"x.txt": b"x\n"}, author="bob")}, "not_pushed")
 
-            rt.act("alice", act_bytes("git.land", "l-a", {"commit": sha_a}))
+            rt.act("alice", act_bytes("git.merge", "l-a", {"commit": sha_a}))
             await rt.flush_commits()
             assert git_ext.branch_tip("main") == sha_a
 
-            await land_new("bob", base_tip, {"bob.txt": b"from bob\n"}, "l-b")
+            await merge_new("bob", base_tip, {"bob.txt": b"from bob\n"}, "l-b")
             tip_b = git_ext.branch_tip("main")
             assert tip_b not in (base_tip, sha_a) and {"README.md", "shared.txt", "alice.txt", "bob.txt"}.issubset({p for _, _, _, p in ls_tree_entries(git_ext.store_path, f"{tip_b}^{{tree}}")})
 
-            sha_c1 = await land_new("alice", tip_b, {"shared.txt": b"alice-v\nline2\n"}, "l-c1")
-            await land_new("bob", tip_b, {"shared.txt": b"bob-v\nline2\n"}, "l-c2")
-            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.conflict" and "shared.txt" in e.body.get("conflicts", []) for e in rt.log.iter_events())
+            sha_c1 = await merge_new("alice", tip_b, {"shared.txt": b"alice-v\nline2\n"}, "l-c1")
+            await merge_new("bob", tip_b, {"shared.txt": b"bob-v\nline2\n"}, "l-c2")
+            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.merge_failed" and "shared.txt" in e.body.get("conflicts", []) for e in rt.log.iter_events())
 
-            await land_new("alice", sha_c1, {"evil": b"/etc/passwd"}, "l-sym", mode="120000")
-            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.conflict" and "disallowed_mode" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
+            await merge_new("alice", sha_c1, {"evil": b"/etc/passwd"}, "l-sym", mode="120000")
+            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.merge_failed" and "disallowed_mode" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
 
-            await land_new("alice", sha_c1, {"readme.md": b"clash\n"}, "l-col")
-            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.conflict" and "path_collision" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
+            await merge_new("alice", sha_c1, {"readme.md": b"clash\n"}, "l-col")
+            assert git_ext.branch_tip("main") == sha_c1 and any(e.kind == "git.merge_failed" and "path_collision" in str(e.body.get("reason", "")) for e in rt.log.iter_events())
 
             review_ext.require_review = True
             sha_r1 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"v1\n"}, author="alice")
             push_commit(rt, git_ext, "alice", sha_r1)
-            assert_refusal(rt, "alice", "git.land", "l-r0", {}, "review_required", status=403)
+            assert_refusal(rt, "alice", "git.merge", "l-r0", {}, "review_required", status=403)
             assert_refusal(rt, "alice", "review.submit", "self", {"commit": sha_r1, "verdict": "approve", "text": "lgtm"}, "self_review")
             request = rt.act("alice", act_bytes("review.ask", "ask", {"commit": sha_r1}))
             assert rt.deliver("bob", after=request.seq - 1)["wake"]
             rt.act("bob", act_bytes("review.submit", "rc", {"commit": sha_r1, "verdict": "request_changes", "text": "fix"}))
             assert not rt.deliver("bob", after=request.seq - 1)["wake"]
-            assert_refusal(rt, "alice", "git.land", "l-r1", {"commit": sha_r1}, "changes_requested")
+            assert_refusal(rt, "alice", "git.merge", "l-r1", {"commit": sha_r1}, "changes_requested")
 
             rt.act("bob", act_bytes("review.submit", "ok", {"commit": sha_r1, "verdict": "approve", "text": "ok"}))
             sha_r2 = make_commit(git_ext.store_path, sha_c1, {"rev.txt": b"unreviewed\n"}, author="alice")
-            rt.act("alice", act_bytes("git.land", "l-r2", {"commit": "HEAD"}))
+            rt.act("alice", act_bytes("git.merge", "l-r2", {"commit": "HEAD"}))
             push_commit(rt, git_ext, "alice", sha_r2)
             await rt.flush_commits()
             assert git_ext.branch_tip("main") == sha_r1
 
             review_ext.require_review = False
             git_ext.verify_cmd = [sys.executable, "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('ok.flag').exists() else 1)"]
-            await land_new("alice", sha_r1, {"no.flag": b"1"}, "l-vf")
+            await merge_new("alice", sha_r1, {"no.flag": b"1"}, "l-vf")
             assert git_ext.branch_tip("main") == sha_r1
-            sha_vp = await land_new("alice", sha_r1, {"ok.flag": b"1"}, "l-vp")
+            sha_vp = await merge_new("alice", sha_r1, {"ok.flag": b"1"}, "l-vp")
             assert git_ext.branch_tip("main") == sha_vp
+            state = git_ext.read_state({}, rt.view(viewer_agent="alice"))
+            assert state["total_merges"] == 5 and state["total_failed_merges"] == 4
+            failure = state["recent_failed_merges"][-1]
+            assert failure["reason"] == "verify_failed" and failure["conflicts"] == []
         finally:
             server.should_exit = True
             await srv_task
@@ -382,20 +382,11 @@ async def test_git_single_store_hide_refs_team_isolation(tmp_path: Path):
         "teams": [{"name": "red", "branch": "red"}, {"name": "blue", "branch": "blue"}],
         "agents": [{"name": "r1", "team": "red", "branch": "red"}, {"name": "b1", "team": "blue", "branch": "blue"}],
     }
-    ws = Workspace(seed_path=seed_dir)
-    with open_rt(tmp_path / "hide-run", cfg, [], workspace=ws) as rt:
-        git_ext = rt.workspace
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(create_app(rt), host="127.0.0.1", port=port, log_level="error"))
-        srv_task = asyncio.create_task(server.serve())
+    ws = Git(seed_path=seed_dir)
+    with open_rt(tmp_path / "hide-run", cfg, [ws]) as rt:
+        git_ext = rt.ext("git")
+        server, srv_task, url = await _start_local_uvicorn(create_app(rt))
         try:
-            for _ in range(100):
-                if server.started:
-                    break
-                await asyncio.sleep(0.03)
-            assert server.started
             assert not (rt.folder / "views").exists()
 
             seed_sha = git_ext.seed_sha()
@@ -404,11 +395,11 @@ async def test_git_single_store_hide_refs_team_isolation(tmp_path: Path):
             sha_b = make_commit(git_ext.store_path, seed_sha, {"app.py": b"v = 'blue'\n"}, author="b1")
             push_commit(rt, git_ext, "r1", sha_r)
             push_commit(rt, git_ext, "b1", sha_b)
-            rt.act("r1", act_bytes("git.land", "red", {"commit": sha_r}))
-            rt.act("b1", act_bytes("git.land", "blue", {"commit": sha_b}))
+            rt.act("r1", act_bytes("git.merge", "red", {"commit": sha_r}))
+            rt.act("b1", act_bytes("git.merge", "blue", {"commit": sha_b}))
             await rt.flush_commits()
 
-            red_url = f"http://r1:{rt.agent_token('r1')}@127.0.0.1:{port}/git"
+            red_url = url.replace("://", f"://r1:{rt.agent_token('r1')}@") + "/git"
             ls_out = (await asyncio.to_thread(subprocess.run, ["git", "ls-remote", red_url], capture_output=True, text=True, check=True)).stdout
             assert "refs/heads/red" in ls_out and "refs/agents/r1/head" in ls_out
             assert "refs/heads/blue" not in ls_out and "refs/agents/b1/head" not in ls_out and "refs/seed" not in ls_out and "refs/heads/main" not in ls_out
@@ -455,17 +446,18 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
         return {"ok": True, "passed": 1, "total": 1}
 
     seed_dir, run_dir = make_seed(tmp_path, {"t/ver.txt": "main\n"}), tmp_path / "jobs-run"
-    cfg = base_cfg(["alice", "bob", "carol"], seed_path=str(seed_dir), workspace={"mode": "git", "seed_path": str(seed_dir)})
+    cfg = base_cfg(["alice", "bob", "carol"], seed_path=str(seed_dir))
     jobs1 = JobsExtension(max_concurrent_swarm=2, max_concurrent_per_agent=1, runner_fn=runner)
-    with open_rt(run_dir, cfg, [jobs1]) as rt1:
-        git1 = rt1.workspace
+    with open_rt(run_dir, cfg, [Git(seed_path=seed_dir), jobs1]) as rt1:
+        git1 = rt1.ext("git")
         app1 = create_app(rt1)
         async with app1.router.lifespan_context(app1):
             loop_ref["loop"] = asyncio.get_running_loop()
             assert_refusal(rt1, "alice", "jobs.run", "bad-cmd", {"path": "t", "cmd": ["env"]}, status=403)
             push_commit(rt1, git1, "alice", make_commit(git1.store_path, git1.branch_tip("main"), {"t/ver.txt": b"alice-pin\n"}, author="alice"))
 
-            rt1.act("alice", act_bytes("jobs.run", "j1", {"path": "t", "harbor_agent": "oracle"}))
+            job = rt1.act("alice", act_bytes("jobs.run", "j1", {"path": "t", "harbor_agent": "oracle"}))
+            assert job.result["commit"] == git1.last_push("default")
             await asyncio.wait_for(started.wait(), timeout=2.0)
             assert_refusal(rt1, "alice", "jobs.run", "j2", {"path": "t", "harbor_agent": "oracle"}, "too_many_jobs", status=429)
 
@@ -480,14 +472,15 @@ async def test_jobs_caps_pinning_cancel_and_replay(tmp_path: Path, monkeypatch: 
 
     replayed: list[str] = []
     jobs2 = JobsExtension(runner_fn=lambda j, _w, _t: (replayed.append(j["id"]) or {"ok": True, "passed": 1, "total": 1}))
-    with open_rt(run_dir, cfg, [jobs2], workspace=Workspace(seed_path=seed_dir)) as rt2:
+    with open_rt(run_dir, cfg, [Git(seed_path=seed_dir), jobs2]) as rt2:
+        assert jobs2.state_for("default").jobs["j1"]["commit"] == job.result["commit"]
         app2 = create_app(rt2)
         async with app2.router.lifespan_context(app2):
             await jobs2.drain()
             assert replayed == []
 
     jobs_c = JobsExtension(allow_cmd=True)
-    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [jobs_c], workspace=Workspace(seed_path=seed_dir)) as rt_c:
+    with open_rt(tmp_path / "jobs-cancel", base_cfg(["alice"], seed_path=str(seed_dir)), [Git(seed_path=seed_dir), jobs_c]) as rt_c:
         app_c = create_app(rt_c)
         async with app_c.router.lifespan_context(app_c):
             t0 = time.monotonic()
@@ -505,7 +498,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
     assert VerifyExtension().actions == {}
     seed_dir = make_seed(tmp_path, {"sol.py": "VALUE = 1\n"})
     design = load_design({
-        "kit": "message-board",
+        "kit": "team",
         "no_web": True,
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
         "agent": [{"name": "a1", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
@@ -525,7 +518,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
     verify_ext.task_name = "bench-private"
     run_dir = tmp_path / "verify-priv"
     with open_rt(run_dir, design, exts) as rt:
-        git_ext = rt.workspace
+        git_ext = rt.ext("git")
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             with pytest.raises(Refusal):
@@ -535,7 +528,7 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
             sha_b = make_commit(git_ext.store_path, git_ext.branch_tip("team_b"), {"sol.py": b"VALUE = 10\n"}, author="b1")
             push_commit(rt, git_ext, "a1", sha_a)
             push_commit(rt, git_ext, "b1", sha_b)
-            rt.act("a1", act_bytes("git.land", "l-a", {"commit": sha_a}))
+            rt.act("a1", act_bytes("git.merge", "l-a", {"commit": sha_a}))
             await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_a
 
@@ -569,12 +562,12 @@ async def test_verify_private_mode_secrecy_redaction_and_on_stop_grading(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: Path):
+async def test_verify_live_feedback_frozen_better_git_merged_and_fork(tmp_path: Path):
     from swarmory.verifier import VerifyResult
 
     seed_dir = make_seed(tmp_path, {"sol.py": "x = 1234567890\n", "frozen.txt": "keep\n"})
     design = load_design({
-        "kit": "message-board",
+        "kit": "team",
         "no_web": True,
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
         "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
@@ -600,15 +593,15 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
     verify_ext.verify_fn = fake_golf
     run_dir = tmp_path / "eval-live"
     with open_rt(run_dir, design, exts) as rt:
-        git_ext = rt.workspace
+        git_ext = rt.ext("git")
         app = create_app(rt)
         async with app.router.lifespan_context(app):
-            rt.act("a1", act_bytes("issues.open", "oa1", {"title": "A plan"}))
-            rt.act("b1", act_bytes("issues.open", "ob1", {"title": "B plan"}))
-            rt.act("a1", act_bytes("channels.send", "ca1", {"channel": "general", "text": "A secret"}))
-            rt.act("b1", act_bytes("channels.send", "cb1", {"channel": "general", "text": "B secret"}))
+            rt.act("a1", act_bytes("task-board.open", "oa1", {"title": "A plan"}))
+            rt.act("b1", act_bytes("task-board.open", "ob1", {"title": "B plan"}))
+            rt.act("a1", act_bytes("message-board.send", "ca1", {"channel": "general", "text": "A secret"}))
+            rt.act("b1", act_bytes("message-board.send", "cb1", {"channel": "general", "text": "B secret"}))
 
-            assert_refusal(rt, "a1", "channels.send", "x1", {"text": "leak"}, to="b1")
+            assert_refusal(rt, "a1", "message-board.send", "x1", {"text": "leak"}, to="b1")
             view_a = rt.view(viewer_agent="a1")
             for ext in exts:
                 dumped = json.dumps(ext.read_state({}, view_a))
@@ -637,8 +630,8 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
             rt.act("b1", act_bytes("verify.submit", "sb1", {"commit": sha_b1}))
             await rt.flush_commits()
             assert git_ext.branch_tip("team_a") == sha_a1 and git_ext.branch_tip("team_b") == sha_b1
-            # Verify emits git.landed on branch advance
-            land_seq_a1 = next(e.seq for e in rt.log.iter_events() if e.kind == "git.landed" and e.body.get("branch") == "team_a" and e.body.get("tip") == sha_a1)
+            # Verify emits git.merged on branch advance
+            merge_seq_a1 = next(e.seq for e in rt.log.iter_events() if e.kind == "git.merged" and e.body.get("branch") == "team_a" and e.body.get("tip") == sha_a1)
 
             sha_worse = make_commit(git_ext.store_path, sha_a1, {"sol.py": b"# PASS 1234567890_much_longer\n"}, author="a1")
             push_commit(rt, git_ext, "a1", sha_worse)
@@ -654,8 +647,8 @@ async def test_verify_live_feedback_frozen_better_git_landed_and_fork(tmp_path: 
             assert verify_ext.read_state({}, view_a)["best"]["team_a"]["score"] == 8.0
             assert all("SECRET_GOLF_STDOUT" not in json.dumps(e.body) for e in rt.log.iter_events() if e.kind == "verify.score")
 
-        # Forking at land_seq_a1 rewinds team_a cleanly using git.landed alone
-        forked = fork_run(run_dir, land_seq_a1, tmp_path / "forks", name="mid-fork")
+        # Forking at merge_seq_a1 rewinds team_a cleanly using git.merged alone
+        forked = fork_run(run_dir, merge_seq_a1, tmp_path / "forks", name="mid-fork")
         assert run_git(forked / "store.git", "rev-parse", "refs/heads/team_a") == sha_a1
 
 
@@ -798,10 +791,10 @@ def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
     evs, last_seq = iter_sqlite_events(live_dir)
     assert last_seq == 1 and len(evs) == 1 and evs[0].kind == "sys.boot"
 
-    with open_rt(tmp_path / "iss_hint", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "a", "team": "default"}]}, [IssuesExtension()]) as rt:
-        rt.act("a", act_bytes("issues.open", "o1", {"title": "Task one"}))
+    with open_rt(tmp_path / "iss_hint", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "a", "team": "default"}]}, [TaskBoard()]) as rt:
+        rt.act("a", act_bytes("task-board.open", "o1", {"title": "Task one"}))
         with pytest.raises(Refusal) as exc:
-            rt.act("a", act_bytes("issues.claim", "c1", {"id": "99"}))
+            rt.act("a", act_bytes("task-board.claim", "c1", {"id": "99"}))
         assert "i1" in exc.value.text
 
 
@@ -901,9 +894,9 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_team_scope(tmp_p
             "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
             "agents": [{"name": "a1", "team": "t1"}, {"name": "b1", "team": "t2"}],
         }
-        ws = Workspace(seed_path=seed)
+        ws = Git(seed_path=seed)
         jobs_ext = JobsExtension(max_concurrent_swarm=4, max_concurrent_per_agent=2, harbor_url=harbor_url, poll_interval=0.05)
-        with open_rt(tmp_path / "run-hs", cfg, [jobs_ext], workspace=ws) as rt:
+        with open_rt(tmp_path / "run-hs", cfg, [ws, jobs_ext]) as rt:
             app = create_app(rt)
             async with app.router.lifespan_context(app):
                 rt.act("a1", act_bytes("jobs.run", "k1", {"path": "t1", "harbor_agent": "claude-code", "model": "claude-sonnet-5-5", "env": "modal"}))
@@ -966,34 +959,34 @@ async def test_jobs_harbor_serve_client_lifecycle_artifacts_and_team_scope(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_review_workspace_mode_check_global_exclusion_and_truthful_core(tmp_path: Path):
+async def test_review_git_dependency_global_exclusion_and_truthful_core(tmp_path: Path):
     from swarmory.tools.compare import compare_runs
     from swarmory.tools.explain import explain_event
 
-    # Workspace is a core service; git-requiring extensions reject non-git workspaces cleanly in on_start.
+    # Git dependencies are checked when registering the extensions.
     cfg_mt = {"teams": [{"name": "alpha"}, {"name": "beta"}], "agents": [{"name": "a1", "team": "alpha"}, {"name": "b1", "team": "beta"}]}
     rev_mt = ReviewExtension()
-    with open_rt(tmp_path / "run-rev", cfg_mt, [rev_mt], workspace=Workspace(mode="git")) as rt_mt:
-        assert [e.name for e in rt_mt.exts.list] == ["review"] and rt_mt.workspace.mode == "git"
+    with open_rt(tmp_path / "run-rev", cfg_mt, [Git(), rev_mt]) as rt_mt:
+        assert [e.name for e in rt_mt.exts.list] == ["git", "review"]
         assert rt_mt.teams == {"alpha", "beta"} and "default" not in rt_mt.teams
         rev_mt._team(None)
         snap = rev_mt.read_state({}, rt_mt.view())
         assert "_global" not in snap["teams"] and {"alpha", "beta"} <= set(snap["teams"])
 
     for ext in (ReviewExtension(), VerifyExtension(), SyncWorkdirExtension()):
-        with open_rt(tmp_path / f"no-git-{ext.name}", cfg_mt, [ext], workspace=Workspace(mode="none")) as rt_ng:
-            with pytest.raises(RuntimeError, match="workspace"):
-                await ext.on_start(rt_ng)
+        with pytest.raises(ValueError, match="requires missing 'git'"):
+            with open_rt(tmp_path / f"no-git-{ext.name}", cfg_mt, [ext]):
+                pass
 
     # Global seq cursors + explain + atomic batch rollback + duplicate op.restart idempotency
     cfg = {"record_deliveries": True, "teams": [{"name": "red"}, {"name": "blue"}], "agents": [{"name": "r1", "team": "red"}, {"name": "b1", "team": "blue"}]}
-    with open_rt(tmp_path / "run-iso", cfg, [ChannelsExtension()]) as rt:
-        rt.act("r1", act_bytes("channels.send", "m1", {"channel": "general", "text": "one"}))
+    with open_rt(tmp_path / "run-iso", cfg, [MessageBoard()]) as rt:
+        rt.act("r1", act_bytes("message-board.send", "m1", {"channel": "general", "text": "one"}))
         d1 = rt.deliver("r1", after=0)
         rt.op({"action": "steer", "key": "st1", "text": "global note"})
         d2 = rt.deliver("r1", after=d1["cursor"])
         assert len(d2["events"]) == 1 and d2["events"][0]["kind"] == "op.steer"
-        m2 = rt.act("r1", act_bytes("channels.send", "m2", {"channel": "general", "text": "two"}))
+        m2 = rt.act("r1", act_bytes("message-board.send", "m2", {"channel": "general", "text": "two"}))
         d3 = rt.deliver("r1", after=d2["cursor"])
         assert [e["seq"] for e in d3["events"]] == [m2.seq]
         w = explain_event(tmp_path / "run-iso", "r1", m2.seq)["events"][0]
@@ -1006,17 +999,17 @@ async def test_review_workspace_mode_check_global_exclusion_and_truthful_core(tm
         prev_seq = rt.log.last_seq()
         with pytest.raises(RuntimeError):
             with rt.log.batch():
-                rt.log.append("r1", "a.channels.send", {"channel": "general", "text": "aborted"}, key="ab1", team="red")
+                rt.log.append("r1", "a.message-board.send", {"channel": "general", "text": "aborted"}, key="ab1", team="red")
                 raise RuntimeError("boom")
-        assert rt.log.last_seq() == prev_seq and rt.log.find_key("r1", "a.channels.send", "ab1") is None
+        assert rt.log.last_seq() == prev_seq and rt.log.find_key("r1", "a.message-board.send", "ab1") is None
 
     # Lower-is-better offline best_score + compare unpriced spend warning
     r_a, r_b = tmp_path / "cmp_a", tmp_path / "cmp_b"
     for rdir, usd, unp in ((r_a, 0.5, False), (r_b, None, True)):
         with open_rt(rdir, {"teams": [{"name": "default"}], "agents": [{"name": "a", "team": "default"}]}, []) as rt:
-            rt.append("verify", "verify.score", {"target": "golf", "score": 54.0, "better": "lower", "landed": True, "by": "a"}, key="s1")
-            rt.append("verify", "verify.score", {"target": "golf", "score": 25.0, "better": "lower", "landed": True, "by": "a"}, key="s2")
-            rt.append("verify", "verify.score", {"target": "golf", "score": 10.0, "better": "lower", "landed": False, "by": "a"}, key="s3")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 54.0, "better": "lower", "merged": True, "by": "a"}, key="s1")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 25.0, "better": "lower", "merged": True, "by": "a"}, key="s2")
+            rt.append("verify", "verify.score", {"target": "golf", "score": 10.0, "better": "lower", "merged": False, "by": "a"}, key="s3")
             rt.internal_charge({"call_id": "c1", "agent": "a", "model": "m", "usd": usd, "unpriced": unp, "tokens": 100})
     assert fold_run_state(r_a)["best_score"]["golf"] == 25.0
     cmp_res = compare_runs([r_a, r_b])
@@ -1031,7 +1024,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
-    git_iso = Workspace(seed_path=seed)
+    git_iso = Git(seed_path=seed)
     git_iso.init_store(
         tmp_path / "run_iso_bundle",
         teams=[{"name": "alpha", "branch": "alpha"}, {"name": "beta", "branch": "beta"}],
@@ -1048,17 +1041,17 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
         await gate.wait()
         return VerifyResult(ok=True, reward=453.0, rewards={"bytes": 453.0, "reward": 1.0})
 
-    git_v = Workspace(seed_path=seed)
+    git_v = Git(seed_path=seed)
     ver = VerifyExtension(live_feedback=True, metric="bytes", better="lower", verify_fn=fake_verify, task_name="swarmory/golf")
     cfg = {
         "run_id": "run-ver-reg",
-        "workspace": {"mode": "git"},
         "teams": [{"name": "t1", "branch": "t1"}, {"name": "t2", "branch": "t2"}],
         "agents": [{"name": "a1", "team": "t1"}],
-        "extension": [{"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "task_name": "swarmory/golf"}],
+        "extension": [{"use": "git"}, {"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "task_name": "swarmory/golf"}],
     }
     run_dir = tmp_path / "run_ver_reg"
-    with open_rt(run_dir, cfg, [ver], workspace=git_v) as rt:
+    with open_rt(run_dir, cfg, [git_v, ver]) as rt:
+        rt.bind_service_loop(asyncio.get_running_loop())
         await git_v.on_start(rt)
         await ver.on_start(rt)
         try:
@@ -1081,11 +1074,11 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
             r_a, r_b = await asyncio.gather(t_a, t_b)
             assert r_a.reward == 453.0 and r_b.reward == 453.0 and len(calls) == 1
 
-            # Non-landing probe must not poison st.best["t1"]
+            # Non-merging probe must not poison st.best["t1"]
             probe = await ver.verify_commit_now(c1, team="t1", branch="t1", by="probe")
-            assert probe["landed"] is False and "t1" not in ver._team("t1").best
+            assert probe["merged"] is False and "t1" not in ver._team("t1").best
 
-            # Submit c1 -> on_commit dispatches to grade worker and lands c1
+            # Submit c1 -> on_commit dispatches to grade worker and merges c1
             rt.act("a1", act_bytes("verify.submit", "sub-1", {"commit": c1}))
             await rt.flush_commits()
             assert git_v.branch_tip("t1") == c1
@@ -1097,7 +1090,7 @@ async def test_verify_probe_singleflight_merge_tip_and_multi_team_bundle(tmp_pat
             rt.act("a1", act_bytes("verify.submit", "sub-2", {"commit": c2}))
             await rt.flush_commits()
             res2 = ver._team("t1").verdicts["v2"]
-            assert not res2["landed"] and res2["reason"] == "merge_conflict"
+            assert not res2["merged"] and res2["reason"] == "merge_conflict"
             assert git_v.branch_tip("t1") == c1
 
             await ver.verify_commit_now(c2, team=None, branch="main", by="verify", final=True)
@@ -1126,7 +1119,7 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
 
     monkeypatch.setattr("swarmory.extensions.verify.verify_cmd_commit", _fake_verify_cmd_commit)
     seed = make_seed(tmp_path, {"app.py": "x = 1\n"})
-    git_ext = Workspace(seed_path=seed)
+    git_ext = Git(seed_path=seed)
     ver_ext = VerifyExtension(live_feedback=True, verify_cmd=["pytest", "-q"])
     cfg = {
         "teams": [{"name": "default", "branch": "main"}],
@@ -1134,7 +1127,7 @@ async def test_verify_cmd_forwards_sandbox_kind_and_cfg(tmp_path: Path, monkeypa
         "sandbox_kind": "docker",
         "sandbox": {"image": "python:3.12-slim"},
     }
-    with open_rt(tmp_path / "ver-sb", cfg, [ver_ext], workspace=git_ext) as rt:
+    with open_rt(tmp_path / "ver-sb", cfg, [git_ext, ver_ext]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             sha = make_commit(git_ext.store_path, git_ext.branch_tip("main"), {"app.py": b"x = 2\n"}, author="a1")
@@ -1151,11 +1144,11 @@ async def test_score_is_evidence_and_cannot_bypass_acceptance_or_sync(tmp_path: 
     seed = make_seed(tmp_path, {"seed.txt": "base\n"})
     target = tmp_path / "target"
     target.mkdir()
-    ws = Workspace(seed_path=seed)
+    ws = Git(seed_path=seed)
     review = ReviewExtension(require_review=True)
     verify = VerifyExtension(live_feedback=True, verify_fn=lambda *_: VerifyResult(ok=True, reward=1, rewards={"reward": 1}))
     sync = SyncWorkdirExtension(target_dir=str(target))
-    with open_rt(tmp_path / "publish", base_cfg([{"name": "dev"}, {"name": "peer"}]), [review, verify, sync], workspace=ws) as rt:
+    with open_rt(tmp_path / "publish", base_cfg([{"name": "dev"}, {"name": "peer"}]), [ws, review, verify, sync]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             base = ws.seed_sha()
@@ -1165,11 +1158,11 @@ async def test_score_is_evidence_and_cannot_bypass_acceptance_or_sync(tmp_path: 
             def review_as_peer(key, verdict):
                 rt.act("peer", act_bytes("review.submit", key, {"commit": sha, "verdict": verdict, "text": key}))
 
-            assert_refusal(rt, "dev", "git.land", "direct", {}, "review_required")
+            assert_refusal(rt, "dev", "git.merge", "direct", {}, "review_required")
             submitted = rt.act("dev", act_bytes("verify.submit", "score", {"commit": sha[:8]}))
             await rt.flush_commits()
             verdict = verify.state_for("default").verdicts[submitted.result["attempt"]]
-            assert verdict["score"] == 1 and not verdict["landed"] and verdict["reason"] == "review_required"
+            assert verdict["score"] == 1 and not verdict["merged"] and verdict["reason"] == "review_required"
             review_as_peer("ok", "approve")
             ws.verify_cmd = [sys.executable, "-c", "raise SystemExit(1)"]
             rt.act("dev", act_bytes("verify.submit", "retry", {}))
@@ -1177,11 +1170,11 @@ async def test_score_is_evidence_and_cannot_bypass_acceptance_or_sync(tmp_path: 
             assert verify.state_for("default").verdicts["v2"]["reason"] == "verify_failed"
 
             ws.verify_cmd = None
-            direct = rt.act("dev", act_bytes("git.land", "accepted", {}))
+            direct = rt.act("dev", act_bytes("git.merge", "accepted", {}))
             review_as_peer("withdraw", "request_changes")
             await rt.flush_commits()
             outcome = next(e for e in rt.log.iter_events(after=direct.seq) if e.on == direct.seq)
-            assert outcome.kind == "git.conflict" and outcome.body["reason"] == "changes_requested"
+            assert outcome.kind == "git.merge_failed" and outcome.body["reason"] == "changes_requested"
             assert ws.branch_tip("main") == base
         assert not (target / "candidate.txt").exists()
 
@@ -1196,23 +1189,23 @@ async def test_score_checks_the_merged_tip_and_replay_needs_no_checkout(tmp_path
     def score(store, sha):
         files = {p for *_, p in ls_tree_entries(store, sha)}
         checked.append(sha)
-        value = 0.8 if "landed.txt" in files else 0.9
+        value = 0.8 if "merged.txt" in files else 0.9
         return VerifyResult(ok=True, reward=value, rewards={"reward": value})
 
-    ws = Workspace(seed_path=make_seed(tmp_path, {"seed.txt": "base\n"}))
+    ws = Git(seed_path=make_seed(tmp_path, {"seed.txt": "base\n"}))
     verify = VerifyExtension(live_feedback=True, verify_fn=score)
-    config = load_design({"kit": "message-board", "team": [{"name": "red", "branch": "custom"}],
+    config = load_design({"kit": "team", "team": [{"name": "red", "branch": "custom"}],
                           "agent": [{"name": "a", "team": "red"}, {"name": "b", "team": "red"}]})
     folder = tmp_path / "run"
-    with open_rt(folder, config, [verify], workspace=ws) as rt:
+    with open_rt(folder, config, [ws, verify]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
             base = ws.seed_sha()
-            first = make_commit(ws.store_path, base, {"landed.txt": b"caf\xe9\n"})
+            first = make_commit(ws.store_path, base, {"merged.txt": b"caf\xe9\n"})
             second = make_commit(ws.store_path, base, {"candidate.txt": b"works"})
             other = make_commit(ws.store_path, base, {"other.txt": b"new"})
             push_commit(rt, ws, "a", first)
-            direct = rt.act("a", act_bytes("git.land", "land", {}))
+            direct = rt.act("a", act_bytes("git.merge", "merge", {}))
             push_commit(rt, ws, "a", other)
             assert direct.result == {"commit": first, "branch": "custom"}
             await rt.flush_commits()
@@ -1228,19 +1221,30 @@ async def test_score_checks_the_merged_tip_and_replay_needs_no_checkout(tmp_path
             tip = ws.branch_tip("custom")
             assert tip not in (first, second) and checked == [second, tip]
             result = next(e for e in rt.log.iter_events() if e.kind == "verify.score" and e.on == ev.seq)
-            assert result.body["landed"] and result.body["commit"] == result.body["tip"] == tip
+            assert result.body["merged"] and result.body["commit"] == result.body["tip"] == tip
             assert result.body["score"] == 0.8 and result.body["candidate"] == second
+
+            # The next submission scores 0.9 on its own and 0.8 combined.
+            # Only the latter decides the rejection. Keep that tree in the receipt.
+            retry = rt.act("b", act_bytes("verify.submit", "grade-other", {}))
+            await rt.flush_commits()
+            failure = ws.merge_outcome(rt, retry.seq)
+            rejected = verify.state_for("red").verdicts["v2"]
+            assert failure.kind == "git.merge_failed" and failure.body["rejected_tip"] == checked[-1]
+            assert rejected["candidate"] == other and rejected["commit"] == checked[-1] != other
+            assert not rejected["merged"] and rejected["score"] == 0.8
+            assert rejected["reason"] == "did not beat best score" and ws.branch_tip("custom") == tip
 
     dest = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(dest)], check=True)
     raw = git_apply_run(folder, dest, branch="custom")
     assert raw == git_diff_bytes(folder, branch="custom") and b"caf\xe9" in raw
-    assert (dest / "landed.txt").read_bytes() == b"caf\xe9\n"
+    assert (dest / "merged.txt").read_bytes() == b"caf\xe9\n"
     assert (dest / "candidate.txt").read_bytes() == b"works"
     assert not (dest / "other.txt").exists()
     replay = VerifyExtension(live_feedback=True)
-    with Runtime(folder, config, extensions=[replay], read_only=True) as rt:
-        assert rt.workspace.maybe_store_path is None
+    with Runtime(folder, config, extensions=[*load_extensions(config["extension"])[0], replay], read_only=True) as rt:
+        assert rt.ext("git").maybe_store_path is None and rt.ext("git").team_branch("red") == "custom"
         assert replay.state_for("red").attempts == verify.state_for("red").attempts
         assert replay.state_for("red").best["custom"]["tip"] == tip
 
@@ -1251,12 +1255,12 @@ def test_offline_replay_never_loads_external_entry_points_without_opt_in(monkeyp
 
     installed = EntryPoint(name="third_party", value="third_party:Extension", group="swarmory.extensions")
     loads = []
-    monkeypatch.setattr(EntryPoint, "load", lambda ep: loads.append(ep.name) or IssuesExtension)
+    monkeypatch.setattr(EntryPoint, "load", lambda ep: loads.append(ep.name) or TaskBoard)
     entry, registry = {"use": installed.name}, {installed.name: installed}
     with pytest.raises(PermissionError):
         load_extension(entry, registry=registry, trust_external=False)
     assert not loads
-    assert isinstance(load_extension(entry, registry=registry, trust_external=True)[0], IssuesExtension)
+    assert isinstance(load_extension(entry, registry=registry, trust_external=True)[0], TaskBoard)
     assert loads == ["third_party"]
 
 
@@ -1265,22 +1269,24 @@ async def test_crash_between_ref_and_receipt_never_exports_unaccepted_work(tmp_p
     from swarmory.gitutil import git_diff_bytes
 
     folder = tmp_path / "run"
-    cfg = load_design({"kit": "message-board", "agent": [{"name": "alice"}]})
-    with open_rt(folder, cfg, []) as rt:
-        ws = rt.workspace
+    cfg = load_design({"kit": "team", "agent": [{"name": "alice"}]})
+    with open_rt(folder, cfg, load_extensions(cfg["extension"])[0]) as rt:
+        ws = rt.ext("git")
         seed = ws.init_store(folder, teams=cfg["teams"])
         sha = make_commit(ws.store_path, seed, {"file.txt": b"candidate\n"})
         push_commit(rt, ws, "alice", sha)
-        request = rt.act("alice", act_bytes("git.land", "request", {}))
+        request = rt.act("alice", act_bytes("git.merge", "request", {}))
     # Exit inside the publishing process, bypassing all exception handlers and finally blocks.
     child = """
 import asyncio, json, os, sys
 from swarmory.core import Runtime
-rt = Runtime(sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3]), [])
-ws = rt.workspace
+from swarmory.registry import load_extensions
+cfg = json.loads(sys.argv[2])
+rt = Runtime(sys.argv[1], cfg, json.loads(sys.argv[3]), load_extensions(cfg["extension"])[0])
+ws = rt.ext("git")
 ws.init_store(rt.folder, teams=rt.config["teams"])
-ws._emit_landed = lambda *args, **kwargs: os._exit(73)
-asyncio.run(ws.land_commit_async(rt, rt.log.get(int(sys.argv[4]))))
+ws._emit_merged = lambda *args, **kwargs: os._exit(73)
+asyncio.run(ws.merge_commit_async(rt, rt.log.get(int(sys.argv[4]))))
 """
     proc = await asyncio.create_subprocess_exec(sys.executable, "-c", child, str(folder),
                                                  json.dumps(cfg), json.dumps(SECRETS), str(request.seq))
@@ -1290,12 +1296,12 @@ asyncio.run(ws.land_commit_async(rt, rt.log.get(int(sys.argv[4]))))
     # A later unrecorded push must not become valid evidence, either.
     extra = make_commit(ws.store_path, sha, {"other.txt": b"unrecorded\n"})
     run_git(ws.store_path, "update-ref", "refs/agents/alice/head", extra)
-    with open_rt(folder, cfg, []) as resumed:
+    with open_rt(folder, cfg, load_extensions(cfg["extension"])[0]) as resumed:
         app = create_app(resumed)
         async with app.router.lifespan_context(app):
-            rebuilt = resumed.workspace
+            rebuilt = resumed.ext("git")
             assert rebuilt._agent_head("alice") == sha and not rebuilt.has_push("alice", extra)
-            [outcome] = [e for e in resumed.log.iter_events() if e.kind == "git.landed"]
+            [outcome] = [e for e in resumed.log.iter_events() if e.kind == "git.merged"]
             assert outcome.on == request.seq and outcome.body["old_tip"] == seed
             assert outcome.body["tip"] == rebuilt.branch_tip("main") == sha
             patch = git_diff_bytes(folder)
@@ -1304,20 +1310,327 @@ asyncio.run(ws.land_commit_async(rt, rt.log.get(int(sys.argv[4]))))
 
 def test_failed_experiment_reset_restores_every_affected_ref(tmp_path, monkeypatch):
     folder = tmp_path / "run"
-    cfg = load_design({"kit": "message-board", "agent": [{"name": "alice"}, {"name": "bob"}]})
-    with open_rt(folder, cfg, []) as rt:
-        ws = rt.workspace
+    cfg = load_design({"kit": "team", "agent": [{"name": "alice"}, {"name": "bob"}]})
+    with open_rt(folder, cfg, load_extensions(cfg["extension"])[0]) as rt:
+        ws = rt.ext("git")
         seed = ws.init_store(folder, teams=cfg["teams"])
         one = make_commit(ws.store_path, seed, {"one": b"one"})
         two = make_commit(ws.store_path, seed, {"two": b"two"})
         push_commit(rt, ws, "alice", one)
         push_commit(rt, ws, "bob", two)
 
+        with pytest.raises(ValueError, match="requires a team"):
+            ws.reset_branch("main", two, rt=rt, by="test", key="global", reset_agent_heads=True)
+        # receive-pack has moved Alice's ref but has not recorded its push yet.
+        run_git(ws.store_path, "update-ref", "refs/agents/alice/head", seed)
+        with pytest.raises(RuntimeError, match="update-ref"):
+            ws.reset_branch("main", two, rt=rt, team="default", by="test", key="race", reset_agent_heads=True)
+        assert ws.branch_tip("main") == seed and ws._agent_head("alice") == seed
+        run_git(ws.store_path, "update-ref", "refs/agents/alice/head", one)
+
         def fail(*args, **kwargs):
             raise RuntimeError("could not record reset")
 
         monkeypatch.setattr(rt, "append", fail)
         with pytest.raises(RuntimeError, match="could not record"):
-            ws.reset_experiment("main", two, rt=rt, team="default", by="test", key="reset", reset_agent_heads=True)
+            ws.reset_branch("main", two, rt=rt, team="default", by="test", key="reset", reset_agent_heads=True)
         assert ws.branch_tip("main") == seed
         assert ws._agent_head("alice") == one and ws._agent_head("bob") == two
+
+
+def test_team_extensions_can_be_selected_independently(tmp_path):
+    from swarmory.guide import generate_guide
+
+    agent = {"name": "ada"}
+    cfg = load_design({"kit": "team", "agent": [agent], "extension": [
+        {"use": "message-board", "allow_dms": False},
+        {"use": "task-board", "enabled": False},
+        {"use": "git", "enabled": False},
+    ]})
+    assert cfg["extension"] == [{"use": "message-board", "allow_dms": False}]
+    with open_rt(tmp_path / "chat", cfg, load_extensions(cfg["extension"])[0]) as rt:
+        assert rt.ext("git") is None and rt.ext("workspace") is None
+        assert rt.ext("message-board") is rt.view().ext("message-board")
+        assert rt.ext("task-board") is None
+        assert "message-board.send" in rt.action_schemas()
+        assert "task-board.open" not in rt.action_schemas() and "git.merge" not in rt.action_schemas()
+
+    cfg = load_design({"agent": [agent], "extension": [
+        {"use": "review", "require_review": True}, {"use": "git", "max_tree_files": 17}, {"use": "task-board"},
+    ]})
+    exts, hashes = load_extensions(cfg["extension"])
+    assert set(hashes) == {"git", "review", "task-board"}
+    with open_rt(tmp_path / "git", cfg, list(reversed(exts))) as rt:
+        ws = rt.view().ext("git")
+        assert ws is rt.ext("git") and rt.ext("workspace") is None
+        assert rt.ext("task-board") is rt.view().ext("task-board")
+        assert ws.max_tree_files == 17 and rt.exts.list.index(ws) < rt.exts.list.index(rt.view().ext("review"))
+        guide = generate_guide(agent, extensions=rt.exts.list, view=rt.view(viewer_agent="ada"))
+        assert guide.count("## Git Workflow") == 1 and "## Task Board" in guide and "## Message Board" not in guide
+        assert_refusal(rt, "ada", "git.merge", "no-push", {}, "not_pushed")
+
+
+def test_team_names_and_empty_boards_survive_event_only_replay(tmp_path):
+    cfg = load_design({"kit": "team", "agent": [{"name": "alice"}]})
+    with open_rt(tmp_path, cfg, load_extensions(cfg["extension"])[0]) as rt:
+        assert set(rt.exts.by_name) == {"message-board", "task-board", "git"}
+        assert {"message-board.send", "task-board.open", "git.merge"} <= rt.action_schemas().keys()
+        assert_refusal(rt, "alice", "workspace.land", "old-verb", {}, "unknown_action")
+        assert_refusal(rt, "alice", "git.land", "removed-verb", {}, "unknown_action")
+        for action in ("channels.send", "issues.open", "workspace.merge"):
+            assert rt.ext(action.split(".")[0]) is None
+            assert_refusal(rt, "alice", action, action, {}, "unknown_action")
+    assert set(fold_run_state(tmp_path)["sections"]) == {"message-board", "task-board", "git"}
+
+
+def test_failed_merge_replay_recovers_initial_tip_without_rewinding_success(tmp_path: Path):
+    cfg = load_design({"extension": [{"use": "git"}], "agent": [{"name": "alice"}]})
+    seed, accepted, rejected = "a" * 40, "b" * 40, "c" * 40
+    failed = {"branch": "main", "by": "alice", "commit": rejected, "tip": seed, "reason": "verify_failed"}
+    with open_rt(tmp_path, cfg, [Git()]) as rt:
+        rt.append("git", "git.merge_failed", failed, team="default")
+        state = fold_run_state(tmp_path)
+        assert state["sections"]["git"]["tip"] == seed
+        assert state["git_summary"]["tips"] == {"main": seed}
+        assert state["git_summary"]["merges"] == 0
+        rt.append("git", "git.merged", {"branch": "main", "by": "alice", "commit": accepted,
+                                         "old_tip": seed, "tip": accepted}, team="default")
+        rt.append("git", "git.merge_failed", failed, team="default")
+    state = fold_run_state(tmp_path)
+    assert state["sections"]["git"]["tip"] == accepted
+    assert state["git_summary"]["tips"] == {"main": accepted}
+    assert state["git_summary"]["merges"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reset_restores_export_even_when_returning_to_seed(tmp_path: Path):
+    seed = make_seed(tmp_path, {"base": "original"})
+    target = make_seed(tmp_path, {"base": "original", "unrelated": "keep"}, "target")
+    git = Git(seed_path=seed)
+    sync = SyncWorkdirExtension(target_dir=str(target))
+    with open_rt(tmp_path / "run", base_cfg(["alice"]), [git, sync]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            original = git.seed_sha()
+            sha = make_commit(git.store_path, original, {"base": b"new", "candidate": b"only in trial"})
+            push_commit(rt, git, "alice", sha)
+            rt.act("alice", act_bytes("git.merge", "accept", {}))
+            await rt.flush_commits()
+            assert (target / "candidate").exists()
+            git.reset_branch("main", original, rt=rt, by="experiment", key="reset")
+            await rt.flush_commits()
+            assert not (target / "candidate").exists()
+            assert git.summary()["tips"] == {"main": original}
+            assert git.last_push("default") is None
+            assert fold_run_state(tmp_path / "run")["git_summary"]["tips"] == {"main": original}
+        assert (target / "base").read_text() == "original"
+        assert (target / "unrelated").read_text() == "keep"
+
+
+def test_custom_branch_and_board_settings_survive_event_only_replay(tmp_path: Path):
+    cfg = load_design({"kit": "team", "team": [{"name": "red", "branch": "dev"}],
+                       "extension": [{"use": "message-board", "allow_dms": True}],
+                       "agent": [{"name": "alice", "team": "red"}]})
+    with open_rt(tmp_path, cfg, load_extensions(cfg["extension"])[0]) as rt:
+        rt.append("git", "git.merged", {"branch": "dev", "by": "alice", "commit": "a" * 40,
+                                         "old_tip": "b" * 40, "tip": "a" * 40}, team="red")
+        live = rt.ext("git").read_state({}, rt.view())
+        board = rt.ext("message-board").read_state({}, rt.view())
+    assert not (tmp_path / "config.json").exists()
+    replayed = fold_run_state(tmp_path)
+    assert replayed["sections"]["git"] == live
+    assert replayed["git_summary"]["tips"] == {"dev": "a" * 40}
+    assert replayed["sections"]["message-board"] == board
+
+
+def test_action_owner_refusal_precedes_dependent_checks(tmp_path: Path):
+    from swarmory.core import BaseExtension
+
+    class Jobs(BaseExtension):
+        name = "jobs"
+        actions = {"start": {}}
+
+        def check_action(self, act, view):
+            return Refusal("bad_state", "missing input")
+
+    class Policy(BaseExtension):
+        name = "policy"
+
+        def check_action(self, act, view):
+            pytest.fail("the action owner already refused this request")
+
+    with open_rt(tmp_path, base_cfg(["alice"]), [Policy(), Jobs()]) as rt:
+        assert_refusal(rt, "alice", "jobs.start", "submit", {}, "bad_state")
+
+
+@pytest.mark.asyncio
+async def test_agent_mcp_false_filters_round_trip(tmp_path: Path):
+    from swarmory.agent_mcp import AgentMCPServer
+    from swarmory.client import AgentClient
+
+    with open_rt(tmp_path, base_cfg(["alice"]), [TaskBoard()]) as rt:
+        server, task, url = await _start_local_uvicorn(create_app(rt))
+        try:
+            client = AgentMCPServer(AgentClient(url, rt.agent_token("alice"), "alice"))
+            rt.act("alice", act_bytes("task-board.open", "post", {"title": "one", "body": "detail"}))
+            rt.act("alice", act_bytes("task-board.claim_next", "take", {}))
+
+            async def read(**params):
+                return await asyncio.to_thread(client.call_tool, "swarmory_read", {"view": "task-board", "params": params})
+
+            assert (await read(ready_only=False, compact=False))["issues"][0]["body"] == "detail"
+            assert (await read(ready_only=True))["issues"] == []
+            assert (await read(ready_only="0"))["issues"] == (await read())["issues"]
+        finally:
+            server.should_exit = True
+            await task
+
+
+@pytest.mark.asyncio
+async def test_verified_only_publication_preserves_review_and_read_only_roles(tmp_path: Path):
+    from swarmory.guide import generate_guide
+    from swarmory.verifier import VerifyResult
+
+    git = Git(seed_path=make_seed(tmp_path, {"x": "base"}))
+    verify = VerifyExtension(live_feedback=True, verify_fn=lambda *_: VerifyResult(ok=True, reward=1, rewards={"reward": 1}))
+    cfg = base_cfg([{"name": "dev", "actions": ["verify.submit"]}, {"name": "peer", "git_access": "read"}])
+    exts = [git, ReviewExtension(require_review=True), verify, SyncWorkdirExtension(target_dir=str(tmp_path / "target"))]
+    with open_rt(tmp_path / "run", cfg, exts) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            assert set(rt.action_schemas("dev")) == {"verify.submit"}
+            assert "verify.submit" not in rt.action_schemas("peer")
+            for name in ("dev", "peer"):
+                guide = generate_guide(rt.agents[name], extensions=exts)
+                assert "git.merge`" not in guide
+                assert ("verify.submit" in guide) == (name == "dev")
+            sha = make_commit(git.store_path, git.seed_sha(), {"x": b"new"})
+            push_commit(rt, git, "dev", sha)
+            assert_refusal(rt, "peer", "verify.submit", "forbidden", {}, "unauthorized_action")
+            assert_refusal(rt, "dev", "git.merge", "direct", {}, "unauthorized_action")
+            rt.act("dev", act_bytes("verify.submit", "early", {}))
+            await rt.flush_commits()
+            assert verify.state_for("default").verdicts["v1"]["reason"] == "review_required"
+            rt.act("peer", act_bytes("review.submit", "approval", {"commit": sha, "verdict": "approve", "text": "ok"}))
+            rt.act("dev", act_bytes("verify.submit", "approved", {}))
+            await rt.flush_commits()
+            assert verify.state_for("default").verdicts["v2"]["merged"]
+            assert git.branch_tip("main") == sha
+            assert (tmp_path / "target" / "x").read_text() == "new"
+            state = verify.state_for("default")
+            best = dict(state.best["main"])
+            rt.act("dev", act_bytes("verify.submit", "same-sha", {}))
+            await rt.flush_commits()
+            assert not state.verdicts["v3"]["merged"]
+            git.reset_branch("main", git.seed_sha(), rt=rt, by="test", key="back")
+            assert "main" not in state.best
+            git.reset_branch("main", sha, rt=rt, by="test", key="restore")
+            assert state.best["main"] == best
+
+
+@pytest.mark.asyncio
+async def test_removed_agent_cannot_publish_pending_merge(tmp_path: Path):
+    git = Git(seed_path=make_seed(tmp_path, {"x": "base"}))
+    with open_rt(tmp_path / "run", base_cfg(["dev"]), [git]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            sha = make_commit(git.store_path, git.seed_sha(), {"x": b"new"})
+            push_commit(rt, git, "dev", sha)
+            pending = rt.act("dev", act_bytes("git.merge", "pending", {}))
+            rt.append("op", "op.remove", {"agent": "dev"}, team="default")
+            await rt.flush_commits()
+            assert git.merge_outcome(rt, pending.seq).body["reason"] == "agent_removed"
+            assert git.branch_tip("main") == git.seed_sha()
+
+
+def test_action_namespace_belongs_to_its_extension(tmp_path: Path):
+    from swarmory.core import BaseExtension
+    from swarmory.core.extensions import ExtensionHost
+
+    class Jobs(BaseExtension):
+        name = "jobs"
+        actions = {"git.merge": {}}
+
+    with pytest.raises(ValueError, match="action"):
+        ExtensionHost([Jobs()])
+    with pytest.raises(ValueError, match="extension name"):
+        ExtensionHost([type("Reserved", (BaseExtension,), {"name": "sys"})()])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merged", [True, False])
+async def test_restart_recovers_deciding_tree_and_missing_export(tmp_path: Path, merged: bool):
+    from swarmory.verifier import VerifyResult
+
+    folder, target = tmp_path / "run", tmp_path / "export"
+    seed = make_seed(tmp_path, {"base": "original"})
+    cfg = base_cfg(["writer"])
+    git = Git(seed_path=seed)
+    with open_rt(folder, cfg, [git, VerifyExtension(live_feedback=True), SyncWorkdirExtension(str(target))]) as rt:
+        original = git.init_store(folder, teams=cfg["teams"])
+        candidate = make_commit(git.store_path, original, {"fix": b"yes"})
+        combined = make_commit(git.store_path, candidate, {"other": b"other"})
+        push_commit(rt, git, "writer", candidate)
+        request = rt.act("writer", act_bytes("verify.submit", "request", {}))
+        if merged:
+            git._emit_merged(rt, "main", candidate, combined, original, "writer", key=f"#merge:{request.seq}",
+                             on=request.seq, team="default")
+        else:
+            git._emit_merge_failed(rt, request, "main", candidate, original, "declined", rejected_tip=combined)
+
+    checked = []
+
+    def unavailable(store, sha):
+        checked.append(sha)
+        return VerifyResult(ok=False, reward=None, rewards={}, error="offline")
+
+    verify = VerifyExtension(live_feedback=True, verify_fn=unavailable)
+    sync = SyncWorkdirExtension(str(target))
+    with open_rt(folder, cfg, [Git(seed_path=seed), verify, sync]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            assert checked == [combined]
+            grade = verify.state_for("default").verdicts["v1"]
+            assert grade["merged"] == merged and grade["state"] == "error" and grade["score"] is None
+            assert grade["commit"] == combined and grade["candidate"] == candidate
+            assert not verify.state_for("default").best
+            if not merged:
+                assert grade["tip"] is None and not (target / "other").exists()
+                return
+            assert grade["tip"] == combined and (target / "other").read_bytes() == b"other"
+            [receipt] = [e for e in rt.log.iter_events() if e.kind == "git.merged"]
+            rt.ext("git").reset_branch("main", original, rt=rt, by="test", key="reset")
+            await rt.flush_commits()
+            await sync.on_commit([receipt], rt)
+            assert not (target / "other").exists() and not (target / "fix").exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_merge_retry_discards_speculative_grade(tmp_path: Path, monkeypatch):
+    from swarmory.verifier import VerifyResult
+
+    seen = []
+
+    def score(store, sha):
+        seen.append(sha)
+        return VerifyResult(ok=True, reward=1, rewards={"reward": 1})
+
+    git = Git(seed_path=make_seed(tmp_path, {"base": "original"}))
+    verify = VerifyExtension(live_feedback=True, verify_fn=score)
+    with open_rt(tmp_path / "run", base_cfg(["writer"]), [git, verify]) as rt:
+        app = create_app(rt)
+        async with app.router.lifespan_context(app):
+            original = git.seed_sha()
+            candidate = make_commit(git.store_path, original, {"fix": b"yes"})
+            combined = make_commit(git.store_path, candidate, {"other": b"other"})
+            push_commit(rt, git, "writer", candidate)
+            attempts = iter([("ready", (original, None, combined)), ("failed", (original, "merge_conflict", []))])
+            monkeypatch.setattr(git, "_prepare_merge", lambda *args: next(attempts))
+            monkeypatch.setattr(git, "_publish", lambda *args: None)
+            rt.act("writer", act_bytes("verify.submit", "request", {}))
+            await rt.flush_commits()
+            assert seen == [candidate, combined]
+            grade = verify.state_for("default").verdicts["v1"]
+            assert grade["reason"] == "merge_conflict" and grade["commit"] == candidate
+            assert not grade["merged"] and not grade.get("tip")
+            assert ("main", combined) not in verify.state_for("default").published_scores

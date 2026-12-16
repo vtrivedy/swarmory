@@ -1,4 +1,4 @@
-"""Stdlib-only agent-side git workspace setup extracted from `worker.py`."""
+"""Stdlib-only agent-side Git checkout setup."""
 from __future__ import annotations
 
 import contextlib
@@ -131,7 +131,7 @@ def _clone_seed(work: Path, agent_dir: Path, client: Any, env: dict[str, str], b
         _run_git(work, env, "checkout", "-q", "-B", branch, "FETCH_HEAD")
 
 
-def setup_agent_workspace(
+def setup_git_checkout(
     work: Path,
     agent_dir: Path,
     client: Any,

@@ -20,6 +20,7 @@ from swarmory.reader import (
     read_event_topics,
     effective_agent_state,
     fold_run_state,
+    git_summary,
     has_event_source,
     iter_sqlite_events,
     load_run_config,
@@ -127,22 +128,23 @@ class ViewerState:
             now = time.monotonic()
             if not force and self._cache_val is not None and (now - self._cache_at) < self.cache_ttl:
                 return self._cache_val
-            data = self._build_live_summary() if self.runtime is not None else self._build_offline_summary()
+            if self.runtime is None:
+                data = self._build_offline_summary()
+            else:
+                with self.runtime.lock:
+                    data = self._build_live_summary()
             self._cache_val, self._cache_at = data, now
             return data
 
     def _store_path(self) -> Path:
-        ws = getattr(self.runtime, "workspace", None) if self.runtime is not None else None
-        sp = getattr(ws, "maybe_store_path", None)
+        git_ext = self.runtime.ext("git") if self.runtime is not None else None
+        sp = getattr(git_ext, "maybe_store_path", None)
         return sp if sp is not None else (self.run_dir / "store.git")
 
     def _build_live_summary(self) -> dict[str, Any]:
         rt = self.runtime
         st, view, now_wall = rt.status(), rt.view(), time.time()
-        sections = {ext.name: snap for ext in rt.exts.list if (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
-        ws = getattr(rt, "workspace", None)
-        if ws is not None and getattr(ws, "mode", "none") == "git" and (ws_snap := ws.read_state({}, view)):
-            sections["git"] = ws_snap
+        sections = {name: snap for name, ext in rt.exts.by_name.items() if (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
         agents_out = []
         for name, info in sorted(rt.agents.items()):
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
@@ -153,9 +155,6 @@ class ViewerState:
                 "usd": rt.budgets.spent_of(f"agent/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{name}", "tokens")),
                 "heartbeat_age_s": round(now_wall - hb, 1) if hb else None, "paused_wait_s": round(pw, 1) if pw > 0 else 0.0,
             })
-        git_snap = sections.get("git") or {}
-        t_snaps = list((git_snap.get("teams") or {}).values()) if "teams" in git_snap else ([git_snap] if git_snap else [])
-        tips = {t["branch"]: t["tip"] for t in t_snaps if t.get("branch") and t.get("tip")}
         teams = sorted(rt.teams) if getattr(rt, "teams", None) else sorted({a["team"] for a in agents_out} or {"default"})
         spent = {
             "usd": float(st["spent"].get("usd", 0.0)),
@@ -171,13 +170,7 @@ class ViewerState:
             "budget_usd": rt.budgets.limits.get("run", {}).get("usd"),
             "teams": teams,
             "has_git": self._store_path().is_dir(),
-            "git_summary": {
-                "tips": tips,
-                "lands": sum(int(t.get("total_lands", 0)) for t in t_snaps),
-                "pushes": sum(int(t.get("total_pushes", 0)) for t in t_snaps),
-                "conflicts": sum(int(t.get("conflicts", 0)) for t in t_snaps),
-            },
-            "agents": agents_out, "sections": sections,
+            "git_summary": git_summary(rt), "agents": agents_out, "sections": sections,
         }
 
     def _build_offline_summary(self) -> dict[str, Any]:
@@ -185,7 +178,7 @@ class ViewerState:
             return {"mode": "offline", "run_id": self.run_dir.name, "config_hash": "", "tick": 0, "ended": False, "last_seq": 0,
                     "spent": {"usd": 0.0, "tokens": 0, "unpriced": 0}, "budget_usd": None, "teams": ["default"],
                     "has_git": (self.run_dir / "store.git").is_dir(),
-                    "git_summary": {"tips": {}, "lands": 0, "pushes": 0, "conflicts": 0}, "agents": [], "sections": {}}
+                    "git_summary": {"tips": {}, "merges": 0, "pushes": 0, "failed_merges": 0}, "agents": [], "sections": {}}
         f, now = fold_run_state(self.run_dir, trust_extensions=self.trust_extensions), time.time()
         agents_out = []
         for name, i in sorted(f["agents"].items()):
@@ -229,12 +222,13 @@ class ViewerState:
 
     def state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self.runtime.state_target(name)
-            return None if ext is None else (ext.read_state(params, self.runtime.view()) if hasattr(ext, "read_state") else {})
+            with self.runtime.lock:
+                ext = self.runtime.ext(name)
+                return None if ext is None else (ext.read_state(params, self.runtime.view()) if hasattr(ext, "read_state") else {})
         if not params:
             return self.summary()["sections"].get(name)
         with replay(self.run_dir, trust_extensions=self.trust_extensions) as (rt, _, _):
-            ext = rt.state_target(name)
+            ext = rt.ext(name)
             if ext is None:
                 return None
             view = rt.view(now=rt.last_event_ts)
@@ -242,13 +236,12 @@ class ViewerState:
 
     async def async_state_ext(self, name: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if self.runtime is not None:
-            ext = self.runtime.state_target(name)
+            ext = self.runtime.ext(name)
             if ext is None:
                 return None
-            view = self.runtime.view()
             if fn := getattr(ext, "async_read_state", None):
-                return await fn(params, view)
-            return await asyncio.to_thread(ext.read_state, params, view) if hasattr(ext, "read_state") else {}
+                return await fn(params, self.runtime.view())
+            return await asyncio.to_thread(self.state_ext, name, params)
         return await asyncio.to_thread(self.state_ext, name, params)
 
     def _topics_for_range(self, min_seq: int, max_seq: int) -> dict[int, list[str]]:
