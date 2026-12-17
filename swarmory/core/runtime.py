@@ -98,7 +98,6 @@ class Runtime:
         self.agent_states: dict[str, str] = {}
         self.heartbeats: dict[str, float] = {}
         self._fault: Exception | None = None
-        self._winddown_emitted: set[str] = set()
         self.turns: dict[str, int] = defaultdict(int)
         self.turn_cursors: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
@@ -322,9 +321,6 @@ class Runtime:
                 self.agent_states[name] = "exited" if body["exit_code"] == 0 else "failed"
         elif kind == "sys.tick":
             self.tick = int(body["n"])
-        elif kind == "sys.winddown":
-            if reason := body.get("reason"):
-                self._winddown_emitted.add(str(reason))
         elif kind == "sys.turn.end":
             agent = body["agent"]
             self.turns[agent] = max(self.turns[agent] + 1, int(body.get("turn", self.turns[agent] + 1)))
@@ -847,39 +843,13 @@ class Runtime:
                 self.budgets.check(agent, team, axis, amount)
             return self.append("core", "budget.charge", body, key=key, team=team)
 
-    def _check_winddown(self, now: float) -> None:
-        budget_cfg = self.config.get("budget") or {}
-        max_secs = float(budget_cfg.get("seconds") or self.config.get("seconds") or 0.0)
-        if max_secs > 0 and "wall" not in self._winddown_emitted:
-            warn_secs = min(180.0, max_secs * 0.2)
-            rem = max_secs - max(0.0, now - self.started_at)
-            if 0 < rem <= warn_secs:
-                self.append(
-                    "core", "sys.winddown",
-                    {"reason": "wall", "seconds_remaining": round(rem, 1), "text": f"Approaching time limit ({rem:.0f}s remaining). Wrap up and share a concise final summary."},
-                    key="#winddown:wall", to="all",
-                )
-        max_usd = float((self.budgets.limits.get("run") or {}).get("usd") or 0.0)
-        if max_usd > 0 and "budget" not in self._winddown_emitted:
-            rem_usd = self.budgets.remaining("run", "usd")
-            spent_frac = 1.0 - (float(rem_usd) / max_usd) if rem_usd is not None else self.budgets.spent_of("run", "usd") / max_usd
-            if spent_frac >= 0.9:
-                self.append(
-                    "core", "sys.winddown",
-                    {"reason": "budget", "spent_fraction": round(spent_frac, 4), "text": f"Run budget is {spent_frac:.0%} spent. Wrap up and share a concise final summary."},
-                    key="#winddown:budget", to="all",
-                )
-
     def step_tick(self) -> Event:
         if self.read_only:
             raise PermissionError("runtime is read-only")
         with self.lock:
             self.budgets.sweep_holds()
             now = round(time.time(), 3)
-            ev = self.append("core", "sys.tick", {"n": self.tick + 1, "wall": now}, key=f"#tick:{self.tick + 1}")
-            if not self.ended:
-                self._check_winddown(now)
-            return ev
+            return self.append("core", "sys.tick", {"n": self.tick + 1, "wall": now}, key=f"#tick:{self.tick + 1}")
 
     def end(self, reason: str = "completed") -> Event | None:
         """Close admission immediately. The serving lifecycle drains accepted work."""

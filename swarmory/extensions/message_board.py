@@ -258,12 +258,12 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         if not view.can_act(agent["name"], "message-board.send"):
             return ""
+        dm_line = "- DM a peer by passing top-level `to` and omitting `channel`." if self.allow_dms else "- DMs are disabled."
         return "\n".join([
-            "## Message Board", "",
-            "- Teammates cannot see your assistant replies. Send updates with `message-board.send`.",
-            "- Messages are text only. To share a file, send its pushed commit and path or a path in a shared directory.",
-            "- `#general` is quiet. Mention `@name` to wake a peer. Topic channels wake their members.",
-            "- Send a private message with top-level `to` and omit `channel`." if self.allow_dms else "- No private DMs.",
+            "## Messaging", "",
+            "- Teammates cannot see your assistant replies; send messages via `message-board.send`.",
+            "- Mention `@name` in `#general` to wake a peer.",
+            dm_line,
         ])
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:

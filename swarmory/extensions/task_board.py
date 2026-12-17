@@ -277,8 +277,7 @@ class TaskBoard(TeamScopedExtension[_TeamIssues]):
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         if not any(view.can_act(agent["name"], verb) for verb in ("task-board.claim", "task-board.claim_next")):
             return ""
-        return ("## Task Board\n\n- Reserve overlapping work before editing. Read `result.id` and `result.lease_until`. "
-                "Leases renew on actions and turn completion. Open prerequisites block claims and completion. Reopening one releases dependent leases.")
+        return "## Tasks\n\n- Optional task board enabled (`task-board.open`, `claim`, `claim_next`, `close`, `release`). Inspect with `swarmory_read(view=\"task-board\")`."
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         c = state.get("counts") or {}

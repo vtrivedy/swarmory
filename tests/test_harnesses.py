@@ -433,8 +433,8 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
         actions = {"submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues, Score()], agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("## Git", "git.merge", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`"))
-    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "`#general` is quiet", "No private DMs", "swarmory_read", "## Private Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
+    assert all(x not in chat_guide for x in ("## Git", "git.merge", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`", "## Team Workflow"))
+    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "## Messaging", "DMs are disabled", "swarmory_read", "## Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
     dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["message-board"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
     assert "top-level `to`" in dm_guide
 
@@ -448,7 +448,7 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     observer = generate_guide({**agent, "actions": ["ui.fact"]}, extensions=[ui_ext, compute])
     assert "ui.fact" in observer and "ui.publish" not in observer and "compute.resize" not in observer
     ro_guide = generate_guide({**agent, "git_access": "read"}, extensions=[ws_git, channels])
-    assert "read-only Git access" in ro_guide and "git push origin" not in ro_guide and "git.merge" not in ro_guide
+    assert "Read-only Git access" in ro_guide and "git push origin" not in ro_guide and "git.merge" not in ro_guide
     scoped = generate_guide({**agent, "git_access": "read", "actions": ["message-board.send"]},
                             extensions=[ws_git, channels, issues])
     assert "`message-board.send` channel?, text, thread_id?" in scoped

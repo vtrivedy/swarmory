@@ -856,3 +856,61 @@ def test_no_web_keeps_local_mcp_functions_and_strips_all_hosted_connectors():
     anthropic = {"tools": [fn, {"type": "mcp_toolset", "mcp_server_name": "remote"}]}
     assert _strip_hosted_tools("anthropic", anthropic, {})
     assert anthropic["tools"] == [fn]
+
+
+@pytest.mark.asyncio
+async def test_record_llm_survives_cancellation_during_settle(tmp_path: Path):
+    """When a streaming client disconnects early (e.g. Codex SSE EOF), both charge AND llm_calls recording finish."""
+    from swarmory.proxy.credentials import ROUTES, SignedRequest
+    from swarmory.proxy.server import _CallCtx
+    from swarmory.proxy.usage import UsageExtractor
+
+    rec_dir = tmp_path / "llm_calls"
+    gate = asyncio.Event()
+    int_f = FakeInternal()
+    orig_charge = int_f.handle
+
+    def slow_internal(req: httpx.Request) -> httpx.Response:
+        return orig_charge(req)
+
+    p = ProxyServer(
+        env={"OPENAI_API_KEY": "sk-oai"},
+        runs={"run-1": ("http://core.local", int_f.proxy_auth)},
+        default_run="run-1",
+        record_llm_dir=rec_dir,
+        internal_transport=httpx.MockTransport(slow_internal),
+    )
+    orig_post_charge = p._post_charge
+
+    async def gated_post_charge(meter, payload, *, run_id):
+        await gate.wait()
+        return await orig_post_charge(meter, payload, run_id=run_id)
+
+    p._post_charge = gated_post_charge  # type: ignore[method-assign]
+    route = next(r for r in ROUTES if r.name == "openai")
+    ctx = _CallCtx(
+        run_id="run-1", call_id="c-codex-1", agent="terra-1", team="default",
+        session=1, turn=1, hold_model="gpt-6.1-terra", route=route, subpath="v1/responses",
+        clean_q="", method="POST", base_headers={}, req_dict={"model": "gpt-6.1-terra", "input": "hi"},
+        out_body=b"{}", signed=SignedRequest(sign=lambda h, p: (h, p), base_url="https://api.openai.com"),
+        prices={}, meter=p._get_meter("run-1"), use_sub=True, agent_count=1, max_oauth_agents=None,
+    )
+    ext = UsageExtractor("openai", "text/event-stream", record=True)
+    ext.feed(b'data: {"type":"response.completed","response":{"model":"gpt-6.1-terra","status":"completed","usage":{"input_tokens":100,"output_tokens":20}}}\n\n')
+
+    try:
+        task = asyncio.create_task(p._settle_call(ctx, ext, status=200, t0=0.0, disconnected=True))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        gate.set()
+        for _ in range(50):
+            if (rec_dir / "terra-1.jsonl").is_file():
+                break
+            await asyncio.sleep(0.01)
+        assert (rec_dir / "terra-1.jsonl").is_file()
+        row = json.loads((rec_dir / "terra-1.jsonl").read_text(encoding="utf-8").strip())
+        assert row["call_id"] == "c-codex-1" and row["agent"] == "terra-1" and row["model"] == "gpt-6.1-terra"
+    finally:
+        await p.aclose()

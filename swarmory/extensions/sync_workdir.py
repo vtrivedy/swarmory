@@ -142,9 +142,7 @@ class SyncWorkdirExtension(BaseExtension):
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         return "\n".join([
-            f"## Task directory sync (`{self.target_dir}`)",
+            f"## Workspace (`{self.target_dir}`)",
             "",
-            f"- Your current working directory is an isolated git clone of `{self.target_dir}`.",
-            f"- Create and edit files here using relative paths (never write straight to `{self.target_dir}`) so teammates do not overwrite each other.",
-            f"- Every accepted change on `{self.branch}` automatically syncs into `{self.target_dir}` for final grading.",
+            f"- Work in this git checkout using relative paths (do not write straight to `{self.target_dir}`); commits merged to `{self.branch}` sync into `{self.target_dir}`.",
         ])

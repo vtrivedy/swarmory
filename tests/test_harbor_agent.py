@@ -80,7 +80,7 @@ async def test_sync_workdir_extension_async_merge_and_stop_fallback(tmp_path: Pa
             assert (target_app / "keep.txt").read_text(encoding="utf-8") == "seed\n"
 
             guide = sync_ext.guide_md({"name": "alice"}, rt.view(viewer_agent="alice"))
-            assert str(target_app) in guide and "automatically syncs" in guide
+            assert str(target_app) in guide and "sync into" in guide
 
     # Unmerged work falls back to latest pushed agent head on stop.
     target_app2 = tmp_path / "app2"
@@ -142,7 +142,12 @@ def test_build_local_swarm_toml_uses_builtin_sync_workdir(tmp_path: Path):
             assert any(getattr(e, "name", "") == "sync_workdir" for e in exts)
         else:
             assert design["sandbox"]["shared_workdir"]
-            assert set(ext_names) == {"message-board", "task-board"}
+            assert set(ext_names) == {"message-board"}
+    with_tasks = load_design(tomllib.loads(build_local_swarm_toml(
+        model="claude-haiku-4-5", harness="claude-code", count=2, kit="team",
+        use_git=False, workdir="/app", allow_dms=True, midturn_inbox=True, no_web=True, tasks=True,
+    )), kits_dir=KITS_DIR)
+    assert {e["use"] for e in with_tasks["extension"]} == {"message-board", "task-board"}
 
 
 def test_swarmory_agent_populate_context_post_run_reads_local_logs(tmp_path: Path):
@@ -257,9 +262,10 @@ def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
             {"name": "wren", "team": "default", "model": "claude-haiku-4-5"},
         ],
     )
-    assert "## Team Workflow" in guide
-    assert "a DM" not in guide
-    assert "No private DMs" in guide
+    assert "## Team Workflow" not in guide
+    assert "## Swarmory Tools" in guide
+    assert "DM a peer" not in guide
+    assert "DMs are disabled" in guide
 
     wdir = tmp_path / "agent"
     wdir.mkdir()
@@ -284,8 +290,9 @@ def test_team_first_prompt_and_no_dm_wording(tmp_path: Path):
         client=_FakeClient(),  # type: ignore[arg-type]
     )
     prompt = worker._build_first_prompt("", "")
-    assert prompt.index("## Team Workflow") < prompt.index("## Task Brief")
+    assert prompt.index("## Swarmory Tools") < prompt.index("## Task Brief")
     assert prompt.index("## Task Brief") < prompt.index("Write /app/cracker.py")
+    assert "## Current Swarm State" not in prompt
 
 
 @pytest.mark.asyncio
@@ -460,7 +467,7 @@ def test_guide_team_workflow_omits_general_without_channels():
         {"name": "w2", "team": "default", "role": "worker"},
     ]
     guide = generate_guide(agents[0], extensions=[], design={}, agents=agents)
-    assert "## Team Workflow" in guide
+    assert "## Swarmory Tools" in guide and "## Team Workflow" not in guide
     assert "#general" not in guide
 
 

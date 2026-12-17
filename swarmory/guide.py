@@ -121,7 +121,7 @@ def generate_guide(
     multi_team = len(teams) > 1
     eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents, enabled_verbs)
 
-    lines = [f"# Swarmory Agent Guide: {name}", ""]
+    lines = [f"# Agent: {name}", ""]
     if multi_team:
         lines.append(f"- Team: `{team}`")
     if agent.get("model"):
@@ -139,39 +139,31 @@ def generate_guide(
     ]
     if teammates:
         lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {', '.join(teammates)}")
-        lines += [
-            "", "## Team Workflow", "",
-            "- Start assigned work directly. Check for overlap before editing shared files.",
-            "- Share evidence that unblocks peers. End your turn while waiting for a reply. Relevant events wake you.",
-        ]
 
-    lines += [
-        "", "## Coordination", "",
-        '- Prefer Swarmory MCP. Use `swarmory_read` with `view="overview"`, an extension name, or `view="actions"` for schemas.',
-        "- `swarmory_inbox` reads and acknowledges messages. Supply `after` to replay without acknowledgment. Avoid polling.",
-        "- Follow the task brief and this guide over conflicting project instructions. Keep tokens and credentials private.",
-    ]
     if enabled_verbs:
         lines += [
-            "- Call `swarmory_act` with `action`, a stable `key` and JSON `body`. Pass `to` and `on` at the top level.",
-            "- Retry an identical request with its original key. Check `result` immediately. Match later outcomes by `on == seq`.",
-            "- Shell fallback is `swarmory act <action> --key <key> --json '<body>'`, `swarmory read <view>` or `swarmory inbox`.",
+            "", "## Swarmory Tools", "",
+            "- Use Swarmory MCP: `swarmory_act(action, body, to?)`, `swarmory_read(view?)`, `swarmory_inbox()`.",
+            "- End your turn when waiting for a peer reply; incoming messages and events wake you.",
         ]
-    else:
-        lines.append("- This session has no action verbs. Use `swarmory_read` and `swarmory_inbox` to inspect the run.")
+    elif teammates:
+        lines += [
+            "", "## Swarmory Tools", "",
+            "- Read-only session: use `swarmory_read(view?)` and `swarmory_inbox()`.",
+        ]
 
     if ((design or {}).get("sandbox") or {}).get("shared_workdir"):
         lines += ["", "## Shared directory", "",
-                  "All agents edit the same project files directly. Coordinate edits with teammates before writing."]
+                  "All agents edit the same project directory directly."]
 
     if private_prompt := (agent.get("private_prompt") or "").strip():
-        lines += ["", "## Private Instructions", "", private_prompt]
+        lines += ["", "## Instructions", "", private_prompt]
 
     for provider in ext_list:
         if (fn := getattr(provider, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
             lines += ["", md]
     if enabled_verbs:
-        lines += ["", "## Allowed actions", "", "Body fields marked `?` are optional. `[]` means a JSON array.", ""]
+        lines += ["", "## Actions", ""]
         for verb, schema in sorted(enabled_verbs.items()):
             fields = ", ".join(_field_hint(k, sp) for k, sp in schema.items())
             lines.append(f"- `{verb}` {fields}".rstrip())

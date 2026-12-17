@@ -568,16 +568,15 @@ class Git(TeamScopedExtension[_TeamGitState]):
         team = str(agent.get("team", "default"))
         branch = str(agent.get("branch") or self.team_branch(team))
         lines = [
-            "## Git Workflow", "",
-            f"- Your checkout is private. Use `git pull --rebase origin {branch}` to sync. Inspect team pushes with `swarmory_read` using `view=\"git\"`.",
+            "## Git", "",
+            f"- Private checkout of `{branch}`. Sync with `git pull --rebase origin {branch}`; inspect team pushes with `swarmory_read(view=\"git\")`.",
         ]
         if access != "write":
-            lines.append("- You have read-only Git access. Fetch and inspect without editing or pushing.")
+            lines.append("- Read-only Git access.")
         else:
-            lines.append("- Push to share a commit with teammates. Merge to update the team branch.")
-            lines.append(f"- Commit focused changes and push with `git push origin HEAD:refs/agents/{name}/head`.")
+            lines.append(f"- Push with `git push origin HEAD:refs/agents/{name}/head`.")
             if view.can_act(name, "git.merge"):
-                lines.append(f"- Call `git.merge` with the pushed commit SHA to merge into `{branch}`. Wait for `git.merged`. If you receive `git.merge_failed`, read `reason` and resolve the problem before retrying.")
+                lines.append(f"- Merge a pushed commit into `{branch}` via `git.merge`.")
         return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:

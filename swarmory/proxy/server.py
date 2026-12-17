@@ -550,9 +550,12 @@ class ProxyServer:
             "unpriced": unpriced, "subscription": ctx.use_sub, "tokens": toks, "usage": used,
             "aborted": False, "incomplete": incomplete, "status": status, "ms": int((self._monotonic() - t0) * 1000),
         }
-        await asyncio.shield(self._post_charge(ctx.meter, payload, run_id=ctx.run_id))
-        if self.record_llm_dir is not None:
-            await asyncio.shield(self._record_llm_call(ctx, resp_model, extractor.recorded_response(), used, usd, summary.finish_reason))
+        async def _finish() -> None:
+            await self._post_charge(ctx.meter, payload, run_id=ctx.run_id)
+            if self.record_llm_dir is not None:
+                await self._record_llm_call(ctx, resp_model, extractor.recorded_response(), used, usd, summary.finish_reason)
+
+        await asyncio.shield(_finish())
 
     def _bump_streak(self, run_id: str, agent: str) -> int:
         return st.bump_streak(agent) if (st := self._get_run_state(run_id)) is not None else 0

@@ -30,10 +30,10 @@ async def run_checks() -> dict[str, Any]:
             "view": secrets.token_hex(16), "proxy": secrets.token_hex(16),
         }
 
-        # 1. Default team kit with Git disabled (boards only)
+        # 1. Default team kit with Git disabled + optional task-board enabled
         chat_design = load_design({
             "kit": "team",
-            "extension": [{"use": "git", "enabled": False}],
+            "extension": [{"use": "git", "enabled": False}, {"use": "task-board"}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}],
         }, kits_dir=KITS_DIR)

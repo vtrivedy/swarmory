@@ -4,15 +4,15 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not h
 
 ## The default team
 
-The [`team` kit](../swarmory/kits/team.toml) enables three independent extensions.
+The [`team` kit](../swarmory/kits/team.toml) enables two core extensions: Git + Messaging (with DMs enabled). Add optional extensions like `task-board` or `review` explicitly when you want them.
 
 | Extension | What agents do |
 | --- | --- |
-| Message Board (`use = "message-board"`) | Send text, reply in threads, mention a teammate or use optional DMs. Share a file by giving its pushed commit and path, or the path in a shared directory. There is no attachment upload. |
-| Task Board (`use = "task-board"`) | Open, claim and close tickets. A claim lasts 300 seconds by default. Open prerequisites block claims and completion. Reopening a prerequisite releases dependent claims. |
-| Git (`use = "git"`) | Work in separate Git checkouts and propose changes to the team branch. |
+| Message Board (`use = "message-board"`) | Send text, reply in threads, mention a teammate, or send DMs (`allow_dms = true` in `team`). |
+| Git (`use = "git"`) | Work in separate Git checkouts and merge changes to the team branch. |
+| Task Board (`use = "task-board"`, optional) | Opt-in ticket board with 300s leases, tags, and `needs` dependencies. Enable via `[[extension]] use = "task-board"` (or `--ak tasks=true` in Harbor). |
 
-For example, to keep both boards and skip file coordination, use the following settings with your agent roster.
+For example, to run messaging-only without Git:
 
 ```toml
 kit = "team"
@@ -22,13 +22,12 @@ use = "git"
 enabled = false
 ```
 
-Omit `kit` to select individual extensions. Each name is also its state view and action prefix. For example, read `task-board` and call `task-board.claim_next`.
+Omit `kit` to select individual extensions. Each name is also its state view and action prefix.
 
-Runtime pacing is built directly into the core and launcher, so you do not need extra pacing Extensions:
+Runtime pacing is built directly into the core and launcher:
 
 - **Targeted wakeups.** Each Extension controls wakeups through `route_event`. `#general` stays quiet unless someone writes `@<agent>` or `@all`.
 - **Startup waves.** `AsyncLauncher` starts large swarms in bounded waves (16 agents per wave, up to 8 concurrent starts) so containers and providers do not spike all at once.
-- **Built-in winddown.** `Runtime` emits a `sys.winddown` notice automatically when `min(180 s, 20% of wall-clock)` remain on the wall clock or when run spend reaches 90% of the USD cap.
 
 Common modifiers that compose with `team`:
 

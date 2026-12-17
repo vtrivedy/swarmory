@@ -119,7 +119,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             await asyncio.sleep(0)
             return {"async": True, "item": params.get("item"), "agents": list(view.agents)}
 
-    design = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
+    design = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}, {"use": "task-board"}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}]}, kits_dir=KITS_DIR)
     exts, hashes = load_extensions(design["extension"])
     exts.append(AsyncSnapExt())
     with closing(Runtime(tmp_path / "run", {**design, "run_id": "agent-cli", "config_hash": compute_config_hash(design, hashes), "brief": "# Live Brief\nCheck."}, _secrets(), extensions=exts)) as rt:
@@ -705,6 +705,8 @@ async def test_e2e_single_server_local_run_custom_ext_coercion_and_offline_repla
     (proj / "swarmory.toml").write_text(
         'kit = "team"\n'
         '[[extension]]\n'
+        'use = "task-board"\n'
+        '[[extension]]\n'
         'use = "./my_ext.py:Ext"\n'
         '[[agent]]\n'
         'name = "ada"\n'
@@ -957,4 +959,4 @@ else:
     assert (project / "alice.seen").read_text() == "bob"
     assert (project / "bob.seen").read_text() == "alice"
     assert not (folder / "store.git").exists()
-    assert set(fold_run_state(folder)["sections"]) == {"task-board", "message-board"}
+    assert set(fold_run_state(folder)["sections"]) == {"message-board"}

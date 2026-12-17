@@ -341,9 +341,6 @@ class AgentWorker:
         if "## Mission Skills" not in guide_text:
             if skills_md := format_skills_section(discover_skills(self.work)):
                 parts.append(skills_md)
-        with contextlib.suppress(Exception):
-            if ov_txt := format_overview(self.client.state_overview()):
-                parts.append(ov_txt)
         if extra:
             parts.append(extra)
         if events_text:

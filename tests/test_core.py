@@ -211,25 +211,11 @@ def test_budgets_holds_ttl_overbudget_winddown_and_custom_axes(tmp_path: Path, o
     unp = rt.internal_charge({"call_id": "u1", "agent": "a1", "model": "claude-future", "usd": None, "unpriced": True, "tokens": 500})
     assert unp["usd"] is None and unp["unpriced"] is True and rt.status()["unpriced"] == 1
     rt.internal_charge({"call_id": "c-92", "agent": "a1", "usd": 0.92, "tokens": 100})
-    # Short run (60s): threshold is min(180, 60*0.2)=12s, so tick 1 at t=0 warns on budget only (not wall)
+    # No synthetic sys.winddown events are emitted near budget or time limits.
     rt.step_tick()
-    wind = [e for e in rt.log.iter_events() if e.kind == "sys.winddown"]
-    assert {e.body["reason"] for e in wind} == {"budget"}
-    # Once 50s elapsed (10s <= 12s left), wall winddown fires once and never repeats
     rt.started_at -= 50.0
     rt.step_tick()
-    wind = [e for e in rt.log.iter_events() if e.kind == "sys.winddown"]
-    assert {e.body["reason"] for e in wind} == {"wall", "budget"}
-    rt.step_tick()
-    assert len([e for e in rt.log.iter_events() if e.kind == "sys.winddown"]) == 2
-    # Long run (1200s): threshold caps at 180s
-    rt_long = open_rt(tmp_path / "long_wd", _cfg(budget={"seconds": 1200}))
-    rt_long.started_at -= 990.0
-    rt_long.step_tick()
-    assert not any(e.kind == "sys.winddown" for e in rt_long.log.iter_events())
-    rt_long.started_at -= 40.0
-    rt_long.step_tick()
-    assert [e.body["reason"] for e in rt_long.log.iter_events() if e.kind == "sys.winddown"] == ["wall"]
+    assert not any(e.kind == "sys.winddown" for e in rt.log.iter_events())
 
     rt.internal_charge({"call_id": "c-cap", "agent": "a1", "usd": 0.15, "tokens": 100})
     assert rt.deliver("a1", after=0)["status"] == "budget_spent"
@@ -294,7 +280,7 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
         "limits": {"max_oauth_agents": 12},
     })
     uses = [e["use"] for e in kit_cfg["extension"]]
-    assert uses == ["message-board", "task-board", "review"] and "workspace" not in kit_cfg and kit_cfg["limits"]["max_oauth_agents"] == 12
+    assert uses == ["message-board", "review"] and "workspace" not in kit_cfg and kit_cfg["limits"]["max_oauth_agents"] == 12
     assert kit_cfg["agents"][0]["private_prompt"] == "Be concise." and kit_cfg["agents"][0]["resources"] == {"cpu": (1.0, 4.0), "memory": 2048, "gpu": "A10G"}
 
     # Git is configured only as an extension. Access belongs to each agent.
@@ -302,7 +288,7 @@ def test_config_kits_external_ext_and_resources(tmp_path: Path, open_rt):
     assert git_cfg["extension"] == [{"use": "git", "default_branch": "dev", "max_push_bytes": 1024}]
     assert git_cfg["agents"][0]["git_access"] == "read"
     shared_cfg = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}], "sandbox": {"shared_workdir": True}, "agent": [{"name": "a1"}]})
-    assert shared_cfg["sandbox"]["shared_workdir"] is True and [e["use"] for e in shared_cfg["extension"]] == ["message-board", "task-board"]
+    assert shared_cfg["sandbox"]["shared_workdir"] is True and [e["use"] for e in shared_cfg["extension"]] == ["message-board"]
     none_cfg = load_design({"agent": [{"name": "a1"}]})
     assert none_cfg["extension"] == []
     for bad_ws in (
@@ -511,8 +497,8 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
         rt.close()
 
     guide = generate_guide({"name": "ada", "team": "default"}, extensions=[MessageBoard(), PingExt()])
-    assert "`message-board.create` name, about?, members?[]" in guide and "Topic channels wake" in guide
-    assert "`ping.say` text" in guide and "swarmory_act" in guide
+    assert "`message-board.create` name, about?, members?[]" in guide and "## Messaging" in guide
+    assert "`ping.say` text" in guide and "swarmory_act" in guide and "## Team Workflow" not in guide
 
 
 @pytest.mark.asyncio

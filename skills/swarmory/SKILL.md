@@ -167,9 +167,9 @@ For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for ope
 
 ### Built-in kit (`swarmory/kits/team.toml`)
 
-The `team` kit enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local` or `--container-mode shared-container`. Per-agent `git_access = "read"` blocks Git push and merge.
+The `team` kit enables Git and Message Board (with DMs). Task Board (`task-board`) is optional — add `[[extension]] use = "task-board"` (or `--ak tasks=true` in Harbor) when you want structured tickets. Use `[[extension]]` with `use = "git"` and `enabled = false` for messaging alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local` or `--container-mode shared-container`. Per-agent `git_access = "read"` blocks Git push and merge.
 
-Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
+Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent) and per-extension wakeup routing are built into the core and launcher automatically.
 
 ### Built-in Extensions (`swarmory/extensions/`)
 

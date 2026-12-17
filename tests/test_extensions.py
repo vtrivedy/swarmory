@@ -102,7 +102,7 @@ def test_builtin_extension_registry_is_lean():
 
 @pytest.mark.asyncio
 async def test_chat_kit_channels_and_issues_without_git(tmp_path: Path):
-    design = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
+    design = load_design({"kit": "team", "extension": [{"use": "git", "enabled": False}, {"use": "task-board"}], "team": [{"name": "default", "branch": "main"}], "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "carol"}], "budget": {"usd": 10.0, "ticks": 10}})
     with open_rt(tmp_path / "chat-run", design, load_extensions(design["extension"])[0]) as rt:
         app = create_app(rt)
         async with app.router.lifespan_context(app):
@@ -158,7 +158,7 @@ def test_channels_ban_dms_quiet_create_invite_and_thread_scroll(tmp_path: Path):
         # Private DMs are banned by default; guide reflects this
         assert_refusal(rt, "alice", "message-board.send", "dm-no", {"text": "psst"}, "dms_disabled", to="bob")
         guide = generate_guide(cfg["agents"][0], extensions=[ch_ext], view=rt.view(viewer_agent="alice"))
-        assert "No private DMs" in guide and "Private 1-to-1 DMs" not in guide and "message-board.invite" in guide
+        assert "DMs are disabled" in guide and "DM a peer" not in guide and "message-board.invite" in guide
 
         # Creating a channel with --members is quiet (wakes nobody) and enrolls bob immediately
         assert_refusal(rt, "alice", "message-board.create", "c-bad", {"name": "eng", "members": ["ghost"]}, "not_found")
@@ -572,6 +572,7 @@ async def test_verify_live_feedback_frozen_better_git_merged_and_fork(tmp_path: 
         "team": [{"name": "team_a", "branch": "team_a"}, {"name": "team_b", "branch": "team_b"}],
         "agent": [{"name": "a1", "team": "team_a"}, {"name": "a2", "team": "team_a"}, {"name": "b1", "team": "team_b"}],
         "extension": [
+            {"use": "task-board"},
             {"use": "verify", "live_feedback": True, "metric": "bytes", "better": "lower", "frozen": ["frozen.txt"], "task_name": "golf"},
         ],
     })
@@ -1366,21 +1367,22 @@ def test_team_extensions_can_be_selected_independently(tmp_path):
         assert rt.ext("task-board") is rt.view().ext("task-board")
         assert ws.max_tree_files == 17 and rt.exts.list.index(ws) < rt.exts.list.index(rt.view().ext("review"))
         guide = generate_guide(agent, extensions=rt.exts.list, view=rt.view(viewer_agent="ada"))
-        assert guide.count("## Git Workflow") == 1 and "## Task Board" in guide and "## Message Board" not in guide
+        assert guide.count("## Git") == 1 and "## Tasks" in guide and "## Messaging" not in guide
         assert_refusal(rt, "ada", "git.merge", "no-push", {}, "not_pushed")
 
 
 def test_team_names_and_empty_boards_survive_event_only_replay(tmp_path):
     cfg = load_design({"kit": "team", "agent": [{"name": "alice"}]})
     with open_rt(tmp_path, cfg, load_extensions(cfg["extension"])[0]) as rt:
-        assert set(rt.exts.by_name) == {"message-board", "task-board", "git"}
-        assert {"message-board.send", "task-board.open", "git.merge"} <= rt.action_schemas().keys()
+        assert set(rt.exts.by_name) == {"message-board", "git"}
+        assert {"message-board.send", "git.merge"} <= rt.action_schemas().keys()
+        assert "task-board.open" not in rt.action_schemas()
         assert_refusal(rt, "alice", "workspace.land", "old-verb", {}, "unknown_action")
         assert_refusal(rt, "alice", "git.land", "removed-verb", {}, "unknown_action")
         for action in ("channels.send", "issues.open", "workspace.merge"):
             assert rt.ext(action.split(".")[0]) is None
             assert_refusal(rt, "alice", action, action, {}, "unknown_action")
-    assert set(fold_run_state(tmp_path)["sections"]) == {"message-board", "task-board", "git"}
+    assert set(fold_run_state(tmp_path)["sections"]) == {"message-board", "git"}
 
 
 def test_failed_merge_replay_recovers_initial_tip_without_rewinding_success(tmp_path: Path):

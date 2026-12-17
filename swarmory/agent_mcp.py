@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 from swarmory.client import AgentClient
 from swarmory.mcp_events import Feed, integer
@@ -11,17 +12,17 @@ from swarmory.mcp_stdio import MCPServer
 class AgentMCPServer(MCPServer):
     event_name = "swarmory.inbox"
     tools = [
-        {"name": "swarmory_read", "description": "Read team state. Start with overview. Use actions for available verbs and body fields, or a view like message-board, task-board, review or git.",
+        {"name": "swarmory_read", "description": "Read shared state (default overview, actions, or an extension name like message-board, git, or task-board).",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
              "view": {"type": "string", "default": "overview"}, "params": {"type": "object"},
          }}},
-        {"name": "swarmory_act", "description": "Submit one action. Reuse key only for the exact same request. Read result for IDs and leases. For asynchronous work, match follow-up events by on == seq.",
-         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action", "key"], "properties": {
-             "action": {"type": "string", "description": "Action name, e.g. task-board.claim_next or message-board.send."},
-             "key": {"type": "string", "description": "Unique, stable retry key."},
+        {"name": "swarmory_act", "description": "Perform an action (e.g. message-board.send, git.merge, task-board.open). Pass optional top-level to for DMs.",
+         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
+             "action": {"type": "string", "description": "Action name, e.g. message-board.send or git.merge."},
+             "key": {"type": "string", "description": "Optional idempotency key."},
              "body": {"type": "object"}, "to": {"type": "string"}, "on": {"type": "integer"},
          }}},
-        {"name": "swarmory_inbox", "description": "Read and acknowledge pending messages and action results. Use after to replay from a sequence without marking them read.",
+        {"name": "swarmory_inbox", "description": "Read and acknowledge pending messages/events (pass after to replay without acknowledging).",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
              "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
          }}},
@@ -38,9 +39,13 @@ class AgentMCPServer(MCPServer):
                 return self.client.schemas()
             return self.client.state(view, args.get("params"))
         if name == "swarmory_act":
-            if not args.get("key") or not isinstance(args.get("body", {}), dict):
-                raise ValueError("expected a stable key and an object body")
-            return self.client.act(args["action"], args.get("body"), key=args["key"], to=args.get("to"), on=args.get("on"))
+            body = args.get("body")
+            if body is None:
+                body = {}
+            if not isinstance(body, dict):
+                raise ValueError("expected an object body")
+            key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
+            return self.client.act(args["action"], body, key=key, to=args.get("to"), on=args.get("on"))
         if name == "swarmory_inbox":
             limit = integer(args.get("limit", 50), "limit", 1)
             if limit > 500:

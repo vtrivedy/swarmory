@@ -142,6 +142,7 @@ def build_local_swarm_toml(
     allow_dms: bool,
     midturn_inbox: bool,
     no_web: bool,
+    tasks: bool = False,
     agents_spec: str | None = None,
 ) -> str:
     """Render a minimal local-mode `swarmory.toml` for execution inside a Harbor container."""
@@ -163,6 +164,12 @@ def build_local_swarm_toml(
         f"allow_dms = {'true' if allow_dms else 'false'}",
         "",
     ]
+    if tasks:
+        lines += [
+            "[[extension]]",
+            'use = "task-board"',
+            "",
+        ]
     if use_git:
         lines += [
             "[[extension]]",
@@ -246,7 +253,8 @@ class SwarmoryAgent(BaseAgent):
         agents: str | None = None,
         kit: str = "team",
         git: bool | str = True,
-        allow_dms: bool | str = False,
+        tasks: bool | str = False,
+        allow_dms: bool | str = True,
         midturn_inbox: bool | str = True,
         no_web: bool | str = True,
         seconds: int | str = 900,
@@ -267,7 +275,8 @@ class SwarmoryAgent(BaseAgent):
         self._agents_spec = str(agents).strip() if agents else None
         self._kit = str(kit or "team")
         self._use_git = _parse_bool(git, True)
-        self._allow_dms = _parse_bool(allow_dms, False)
+        self._use_tasks = _parse_bool(tasks, False)
+        self._allow_dms = _parse_bool(allow_dms, True)
         self._midturn_inbox = _parse_bool(midturn_inbox, True)
         self._no_web = _parse_bool(no_web, True)
         self._seconds = max(30, int(seconds))
@@ -605,6 +614,7 @@ class SwarmoryAgent(BaseAgent):
                 allow_dms=self._allow_dms,
                 midturn_inbox=self._midturn_inbox,
                 no_web=self._no_web,
+                tasks=self._use_tasks,
                 agents_spec=self._agents_spec,
             )
 

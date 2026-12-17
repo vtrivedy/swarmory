@@ -202,6 +202,10 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
             result = call("swarmory_act", **req)["structuredContent"]
             assert result["result"]["id"] == "i1"
             assert result == call("swarmory_act", **req)["structuredContent"]
+            # key is optional: omitting key auto-generates a unique idempotency key.
+            rt.act("bea", b'{"action":"task-board.open","key":"item2","body":{"title":"Task 2"}}')
+            auto_res = call("swarmory_act", action="task-board.claim_next")["structuredContent"]
+            assert auto_res["result"]["id"] == "i2"
             rt.op({"action": "restart", "agent": "ada", "key": "restart"})
             assert call("swarmory_read")["isError"]
             send("events/poll", 4, **sub, cursor=page["cursor"])
@@ -251,7 +255,7 @@ def test_stream_keeps_the_age_floor_across_internal_pages(tmp_path):
 def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
     config = tmp_path / "swarmory.toml"
     cmd = json.dumps(["{python}", str(Path(__file__).resolve())])
-    config.write_text('kit = "team"\n[[extension]]\nuse = "git"\nenabled = false\n' + "".join(
+    config.write_text('kit = "team"\n[[extension]]\nuse = "git"\nenabled = false\n[[extension]]\nuse = "task-board"\n' + "".join(
         f'[[agent]]\nname="{name}"\nharness="mock"\ncmd={cmd}\n' for name in ("ada", "bea")
     ))
     with pipe(timeout=15) as (send, recv):
