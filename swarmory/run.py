@@ -17,6 +17,8 @@ class RunOptions:
     config: str | None = None
     agents: str | None = None
     kit: str = "team"
+    plugins: str | list[Any] | None = None
+    delivery: str | None = None
     no_web: bool = False
     budget: float | str | None = None
     seconds: int | None = None
@@ -155,7 +157,21 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
     if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR)
-    else: design = load_design(parse_agents_spec(args.agents, kit=args.kit), kits_dir=KITS_DIR)
+    else:
+        raw_spec = parse_agents_spec(args.agents, kit=args.kit, plugins=args.plugins)
+        if args.delivery is not None:
+            raw_spec["delivery"] = args.delivery
+        design = load_design(raw_spec, kits_dir=KITS_DIR)
+    if args.config and args.delivery is not None:
+        from swarmory.config import DELIVERY_MODES
+        if args.delivery not in DELIVERY_MODES:
+            raise ValueError(f"error: invalid --delivery {args.delivery!r} (expected one of {sorted(DELIVERY_MODES)})")
+        design["delivery"] = args.delivery
+        design["midturn_inbox"] = (args.delivery == "midturn")
+        if args.delivery == "pull":
+            for ex in design.get("extension") or ():
+                if isinstance(ex, dict) and ex.get("use") == "message-board":
+                    ex["wake_on_message"] = False
     if args.container_mode is not None:
         cm = str(args.container_mode).strip()
         if cm not in CONTAINER_MODES:

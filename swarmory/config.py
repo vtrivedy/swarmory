@@ -53,6 +53,30 @@ class Limits:
 
 GIT_ACCESS = frozenset({"read", "write"})
 CONTAINER_MODES = frozenset({"separate-container", "shared-container"})
+PLUGIN_ALIASES: dict[str, str] = {
+    "tasks": "task-board",
+    "messaging": "message-board",
+}
+
+
+def _normalize_plugins(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        raise ConfigError("design.plugins: expected list of plugin names or tables")
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw):
+        if isinstance(item, str):
+            name = item.strip()
+            if not name:
+                raise ConfigError(f"design.plugins[{i}]: empty plugin name")
+            out.append({"use": PLUGIN_ALIASES.get(name, name)})
+        elif isinstance(item, dict):
+            if not isinstance(item.get("use"), str) or not item["use"].strip():
+                raise ConfigError(f"design.plugins[{i}]: missing string 'use'")
+            use = item["use"].strip()
+            out.append({**item, "use": PLUGIN_ALIASES.get(use, use)})
+        else:
+            raise ConfigError(f"design.plugins[{i}]: expected string or table")
+    return out
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -309,11 +333,16 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     else:
         data = dict(src)
     allowed = {
-        "tick", "team", "agent", "budget", "kit", "extension", "limits",
+        "tick", "team", "agent", "budget", "kit", "plugins", "extension", "limits",
         "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "delivery",
         "stop_when_idle", "idle_grace_seconds", "prices",
     }
     _strict(data, allowed, set(), "design")
+    if "plugins" in data:
+        plugin_exts = _normalize_plugins(data.pop("plugins"))
+        if "kit" not in data:
+            plugin_exts = [{"use": "message-board", "allow_dms": True, "channels": False}, *plugin_exts]
+        data["extension"] = [*plugin_exts, *list(data.get("extension") or ())]
     for bk in ("midturn_inbox", "no_web", "stop_when_idle"):
         if bk in data and type(data[bk]) is not bool:
             raise ConfigError(f"design.{bk}: expected bool")
@@ -395,7 +424,14 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     return out
 
 
-def parse_agents_spec(agents: str, kit: str = "team", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
+def parse_agents_spec(
+    agents: str,
+    kit: str = "team",
+    *,
+    plugins: list[Any] | str | None = None,
+    seed: int | None = None,
+    no_web: bool | None = None,
+) -> dict[str, Any]:
     entries: list[tuple[str, str, int]] = []
     for raw in (x.strip() for x in agents.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
@@ -417,9 +453,15 @@ def parse_agents_spec(agents: str, kit: str = "team", *, seed: int | None = None
         for harness, model, count in entries
         for _ in range(count)
     ]
-    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
-    kit_val: Any = kits[0] if len(kits) == 1 else kits
-    spec_out: dict[str, Any] = {"kit": kit_val, "agent": agent_list}
+    spec_out: dict[str, Any] = {"agent": agent_list}
+    if plugins is not None:
+        if isinstance(plugins, str):
+            spec_out["plugins"] = [p.strip() for p in plugins.split(",") if p.strip()]
+        else:
+            spec_out["plugins"] = list(plugins)
+    else:
+        kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
+        spec_out["kit"] = kits[0] if len(kits) == 1 else kits
     if no_web is not None:
         spec_out["no_web"] = bool(no_web)
     return spec_out

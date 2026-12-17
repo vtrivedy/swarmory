@@ -263,6 +263,8 @@ class SwarmoryAgent(BaseAgent):
         harness: str | None = None,
         agents: str | None = None,
         kit: str = "team",
+        plugins: str | list[Any] | None = None,
+        delivery: str | None = None,
         git: bool | str = True,
         tasks: bool | str = False,
         allow_dms: bool | str = True,
@@ -286,6 +288,12 @@ class SwarmoryAgent(BaseAgent):
         self._harness = (harness or default).strip()
         self._agents_spec = str(agents).strip() if agents else None
         self._kit = str(kit or "team")
+        self._plugins: list[Any] | None = (
+            [p.strip() for p in plugins.split(",") if p.strip()]
+            if isinstance(plugins, str)
+            else (list(plugins) if isinstance(plugins, list) else None)
+        )
+        self._delivery = str(delivery).strip() if delivery else None
         self._use_git = _parse_bool(git, True)
         self._use_tasks = _parse_bool(tasks, False)
         self._allow_dms = _parse_bool(allow_dms, True)
@@ -301,11 +309,11 @@ class SwarmoryAgent(BaseAgent):
         self._config_path = Path(config_path).expanduser().resolve() if config_path else None
         self._design_text = self._config_path.read_text(encoding="utf-8") if self._config_path else None
         self._harnesses = (self._harness,)
-        if self._design_text is not None:
-            design = load_design(tomllib.loads(self._design_text))
+        if self._config_path is not None:
+            design = load_design(self._config_path, kits_dir=KITS_DIR)
             self._harnesses = tuple(sorted({a["harness"] for a in design["agents"] if a.get("harness")}))
         elif self._agents_spec is not None:
-            parsed = parse_agents_spec(self._agents_spec, kit=self._kit)
+            parsed = parse_agents_spec(self._agents_spec, kit=self._kit, plugins=self._plugins)
             self._harnesses = tuple(sorted({a["harness"] for a in parsed["agent"] if a.get("harness")}))
 
     @staticmethod
@@ -395,11 +403,94 @@ class SwarmoryAgent(BaseAgent):
         if current_user and current_user not in ("root", "0"):
             await environment.exec(f"chown -R {shlex.quote(current_user)} {shlex.quote(workdir)}", user="root", timeout_sec=30)
 
-    def _effective_budget_for_options(self, *, use_sub: bool, toml_text: str) -> float | str | None:
+    def _build_design_dict(self, *, workdir: str, include_export: bool = True) -> dict[str, Any]:
+        """Build a structured design dict (no TOML string rewriting), attaching Git export on stop when needed."""
+        if self._config_path is not None:
+            raw_txt = self._design_text or self._config_path.read_text(encoding="utf-8")
+            raw: dict[str, Any] = (
+                json.loads(raw_txt) if self._config_path.suffix.lower() == ".json" else tomllib.loads(raw_txt)
+            )
+            norm = load_design(raw, kits_dir=KITS_DIR)
+            if include_export and has_git(norm):
+                exts = list(raw.get("extension") or ())
+                disabled = set(norm.get("disabled_extensions") or ())
+                has_sync = "sync_workdir" in disabled or any(
+                    isinstance(e, dict) and e.get("use") == "sync_workdir" for e in norm.get("extension") or ()
+                )
+                git_norm = next((e for e in norm.get("extension") or () if isinstance(e, dict) and e.get("use") == "git"), {})
+                if not has_sync and not git_norm.get("export_dir"):
+                    exts.append({
+                        "use": "git",
+                        "default_branch": str(git_norm.get("default_branch") or "main"),
+                        "export_dir": workdir,
+                        "fallback_to_agent_head": True,
+                    })
+                    raw = {**raw, "extension": exts}
+            if self._delivery is not None:
+                raw = {**raw, "delivery": self._delivery}
+                raw.pop("midturn_inbox", None)
+            if self._stop_when_idle:
+                raw = {**raw, "stop_when_idle": True}
+            return raw
+
+        raw_out: dict[str, Any] = {
+            "no_web": self._no_web,
+            "stop_when_idle": self._stop_when_idle,
+            "team": [{"name": "default", "branch": "main"}],
+        }
+        if self._delivery is not None:
+            raw_out["delivery"] = self._delivery
+        else:
+            raw_out["midturn_inbox"] = self._midturn_inbox
+
+        if self._plugins is not None:
+            plugins_list: list[Any] = [
+                {"use": "message-board", "allow_dms": self._allow_dms, "channels": False},
+                *self._plugins,
+            ]
+            raw_out["plugins"] = plugins_list
+            probe_norm = load_design({**raw_out, "agent": [{"harness": "mock", "model": "mock"}]}, kits_dir=KITS_DIR)
+            if has_git(probe_norm):
+                if include_export:
+                    raw_out.setdefault("extension", []).append({
+                        "use": "git", "export_dir": workdir, "fallback_to_agent_head": True,
+                    })
+            else:
+                raw_out["sandbox"] = {"shared_workdir": True}
+        else:
+            raw_out["kit"] = self._kit
+            exts_list: list[dict[str, Any]] = [
+                {"use": "message-board", "allow_dms": self._allow_dms, "channels": False},
+            ]
+            if self._use_tasks:
+                exts_list.append({"use": "task-board"})
+            if self._use_git:
+                git_cfg: dict[str, Any] = {"use": "git", "default_branch": "main"}
+                if include_export:
+                    git_cfg.update(export_dir=workdir, fallback_to_agent_head=True)
+                exts_list.append(git_cfg)
+            else:
+                exts_list.append({"use": "git", "enabled": False})
+                raw_out["sandbox"] = {"shared_workdir": True}
+            raw_out["extension"] = exts_list
+
+        if self._agents_spec:
+            raw_out["agent"] = parse_agents_spec(self._agents_spec, kit=self._kit)["agent"]
+        else:
+            raw_out["agent"] = [{"harness": self._harness, "model": self._model, "count": self._count}]
+        return raw_out
+
+    def _effective_budget_for_options(
+        self,
+        *,
+        use_sub: bool,
+        toml_text: str | None = None,
+        raw_design: dict[str, Any] | None = None,
+    ) -> float | str | None:
         """Resolve budget override: explicit override > custom config budget > uncapped (OAuth) / $10 (API)."""
         if self._budget_override is not _UNSET:
             return "none" if self._budget_override is None else float(self._budget_override)  # type: ignore[arg-type]
-        raw = tomllib.loads(toml_text)
+        raw = raw_design if raw_design is not None else (tomllib.loads(toml_text) if toml_text else {})
         if isinstance(raw.get("budget"), dict) and "usd" in raw["budget"]:
             return None
         return "none" if use_sub else 10.0
@@ -409,7 +500,7 @@ class SwarmoryAgent(BaseAgent):
         *,
         run_id: str,
         instruction: str,
-        toml_text: str,
+        raw_design: dict[str, Any],
         workdir: str,
         env_kind: str,
         environment: BaseEnvironment,
@@ -429,20 +520,24 @@ class SwarmoryAgent(BaseAgent):
         from swarmory.run import _bundle_local_extensions, _canonical_hash_design
         from swarmory.server import create_app
 
-        design = load_design(tomllib.loads(toml_text), kits_dir=KITS_DIR)
+        design = load_design(raw_design, kits_dir=KITS_DIR)
         design["no_web"] = bool(self._no_web or design.get("no_web"))
-        eff_budget = self._effective_budget_for_options(use_sub=use_sub, toml_text=toml_text)
+        eff_budget = self._effective_budget_for_options(use_sub=use_sub, raw_design=raw_design)
         if eff_budget == "none":
             if isinstance(design.get("budget"), dict):
                 design["budget"].pop("usd", None)
         elif isinstance(eff_budget, (int, float)):
             design.setdefault("budget", {})["usd"] = float(eff_budget)
 
-        # Strip sync_workdir from host Runtime (container /app is synced via upload_dir on exit).
-        host_exts_cfg = [
-            e for e in (design.get("extension") or ())
-            if not (isinstance(e, dict) and e.get("use") == "sync_workdir")
-        ]
+        # Strip sync_workdir and host-side export_dir from host Runtime (container /app is synced via upload_dir on exit).
+        host_exts_cfg = []
+        for e in design.get("extension") or ():
+            if isinstance(e, dict) and e.get("use") == "sync_workdir":
+                continue
+            if isinstance(e, dict) and e.get("use") == "git":
+                host_exts_cfg.append({k: v for k, v in e.items() if k != "export_dir"})
+            else:
+                host_exts_cfg.append(e)
         git_enabled = any(isinstance(e, dict) and e.get("use") == "git" for e in host_exts_cfg)
         git_branch = next(
             (str(e.get("default_branch") or "main") for e in host_exts_cfg if isinstance(e, dict) and e.get("use") == "git"),
@@ -564,16 +659,16 @@ class SwarmoryAgent(BaseAgent):
         *,
         run_id: str,
         instruction: str,
-        toml_text: str,
+        raw_design: dict[str, Any],
         workdir: str,
         environment: BaseEnvironment,
         cred_env: dict[str, str],
         use_sub: bool,
     ) -> None:
         task_dir = f"{_REMOTE_TASK_DIR}/{run_id}"
-        eff_budget = self._effective_budget_for_options(use_sub=use_sub, toml_text=toml_text)
+        eff_budget = self._effective_budget_for_options(use_sub=use_sub, raw_design=raw_design)
         options = RunOptions(
-            path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
+            path=workdir, config=f"{task_dir}/design.json", goal=f"{task_dir}/instruction.md",
             seconds=self._seconds, budget=eff_budget,
             subscription=use_sub, no_web=self._no_web, record_llm=self._record_llm,
             stop_when_idle=self._stop_when_idle, out=_REMOTE_OUT_DIR,
@@ -581,12 +676,18 @@ class SwarmoryAgent(BaseAgent):
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:
             tdir = Path(td)
             tdir.chmod(0o755)
-            (tdir / "swarmory.toml").write_text(toml_text, encoding="utf-8")
+            (tdir / "design.json").write_text(json.dumps(raw_design, indent=2, allow_nan=False), encoding="utf-8")
             (tdir / "instruction.md").write_text(instruction.rstrip() + "\n", encoding="utf-8")
             (tdir / "launch.json").write_text(json.dumps(asdict(options), allow_nan=False), encoding="utf-8")
             if self._config_path is not None:
-                parsed_cfg = tomllib.loads(toml_text)
-                for ex in parsed_cfg.get("extension") or ():
+                ext_entries = [
+                    *(raw_design.get("extension") or ()),
+                    *(
+                        {"use": p} if isinstance(p, str) else p
+                        for p in (raw_design.get("plugins") or ())
+                    ),
+                ]
+                for ex in ext_entries:
                     if isinstance(ex, dict) and ":" in str(ex.get("use", "")):
                         mod_part = str(ex["use"]).rsplit(":", 1)[0]
                         if mod_part.endswith(".py") and not Path(mod_part).is_absolute():
@@ -610,6 +711,7 @@ class SwarmoryAgent(BaseAgent):
                 **cred_env,
                 "PYTHONPATH": CODE_DIR,
                 "PYTHONUNBUFFERED": "1",
+                "SWARMORY_IN_CONTAINER": "1",
             },
             timeout_sec=self._seconds + 180,
         )
@@ -629,23 +731,7 @@ class SwarmoryAgent(BaseAgent):
         if not workdir or workdir == "/":
             workdir = "/app"
 
-        if self._design_text is not None:
-            toml_text = _ensure_sync_workdir_toml(self._design_text, workdir=workdir)
-        else:
-            toml_text = build_local_swarm_toml(
-                model=self._model,
-                harness=self._harness,
-                count=self._count,
-                kit=self._kit,
-                use_git=self._use_git,
-                workdir=workdir,
-                allow_dms=self._allow_dms,
-                midturn_inbox=self._midturn_inbox,
-                no_web=self._no_web,
-                tasks=self._use_tasks,
-                agents_spec=self._agents_spec,
-            )
-
+        raw_design = self._build_design_dict(workdir=workdir, include_export=True)
         run_id = new_run_id()
         context.metadata = {**(context.metadata or {}), "swarmory": {"run_id": run_id}}
         cred_env, use_sub = self._resolve_credentials()
@@ -655,7 +741,7 @@ class SwarmoryAgent(BaseAgent):
             used_host = await self._run_host_coordinated(
                 run_id=run_id,
                 instruction=instruction,
-                toml_text=toml_text,
+                raw_design=raw_design,
                 workdir=workdir,
                 env_kind=env_kind,
                 environment=environment,
@@ -670,7 +756,7 @@ class SwarmoryAgent(BaseAgent):
         await self._run_in_container(
             run_id=run_id,
             instruction=instruction,
-            toml_text=toml_text,
+            raw_design=raw_design,
             workdir=workdir,
             environment=environment,
             cred_env=cred_env,

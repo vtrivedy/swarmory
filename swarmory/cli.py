@@ -361,6 +361,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "team", "help": "Topology kit preset when using --agents (default: 'team')"}),
+        ("--plugins", {"default": None, "help": "Comma-separated plugins when using --agents (e.g. 'board,task-board,git'); messaging is enabled by default"}),
+        ("--delivery", {"choices": ("midturn", "turn_boundary", "pull"), "default": None, "help": "Message delivery mode: midturn, turn_boundary, or pull"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),

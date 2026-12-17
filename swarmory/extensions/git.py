@@ -107,10 +107,13 @@ class Git(TeamScopedExtension[_TeamGitState]):
     @staticmethod
     def validate_options(options: dict[str, Any]) -> dict[str, Any]:
         for key, value in options.items():
-            if key in ("default_branch", "seed_path", "seed_bundle_path"):
+            if key in ("default_branch", "seed_path", "seed_bundle_path", "export_dir"):
                 if not isinstance(value, str) or not value.strip():
                     raise ValueError(f"{key}: expected non-empty string")
                 options[key] = value.strip()
+            elif key == "fallback_to_agent_head":
+                if type(value) is not bool:
+                    raise ValueError("fallback_to_agent_head: expected bool")
             elif key == "verify_cmd":
                 if not isinstance(value, list) or not value or not all(isinstance(x, str) and x.strip() for x in value):
                     raise ValueError("verify_cmd: expected non-empty list of non-empty strings")
@@ -142,6 +145,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
         http_concurrency: int = 16,
         verify_cmd: list[str] | tuple[str, ...] | None = None,
         verify_timeout: float = 60.0,
+        export_dir: str | Path | None = None,
+        fallback_to_agent_head: bool = False,
     ) -> None:
         super().__init__(_TeamGitState)
         self.seed_path = Path(seed_path) if seed_path else None
@@ -155,6 +160,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
         self.http_concurrency = max(1, int(http_concurrency))
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
+        self.export_dir = Path(export_dir) if export_dir else None
+        self.fallback_to_agent_head = bool(fallback_to_agent_head)
 
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
@@ -163,6 +170,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
         self._seed_bundle: Path | None = None
         self._team_branches: dict[str, str] = {}
         self._branch_tips: dict[str, str] = {}
+        self._last_push_any: str | None = None
         self._http_sem: asyncio.Semaphore | None = None
         self._sync_rt: Any = None
         self._unsettled_merges: dict[int, Event] = {}
@@ -490,7 +498,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
             if agent and sha:
                 st.pushed_by_agent[agent].add(sha)
                 st.commit_author.setdefault(sha, agent)
-                st.latest_agent_head[agent] = st.last_push = sha
+                st.latest_agent_head[agent] = st.last_push = self._last_push_any = sha
                 st.total_pushes += 1
         elif kind == "git.reset":
             self._branch_tips[body["branch"]] = body["tip"]
@@ -553,7 +561,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
     def route_event(self, ev: Event, view: RunView) -> RouteDirective | None:
         if ev.kind in ("git.push", "a.git.merge"):
             return _SILENT
-        if ev.kind == "git.reset":
+        if ev.kind in ("git.reset", "git.exported"):
             return RouteDirective(topics=())
         if ev.kind in ("git.merged", "git.merge_failed"):
             author = ev.body.get("by")
@@ -577,6 +585,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
             lines.append(f"- Push with `git push origin HEAD:refs/agents/{name}/head`.")
             if view.can_act(name, "git.merge"):
                 lines.append(f"- Merge a pushed commit into `{branch}` via `git_merge` (or `git.merge`).")
+        if self.export_dir is not None:
+            lines.append(f"- Commits merged to `{self.default_branch}` are exported to `{self.export_dir}` on completion.")
         return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
@@ -605,6 +615,23 @@ class Git(TeamScopedExtension[_TeamGitState]):
     async def on_stop(self, rt: Any, reason: str) -> None:
         if self._sync_rt is not None:
             await self._sync_rt.flush_commits()
+        if self.export_dir is not None and self._store_path is not None and self._store_path.exists():
+            seed = self.seed_sha()
+            target = self.branch_tip(self.default_branch)
+            source = "branch"
+            if (not target or target == seed) and self.fallback_to_agent_head and self._last_push_any and self._last_push_any != seed:
+                target = self._last_push_any
+                source = "agent_head"
+            if target and target != seed:
+                from swarmory.extensions.sync_workdir import sync_commit_to_dir
+                await asyncio.to_thread(
+                    sync_commit_to_dir, self._store_path, target, self.export_dir, base_ref="refs/seed",
+                )
+                if self._sync_rt is not None and not self._sync_rt.finalized:
+                    self._sync_rt.append(
+                        self.name, "git.exported",
+                        {"branch": self.default_branch, "commit": target, "dir": str(self.export_dir), "source": source},
+                    )
 
     def _check_push_rate(self, agent: str) -> bool:
         now, dq = time.monotonic(), self._push_times[agent]
