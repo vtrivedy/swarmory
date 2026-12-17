@@ -252,6 +252,8 @@ class SwarmoryAgent(BaseAgent):
         seconds: int | str = 900,
         budget: float | str | None = 10.0,
         subscription: bool | str | None = None,
+        record_llm: bool | str = False,
+        in_container: bool | str = False,
         config_path: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -271,6 +273,8 @@ class SwarmoryAgent(BaseAgent):
         self._seconds = max(30, int(seconds))
         self._budget = _parse_budget(budget, 10.0)
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
+        self._record_llm = _parse_bool(record_llm, False)
+        self._in_container = _parse_bool(in_container, False)
         self._config_path = Path(config_path).expanduser().resolve() if config_path else None
         self._design_text = self._config_path.read_text(encoding="utf-8") if self._config_path else None
         self._harnesses = (self._harness,)
@@ -454,6 +458,7 @@ class SwarmoryAgent(BaseAgent):
                     meter=InProcessMeter(rt),
                     default_run=run_id,
                     subscription=use_sub,
+                    record_llm_dir=(run_dir / "llm_calls") if self._record_llm else None,
                 )
                 app = create_app(rt, proxy=proxy)
                 srv, srv_task, url = await _start_local_uvicorn(app, host=bind_host)
@@ -534,7 +539,7 @@ class SwarmoryAgent(BaseAgent):
         options = RunOptions(
             path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
             seconds=self._seconds, budget="none" if self._budget is None else self._budget,
-            subscription=use_sub, no_web=self._no_web, out=_REMOTE_OUT_DIR,
+            subscription=use_sub, no_web=self._no_web, record_llm=self._record_llm, out=_REMOTE_OUT_DIR,
         )
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:
             tdir = Path(td)
@@ -608,7 +613,7 @@ class SwarmoryAgent(BaseAgent):
         cred_env, use_sub = self._resolve_credentials()
 
         env_kind = _env_kind(environment)
-        if env_kind in DOCKER_LIKE_BACKENDS:
+        if not self._in_container and env_kind in DOCKER_LIKE_BACKENDS:
             used_host = await self._run_host_coordinated(
                 run_id=run_id,
                 instruction=instruction,
