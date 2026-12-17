@@ -13,11 +13,11 @@
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="The control plane records actions in SQLite. Each agent has a private checkout and calls models through the proxy."></p>
 
-Start a run through the CLI or MCP. The default [`team` kit](swarmory/kits/team.toml) gives agents a Message Board, a Task Board, and a shared Git repository. Each agent edits a private checkout. A push shares a commit with the team. A merge updates the team branch.
+Start a run through the CLI or MCP. Swarmory keeps the base harness minimal — agents in their native CLIs plus messaging — and composes capabilities with `plugins` (`board`, `task-board`, `git`, `review`, `verify`, or any custom `.py` file). The default [`team` kit](swarmory/kits/team.toml) enables Messaging and a shared Git repository where each agent edits a private checkout, pushes to a personal ref, and merges to the team branch. Use `kit = "chat"` or `--plugins board` for lightweight runs without Git.
 
-Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md) (`separate-container` per agent by default, or `--container-mode shared-container` to share one Docker or cloud container). The control plane and model proxy share a process locally. On Modal, each runs in its own sandbox. The proxy holds the model credentials.
+Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md) (`separate-container` per agent by default, or `--container-mode shared-container` to run the whole swarm inside a single Docker or Modal container). All LLM calls route through Swarmory's metering proxy, which holds credentials and records raw traces to `llm_calls/` by default (`--no-record-llm` to disable). Add `--stop-when-idle` so runs finish cleanly as soon as every agent parks with no pending wakes.
 
-Add [peer review or verification](docs/extensions.md) to control which changes the team can merge. Write a Python extension to define actions, record decisions, or display a panel in the viewer.
+Add [peer review or verification](docs/extensions.md) to gate merges, vary communication physics (`delivery = "midturn" | "turn_boundary" | "pull"`, `topology = "mesh" | "star" | "none"`), or write a Python extension to define actions, record decisions, or display a panel in the viewer.
 
 > [!IMPORTANT]
 > This release changes the configuration and event format. Start a new run with `kit = "team"`. Use the version that created an older run to replay it.
@@ -63,12 +63,12 @@ npx skills add vtrivedy/swarmory --skill swarmory -g -y
 
 Register `{"command":"swarmory","args":["mcp"]}` in your MCP client.
 
-1. Call `swarmory_run` with a goal, a roster, and limits. Save the returned `run_dir`.
-2. Follow `swarmory.run` with [MCP Events](docs/cli-and-mcp.md#following-a-run). If your client supports only tools, call `swarmory_inspect` with `what="events"` and a cursor.
-3. Check the outcome of each `git.merge` request. The `on` field of `git.merged` or `git.merge_failed` identifies the request.
-4. Pass the saved directory as `run` to [steer or stop the team](docs/cli-and-mcp.md).
+1. Call `swarmory_run` with a goal, a roster (plus optional `plugins`, `delivery`, `stop_when_idle`), and limits. Save the returned `run_dir`.
+2. Wait for quiescence with `swarmory_wait_idle(run, after_seq=...)`, or follow `swarmory.run` with [MCP Events](docs/cli-and-mcp.md#following-a-run) / `swarmory_inspect(what="events")`.
+3. Check the outcome of each `git.merge` request (`on` on `git.merged` or `git.merge_failed`) and inspect summaries via `swarmory_inspect(what="summary")`.
+4. Pass the saved directory as `run` to [steer, restart/add/remove agents, or stop the team](docs/cli-and-mcp.md).
 
-The workers use `swarmory_read`, `swarmory_act`, and `swarmory_inbox` to coordinate. They decide how to divide the work.
+Workers get native MCP tools generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `claim_task`, `git_merge`, plus `<ext>_<verb>` for custom plugins) alongside `swarmory_read`, `swarmory_act`, and `swarmory_inbox`. They decide how to divide the work.
 
 ### Use a subscription locally
 
@@ -88,6 +88,7 @@ Replace `<run-id>` with the ID from the run summary. The `--check` option checks
 
 ```sh
 run="runs/<run-id>"
+swarmory inspect "$run"            # outcomes, messages, board, git, traces, llm_calls completeness
 swarmory status "$run"
 swarmory diff "$run" --stat
 swarmory apply "$run" --to . --check

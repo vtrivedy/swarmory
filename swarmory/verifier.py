@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import math
 import os
@@ -264,6 +265,63 @@ def evaluate_rewards(
     return ok, primary, rewards
 
 
+async def _verify_commit_local(
+    task_dir: Path,
+    store_path: Path,
+    commit_sha: str,
+    *,
+    metric: str = "reward",
+    pass_threshold: float | None = None,
+    timeout: float | None = None,
+) -> VerifyResult:
+    """Run a Harbor task's tests/test.sh locally inside an already-containerized environment (no Docker-in-Docker)."""
+    started = time.monotonic()
+    tdir = Path(task_dir).resolve()
+    test_sh = tdir / "tests" / "test.sh"
+    if not test_sh.is_file():
+        return VerifyResult(ok=False, reward=None, rewards={}, error=f"missing {test_sh}", seconds=round(time.monotonic() - started, 3))
+    with tempfile.TemporaryDirectory(prefix="sw-verify-local-") as td:
+        work = Path(td) / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, work)
+        logs_v = Path("/logs/verifier") if os.environ.get("SWARMORY_IN_CONTAINER") == "1" else (Path(td) / "logs_verifier")
+        logs_v.mkdir(parents=True, exist_ok=True)
+        for rf in ("reward.json", "reward.txt"):
+            (logs_v / rf).unlink(missing_ok=True)
+        env = {**os.environ, "TEST_DIR": str(tdir / "tests"), "VERIFIER_LOG_DIR": str(logs_v)}
+        proc = await asyncio.create_subprocess_exec(
+            "bash", str(test_sh), cwd=str(work), env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout or 180.0)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            return VerifyResult(ok=False, reward=None, rewards={}, error="local verifier timed out", seconds=round(time.monotonic() - started, 3))
+        stdout = (out_b or b"").decode("utf-8", errors="replace")[-MAX_STDOUT_BYTES:]
+        raw_rewards: dict[str, Any] = {}
+        if (rj := logs_v / "reward.json").is_file():
+            try:
+                parsed = json.loads(rj.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw_rewards = parsed
+            except (OSError, ValueError):
+                pass
+        elif (rt := logs_v / "reward.txt").is_file():
+            try:
+                raw_rewards = {"reward": float(rt.read_text(encoding="utf-8").strip())}
+            except (OSError, ValueError):
+                pass
+        if not raw_rewards and proc.returncode == 0:
+            raw_rewards = {"reward": 1.0}
+        elif not raw_rewards:
+            raw_rewards = {"reward": 0.0}
+        ok, primary, rewards = evaluate_rewards(raw_rewards, metric=metric, pass_threshold=pass_threshold)
+        return VerifyResult(ok=ok, reward=primary, rewards=rewards, stdout=stdout, error=None, seconds=round(time.monotonic() - started, 3))
+
+
 async def verify_commit(
     task_dir: Path,
     store_path: Path,
@@ -277,6 +335,10 @@ async def verify_commit(
     env_factory: Any = None,
 ) -> VerifyResult:
     """Verify a git commit against a Harbor task in a fresh verifier environment."""
+    if env_kind == "local":
+        return await _verify_commit_local(
+            task_dir, store_path, commit_sha, metric=metric, pass_threshold=pass_threshold, timeout=timeout,
+        )
     from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
     from harbor.verifier.verifier import Verifier
 

@@ -132,6 +132,8 @@ class _MetricsFold(BaseExtension):
         self.run_id, self.config_hash, self.loaded_names = run_id, config_hash, loaded_names
         self.agents, self.turns = set(), 0
         self.last_error, self.last_act_ts, self.paused_until = {}, {}, {}
+        self.messages_sent: dict[str, int] = {}
+        self.llm_charged: dict[str, int] = {}
         self.scores, self.best_score, self.ext_activity = [], {}, {}
         self.token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
 
@@ -162,8 +164,12 @@ class _MetricsFold(BaseExtension):
                         self.token_usage[uk] += int(uval)
             if (an := b.get("agent")) in self.agents:
                 self.last_act_ts[an] = ev.ts
+                if ev.by == "proxy":
+                    self.llm_charged[an] = self.llm_charged.get(an, 0) + 1
         elif kind.startswith("a.") and ev.by in self.agents:
             self.last_act_ts[ev.by] = ev.ts
+            if kind == "a.message-board.send":
+                self.messages_sent[ev.by] = self.messages_sent.get(ev.by, 0) + 1
 
         if kind.endswith(".score") and isinstance(val := b.get("score"), (int, float)) and not isinstance(val, bool):
             tid, better, merged, is_final = str(b.get("target") or kind), b.get("better"), bool(b.get("merged", True)), bool(b.get("final", False))
@@ -217,13 +223,20 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
                 "unpriced": int(rt.budgets.unpriced.get(f"agent/{an}", 0)),
                 "paused_until": float(max(rt.budgets.pauses.get(None, 0.0), rt.budgets.pauses.get(an, 0.0))),
                 "last_error": m.last_error.get(an), "last_act_ts": m.last_act_ts.get(an, rt.started_at),
+                "messages_sent": int(m.messages_sent.get(an, 0)),
+                "llm_charged": int(m.llm_charged.get(an, 0)),
             } for an, info in rt.agents.items()
         }
         view = rt.view(now=rt.last_event_ts if rt.last_event_ts is not None else time.time())
         sections = {name: snap for name, ext in rt.exts.by_name.items() if ext is not m and (fn := getattr(ext, "read_state", None)) and (snap := fn({}, view))}
         sections.update(m.ext_activity)
         board = rt.ext("message-board")
-        activity = board.activity() if board else {"messages": 0, "broadcasts": 0, "active_speakers": set()}
+        raw_act = board.activity() if board else {"messages": 0, "broadcasts": 0, "active_speakers": set()}
+        activity = {
+            "messages": int(raw_act.get("messages", 0)),
+            "broadcasts": int(raw_act.get("broadcasts", 0)),
+            "active_speakers": sorted(raw_act.get("active_speakers") or ()),
+        }
         limits = {k: dict(v) for k, v in rt.budgets.limits.items()}
         accounting = rt.budgets.accounting()
         accounting["spent"].update(tokens=int(accounting["spent"].get("tokens", 0)), unpriced=accounting["unpriced"])
@@ -288,6 +301,127 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
         "agents": {a: {"team": i["team"], "model": i["model"], "state": st, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                        "unpriced": i.get("unpriced", 0), "paused_wait_s": wait_s, "last_error": i["last_error"]}
                    for a, (i, st, wait_s) in agent_views.items()},
+    }
+
+
+def llm_calls_summary(run_dir: Path, agents: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compare recorded raw LLM JSONL lines in `llm_calls/` against eligible proxy `budget.charge` events."""
+    calls_dir = Path(run_dir) / "llm_calls"
+    per_agent: dict[str, dict[str, int]] = {}
+    recorded_by_agent: dict[str, int] = {}
+    if calls_dir.is_dir():
+        for jf in sorted(calls_dir.glob("*.jsonl")):
+            try:
+                cnt = sum(1 for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+            except OSError:
+                cnt = 0
+            recorded_by_agent[jf.stem] = cnt
+    all_names = sorted(set(agents) | set(recorded_by_agent))
+    total_rec = total_chg = 0
+    for name in all_names:
+        rec = int(recorded_by_agent.get(name, 0))
+        chg = int((agents.get(name) or {}).get("llm_charged", 0))
+        per_agent[name] = {"recorded": rec, "charged": chg}
+        total_rec += rec
+        total_chg += chg
+    return {
+        "dir_exists": calls_dir.is_dir(),
+        "recorded": total_rec,
+        "charged": total_chg,
+        "complete": total_rec >= total_chg,
+        "per_agent": per_agent,
+    }
+
+
+def _trace_tool_counts(run_dir: Path) -> dict[str, int]:
+    tdir = Path(run_dir) / "traces"
+    counts: dict[str, int] = {}
+    if not tdir.is_dir():
+        return counts
+    for jf in sorted(tdir.glob("*.jsonl")):
+        c = 0
+        try:
+            with jf.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"tool_call"' in line:
+                        try:
+                            if json.loads(line).get("kind") == "tool_call":
+                                c += 1
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+        counts[jf.stem] = c
+    return counts
+
+
+def inspect_run(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
+    """Return a single JSON-safe research summary of a Swarmory run (outcomes, comms, board, git, traces, llm_calls)."""
+    run = Path(run_dir).resolve()
+    rep = build_status_report(run, trust_extensions=trust_extensions)
+    f = fold_run_state(run, trust_extensions=trust_extensions)
+    llm_info = llm_calls_summary(run, f["agents"])
+    tool_counts = _trace_tool_counts(run)
+
+    sections = f.get("sections") or {}
+    board_snap = sections.get("board") if isinstance(sections.get("board"), dict) else None
+    board_entries = (board_snap.get("entries") or []) if board_snap else []
+    board_topics = sorted((board_snap.get("latest") or {}).keys()) if board_snap else []
+
+    tb_snap = sections.get("task-board") if isinstance(sections.get("task-board"), dict) else None
+    tb_tasks = (tb_snap.get("tasks") or []) if tb_snap else []
+    task_counts = {
+        "total": len(tb_tasks),
+        "open": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "open"),
+        "claimed": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "claimed"),
+        "done": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "done"),
+    }
+
+    agents_out: dict[str, dict[str, Any]] = {}
+    for name, a_rep in rep["agents"].items():
+        raw_a = f["agents"].get(name) or {}
+        llm_a = llm_info["per_agent"].get(name) or {"recorded": 0, "charged": 0}
+        agents_out[name] = {
+            **a_rep,
+            "harness": raw_a.get("harness", ""),
+            "messages_sent": int(raw_a.get("messages_sent", 0)),
+            "tool_calls": int(tool_counts.get(name, 0)),
+            "llm_recorded": llm_a["recorded"],
+            "llm_charged": llm_a["charged"],
+        }
+
+    return {
+        "run_id": rep["run_id"],
+        "run_dir": str(run),
+        "status": rep["status"],
+        "ended": rep["ended"],
+        "end_reason": rep["end_reason"],
+        "finalized": rep["finalized"],
+        "failed": rep["failed"],
+        "tick": rep["tick"],
+        "last_seq": rep["last_seq"],
+        "config_hash": f["config_hash"],
+        "has_git": f["has_git"],
+        "summary": rep["summary"],
+        "spent": rep["spent"],
+        "token_usage": f["token_usage"],
+        "subscription_usage": rep["subscription_usage"],
+        "over_budget": rep["over_budget"],
+        "incomplete": rep["incomplete"],
+        "unsettled_calls": rep["unsettled_calls"],
+        "service_errors": rep["service_errors"],
+        "messages": {
+            "total": f["messages"],
+            "broadcasts": f["broadcasts"],
+            "active_speakers": f["active_speakers"],
+        },
+        "board": {"entries": len(board_entries), "topics": board_topics},
+        "tasks": task_counts,
+        "git": rep["git_summary"],
+        "scores": rep["scores"],
+        "best_score": rep["best_score"],
+        "llm_calls": llm_info,
+        "agents": agents_out,
     }
 
 

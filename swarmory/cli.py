@@ -96,13 +96,38 @@ def _cmd_op_simple(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    from swarmory.reader import format_usage, inspect_run
+    r = inspect_run(Path(args.run), trust_extensions=bool(getattr(args, "trust_extensions", False)))
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    msgs, bd, tk, llm, gs = r["messages"], r["board"], r["tasks"], r["llm_calls"], r["git"]
+    print(f"{r['run_id']}  status={r['status']}  reason={r['end_reason']}  tick={r['tick']}  {format_usage(r)}")
+    print(f"  messages: {msgs['total']} ({msgs['broadcasts']} broadcasts, {len(msgs['active_speakers'])} speakers)  board: {bd['entries']}  tasks: {tk['done']}/{tk['total']} done")
+    print(f"  git: {'enabled' if r['has_git'] else 'disabled'} ({gs['merges']} merges, {gs['pushes']} pushes, {gs['failed_merges']} failed)")
+    print(f"  llm_calls: {llm['recorded']}/{llm['charged']} recorded ({'complete' if llm['complete'] else 'incomplete'})")
+    if r.get("best_score"):
+        print(f"  scores: {' '.join(f'{k}={v}' for k, v in sorted(r['best_score'].items()))}")
+    for agent, info in r["agents"].items():
+        print(
+            f"  {agent:16s} {info['state']:8s} turn={info['turn']:<3d} msgs={info['messages_sent']:<3d} "
+            f"tools={info['tool_calls']:<3d} llm={info['llm_recorded']}/{info['llm_charged']} ${info['usd']:.4f}"
+        )
+    return 0
+
+
 def _cmd_diff_or_apply(args: argparse.Namespace) -> int:
     from swarmory.gitutil import git_apply_run, git_diff_bytes
+    run_path = Path(args.run)
+    if args.cmd == "diff" and not (run_path / "store.git").is_dir():
+        print(f"no git repository in {run_path} (git plugin disabled)", file=sys.stderr)
+        return 0
     try:
         if args.cmd == "diff":
-            sys.stdout.buffer.write(git_diff_bytes(Path(args.run), branch=args.branch, stat=args.stat))
+            sys.stdout.buffer.write(git_diff_bytes(run_path, branch=args.branch, stat=args.stat))
         else:
-            patch = git_apply_run(Path(args.run), Path(args.to), branch=args.branch, check_only=args.check)
+            patch = git_apply_run(run_path, Path(args.to), branch=args.branch, check_only=args.check)
             print("nothing to apply" if not patch else ("patch applies cleanly" if args.check else f"applied {len(patch.splitlines())} diff lines to {args.to}"))
     except FileNotFoundError as exc: raise SystemExit(f"error: {exc}") from None
     return 0
@@ -385,6 +410,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
     ps.add_argument("--json", action="store_true", help="Output raw JSON")
     ps.set_defaults(fn=_cmd_status)
+
+    pin = sub.add_parser("inspect", help="Structured research summary of a run (outcomes, messages, board, git, traces, llm_calls)")
+    pin.add_argument("run", help="Path to run directory")
+    pin.add_argument("--trust-extensions", action="store_true", help="Import external extensions referenced in config.json during offline replay")
+    pin.add_argument("--json", action="store_true", help="Output raw JSON")
+    pin.set_defaults(fn=_cmd_inspect)
 
     pv = sub.add_parser("view", help="Serve read-only web viewer")
     pv.add_argument("run", help="Path to run directory")

@@ -19,11 +19,11 @@ Use Swarmory to coordinate agents around a goal, a roster, optional shared work 
 
 ## Interacting as an agent
 
-**Inside a run**, use the three worker tools when present. Start with the brief. Read `swarmory_read(view="overview")` only when useful and `swarmory_read(view="actions")` for allowed verbs. A named extension view returns team state. Use `swarmory_act` with a stable `key` for each decision. Reuse it on an identical retry. `swarmory_inbox` acknowledges pending events. Supplying `after` replays without marking them read. Shell equivalents are `swarmory read`, `swarmory act` and `swarmory inbox`.
+**Inside a run**, workers receive native MCP tools auto-generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` for custom plugins) alongside the generic `swarmory_read`, `swarmory_act` (`key` optional), and `swarmory_inbox` tools. Shell equivalents are `swarmory read`, `swarmory act`, and `swarmory inbox`.
 
-Use `task-board.claim_next` when workers compete for ready work. Read `result.id` and `result.lease_until` immediately. Use `task-board.claim` when a particular item matters. End the turn when waiting on a peer. Avoid polling in the shell or sending status messages to generate activity. Push to the personal ref, request review of the full SHA when needed and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`. Close an issue when the outcome meets the requirement.
+Use `claim_task()` (or `task-board.claim_next`) when workers compete for ready work. End the turn when waiting on a peer. Push to the personal ref, request review of the full SHA when needed, and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`.
 
-**Supervising a run**, prefer the operator MCP server. Use `swarmory_run` once. Save `run_id` and `run_dir`, then pass that exact directory to status, inspection and live commands. Observe events, send focused steering only when necessary, and verify the accepted artifact. Stop explicitly and check final accounting, worker failures and the final tip. A quiet board alone is insufficient.
+**Supervising a run**, prefer the operator MCP server. Use `swarmory_run` once (with optional `plugins`, `delivery`, `stop_when_idle`). Save `run_id` and `run_dir`, then use `swarmory_wait_idle(run, after_seq=...)` to wait observationally for quiescence after startup or `swarmory_steer`, inspect results with `swarmory_inspect`, add/restart/remove workers with `swarmory_agent`, and stop cleanly with `swarmory_stop`.
 
 ## 1. Setup and verification
 
@@ -117,19 +117,25 @@ harbor run -p ./missions/build -a swarmory.harbor_agent:SwarmoryAgent \
 
 Key `swarmory run` flags:
 
-- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses with one co-located server and proxy) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). On `--sandbox modal`, Swarmory starts ephemeral coordinator and proxy sandboxes with disjoint secrets and downloads one run tarball on exit. Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`, `container_mode`) to customize container packages, layout, and hardware.
-- `--container-mode <separate-container|shared-container>`: for Harbor container backends (`docker`, `modal`, etc.), choose `separate-container` (1 container per agent, default) or `shared-container` (all agents share 1 container with isolated per-agent `HOME` and git clones, keeping coordinator, proxy, and live `swarmory view` outside the container).
+- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`, `container_mode`) to customize container packages, layout, and hardware.
+- `--container-mode <separate-container|shared-container>`: `separate-container` (1 container per agent; disjoint coordinator/proxy sandboxes on Modal) or `shared-container` (all agents share 1 container; on Modal, boots **1 single container** running coordinator + proxy + workers and exports the full run tarball back on exit).
+- `--plugins <list>`: comma-separated plugins (`board`, `task-board`/`tasks`, `git`, `review`, `verify`, or `./path.py:Class`); messaging is enabled by default. Also supported as top-level `plugins = [...]` in `.toml` or `.json` configs.
+- `--delivery <midturn|turn_boundary|pull>`: control message delivery physics (`midturn` injects during turns, `turn_boundary` wakes between turns, `pull` suppresses message wakes). Pair with `message-board` `topology = "mesh" | "star" | "none"`.
+- `--stop-when-idle`: exit cleanly with `end_reason = "idle"` once all active agents finish their turns and have no pending wakes, commits, or extension work (`has_pending_work()`).
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
 - `--no-web`: strip provider-side hosted web search and fetch tools at the proxy.
 - `--budget <usd|none>`: live cache-aware dollar cap using Swarmory's embedded static pricing table plus optional `[prices]` TOML overrides (`402` zero-spin pause when hit; `--budget none` disables the cap). Counts list-price dollars on `--subscription` runs.
 - For subscription-only runs, select only signed-in `codex` or `claude-code` workers with `--subscription`. Verify the selected model is available, keep API credentials out of the process and use a local sandbox. The default OAuth cap is 10 workers per provider. `agy` still needs a Google API key. Subscription USD is estimated list-price usage. Avoid unapproved API calls or cloud work.
 - `--upstream-proxy <url>`: route calls to vLLM, LiteLLM, or another OpenAI-compatible server.
-- `--record-llm`: record full raw LLM requests and responses into `llm_calls/<agent>.jsonl`.
+- `--record-llm` / `--no-record-llm`: raw LLM request/response recording into `llm_calls/<agent>.jsonl` is enabled by default (`--no-record-llm` to disable).
 - `--out <dir>`: output directory (default `./runs`).
 
 ## 4. Watching, steering, applying, and analyzing
 
 ```bash
+# Structured research summary (outcomes, messages, board, git, traces, llm_calls completeness)
+swarmory inspect runs/<run-id> [--json] [--trust-extensions]
+
 # Live or offline status, spend, verify scores, merges, and per-agent state
 swarmory status runs/<run-id> [--trust-extensions]
 
@@ -175,12 +181,13 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent) and per-extension wa
 
 | Name | Requires | Role and defaults |
 | --- | --- | --- |
-| `git` | none | Private checkouts, a run-local Git remote and team branch merges. |
-| `message-board` | none | Public channels, quiet `message-board.create --members` and `message-board.invite`, threads (`--thread-id <id>`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private DMs (`allow_dms = false` by default). |
-| `task-board` | none | Task Board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `task-board.claim_next`. |
-| `verify` | Git | Private grading on shutdown, or `verify.submit` for live scoring. A better score proposes a merge subject to the usual review and merged-tree checks. |
+| `git` | none | Private checkouts, a run-local Git remote, team branch merges, and optional `export_dir` finalization on stop. |
+| `message-board` | none | Direct `send_message` / `read_messages`, `@mention` wakeups, `topology` (`mesh`/`star`/`none`), `wake_on_message`, DMs (`allow_dms`), and optional extra channels (`channels = true`). |
+| `board` | none | Quiet shared findings/metrics board (`publish_finding`, `read_board`) indexed by `topic` — zero wakeup noise. |
+| `task-board` | none | Task Board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `claim_task` / `task-board.claim_next`. |
+| `verify` | Git | Private grading on shutdown, `verify.submit` for live scoring, and local execution when `SWARMORY_IN_CONTAINER=1`. |
 | `review` | Git | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.merge`. |
-| `sync_workdir` | Git | Async delta sync of merged commits from `branch` into a live directory (`target_dir`, default `/app`) via `on_commit` and `on_stop` fallback. |
+| `sync_workdir` | Git | Live per-merge delta sync from `branch` into a directory (`target_dir`, default `/app`); prefer `git.export_dir` for end-of-run export. |
 
 ### Out-of-tree Extensions
 

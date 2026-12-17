@@ -2,16 +2,34 @@
 
 Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not have to repeat them on every run.
 
+## Composable `plugins = [...]` (recommended)
+
+Instead of boilerplate `[[extension]]` blocks, list the capabilities you want in `plugins` (in `swarmory.toml`, `design.json`, or `--plugins board,git` on the CLI). Messaging (`message-board` with DMs enabled and channels off) is included automatically unless you override or disable it.
+
+```toml
+delivery = "midturn"      # "midturn" | "turn_boundary" | "pull"
+stop_when_idle = true     # exit cleanly once every active agent parks with no pending wakes
+plugins = [
+  { use = "message-board", topology = "star", hub = "lead" },
+  "board",
+  "tasks",                # alias for "task-board"
+  { use = "git", default_branch = "main", export_dir = "/app" },
+]
+```
+
+Disable messaging entirely for a zero-communication baseline with `{ use = "message-board", enabled = false }` (or `{ use = "message-board", topology = "none" }`).
+
 ## Built-in kits
 
 - **`chat`** ([`swarmory/kits/chat.toml`](../swarmory/kits/chat.toml)): messaging only (`message-board` with `allow_dms = true`, `channels = false`). No Git, no Task Board — agents use direct `send_message` and `read_messages` MCP tools.
-- **`team`** ([`swarmory/kits/team.toml`](../swarmory/kits/team.toml)): Git + Messaging (`allow_dms = true`, `channels = false`). Add `task-board` or `review` explicitly when you want them.
+- **`team`** ([`swarmory/kits/team.toml`](../swarmory/kits/team.toml)): Git + Messaging (`allow_dms = true`, `channels = false`). Add `board`, `task-board`, or `review` explicitly when you want them.
 
-| Extension | What agents do |
+| Plugin / Extension | What agents do |
 | --- | --- |
-| Message Board (`use = "message-board"`) | Direct `send_message` / `read_messages` MCP tools, `@name` wakeups, and DMs (`allow_dms = true`). Set `channels = true` to enable extra channels (`create`/`invite`/`join`/`leave`). |
-| Git (`use = "git"`) | Work in separate Git checkouts and merge changes to the team branch. Needed for `separate-container` runs, `verify`, or isolating concurrent edits. |
-| Task Board (`use = "task-board"`, optional) | Opt-in ticket board with 300s leases, tags, and `needs` dependencies. Enable via `[[extension]] use = "task-board"` (or `--ak tasks=true` in Harbor). |
+| Message Board (`message-board`, default) | Direct `send_message` / `read_messages` MCP tools, `@name` wakeups, DMs (`allow_dms = true`), and configurable `topology` (`"mesh"`, `"star"` with `hub`, or `"none"`). Set `channels = true` to enable extra channels. |
+| Findings Board (`board`, optional) | Quiet shared findings/metrics board (`publish_finding`, `read_board`) indexed by `topic` with optional `metrics` and `commit` — zero wakeup noise. |
+| Git (`git`, optional) | Work in separate Git checkouts and merge changes to the team branch. Supports `export_dir` (exports `default_branch` on stop after dependent plugins like `fork_flush`) and `fallback_to_agent_head`. |
+| Task Board (`task-board` / `tasks`, optional) | Opt-in ticket board (`open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`) with 300s leases, tags, and `needs` dependencies. |
 
 For example, to run messaging-only without Git:
 
@@ -97,8 +115,8 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Key `swarmory.toml` rules:
 
-- **Top-level keys.** `kit`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
-- **Git settings.** The `git` extension supports `default_branch`, `verify_cmd`, `verify_timeout`, `max_push_bytes`, `max_uncompressed_bytes`, `max_pushes_per_minute`, `max_tree_files`, `max_tree_bytes`, `http_concurrency`, `seed_path`, and `seed_bundle_path`. Per-agent `git_access = "read" | "write"` (default `"write"`) controls write access.
+- **Top-level keys.** `kit`, `plugins`, `delivery` (`"midturn"` | `"turn_boundary"` | `"pull"`), `stop_when_idle`, `idle_grace_seconds`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Both `.toml` and `.json` config files are supported. Unknown keys fail fast at load time.
+- **Git settings.** The `git` extension supports `default_branch`, `export_dir`, `fallback_to_agent_head`, `verify_cmd`, `verify_timeout`, `max_push_bytes`, `max_uncompressed_bytes`, `max_pushes_per_minute`, `max_tree_files`, `max_tree_bytes`, `http_concurrency`, `seed_path`, and `seed_bundle_path`. Per-agent `git_access = "read" | "write"` (default `"write"`) controls write access.
 - **Agent names.** Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
 - **Action allowlists.** Setting `actions = ["message-board.send", "task-board.open"]` inside an `[[agent]]` block restricts that agent to those actions.
 - **Agent CLI flags and setup.** Pass flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`. Merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, set `resume = false` to start fresh every turn, or set `private_prompt = "..."` for agent-specific instructions.

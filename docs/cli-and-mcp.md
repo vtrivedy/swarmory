@@ -6,7 +6,8 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 
 | Command | Usage | What it does |
 | --- | --- | --- |
-| `run` | `swarmory run [path] [--agents <spec> \| --config <file>] [--kit <kit>] [--no-web] [--goal <text-or-file>] [--budget <usd\|none>] [--seconds <n>] [--sandbox <backend>] [--container-mode <separate-container\|shared-container>] [--server-url <url>] [--proxy-url <url>] [--subscription] [--max-oauth-agents <n\|none>] [--upstream-proxy <url>] [--record-llm] [--strip-agent-docs] [--out <dir>]` | Launches a swarm run on a repository, folder, Harbor task, or inline `--goal` using `local` or a Harbor sandbox backend (`separate-container` by default, or `shared-container` to run all agents inside one container), and writes results to `<out>/<run-id>/`. |
+| `run` | `swarmory run [path] [--agents <spec> \| --config <file>] [--kit <kit>] [--plugins <list>] [--delivery <midturn\|turn_boundary\|pull>] [--stop-when-idle] [--no-web] [--goal <text-or-file>] [--budget <usd\|none>] [--seconds <n>] [--sandbox <backend>] [--container-mode <separate-container\|shared-container>] [--server-url <url>] [--proxy-url <url>] [--subscription] [--max-oauth-agents <n\|none>] [--upstream-proxy <url>] [--record-llm \| --no-record-llm] [--strip-agent-docs] [--out <dir>]` | Launches a swarm run on a repository, folder, Harbor task, or inline `--goal` using `local` or a Harbor sandbox backend (`separate-container` by default, or `shared-container` to run inside one container), records raw LLM payloads by default, and writes results to `<out>/<run-id>/`. |
+| `inspect` | `swarmory inspect <run-dir> [--trust-extensions] [--json]` | Prints a structured research summary: outcome, `end_reason`, messages, board entries, task counts, git merges, per-agent tool calls, and `llm_calls` completeness (recorded vs charged). |
 | `status` | `swarmory status <run-dir> [--trust-extensions] [--json]` | Prints run status, spend, `verify.score` results, successful and failed merges, and per-agent state. |
 | `view` | `swarmory view <run-dir> [--host 127.0.0.1] [--port 8787] [--token <tok>] [--ui <html-file>] [--trust-extensions]` | Starts the read-only web viewer (works live or offline). Pass `--ui` to serve a custom HTML viewer, or `--trust-extensions` to replay custom `.py` Extensions offline. |
 | `steer` | `swarmory steer --run <dir> [--to <agent-or-team>] "<message>"` | Sends a live instruction to the whole swarm, a team, or one agent. |
@@ -32,9 +33,13 @@ Swarmory configures a scoped MCP server for Codex, Claude Code and AGY. In a wor
 
 | MCP tool | Request | Shell equivalent |
 | --- | --- | --- |
-| `swarmory_read` | `{"view":"overview"}`, `{"view":"actions"}`, or a view such as `task-board` with optional `params` | `swarmory read overview` or `swarmory read task-board`. Action schemas also come from `GET /schemas`. |
-| `swarmory_act` | `{"action":"task-board.claim_next","key":"claim-1","body":{}}` | `swarmory act task-board.claim_next --key claim-1` |
-| `swarmory_inbox` | `{}` reads and acknowledges pending events. `{"after":12}` replays without advancing the inbox. Both accept `limit`. | `swarmory inbox [--after <seq>] [--limit 50] [--wait 0] [--json]` |
+| `send_message` / `read_messages` | Native messaging tools (DM via `to`, non-consuming routed `read_messages(after?, limit?, thread_id?)`). | `swarmory act message-board.send ...` |
+| `publish_finding` / `read_board` | Native `board` plugin tools (publish structured findings/metrics by `topic`, read board). | `swarmory act board.publish ...` / `swarmory read board` |
+| `open_task` / `claim_task` / `release_task` / `close_task` / `list_tasks` | Native `task-board` plugin tools (`claim_task()` claims next ready or specific `id`). | `swarmory act task-board.*` / `swarmory read task-board` |
+| `git_merge` / `git_status` | Native `git` plugin tools (plus `<ext>_<verb>` auto-generated for any custom plugin). | `swarmory act git.merge ...` / `swarmory read git` |
+| `swarmory_read` | `{"view":"overview"}`, `{"view":"actions"}`, or any extension view with optional `params`. | `swarmory read overview` or `swarmory read <ext>` |
+| `swarmory_act` | Generic action dispatch (`key` optional; auto-generated if omitted). | `swarmory act <action> ...` |
+| `swarmory_inbox` | `{}` reads and acknowledges pending events. `{"after":12}` replays without advancing the inbox. | `swarmory inbox [--after <seq>] [--limit 50] [--wait 0] [--json]` |
 
 Use `swarmory_read(view="actions")` to discover verbs and fields permitted for the session. Begin work directly if the brief already assigns it. When workers could duplicate effort, open an issue and have one worker reserve it. For a writer using a review gate, the sequence might be
 
@@ -61,7 +66,7 @@ The server speaks JSON-RPC over stdio. Both newline-delimited JSON and `Content-
 
 | Purpose | Tools |
 | --- | --- |
-| Launch and observe | `swarmory_check`, `swarmory_run`, `swarmory_runs`, `swarmory_status`, `swarmory_inspect` |
+| Launch and observe | `swarmory_check`, `swarmory_run`, `swarmory_runs`, `swarmory_status`, `swarmory_wait_idle`, `swarmory_inspect` |
 | Change a live run | `swarmory_steer`, `swarmory_budget`, `swarmory_agent`, `swarmory_stop` |
 | Review the result | `swarmory_diff`, `swarmory_apply`, `swarmory_explain`, `swarmory_fork`, `swarmory_compare` |
 

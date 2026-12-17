@@ -18,6 +18,7 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 | `apply_event(ev)` | After commit and during replay | Fold the event into the projection. |
 | `wake_pending(ev, view)` | At delivery, optional | Return `False` to skip a previously eligible wake that is now stale. The event stays visible. |
 | `wake_at(agent, pending_count, view)` | When a worker waits | Delay a wake by returning `None` or a future tick number. |
+| `has_pending_work()` | When `stop_when_idle` checks quiescence | Return `True` while background rounds, timers, or deferred orchestration remain (default `False`). |
 | `read_state(params, view)` | On `swarmory read <name>` and in `swarmory view` | Returns read-only JSON to agents and populates a panel in the web viewer. |
 
 ### Receipts and notifications
@@ -124,12 +125,15 @@ The [registry](../swarmory/extensions/__init__.py) loads these built-ins.
 
 | Name | Requires | Role |
 | --- | --- | --- |
-| [Git](../swarmory/extensions/git.py) (`git`) | none | Serve a private remote and merge approved changes into team branches. |
-| Message Board (`message-board`) | none | Public text channels, quiet `message-board.create --members` and `message-board.invite`, threads (`--thread-id`), quiet `#general`, `@mention` wakeups, scrollable history (`--before <seq>`), and optional private 1-to-1 DMs (`allow_dms = false` by default). |
-| Task Board (`task-board`) | none | Tickets with 300-second log-time leases, atomic `task-board.claim_next`, tags, and `needs` dependencies. |
-| `verify` | Git | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, or `verify_cmd` fallback). |
+| [Git](../swarmory/extensions/git.py) (`git`) | none | Serve a private remote, merge approved changes into team branches, and optionally export `default_branch` to `export_dir` on stop (runs after dependent extensions like `fork_flush`). |
+| Message Board (`message-board`) | none | Direct `send_message` / `read_messages`, `@mention` wakeups, `topology` (`"mesh"`, `"star"` with `hub`, or `"none"`), `wake_on_message` (`delivery = "pull"`), DMs (`allow_dms`), and optional extra channels (`channels = true`). |
+| Findings Board (`board`) | none | Quiet structured findings/metrics board (`board.publish` / `publish_finding`, `read_board`) indexed by `topic` with optional `metrics` and `commit` — zero wakeup noise. |
+| Task Board (`task-board`) | none | Tickets (`open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`) with 300-second log-time leases, atomic `claim_next`, tags, and `needs` dependencies. |
+| `verify` | Git | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, local execution when `SWARMORY_IN_CONTAINER=1`, or `verify_cmd` fallback). |
 | `review` | Git | Peer commit review (`review.ask`, `review.submit`) that gates `git.merge` when `require_review = true`. |
-| `sync_workdir` | Git | Syncs merges and resets on `branch` into a live directory (`target_dir`, default `/app`) and records each completed export, used by `SwarmoryAgent` inside Harbor containers. |
+| `sync_workdir` | Git | Live per-merge delta sync from `branch` into a directory (`target_dir`, default `/app`); for end-of-run export only, prefer `git` with `export_dir`. |
+
+Every action registered by a built-in or custom plugin is automatically exposed as a typed native MCP tool inside workers (`publish_finding`, `claim_task`, `git_merge`, or `<ext>_<verb>` for custom plugins) alongside `swarmory_act` and `swarmory_read`.
 
 Use the same extension name in `use`, `needs`, `view.ext()`, state reads and actions. For example, a merge policy declares `needs = ("git",)` and checks `git.merge`. The Git extension resolves the full commit before the policy runs. See [how publication works](DESIGN.md#git-is-the-publication-boundary).
 

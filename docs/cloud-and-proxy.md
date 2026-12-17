@@ -16,7 +16,7 @@ Swarmory points the supported worker CLIs at a model proxy. It co-locates the pr
 - The default OAuth cap is 10 agents per provider. Override it with `--max-oauth-agents`, `[limits].max_oauth_agents` or `SWARMORY_MAX_OAUTH_AGENTS`, in that order. Zero disables the cap. The current roster is checked on live admission, including removals. Token refresh is shared across concurrent calls.
 - The Harbor agent adapter stages CLIs and credentials for the configured roster. Explicit subscription mode fails on missing OAuth credentials for eligible workers. With automatic selection, a mixed roster must support the same chosen mode for all OAuth-capable workers.
 - `--upstream-proxy` redirects the OpenAI-compatible route and treats it as self-hosted for metering. Swarmory records zero USD for that route even if its operator bills you. Codex preflight rejects combining a custom upstream with `--subscription`.
-- `--no-web` strips provider-hosted web tools while retaining local Swarmory MCP tools. A local subprocess has the host's OS permissions. Use a suitable sandbox for isolation. `--record-llm` stores full requests and responses. Treat those files and `live.json` as private.
+- `--no-web` strips provider-hosted web tools while retaining local Swarmory MCP tools. A local subprocess has the host's OS permissions. Use a suitable sandbox for isolation. Raw LLM payload capture (`llm_calls/<agent>.jsonl`) is enabled by default (`--no-record-llm` to disable). Treat those files and `live.json` as private.
 
 ## Holds, charges and reports
 
@@ -52,8 +52,8 @@ Use `--sandbox local` for local processes. To use a container, select a backend 
 
 For any Harbor container backend (`docker`, `podman`, `modal`, `daytona`, `e2b`, and others), choose how agents map to containers via `--container-mode` or `[sandbox].container_mode` in `swarmory.toml`:
 
-- **`separate-container` (default):** Each agent runs in its own ephemeral container. Restarting or stopping an agent tears down its container.
-- **`shared-container`:** All agents run inside one shared container (useful for multi-GPU boxes or heavy Terminal-Bench task images). Each agent still gets an isolated `HOME`, `SWARMORY_DIR`, and private git checkout under `/var/lib/swarmory-agent/agents/<name>` (or shares `WORKDIR` when `git` is disabled and `shared_workdir = true`). The coordinator, model proxy, and live `swarmory view` stay outside the container, per-agent restarts kill only that agent's process group, and run shutdown deletes the shared container cleanly.
+- **`separate-container` (default):** Each agent runs in its own ephemeral container. On Modal, the coordinator and model proxy run in separate ephemeral sandboxes with disjoint secrets. Restarting or stopping an agent tears down its container.
+- **`shared-container`:** All agents share one container (useful for multi-GPU boxes or heavy Terminal-Bench task images), keeping isolated per-agent `HOME`, `SWARMORY_DIR`, and private git checkouts (or sharing `WORKDIR` when `git` is disabled and `shared_workdir = true`). On Docker/Podman, the coordinator and proxy stay on the host. On Modal (`--sandbox modal --container-mode shared-container`), Swarmory boots **1 single Modal container** running the coordinator, proxy, and all workers together over localhost and exports the full run tarball (`events.sqlite`, `traces/`, `llm_calls/`, `store.git`) back to `runs/<run-id>/` on completion. Inside containerized runs (`SWARMORY_IN_CONTAINER=1`), `verify` grades commits locally without Docker-in-Docker.
 
 ### Harbor container lifecycle and image caching
 
@@ -80,7 +80,7 @@ At startup, Swarmory uploads inputs (config, seed, task, brief, and any local `.
 
 - **Host-coordinated mode (Docker/Podman):** When Harbor's task container can reach `host.docker.internal`, `SwarmoryAgent` runs the coordinator and model proxy on the Harbor host and attaches `shared-container` workers directly to Harbor's existing container — keeping API keys out of the container, writing `events.sqlite` live on the host, and exporting the final commit back to `/app` before Harbor's verifier runs.
 - **Zero-`pip` in-container fallback (Modal & `no-network` tasks):** When the container cannot reach the host (such as Modal or strict `network_mode: none`), `SwarmoryAgent` runs inside the container using pre-staged pure-Python server dependencies uploaded from the host (zero `pip install`), and skips `apt-get` whenever `bash`, `python3`, and (if enabled) `git` are already present.
-- Pass `--ak agents="claude-code:...,agy:..."` for mixed rosters or `--ak config_path=./swarmory.toml` for custom configs (`sync_workdir` and local `.py` extensions are wired automatically).
+- Pass `--ak agents="claude-code:...,codex:..."` for mixed rosters, `--ak plugins="board,git"`, `--ak delivery=turn_boundary`, `--ak stop_when_idle=true`, or `--ak config_path=./swarmory.toml` (or `.json`) for custom configs (`git.export_dir` finalization and local `.py` extensions are wired automatically via structured `design.json`).
 
 For other remote Harbor backends (`daytona`, `e2b`, `gke`, `ec2`, and others), pass externally reachable `--server-url` and `--proxy-url` endpoints so remote containers can reach your server and proxy.
 

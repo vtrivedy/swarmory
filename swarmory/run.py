@@ -357,6 +357,19 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
 
         if use_modal_cloud:
             (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            cm = (cfg.get("sandbox") or {}).get("container_mode") or "separate-container"
+            if cm == "shared-container":
+                from swarmory.sandboxes.harbor import run_single_container_swarm
+
+                res = await run_single_container_swarm(
+                    cfg, run_dir=run_dir, sandbox_kind="modal", seed_path=seed_path, task_dir=task_dir,
+                    brief_text=brief_text, ext_base_dir=ext_base, subscription=args.subscription,
+                    upstream_proxy=args.upstream_proxy, record_llm=args.record_llm, seconds=eff_seconds,
+                )
+                st = fold_run_state(run_dir) if (run_dir / "events.sqlite").is_file() else {}
+                print(f"{cfg['run_id']} ended={st.get('ended', True)} reason={st.get('end_reason')} tick={st.get('tick', 0)} {format_usage(st)} containers=1")
+                return int(bool(res.get("exit_code") or st.get("failed") or not st.get("ended")))
+
             from swarmory.sandboxes.modal_cloud import run_modal_swarm
 
             res = await run_modal_swarm(

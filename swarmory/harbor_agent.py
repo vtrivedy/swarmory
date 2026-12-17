@@ -43,12 +43,11 @@ from swarmory.sandboxes.harbor import (
     container_bootstrap_cmd,
     rewrite_loopback_url,
     snapshot_env_workdir,
+    stage_swarmory_package,
 )
 
 logger = logging.getLogger(__name__)
 
-_STAGE_SKIP = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".git"})
-_SERVER_DIST_ROOTS = ("starlette", "uvicorn", "httpx")
 _REMOTE_TASK_DIR = "/tmp/swarmory-harbor-task"
 _REMOTE_OUT_DIR = "/logs/agent/swarmory"
 
@@ -89,52 +88,7 @@ def _parse_budget_override(val: Any) -> float | None | object:
     return float(s)
 
 
-def _stage_pure_python_server_deps(dest_root: Path) -> None:
-    """Copy pure-Python server dependencies (`starlette`, `uvicorn`, `httpx`, transitive) from the host env."""
-    seen: set[str] = set()
-
-    def _walk(pkg: str) -> None:
-        key = pkg.lower().replace("_", "-")
-        if not key or key in seen:
-            return
-        seen.add(key)
-        try:
-            dist = importlib.metadata.distribution(pkg)
-        except importlib.metadata.PackageNotFoundError:
-            return
-        for rel in dist.files or ():
-            parts = rel.parts
-            if not parts or parts[0].endswith((".dist-info", ".data")) or ".." in parts or "__pycache__" in parts:
-                continue
-            if rel.suffix in (".so", ".pyd", ".dylib", ".pyc", ".pyo"):
-                continue
-            src = Path(dist.locate_file(rel))
-            if not src.is_file():
-                continue
-            dst = dest_root / Path(*parts)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-        for req in dist.requires or ():
-            if "extra ==" in req or "extra==" in req:
-                continue
-            name = req.split(";")[0].split()[0].split(">")[0].split("<")[0].split("=")[0].split("!")[0].split("[")[0]
-            if name:
-                _walk(name)
-
-    for root in _SERVER_DIST_ROOTS:
-        _walk(root)
-
-
-def _stage_swarmory_package(dest_root: Path, *, include_server_deps: bool = False) -> Path:
-    dst = dest_root / "swarmory"
-    shutil.copytree(
-        PACKAGE_DIR,
-        dst,
-        ignore=lambda _src, names: [n for n in names if n in _STAGE_SKIP],
-    )
-    if include_server_deps:
-        _stage_pure_python_server_deps(dest_root)
-    return dest_root if include_server_deps else dst
+_stage_swarmory_package = stage_swarmory_package
 
 
 def _env_kind(environment: Any) -> str:

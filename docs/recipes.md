@@ -258,30 +258,59 @@ count = 2
 
 ## 5. Shared-container swarms on Harbor and Terminal-Bench tasks
 
-Run a multi-agent swarm inside **one shared container** (Docker locally or Modal in the cloud) while keeping the coordinator, model proxy, and live `swarmory view` outside the container:
+Run a multi-agent swarm inside **one single container** (Docker locally or 1 Modal container in the cloud) with `--plugins`, `--stop-when-idle`, default-on `llm_calls/` recording, and structured `swarmory inspect --json`:
 
 ```sh
 # Watch a mixed swarm solve a Harbor / Terminal-Bench task in one Docker container
 swarmory run ./path/to/tb-task \
-  --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
+  --agents claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4 \
+  --plugins board,git --stop-when-idle \
   --sandbox docker --container-mode shared-container \
   --budget 10 --seconds 1800
 
-# Run the same shared-container swarm on Modal (one cloud worker container, live viewer locally)
+# Run the same swarm in ONE single Modal container (downloads events.sqlite, traces/, llm_calls/, store.git)
 swarmory run ./path/to/tb-task \
-  --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
+  --agents claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4 \
+  --plugins board,git --stop-when-idle \
   --sandbox modal --container-mode shared-container \
   --budget 10 --seconds 1800
 
-# Run batch Harbor / Terminal-Bench evaluations with mixed models via Harbor CLI
+# Run batch Harbor / Terminal-Bench evaluations via Harbor CLI
 harbor run -p ./path/to/tb-task \
   -a swarmory.harbor_agent:SwarmoryAgent \
-  --ak agents="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2" \
+  --ak agents="claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4" \
+  --ak plugins="board,git" --ak stop_when_idle=true \
   --ak budget=10 --ak seconds=900 --env modal
+
+# Inspect outcomes, messages, board entries, and llm_calls completeness
+swarmory inspect runs/<run-id> --json
 ```
 
 Set `[sandbox] container_mode = "shared-container"` (or `"separate-container"`, the default) in `swarmory.toml` to make the layout part of a reusable config.
 
-## Custom communication topologies
+## 6. Communication topology & delivery ablations
 
-To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all Extension hooks.
+Hold the model roster and task fixed while varying communication physics directly in config (`swarmory.toml` or `design.json`):
+
+```toml
+# Hub-and-spoke coordinator with turn-boundary delivery and a quiet findings board
+delivery = "turn_boundary"    # compare: "midturn" | "turn_boundary" | "pull"
+stop_when_idle = true
+plugins = [
+  { use = "message-board", topology = "star", hub = "lead" },  # compare: "mesh" | "star" | "none"
+  "board",
+  "git",
+]
+
+[[agent]]
+name = "lead"
+harness = "claude-code"
+model = "claude-opus-5-5"
+
+[[agent]]
+harness = "codex"
+model = "gpt-6.1-terra"
+count = 4
+```
+
+For custom topologies (trees, rings, random gossip), override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all Extension hooks.

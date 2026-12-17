@@ -16,7 +16,7 @@ from swarmory.run import RunOptions, new_run_id
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
 from swarmory.reader import (
     build_status_report, coordinator_present, has_event_source, has_local_events,
-    iter_sqlite_events, load_run_config, read_event_topics,
+    inspect_run, iter_sqlite_events, load_run_config, read_event_topics,
 )
 from swarmory.mcp_events import Feed, FILTERS, integer
 from swarmory.mcp_stdio import MCPServer, ToolFailure
@@ -183,8 +183,11 @@ class SwarmoryMCPServer(MCPServer):
             return post_op(url, token, build_op_payload(action, **a))
         if name == "swarmory_diff":
             branch = str(a.get("branch") or "main")
-            txt = git_diff_run(Path(a["run"]), branch=branch, stat=bool(a.get("stat", True)))
-            return {"branch": branch, "diff": txt[:131072], "truncated": len(txt) > 131072}
+            run_p = Path(a["run"])
+            if not (run_p / "store.git").is_dir():
+                return {"branch": branch, "has_git": False, "diff": "", "truncated": False}
+            txt = git_diff_run(run_p, branch=branch, stat=bool(a.get("stat", True)))
+            return {"branch": branch, "has_git": True, "diff": txt[:131072], "truncated": len(txt) > 131072}
         if name == "swarmory_apply":
             check_only = bool(a.get("check_only", False))
             patch = git_apply_run(Path(a["run"]), Path(a["to"]), branch=str(a.get("branch") or "main"), check_only=check_only)
@@ -380,7 +383,13 @@ class SwarmoryMCPServer(MCPServer):
         vs = ViewerState(run_dir=run_path, trust_extensions=bool(a.get("trust_extensions", False)))
         try:
             if what == "summary":
-                return vs.summary(force=True)
+                out = vs.summary(force=True)
+                try:
+                    ins = inspect_run(run_path, trust_extensions=bool(a.get("trust_extensions", False)))
+                    out = {**out, "llm_calls": ins["llm_calls"], "board": ins["board"], "messages": ins["messages"]}
+                except Exception:
+                    pass
+                return out
             if what == "brief":
                 return {"text": vs.brief_text()}
             if what == "commits":

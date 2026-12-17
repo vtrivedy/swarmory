@@ -11,7 +11,7 @@ def run_metrics(run_dir: Path, *, max_usd: float | None = None, trust_extensions
     f = fold_run_state(run, max_usd=max_usd, trust_extensions=trust_extensions)
     agents = set(f["agents"])
     n_agents = len(agents)
-    silent_rate = round((n_agents - len(f["active_speakers"] & agents)) / n_agents, 4) if n_agents else 0.0
+    silent_rate = round((n_agents - len(set(f["active_speakers"]) & agents)) / n_agents, 4) if n_agents else 0.0
     gs = f["git_summary"]
     return {
         "run": run.name, "path": str(run), "agents": n_agents,

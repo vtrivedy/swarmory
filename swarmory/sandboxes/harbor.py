@@ -1,8 +1,9 @@
 """Harbor execution backend wrapping EnvironmentFactory across all 38 Harbor runtimes."""
 from __future__ import annotations
 
-import asyncio, contextlib, fcntl, hashlib, json, logging, os, re, secrets, shlex, shutil, sys, tarfile, tempfile, tomllib
+import asyncio, contextlib, fcntl, hashlib, importlib.metadata, json, logging, os, re, secrets, shlex, shutil, sys, tarfile, tempfile, tomllib
 from collections.abc import Iterable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
@@ -26,6 +27,57 @@ _SEED_MAX_FILE_BYTES = 10 * 1024 * 1024
 _CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "git_client.py", "client.py", "cli.py", "guide.py",
                         "agent_mcp.py", "mcp_stdio.py", "mcp_events.py", "story_preview.py")
 _CONTAINER_PKG_DIRS = ("harnesses",)
+_STAGE_SKIP = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".git"})
+_SERVER_DIST_ROOTS = ("starlette", "uvicorn", "httpx")
+
+
+def _stage_pure_python_server_deps(dest_root: Path) -> None:
+    """Copy pure-Python server dependencies (`starlette`, `uvicorn`, `httpx`, transitive) from the host env."""
+    seen: set[str] = set()
+
+    def _walk(pkg: str) -> None:
+        key = pkg.lower().replace("_", "-")
+        if not key or key in seen:
+            return
+        seen.add(key)
+        try:
+            dist = importlib.metadata.distribution(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            return
+        for rel in dist.files or ():
+            parts = rel.parts
+            if not parts or parts[0].endswith((".dist-info", ".data")) or ".." in parts or "__pycache__" in parts:
+                continue
+            if rel.suffix in (".so", ".pyd", ".dylib", ".pyc", ".pyo"):
+                continue
+            src = Path(dist.locate_file(rel))
+            if not src.is_file():
+                continue
+            dst = dest_root / Path(*parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        for req in dist.requires or ():
+            if "extra ==" in req or "extra==" in req:
+                continue
+            name = req.split(";")[0].split()[0].split(">")[0].split("<")[0].split("=")[0].split("!")[0].split("[")[0]
+            if name:
+                _walk(name)
+
+    for root in _SERVER_DIST_ROOTS:
+        _walk(root)
+
+
+def stage_swarmory_package(dest_root: Path, *, include_server_deps: bool = False) -> Path:
+    """Stage the full `swarmory` package (and optional pure-Python server deps) for in-container execution."""
+    dst = dest_root / "swarmory"
+    shutil.copytree(
+        PACKAGE_DIR,
+        dst,
+        ignore=lambda _src, names: [n for n in names if n in _STAGE_SKIP],
+    )
+    if include_server_deps:
+        _stage_pure_python_server_deps(dest_root)
+    return dest_root if include_server_deps else dst
 
 
 def stage_container_package(src_pkg: Path, dst_pkg: Path) -> Path:
@@ -692,3 +744,221 @@ async def bootstrap_task_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: s
         return await snapshot_env_workdir(env_inst, workdir, dest)
     finally:
         await _delete_environment(env_inst, trial_dir)
+
+
+def _exportable_design_dict(cfg: dict[str, Any], *, rewritten_exts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Convert a normalized runtime config into a strict `load_design`-compatible dict for in-container launch."""
+    out: dict[str, Any] = {
+        "team": [
+            {k: v for k, v in t.items() if k in ("name", "branch", "budget")}
+            for t in (cfg.get("teams") or [{"name": "default"}])
+        ],
+        "agent": [
+            {
+                k: v for k, v in a.items()
+                if k in (
+                    "name", "team", "harness", "model", "provider", "role", "actions",
+                    "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access",
+                ) and v is not None
+            }
+            for a in (cfg.get("agents") or ())
+        ],
+        "extension": rewritten_exts,
+    }
+    for k in (
+        "tick", "budget", "limits", "no_web", "record_deliveries", "rng_seed",
+        "delivery", "stop_when_idle", "idle_grace_seconds", "prices",
+    ):
+        if k in cfg and cfg[k] is not None:
+            out[k] = cfg[k]
+    if "delivery" not in out and "midturn_inbox" in cfg:
+        out["midturn_inbox"] = bool(cfg["midturn_inbox"])
+    if (cfg.get("sandbox") or {}).get("shared_workdir"):
+        out["sandbox"] = {"shared_workdir": True}
+    return out
+
+
+def _collect_container_credentials(
+    harnesses: Iterable[str],
+    *,
+    subscription: bool,
+    upstream_proxy: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Collect only the credentials required by the selected harnesses for single-container execution."""
+    from swarmory.harnesses import get_harness
+    from swarmory.proxy.credentials import OAUTH_HARNESSES, ROUTES, resolve_codex_auth
+
+    src = os.environ if env is None else env
+    out: dict[str, str] = {}
+    if upstream_proxy and (ukey := (src.get("SWARMORY_UPSTREAM_PROXY_KEY") or "").strip()):
+        out["SWARMORY_UPSTREAM_PROXY_KEY"] = ukey
+    if lim := (src.get("SWARMORY_MAX_OAUTH_AGENTS") or "").strip():
+        out["SWARMORY_MAX_OAUTH_AGENTS"] = lim
+
+    seen_providers: set[str] = set()
+    for hname in harnesses:
+        if not hname or hname == "mock":
+            continue
+        prov = get_harness(hname).providers[0]
+        if prov in seen_providers:
+            continue
+        seen_providers.add(prov)
+        route = next((r for r in ROUTES if r.name == prov), None)
+        if route is None:
+            continue
+        if subscription and route.login_var and hname in OAUTH_HARNESSES:
+            if route.login_var == "CODEX_AUTH_JSON":
+                codex_json, _ = resolve_codex_auth(src, allow_default_home=(env is None), require_tokens=True)
+                if codex_json:
+                    out["CODEX_AUTH_JSON"] = codex_json
+            elif val := (src.get(route.login_var) or "").strip():
+                out[route.login_var] = val
+        else:
+            for k in route.env_keys:
+                if val := (src.get(k) or "").strip():
+                    out[k] = val
+                    break
+    return out
+
+
+async def run_single_container_swarm(
+    cfg: dict[str, Any],
+    *,
+    run_dir: Path,
+    sandbox_kind: str = "modal",
+    seed_path: Path | None = None,
+    task_dir: Path | None = None,
+    brief_text: str | None = None,
+    ext_base_dir: Path | None = None,
+    subscription: bool = False,
+    upstream_proxy: str | None = None,
+    record_llm: bool = True,
+    seconds: int = 300,
+    env_factory: Any = None,
+) -> dict[str, Any]:
+    """Run Coordinator + Proxy + all agent workers inside ONE Harbor/Modal container and export artifacts back."""
+    from harbor.environments.base import NetworkMode, NetworkPolicy
+    from swarmory.run import RunOptions, _bundle_local_extensions
+    from swarmory.verifier import has_harbor_verifier
+
+    run_id = str(cfg.get("run_id") or run_dir.name)
+    run_dir = Path(run_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sb_cfg = dict(cfg.get("sandbox") or {})
+    harnesses = sorted({str(a.get("harness") or "") for a in (cfg.get("agents") or ()) if a.get("harness")})
+    cred_env = _collect_container_credentials(harnesses, subscription=subscription, upstream_proxy=upstream_proxy)
+
+    cache_root = Path(tempfile.gettempdir()) / "swarmory-harbor-cache"
+    work_root = Path(tempfile.mkdtemp(prefix=f"sw-single-{sandbox_kind}-"))
+    trial_dir = work_root / run_id
+    env = None
+    try:
+        env_dir, env_name, env_cfg, task_workdir = await asyncio.to_thread(
+            prepare_agent_env_dir, cache_root, task_dir=task_dir, sandbox_cfg=sb_cfg, harnesses=set(harnesses),
+        )
+        res_kw, gpu_types = resource_overrides({k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg})
+        if gpu_types:
+            env_cfg = env_cfg.model_copy(update={"gpu_types": gpu_types})
+        env, _ = _create_trial_env(
+            sandbox_kind, env_dir=env_dir, env_name=env_name, session_id=f"sc-{run_id}",
+            trial_dir=trial_dir, env_cfg=env_cfg,
+            net_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC),
+            res_kw=res_kw, env_factory=env_factory,
+        )
+        await env.start(force_build=False)
+        remote_task = f"/tmp/swarmory-task/{run_id}"
+        remote_out = "/tmp/swarmory-out"
+        await env.exec(
+            f"mkdir -p {shlex.quote(CODE_DIR)} {shlex.quote(remote_task)} {shlex.quote(remote_out)} && "
+            f"chmod 1777 {shlex.quote(remote_task)} {shlex.quote(remote_out)}",
+            user="root", timeout_sec=30,
+        )
+        with tempfile.TemporaryDirectory(prefix="sw-single-pkg-") as pkg_td:
+            staged = await asyncio.to_thread(stage_swarmory_package, Path(pkg_td), include_server_deps=True)
+            await env.upload_dir(staged, CODE_DIR)
+        await env.exec(f"chmod -R a+rX {shlex.quote(CODE_DIR)}", user="root", timeout_sec=30)
+
+        workdir = await _resolve_container_workdir(env, env_dir, task_workdir)
+        with tempfile.TemporaryDirectory(prefix="sw-single-in-") as in_td:
+            tdir = Path(in_td)
+            tdir.chmod(0o755)
+            rewritten = _bundle_local_extensions(tdir, list(cfg.get("extension") or ()), ext_base_dir, strict=True)
+            if task_dir is not None and has_harbor_verifier(task_dir):
+                vt_dst = tdir / "verify_task"
+                vt_dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(task_dir / "task.toml", vt_dst / "task.toml")
+                if (task_dir / "tests").is_dir():
+                    shutil.copytree(task_dir / "tests", vt_dst / "tests")
+                rewritten = [
+                    ({**e, "task_dir": f"{remote_task}/verify_task"} if isinstance(e, dict) and e.get("use") == "verify" else e)
+                    for e in rewritten
+                ]
+            if seed_path is not None and Path(seed_path).is_dir():
+                shutil.copytree(seed_path, tdir / "seed")
+                launch_path: str | None = f"{remote_task}/seed"
+            elif task_dir is not None:
+                launch_path = workdir
+            else:
+                launch_path = None
+            design_dict = _exportable_design_dict(cfg, rewritten_exts=rewritten)
+            (tdir / "design.json").write_text(json.dumps(design_dict, indent=2, allow_nan=False), encoding="utf-8")
+            goal_path: str | None = None
+            if brief_text is not None:
+                (tdir / "instruction.md").write_text(brief_text.rstrip() + "\n", encoding="utf-8")
+                goal_path = f"{remote_task}/instruction.md"
+            opts = RunOptions(
+                path=launch_path,
+                config=f"{remote_task}/design.json",
+                goal=goal_path,
+                seconds=int(seconds),
+                budget=(None if "usd" in (cfg.get("budget") or {}) else "none"),
+                subscription=subscription,
+                upstream_proxy=upstream_proxy,
+                no_web=bool(cfg.get("no_web", False)),
+                record_llm=bool(record_llm),
+                stop_when_idle=bool(cfg.get("stop_when_idle", False)),
+                out=remote_out,
+            )
+            (tdir / "launch.json").write_text(json.dumps(asdict(opts), allow_nan=False), encoding="utf-8")
+            await env.upload_dir(tdir, remote_task)
+            await env.exec(f"chmod -R a+rX {shlex.quote(remote_task)}", user="root", timeout_sec=30)
+
+        log_remote = f"{remote_out}/{run_id}.log"
+        cmd = (
+            f"rc=0; python3 -m swarmory.run {shlex.quote(run_id)} < {shlex.quote(remote_task + '/launch.json')} "
+            f"> {shlex.quote(log_remote)} 2>&1 || rc=$?; cat {shlex.quote(log_remote)}; exit \"$rc\""
+        )
+        res = await env.exec(
+            cmd,
+            env={
+                **cred_env,
+                "PYTHONPATH": CODE_DIR,
+                "PYTHONUNBUFFERED": "1",
+                "SWARMORY_IN_CONTAINER": "1",
+            },
+            timeout_sec=int(seconds) + 180,
+        )
+        remote_run = f"{remote_out}/{run_id}"
+        remote_tar = f"/tmp/swarmory-export-{run_id}.tar.gz"
+        tar_res = await env.exec(
+            f"test -d {shlex.quote(remote_run)} && tar -czf {shlex.quote(remote_tar)} -C {shlex.quote(remote_run)} .",
+            timeout_sec=120,
+        )
+        if tar_res.return_code == 0:
+            with tempfile.TemporaryDirectory(prefix="sw-single-exp-") as exp_td:
+                local_tar = Path(exp_td) / "out.tar.gz"
+                await env.download_file(remote_tar, local_tar)
+                with tarfile.open(local_tar, "r:*") as tf:
+                    members = [
+                        m for m in tf.getmembers()
+                        if (rel := m.name.lstrip("./")) and rel != "."
+                        and not Path(rel).is_absolute() and ".." not in Path(rel).parts
+                    ]
+                    tf.extractall(run_dir, members=members, filter="data")
+        if res.stdout:
+            (run_dir / "container.log").write_text(res.stdout, encoding="utf-8")
+        return {"run_id": run_id, "exit_code": int(res.return_code), "containers": 1, "sandbox_kind": sandbox_kind}
+    finally:
+        await _delete_environment(env, trial_dir)
+        shutil.rmtree(work_root, ignore_errors=True)

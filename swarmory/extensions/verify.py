@@ -99,7 +99,11 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         return self.metric or "default"
 
     def _effective_verifier_env(self) -> str:
-        return self.verifier_env or ("docker" if self._sandbox_kind == "local" else self._sandbox_kind)
+        if self.verifier_env:
+            return self.verifier_env
+        if self._sandbox_kind == "local" and os.environ.get("SWARMORY_IN_CONTAINER") == "1":
+            return "local"
+        return "docker" if self._sandbox_kind == "local" else self._sandbox_kind
 
     def _seed_tree(self, store_path: Path) -> tuple[str, dict[str, tuple[str, str, int]]]:
         if self._seed_cache is None:
