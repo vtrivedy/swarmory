@@ -1,0 +1,5 @@
+# Messaging-only kit: agents in their native harness + direct messaging (no git, no task-board).
+[[extension]]
+use = "message-board"
+allow_dms = true
+channels = false

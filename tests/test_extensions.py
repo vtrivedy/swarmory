@@ -1348,7 +1348,7 @@ def test_team_extensions_can_be_selected_independently(tmp_path):
         {"use": "task-board", "enabled": False},
         {"use": "git", "enabled": False},
     ]})
-    assert cfg["extension"] == [{"use": "message-board", "allow_dms": False}]
+    assert cfg["extension"] == [{"use": "message-board", "allow_dms": False, "channels": False}]
     with open_rt(tmp_path / "chat", cfg, load_extensions(cfg["extension"])[0]) as rt:
         assert rt.ext("git") is None and rt.ext("workspace") is None
         assert rt.ext("message-board") is rt.view().ext("message-board")
@@ -1383,6 +1383,19 @@ def test_team_names_and_empty_boards_survive_event_only_replay(tmp_path):
             assert rt.ext(action.split(".")[0]) is None
             assert_refusal(rt, "alice", action, action, {}, "unknown_action")
     assert set(fold_run_state(tmp_path)["sections"]) == {"message-board", "git"}
+
+
+def test_chat_kit_and_channels_disabled(tmp_path):
+    cfg = load_design({"kit": "chat", "agent": [{"name": "alice"}, {"name": "bob"}]})
+    assert cfg["extension"] == [{"use": "message-board", "allow_dms": True, "channels": False}]
+    with open_rt(tmp_path, cfg, load_extensions(cfg["extension"])[0]) as rt:
+        assert set(rt.exts.by_name) == {"message-board"}
+        assert set(rt.action_schemas()) == {"message-board.send"}
+        assert not rt.needs_timer_ticks()
+        rt.act("alice", act_bytes("message-board.send", "m1", {"text": "hi @bob"}))
+        rt.act("alice", act_bytes("message-board.send", "m2", {"text": "dm"}, to="bob"))
+        assert_refusal(rt, "alice", "message-board.send", "m3", {"channel": "secret", "text": "no"}, "channels_disabled")
+        assert_refusal(rt, "alice", "message-board.create", "c1", {"name": "eng"}, "unknown_action")
 
 
 def test_failed_merge_replay_recovers_initial_tip_without_rewinding_success(tmp_path: Path):

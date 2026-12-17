@@ -843,6 +843,20 @@ class Runtime:
                 self.budgets.check(agent, team, axis, amount)
             return self.append("core", "budget.charge", body, key=key, team=team)
 
+    def needs_timer_ticks(self) -> bool:
+        """Emit periodic `sys.tick` events only when explicitly configured, budgeted, or needed by an extension."""
+        if self.config.get("tick"):
+            return True
+        if any("ticks" in lim for lim in self.budgets.limits.values()):
+            return True
+        from swarmory.extensions import BUILTIN_EXTENSIONS
+        for ext in self.exts.list:
+            if getattr(ext, "needs_ticks", False):
+                return True
+            if ext.name not in BUILTIN_EXTENSIONS and type(ext).react is not BaseExtension.react:
+                return True
+        return False
+
     def step_tick(self) -> Event:
         if self.read_only:
             raise PermissionError("runtime is read-only")

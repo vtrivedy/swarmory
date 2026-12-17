@@ -1,4 +1,4 @@
-# Minimal default kit: git + messaging. Opt into task-board or review via [[extension]].
+# Default team kit: git + messaging (no channel admin verbs, optional task-board).
 [[extension]]
 use = "git"
 default_branch = "main"
@@ -6,3 +6,4 @@ default_branch = "main"
 [[extension]]
 use = "message-board"
 allow_dms = true
+channels = false

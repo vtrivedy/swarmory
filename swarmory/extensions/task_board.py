@@ -82,6 +82,7 @@ class TaskBoard(TeamScopedExtension[_TeamIssues]):
     name = "task-board"
     replay_fields = ("lease_seconds",)
     needs: tuple[str, ...] = ()
+    needs_ticks: bool = True
 
     def __init__(self, lease_seconds: float = 300.0, max_bytes: int = 4096) -> None:
         super().__init__(_TeamIssues)

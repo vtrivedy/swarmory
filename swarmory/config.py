@@ -385,7 +385,7 @@ def parse_agents_spec(agents: str, kit: str = "team", *, seed: int | None = None
     ]
     kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
     kit_val: Any = kits[0] if len(kits) == 1 else kits
-    spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "kit": kit_val, "agent": agent_list}
+    spec_out: dict[str, Any] = {"kit": kit_val, "agent": agent_list}
     if no_web is not None:
         spec_out["no_web"] = bool(no_web)
     return spec_out

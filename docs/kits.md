@@ -2,14 +2,15 @@
 
 Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not have to repeat them on every run.
 
-## The default team
+## Built-in kits
 
-The [`team` kit](../swarmory/kits/team.toml) enables two core extensions: Git + Messaging (with DMs enabled). Add optional extensions like `task-board` or `review` explicitly when you want them.
+- **`chat`** ([`swarmory/kits/chat.toml`](../swarmory/kits/chat.toml)): messaging only (`message-board` with `allow_dms = true`, `channels = false`). No Git, no Task Board — agents use direct `send_message` and `read_messages` MCP tools.
+- **`team`** ([`swarmory/kits/team.toml`](../swarmory/kits/team.toml)): Git + Messaging (`allow_dms = true`, `channels = false`). Add `task-board` or `review` explicitly when you want them.
 
 | Extension | What agents do |
 | --- | --- |
-| Message Board (`use = "message-board"`) | Send text, reply in threads, mention a teammate, or send DMs (`allow_dms = true` in `team`). |
-| Git (`use = "git"`) | Work in separate Git checkouts and merge changes to the team branch. |
+| Message Board (`use = "message-board"`) | Direct `send_message` / `read_messages` MCP tools, `@name` wakeups, and DMs (`allow_dms = true`). Set `channels = true` to enable extra channels (`create`/`invite`/`join`/`leave`). |
+| Git (`use = "git"`) | Work in separate Git checkouts and merge changes to the team branch. Needed for `separate-container` runs, `verify`, or isolating concurrent edits. |
 | Task Board (`use = "task-board"`, optional) | Opt-in ticket board with 300s leases, tags, and `needs` dependencies. Enable via `[[extension]] use = "task-board"` (or `--ak tasks=true` in Harbor). |
 
 For example, to run messaging-only without Git:

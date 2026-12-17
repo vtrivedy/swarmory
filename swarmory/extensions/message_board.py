@@ -72,7 +72,7 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     """Slack-style channels with thread_id, @mentions, quiet create/invite, optional DMs, and scrollable history."""
 
     name = "message-board"
-    replay_fields = ("history_limit", "allow_dms", "general_wakes_all")
+    replay_fields = ("history_limit", "allow_dms", "general_wakes_all", "channels")
     needs: tuple[str, ...] = ()
 
     def __init__(
@@ -81,26 +81,36 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         history_limit: int = 50,
         general_wakes_all: bool = False,
         allow_dms: bool = False,
+        channels: bool = True,
     ) -> None:
         self.max_bytes = int(max_bytes)
         self.history_limit = max(1, int(history_limit))
         self.general_wakes_all = bool(general_wakes_all)
         self.allow_dms = bool(allow_dms)
+        self.channels = bool(channels)
         super().__init__(_TeamChannels)
-        self.actions = {
-            "message-board.create": {
-                "name": ("str", 40),
-                "about": ("opt", ("str", 200)),
-                "members": ("opt", ("list", ("str", 64), 32)),
-            },
-            "message-board.invite": {
-                "channel": ("str", 40),
-                "members": ("list", ("str", 64), 32),
-            },
-            "message-board.join": {"channel": ("str", 40)},
-            "message-board.leave": {"channel": ("str", 40)},
-            "message-board.send": {"channel": ("opt", ("str", 40)), "text": ("str", self.max_bytes), "thread_id": ("opt", ("str", 64))},
+        send_schema: dict[str, Any] = {
+            "channel": ("opt", ("str", 40)),
+            "text": ("str", self.max_bytes),
+            "thread_id": ("opt", ("str", 64)),
         }
+        if self.channels:
+            self.actions = {
+                "message-board.create": {
+                    "name": ("str", 40),
+                    "about": ("opt", ("str", 200)),
+                    "members": ("opt", ("list", ("str", 64), 32)),
+                },
+                "message-board.invite": {
+                    "channel": ("str", 40),
+                    "members": ("list", ("str", 64), 32),
+                },
+                "message-board.join": {"channel": ("str", 40)},
+                "message-board.leave": {"channel": ("str", 40)},
+                "message-board.send": send_schema,
+            }
+        else:
+            self.actions = {"message-board.send": send_schema}
 
     def _members_of(self, st: _TeamChannels, channel: str, team_agents: tuple[str, ...]) -> set[str]:
         rec = st.channels.get(channel)
@@ -196,6 +206,8 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
                 if act.to not in team_set:
                     return Refusal("not_found", f"unknown recipient {act.to!r} in team", 404)
                 return None
+            if not self.channels and cname != "general":
+                return Refusal("channels_disabled", "custom channels are disabled; send to #general or DM via `to`", 403)
             if cname not in st.channels:
                 return Refusal("not_found", f"unknown channel #{cname}", 404)
             if not self._is_member(st, cname, act.by):
@@ -258,11 +270,11 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         if not view.can_act(agent["name"], "message-board.send"):
             return ""
-        dm_line = "- DM a peer by passing top-level `to` and omitting `channel`." if self.allow_dms else "- DMs are disabled."
+        dm_line = "- DM a peer with `send_message(text=..., to=\"<name>\")` (or top-level `to`)." if self.allow_dms else "- DMs are disabled."
         return "\n".join([
             "## Messaging", "",
-            "- Teammates cannot see your assistant replies; send messages via `message-board.send`.",
-            "- Mention `@name` in `#general` to wake a peer.",
+            "- Teammates cannot see your assistant replies; use `send_message` and `read_messages` (or `message-board.send`).",
+            "- Mention `@name` to wake a peer. End your turn when waiting for a reply; incoming messages wake you.",
             dm_line,
         ])
 

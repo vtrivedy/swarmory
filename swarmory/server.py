@@ -166,14 +166,19 @@ def create_app(
 
     async def _tick_loop() -> None:
         interval = max(0.05, float(runtime.tick_cfg.get("interval_seconds", 30)))
+        emit_ticks = runtime.needs_timer_ticks()
         while not runtime.ended:
             await asyncio.sleep(interval)
             if runtime.ended or runtime.log._closed:
                 break
             try:
-                runtime.step_tick()
+                if emit_ticks:
+                    runtime.step_tick()
+                else:
+                    with runtime.lock:
+                        runtime.budgets.sweep_holds()
             except Exception:
-                logger.exception("timer step_tick failed")
+                logger.exception("timer tick/sweep failed")
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):

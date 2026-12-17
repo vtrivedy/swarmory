@@ -469,8 +469,9 @@ def test_traces_store_ro_live_agents_and_malformed_turn_ts(tmp_path: Path):
         w.close()
 
 
-def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
+def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path, open_rt):
     from swarmory.extensions.message_board import MessageBoard
+    from swarmory.extensions.task_board import TaskBoard
     from swarmory.guide import generate_guide
     from swarmory.viewer.server import ViewerState
 
@@ -499,6 +500,16 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path):
     guide = generate_guide({"name": "ada", "team": "default"}, extensions=[MessageBoard(), PingExt()])
     assert "`message-board.create` name, about?, members?[]" in guide and "## Messaging" in guide
     assert "`ping.say` text" in guide and "swarmory_act" in guide and "## Team Workflow" not in guide
+
+    # Timer ticks are suppressed when nothing needs them, and enabled for TaskBoard or explicit [tick] / ticks budget.
+    rt_quiet = open_rt(tmp_path / "quiet", {"agents": [{"name": "a1"}]}, extensions=[MessageBoard(allow_dms=True, channels=False)])
+    assert not rt_quiet.needs_timer_ticks()
+    rt_tb = open_rt(tmp_path / "with-tb", {"agents": [{"name": "a1"}]}, extensions=[TaskBoard()])
+    assert rt_tb.needs_timer_ticks()
+    rt_explicit = open_rt(tmp_path / "with-tick", {"agents": [{"name": "a1"}], "tick": {"driver": "timer", "interval_seconds": 10}}, extensions=[])
+    assert rt_explicit.needs_timer_ticks()
+    rt_budget = open_rt(tmp_path / "with-tb-bud", {"agents": [{"name": "a1"}], "budget": {"ticks": 5}}, extensions=[])
+    assert rt_budget.needs_timer_ticks()
 
 
 @pytest.mark.asyncio

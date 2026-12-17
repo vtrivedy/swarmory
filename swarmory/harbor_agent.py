@@ -151,10 +151,6 @@ def build_local_swarm_toml(
         f"no_web = {'true' if no_web else 'false'}",
         f"midturn_inbox = {'true' if midturn_inbox else 'false'}",
         "",
-        "[tick]",
-        'driver = "timer"',
-        "interval_seconds = 30",
-        "",
         "[[team]]",
         'name = "default"',
         'branch = "main"',
@@ -162,6 +158,7 @@ def build_local_swarm_toml(
         "[[extension]]",
         'use = "message-board"',
         f"allow_dms = {'true' if allow_dms else 'false'}",
+        "channels = false",
         "",
     ]
     if tasks:

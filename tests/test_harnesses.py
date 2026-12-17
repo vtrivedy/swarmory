@@ -451,9 +451,8 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     assert "Read-only Git access" in ro_guide and "git push origin" not in ro_guide and "git.merge" not in ro_guide
     scoped = generate_guide({**agent, "git_access": "read", "actions": ["message-board.send"]},
                             extensions=[ws_git, channels, issues])
-    assert "`message-board.send` channel?, text, thread_id?" in scoped
+    assert "send_message" in scoped and "read_messages" in scoped
     assert all(x not in scoped for x in ("task-board.claim", "message-board.invite", "git.merge", "git push origin"))
-    assert "swarmory_act" in scoped and "swarmory_inbox" in scoped
     sh_guide = generate_guide(agent, design={"sandbox": {"shared_workdir": True}}, extensions=[channels])
     assert "## Shared directory" in sh_guide and "git.merge" not in sh_guide
 

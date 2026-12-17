@@ -140,13 +140,14 @@ def generate_guide(
     if teammates:
         lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {', '.join(teammates)}")
 
-    if enabled_verbs:
+    only_simple_msg = set(enabled_verbs) == {"message-board.send"}
+    if enabled_verbs and not only_simple_msg:
         lines += [
             "", "## Swarmory Tools", "",
             "- Use Swarmory MCP: `swarmory_act(action, body, to?)`, `swarmory_read(view?)`, `swarmory_inbox()`.",
             "- End your turn when waiting for a peer reply; incoming messages and events wake you.",
         ]
-    elif teammates:
+    elif not enabled_verbs and teammates:
         lines += [
             "", "## Swarmory Tools", "",
             "- Read-only session: use `swarmory_read(view?)` and `swarmory_inbox()`.",
@@ -162,7 +163,7 @@ def generate_guide(
     for provider in ext_list:
         if (fn := getattr(provider, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
             lines += ["", md]
-    if enabled_verbs:
+    if enabled_verbs and not only_simple_msg:
         lines += ["", "## Actions", ""]
         for verb, schema in sorted(enabled_verbs.items()):
             fields = ", ".join(_field_hint(k, sp) for k, sp in schema.items())

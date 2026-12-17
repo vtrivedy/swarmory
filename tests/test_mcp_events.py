@@ -305,6 +305,33 @@ def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
         assert [ev["data"] for ev in events] == [first["data"], claim, receipt, close, end]
 
 
+def test_direct_messaging_mcp_tools_without_channels(tmp_path):
+    import os
+    from swarmory.extensions import MessageBoard
+    from test_harnesses import _LiveServer
+
+    cfg = {"agents": [{"name": "ada"}, {"name": "bea"}]}
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, [MessageBoard(allow_dms=True, channels=False)])) as live:
+        rt = live.rt
+        ada_env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("ada"),
+                   "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "ada")}
+        bea_env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("bea"),
+                   "SWARMORY_AGENT": "bea", "SWARMORY_DIR": str(tmp_path / "bea")}
+        with pipe(env=ada_env) as (send_a, recv_a), pipe(env=bea_env) as (send_b, recv_b):
+            send_a("tools/list", 1)
+            tools = {t["name"]: t for t in recv_a()["result"]["tools"]}
+            assert {"send_message", "read_messages"} <= set(tools)
+            assert "channel" not in tools["send_message"]["inputSchema"]["properties"]
+
+            send_a("tools/call", 2, name="send_message", arguments={"text": "ping @bea", "to": "bea"})
+            sent = recv_a()["result"]
+            assert not sent["isError"] and sent["structuredContent"]["kind"] == "a.message-board.send"
+
+            send_b("tools/call", 3, name="read_messages", arguments={})
+            inbox = recv_b()["result"]
+            assert not inbox["isError"] and "ping @bea" in json.dumps(inbox["structuredContent"])
+
+
 if __name__ == "__main__":
     # A deterministic replacement for model inference. Each worker has its own real MCP subprocess.
     from swarmory.worker import AgentWorker
