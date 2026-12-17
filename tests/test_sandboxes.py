@@ -676,12 +676,13 @@ def test_split_disjoint_env_and_preflight(tmp_path: Path):
             "OTHER_OAUTH_TOKEN": "do-not-copy",
             "SWARMORY_SECRET": "master",
             "MODAL_TOKEN_ID": "ak-1",
+            "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
             "SWARMORY_PROXY_AUTH": "px",
         },
         extra_proxy_keys=["EXA_TOKEN", "SWARMORY_SECRET"],
     )
     assert set(split["proxy"]) == {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "EXA_TOKEN", "SWARMORY_PROXY_AUTH"}
-    assert set(split["server"]) == {"SWARMORY_SECRET", "MODAL_TOKEN_ID", "SWARMORY_PROXY_AUTH"}
+    assert set(split["server"]) == {"SWARMORY_SECRET", "MODAL_TOKEN_ID", "MODAL_IMAGE_BUILDER_VERSION", "SWARMORY_PROXY_AUTH"}
 
     # Valid preflight configs
     assert preflight({"agents": [{"name": "a1", "harness": "claude-code", "model": "claude-haiku-4-5"}]}, env={"ANTHROPIC_API_KEY": "sk-ok"})["agent_count"] == 1
@@ -1405,3 +1406,200 @@ async def test_local_os_sandbox_live_write_fencing(tmp_path: Path):
         assert sb.poll_exit(sid_off) == 0 and (forbidden / "off.txt").read_text(encoding="utf-8") == "off"
     finally:
         sb.close()
+
+
+@pytest.mark.asyncio
+async def test_harbor_shared_container_vs_separate_container_lifecycle(tmp_path: Path):
+    created: list[_StubHarborEnv] = []
+    gates: dict[str, asyncio.Event] = {}
+
+    async def on_exec(env: _StubHarborEnv, rec: dict[str, Any]):
+        cmd = rec["command"]
+        if "exec python3 -m swarmory.worker" in cmd or cmd == "python3 -m swarmory.worker":
+            ag = rec["env"].get("SWARMORY_AGENT", "unknown")
+            gate = gates.setdefault(ag, asyncio.Event())
+            await gate.wait()
+            return SimpleNamespace(return_code=0, stdout=f"{ag}:done\n", stderr="")
+        return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+    def factory(**kw: Any) -> _StubHarborEnv:
+        inst = _StubHarborEnv(kw, on_exec=on_exec)
+        created.append(inst)
+        return inst
+
+    # 1. shared-container boots ONE container for concurrent agents and isolates per-agent dirs/HOME
+    sb_shared = HarborSandbox(
+        "docker",
+        sandbox_cfg={"container_mode": "shared-container", "cpu": 4.0},
+        harnesses=("claude-code", "agy"),
+        cache_root=tmp_path / "cache",
+        work_root=tmp_path / "work-shared",
+        env_factory=factory,
+    )
+    spec_a = {
+        "cmd": ["python3", "-m", "swarmory.worker"],
+        "env": {"SWARMORY_AGENT": "alice", "SWARMORY_HARNESS": "claude-code", "SWARMORY_HAS_GIT": "1"},
+        "net": ["127.0.0.1"],
+        "tags": {"run": "r-shared", "role": "agent", "agent": "alice"},
+        "log_path": str(tmp_path / "logs" / "alice.log"),
+    }
+    spec_b = {
+        "cmd": ["python3", "-m", "swarmory.worker"],
+        "env": {"SWARMORY_AGENT": "bob", "SWARMORY_HARNESS": "agy", "SWARMORY_HAS_GIT": "1"},
+        "net": ["127.0.0.1"],
+        "tags": {"run": "r-shared", "role": "agent", "agent": "bob"},
+        "log_path": str(tmp_path / "logs" / "bob.log"),
+    }
+    sid_a, sid_b = await asyncio.gather(sb_shared.start(spec_a), sb_shared.start(spec_b))
+    await asyncio.sleep(0.02)
+
+    assert len(created) == 1
+    shared_env = created[0]
+    assert shared_env.started and not shared_env.stopped
+    assert len(shared_env.uploaded_dirs) == 1
+    worker_calls = [c for c in shared_env.exec_calls if "exec python3 -m swarmory.worker" in c["command"]]
+    assert len(worker_calls) == 2
+    by_agent = {c["env"]["SWARMORY_AGENT"]: c for c in worker_calls}
+    assert by_agent["alice"]["env"]["HOME"].endswith("/agents/alice/home")
+    assert by_agent["bob"]["env"]["HOME"].endswith("/agents/bob/home")
+    assert by_agent["alice"]["env"]["SWARMORY_DIR"] != by_agent["bob"]["env"]["SWARMORY_DIR"]
+    assert "SWARMORY_WORKDIR" not in by_agent["alice"]["env"]
+    assert "SWARMORY_WORKDIR" not in by_agent["bob"]["env"]
+
+    # Stopping one agent kills its pidfile inside the container without tearing down the shared container
+    await sb_shared.stop(sid_a)
+    assert not shared_env.stopped
+    assert any("kill -TERM" in c["command"] for c in shared_env.exec_calls)
+    live = await sb_shared.list_live({"run": "r-shared"})
+    assert [x["id"] for x in live] == [sid_b]
+
+    # aclose() stops remaining agents and deletes the one shared container
+    await sb_shared.aclose()
+    assert shared_env.stopped
+    assert await sb_shared.list_live({"run": "r-shared"}) == []
+
+    # 2. shared-container + shared_workdir sets SWARMORY_WORKDIR on every agent while keeping distinct HOME
+    created.clear()
+    gates.clear()
+    sb_sw = HarborSandbox(
+        "docker",
+        sandbox_cfg={"container_mode": "shared-container", "shared_workdir": True},
+        cache_root=tmp_path / "cache",
+        work_root=tmp_path / "work-sw",
+        env_factory=factory,
+    )
+    sid_sw = await sb_sw.start({
+        "cmd": ["python3", "-m", "swarmory.worker"],
+        "env": {"SWARMORY_AGENT": "ada", "SWARMORY_HAS_GIT": "0"},
+        "net": ["127.0.0.1"],
+        "tags": {"run": "r-sw", "role": "agent", "agent": "ada"},
+    })
+    await asyncio.sleep(0.02)
+    sw_calls = [c for c in created[0].exec_calls if "exec python3 -m swarmory.worker" in c["command"]]
+    assert sw_calls[0]["env"]["SWARMORY_WORKDIR"] == "/app"
+    assert sw_calls[0]["cwd"] == "/app"
+    assert sw_calls[0]["env"]["HOME"].endswith("/agents/ada/home")
+    await sb_sw.aclose()
+    assert created[0].stopped and sid_sw not in sb_sw._sessions
+
+    # 3. separate-container creates one container per agent and deletes each on stop()
+    created.clear()
+    gates.clear()
+    sb_sep = HarborSandbox(
+        "docker",
+        container_mode="separate-container",
+        cache_root=tmp_path / "cache",
+        work_root=tmp_path / "work-sep",
+        env_factory=factory,
+    )
+    sid_1 = await sb_sep.start(spec_a)
+    sid_2 = await sb_sep.start(spec_b)
+    assert len(created) == 2
+    await sb_sep.stop(sid_1)
+    assert created[0].stopped and not created[1].stopped
+    await sb_sep.aclose()
+    assert created[1].stopped
+
+
+@pytest.mark.asyncio
+async def test_shared_container_async_launcher_stop_all_calls_aclose(tmp_path: Path):
+    created: list[_StubHarborEnv] = []
+    gate = asyncio.Event()
+
+    async def on_exec(env: _StubHarborEnv, rec: dict[str, Any]):
+        if "exec python3 -m swarmory.worker" in rec["command"]:
+            await gate.wait()
+        return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+    def factory(**kw: Any) -> _StubHarborEnv:
+        inst = _StubHarborEnv(kw, on_exec=on_exec)
+        created.append(inst)
+        return inst
+
+    cfg = {
+        "run_id": "run-shared-launch",
+        "sandbox": {"container_mode": "shared-container"},
+        "teams": [{"name": "default", "branch": "main"}],
+        "agents": [
+            {"name": "alice", "team": "default", "harness": "mock", "model": "mock"},
+            {"name": "bob", "team": "default", "harness": "mock", "model": "mock"},
+        ],
+    }
+    sb = HarborSandbox(
+        "docker",
+        sandbox_cfg=cfg["sandbox"],
+        cache_root=tmp_path / "cache",
+        work_root=tmp_path / "work",
+        env_factory=factory,
+    )
+    with contextlib.closing(Runtime(tmp_path / "run", cfg, SECRETS, extensions=[])) as rt:
+        launcher = AsyncLauncher(rt, sb, server_url="http://127.0.0.1:1", proxy_url="http://127.0.0.1:2")
+        started = await launcher.start_waves()
+        assert len(started) == 2
+        assert len(created) == 1 and created[0].started and not created[0].stopped
+        await launcher.stop_all()
+        assert created[0].stopped
+
+
+def test_container_mode_config_cli_and_preflight(tmp_path: Path):
+    from swarmory.cli import build_parser
+    from swarmory.config import ConfigError, KITS_DIR, load_design
+    from swarmory.run import RunOptions, prepare_run_config
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "swarmory.toml").write_text(
+        'kit = "team"\n[sandbox]\ncontainer_mode = "shared-container"\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
+        encoding="utf-8",
+    )
+    design = load_design(proj, kits_dir=KITS_DIR)
+    assert design["sandbox"]["container_mode"] == "shared-container"
+
+    bad = tmp_path / "bad.toml"
+    bad.write_text('[sandbox]\ncontainer_mode = "bogus"\n[[agent]]\nharness = "mock"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="sandbox.container_mode"):
+        load_design(bad, kits_dir=KITS_DIR)
+
+    parser = build_parser()
+    args = parser.parse_args(["run", str(proj), "--sandbox", "docker", "--container-mode", "separate-container", "--out", str(tmp_path / "runs")])
+    prep = prepare_run_config(RunOptions.from_cli(args))
+    assert prep.config["sandbox"]["container_mode"] == "separate-container"
+
+    # shared_workdir is allowed on docker + shared-container, rejected on docker + separate-container
+    sw_proj = tmp_path / "sw"
+    sw_proj.mkdir()
+    (sw_proj / "swarmory.toml").write_text(
+        'kit = "team"\n[[extension]]\nuse = "git"\nenabled = false\n[sandbox]\nshared_workdir = true\n[[agent]]\nharness = "mock"\nmodel = "mock"\n',
+        encoding="utf-8",
+    )
+    ok_sw = prepare_run_config(RunOptions(path=str(sw_proj), sandbox="docker", container_mode="shared-container", out=str(tmp_path / "r1")))
+    assert ok_sw.config["sandbox"]["shared_workdir"] is True and ok_sw.config["sandbox"]["container_mode"] == "shared-container"
+    with pytest.raises(ValueError, match="shared-container"):
+        prepare_run_config(RunOptions(path=str(sw_proj), sandbox="docker", container_mode="separate-container", out=str(tmp_path / "r2")))
+
+    # preflight warnings
+    pf_local = preflight(design, sandbox_kind="local", env={})
+    assert any("container_mode" in w for w in pf_local["warnings"])
+    design_res = {**design, "agents": [{**design["agents"][0], "resources": {"cpu": 2.0}}]}
+    pf_shared = preflight(design_res, sandbox_kind="docker", env={"PATH": ""}, verify_keys=False)
+    assert any("shared-container" in w for w in pf_shared["warnings"])

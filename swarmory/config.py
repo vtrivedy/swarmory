@@ -51,6 +51,7 @@ class Limits:
 
 
 GIT_ACCESS = frozenset({"read", "write"})
+CONTAINER_MODES = frozenset({"separate-container", "shared-container"})
 
 
 def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None:
@@ -84,13 +85,18 @@ def load_sandbox(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate optional `[sandbox]` table and return a canonical dict omitting unset keys."""
     if raw is None:
         return {}
-    allowed = {"image", "apt", "pip", "run", "env", "cpu", "memory", "gpu", "shared_workdir"}
+    allowed = {"image", "apt", "pip", "run", "env", "cpu", "memory", "gpu", "shared_workdir", "container_mode"}
     _strict(raw, allowed, set(), "sandbox")
     out: dict[str, Any] = {}
     if "shared_workdir" in raw:
         if type(raw["shared_workdir"]) is not bool:
             raise ConfigError("sandbox.shared_workdir: expected bool")
         out["shared_workdir"] = raw["shared_workdir"]
+    if "container_mode" in raw:
+        cm = raw["container_mode"]
+        if type(cm) is not str or cm not in CONTAINER_MODES:
+            raise ConfigError(f"sandbox.container_mode: expected 'separate-container' or 'shared-container', got {cm!r}")
+        out["container_mode"] = cm
     if "image" in raw:
         img = raw["image"]
         if type(img) is not str or not img or any(ch.isspace() for ch in img):

@@ -10,12 +10,18 @@ Usage with Harbor CLI:
 from __future__ import annotations
 
 from dataclasses import asdict
+import asyncio
+import contextlib
+import importlib.metadata
 import json
 import logging
+import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import sqlite3
+import sys
 import tempfile
 import tomllib
 from typing import Any
@@ -23,17 +29,26 @@ from typing import Any
 from harbor.agents.base import AgentCapabilities, AgentContext, BaseAgent
 from harbor.environments.base import BaseEnvironment
 
-from swarmory.config import load_design
+from swarmory.config import KITS_DIR, has_git, load_design, parse_agents_spec
 from swarmory.harnesses import get_harness
 from swarmory.proxy.credentials import ROUTES
 from swarmory.models import model_provider, strip_provider
 from swarmory.reader import fold_run_state
-from swarmory.run import RunOptions, new_run_id
-from swarmory.sandboxes.harbor import CODE_DIR, PACKAGE_DIR, container_bootstrap_cmd
+from swarmory.run import RunOptions, _start_local_uvicorn, new_run_id
+from swarmory.sandboxes.harbor import (
+    CODE_DIR,
+    DOCKER_LIKE_BACKENDS,
+    PACKAGE_DIR,
+    HarborSandbox,
+    container_bootstrap_cmd,
+    rewrite_loopback_url,
+    snapshot_env_workdir,
+)
 
 logger = logging.getLogger(__name__)
 
 _STAGE_SKIP = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".git"})
+_SERVER_DIST_ROOTS = ("starlette", "uvicorn", "httpx")
 _REMOTE_TASK_DIR = "/tmp/swarmory-harbor-task"
 _REMOTE_OUT_DIR = "/logs/agent/swarmory"
 
@@ -60,14 +75,60 @@ def _parse_budget(val: Any, default: float | None = 10.0) -> float | None:
     return float(s)
 
 
-def _stage_swarmory_package(dest_root: Path) -> Path:
+def _stage_pure_python_server_deps(dest_root: Path) -> None:
+    """Copy pure-Python server dependencies (`starlette`, `uvicorn`, `httpx`, transitive) from the host env."""
+    seen: set[str] = set()
+
+    def _walk(pkg: str) -> None:
+        key = pkg.lower().replace("_", "-")
+        if not key or key in seen:
+            return
+        seen.add(key)
+        try:
+            dist = importlib.metadata.distribution(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            return
+        for rel in dist.files or ():
+            parts = rel.parts
+            if not parts or parts[0].endswith((".dist-info", ".data")) or ".." in parts or "__pycache__" in parts:
+                continue
+            if rel.suffix in (".so", ".pyd", ".dylib", ".pyc", ".pyo"):
+                continue
+            src = Path(dist.locate_file(rel))
+            if not src.is_file():
+                continue
+            dst = dest_root / Path(*parts)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        for req in dist.requires or ():
+            if "extra ==" in req or "extra==" in req:
+                continue
+            name = req.split(";")[0].split()[0].split(">")[0].split("<")[0].split("=")[0].split("!")[0].split("[")[0]
+            if name:
+                _walk(name)
+
+    for root in _SERVER_DIST_ROOTS:
+        _walk(root)
+
+
+def _stage_swarmory_package(dest_root: Path, *, include_server_deps: bool = False) -> Path:
     dst = dest_root / "swarmory"
     shutil.copytree(
         PACKAGE_DIR,
         dst,
         ignore=lambda _src, names: [n for n in names if n in _STAGE_SKIP],
     )
-    return dst
+    if include_server_deps:
+        _stage_pure_python_server_deps(dest_root)
+    return dest_root if include_server_deps else dst
+
+
+def _env_kind(environment: Any) -> str:
+    try:
+        t = environment.type()
+        return str(getattr(t, "value", t)).strip().lower()
+    except Exception:
+        return ""
 
 
 def build_local_swarm_toml(
@@ -81,6 +142,7 @@ def build_local_swarm_toml(
     allow_dms: bool,
     midturn_inbox: bool,
     no_web: bool,
+    agents_spec: str | None = None,
 ) -> str:
     """Render a minimal local-mode `swarmory.toml` for execution inside a Harbor container."""
     lines = [
@@ -125,14 +187,48 @@ def build_local_swarm_toml(
             "",
         ]
 
-    lines += [
-        "[[agent]]",
-        f"harness = {json.dumps(harness)}",
-        f"model = {json.dumps(model)}",
-        f"count = {int(count)}",
-        "",
-    ]
+    if agents_spec:
+        parsed = parse_agents_spec(agents_spec, kit=kit)
+        for ag in parsed["agent"]:
+            lines += [
+                "[[agent]]",
+                f"name = {json.dumps(ag['name'])}",
+                f"harness = {json.dumps(ag['harness'])}",
+                f"model = {json.dumps(ag['model'])}",
+                "",
+            ]
+    else:
+        lines += [
+            "[[agent]]",
+            f"harness = {json.dumps(harness)}",
+            f"model = {json.dumps(model)}",
+            f"count = {int(count)}",
+            "",
+        ]
     return "\n".join(lines)
+
+
+def _ensure_sync_workdir_toml(toml_text: str, *, workdir: str) -> str:
+    """Append `sync_workdir` to a custom Harbor TOML if git is enabled and `sync_workdir` is absent."""
+    design = load_design(tomllib.loads(toml_text))
+    if not has_git(design):
+        return toml_text
+    exts = design.get("extension") or ()
+    disabled = set(design.get("disabled_extensions") or ())
+    if "sync_workdir" in disabled or any(isinstance(e, dict) and e.get("use") == "sync_workdir" for e in exts):
+        return toml_text
+    git_entry = next((e for e in exts if isinstance(e, dict) and e.get("use") == "git"), {})
+    branch = str(git_entry.get("default_branch") or "main")
+    extra = "\n".join([
+        "",
+        "[[extension]]",
+        'use = "sync_workdir"',
+        "fallback_to_agent_head = true",
+        f"target_dir = {json.dumps(workdir)}",
+        f"branch = {json.dumps(branch)}",
+        "",
+    ])
+    return toml_text.rstrip() + "\n" + extra
 
 
 class SwarmoryAgent(BaseAgent):
@@ -147,6 +243,7 @@ class SwarmoryAgent(BaseAgent):
         *,
         count: int | str = 4,
         harness: str | None = None,
+        agents: str | None = None,
         kit: str = "team",
         git: bool | str = True,
         allow_dms: bool | str = False,
@@ -159,10 +256,13 @@ class SwarmoryAgent(BaseAgent):
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
+        if agents and config_path:
+            raise ValueError("specify either agents or config_path, not both")
         self._count = max(1, int(count))
         self._model = strip_provider(model_name) or "claude-haiku-4-5"
         default = {"openai": "codex", "google": "agy"}.get(model_provider(model_name), "claude-code")
         self._harness = (harness or default).strip()
+        self._agents_spec = str(agents).strip() if agents else None
         self._kit = str(kit or "team")
         self._use_git = _parse_bool(git, True)
         self._allow_dms = _parse_bool(allow_dms, False)
@@ -171,11 +271,15 @@ class SwarmoryAgent(BaseAgent):
         self._seconds = max(30, int(seconds))
         self._budget = _parse_budget(budget, 10.0)
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
-        self._design_text = Path(config_path).expanduser().read_text(encoding="utf-8") if config_path else None
+        self._config_path = Path(config_path).expanduser().resolve() if config_path else None
+        self._design_text = self._config_path.read_text(encoding="utf-8") if self._config_path else None
         self._harnesses = (self._harness,)
         if self._design_text is not None:
             design = load_design(tomllib.loads(self._design_text))
             self._harnesses = tuple(sorted({a["harness"] for a in design["agents"] if a.get("harness")}))
+        elif self._agents_spec is not None:
+            parsed = parse_agents_spec(self._agents_spec, kit=self._kit)
+            self._harnesses = tuple(sorted({a["harness"] for a in parsed["agent"] if a.get("harness")}))
 
     @staticmethod
     def name() -> str:
@@ -183,6 +287,10 @@ class SwarmoryAgent(BaseAgent):
 
     def version(self) -> str | None:
         return "0.1.0"
+
+    async def set_web_tools_disabled(self, disabled: bool, environment: BaseEnvironment) -> None:
+        if disabled:
+            self._no_web = True
 
     def _resolve_credentials(self) -> tuple[dict[str, str], bool]:
         """Forward only the selected roster's credentials, respecting explicit billing mode."""
@@ -213,54 +321,216 @@ class SwarmoryAgent(BaseAgent):
 
     async def setup(self, environment: BaseEnvironment) -> None:
         with tempfile.TemporaryDirectory(prefix="sw-harbor-pkg-") as td:
-            staged = _stage_swarmory_package(Path(td))
+            staged_root = _stage_swarmory_package(Path(td), include_server_deps=True)
             await environment.exec(
-                f"mkdir -p {shlex.quote(CODE_DIR)}/swarmory {shlex.quote(_REMOTE_TASK_DIR)} {shlex.quote(_REMOTE_OUT_DIR)} && "
+                f"mkdir -p {shlex.quote(CODE_DIR)} {shlex.quote(_REMOTE_TASK_DIR)} {shlex.quote(_REMOTE_OUT_DIR)} && "
                 f"chmod 1777 {shlex.quote(_REMOTE_TASK_DIR)} {shlex.quote(_REMOTE_OUT_DIR)}",
                 user="root",
                 timeout_sec=30,
             )
-            await environment.upload_dir(staged, f"{CODE_DIR}/swarmory")
+            await environment.upload_dir(staged_root, CODE_DIR)
 
         res = await environment.exec(
-            container_bootstrap_cmd(self._harnesses, server_deps=True),
+            f"{container_bootstrap_cmd(self._harnesses, server_deps=False, need_git=self._use_git)} && chmod -R a+rX {shlex.quote(CODE_DIR)}",
             user="root",
             timeout_sec=600,
         )
         if res.return_code != 0:
             raise RuntimeError(f"SwarmoryAgent setup failed (rc={res.return_code}): {(res.stderr or res.stdout or '')[-1200:]}")
 
-    async def run(
+    async def _export_commit_to_container(
         self,
-        instruction: str,
         environment: BaseEnvironment,
-        context: AgentContext,
+        store_path: Path,
+        seed_sha: str | None,
+        target_sha: str,
+        workdir: str,
+        current_user: str | None,
     ) -> None:
-        pwd_res = await environment.exec("pwd", timeout_sec=15)
-        raw_wd = (pwd_res.stdout or "").strip().splitlines()
-        workdir = raw_wd[-1].strip() if raw_wd else "/app"
-        if not workdir or workdir == "/":
-            workdir = "/app"
+        from swarmory.extensions.sync_workdir import sync_commit_to_dir
+        from swarmory.gitutil import run_git
 
-        if self._design_text is not None:
-            toml_text = self._design_text
+        if seed_sha and target_sha != seed_sha:
+            deleted = [
+                ln.strip()
+                for ln in (run_git(store_path, "diff", "--name-only", "--diff-filter=D", f"{seed_sha}..{target_sha}", check=False) or "").splitlines()
+                if ln.strip()
+            ]
+            if deleted:
+                rm_args = " ".join(shlex.quote(f"{workdir.rstrip('/')}/{p.lstrip('/')}") for p in deleted)
+                await environment.exec(f"rm -rf -- {rm_args}", user="root", timeout_sec=30)
+
+        with tempfile.TemporaryDirectory(prefix="sw-harbor-export-") as td:
+            export_dir = Path(td) / "tree"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            sync_commit_to_dir(store_path, target_sha, export_dir)
+            await environment.upload_dir(export_dir, workdir)
+        if current_user and current_user not in ("root", "0"):
+            await environment.exec(f"chown -R {shlex.quote(current_user)} {shlex.quote(workdir)}", user="root", timeout_sec=30)
+
+    async def _run_host_coordinated(
+        self,
+        *,
+        run_id: str,
+        instruction: str,
+        toml_text: str,
+        workdir: str,
+        env_kind: str,
+        environment: BaseEnvironment,
+        cred_env: dict[str, str],
+        use_sub: bool,
+    ) -> bool:
+        """Run Coordinator + Proxy on the Harbor host and spawn stdlib-only workers in Harbor's container.
+
+        Returns False if the container cannot reach the host coordinator (e.g. strict `network_mode: none`),
+        allowing clean fallback to in-container execution.
+        """
+        from swarmory.client import write_live_meta
+        from swarmory.core import Runtime
+        from swarmory.launcher import AsyncLauncher, bind_roster_validation
+        from swarmory.proxy.server import InProcessMeter, ProxyServer
+        from swarmory.registry import compute_config_hash, load_extensions
+        from swarmory.run import _bundle_local_extensions, _canonical_hash_design
+        from swarmory.server import create_app
+
+        design = load_design(tomllib.loads(toml_text), kits_dir=KITS_DIR)
+        design["no_web"] = bool(self._no_web or design.get("no_web"))
+        if self._budget is None:
+            if isinstance(design.get("budget"), dict):
+                design["budget"].pop("usd", None)
         else:
-            toml_text = build_local_swarm_toml(
-                model=self._model,
-                harness=self._harness,
-                count=self._count,
-                kit=self._kit,
-                use_git=self._use_git,
-                workdir=workdir,
-                allow_dms=self._allow_dms,
-                midturn_inbox=self._midturn_inbox,
-                no_web=self._no_web,
-            )
+            design.setdefault("budget", {})["usd"] = float(self._budget)
 
-        run_id = new_run_id()
-        context.metadata = {**(context.metadata or {}), "swarmory": {"run_id": run_id}}
+        # Strip sync_workdir from host Runtime (container /app is synced via upload_dir on exit).
+        host_exts_cfg = [
+            e for e in (design.get("extension") or ())
+            if not (isinstance(e, dict) and e.get("use") == "sync_workdir")
+        ]
+        git_enabled = any(isinstance(e, dict) and e.get("use") == "git" for e in host_exts_cfg)
+        git_branch = next(
+            (str(e.get("default_branch") or "main") for e in host_exts_cfg if isinstance(e, dict) and e.get("use") == "git"),
+            "main",
+        )
+
+        run_dir = Path(self.logs_dir).resolve() / "swarmory" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "instruction.md").write_text(instruction.rstrip() + "\n", encoding="utf-8")
+
+        ext_base = self._config_path.parent if self._config_path else None
+        exts, hashes = load_extensions(host_exts_cfg, base_dir=ext_base)
+        saved_exts = _bundle_local_extensions(run_dir, host_exts_cfg, ext_base)
+
+        sb_cfg = {**(design.get("sandbox") or {}), "container_mode": "shared-container"}
+        cfg: dict[str, Any] = {
+            **design,
+            "run_id": run_id,
+            "sandbox_kind": env_kind,
+            "sandbox": sb_cfg,
+            "seconds": self._seconds,
+            "brief": instruction.rstrip() + "\n",
+            "extension": saved_exts,
+        }
+        cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
+
+        seed_tmp: Path | None = None
+        try:
+            bind_host = "0.0.0.0" if sys.platform == "linux" else "127.0.0.1"
+            sec = {k: secrets.token_hex(32 if k == "secret" else 16) for k in ("secret", "op", "view", "proxy")}
+            if git_enabled:
+                seed_tmp = Path(tempfile.mkdtemp(prefix="sw-harbor-seed-"))
+                snap = await snapshot_env_workdir(environment, workdir, seed_tmp)
+                if snap.get("bundle_path"):
+                    cfg["seed_bundle_path"] = str(snap["bundle_path"])
+                elif snap.get("seed_path"):
+                    cfg["seed_path"] = str(snap["seed_path"])
+
+            (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            rt = Runtime(run_dir, cfg, sec, extensions=exts)
+            try:
+                proxy_env = {**os.environ, **cred_env}
+                bind_roster_validation(rt, sandbox_kind=env_kind, env=proxy_env, subscription=use_sub, check_cli=False)
+                proxy = ProxyServer(
+                    env=proxy_env,
+                    meter=InProcessMeter(rt),
+                    default_run=run_id,
+                    subscription=use_sub,
+                )
+                app = create_app(rt, proxy=proxy)
+                srv, srv_task, url = await _start_local_uvicorn(app, host=bind_host)
+                live_file = run_dir / "live.json"
+                try:
+                    probe_url = rewrite_loopback_url(url, sandbox_kind=env_kind).rstrip("/") + "/healthz"
+                    probe_cmd = (
+                        f"python3 -c \"import urllib.request; "
+                        f"r=urllib.request.urlopen({probe_url!r}, timeout=3); "
+                        f"assert r.status == 200\""
+                    )
+                    probe = await environment.exec(probe_cmd, timeout_sec=10)
+                    if probe.return_code != 0:
+                        return False
+
+                    who_res = await environment.exec("id -un", timeout_sec=10)
+                    current_user = (who_res.stdout or "").strip().splitlines()[-1].strip() if (who_res.stdout or "").strip() else None
+
+                    rt.config["proxy_url"] = url
+                    sb = HarborSandbox(
+                        env_kind,
+                        sandbox_cfg=sb_cfg,
+                        harnesses=self._harnesses,
+                        container_mode="shared-container",
+                        existing_env=environment,
+                        existing_workdir=workdir,
+                        existing_agent_user=None,
+                    )
+                    launcher = AsyncLauncher(
+                        rt, sb, server_url=url, proxy_url=url, run_timeout_seconds=self._seconds,
+                    )
+                    app.state.server_runtime.op_callback = launcher.reconcile_op
+                    write_live_meta(
+                        run_dir, run_id=run_id, server_url=url, proxy_url=url,
+                        op_token=rt.op_token, view_token=rt.view_token,
+                    )
+                    await launcher.run(timeout_seconds=self._seconds)
+
+                    if git_enabled and (git_ext := rt.ext("git")) is not None:
+                        seed_sha = git_ext.seed_sha()
+                        target_sha = git_ext.branch_tip(git_branch)
+                        if not target_sha or target_sha == seed_sha:
+                            # Fallback to latest pushed agent head, matching sync_workdir fallback_to_agent_head=True.
+                            st_git = git_ext._team("default")
+                            if st_git.last_push and st_git.last_push != seed_sha:
+                                target_sha = st_git.last_push
+                        if target_sha and target_sha != seed_sha:
+                            await self._export_commit_to_container(
+                                environment, git_ext.store_path, seed_sha, target_sha, workdir, current_user,
+                            )
+                finally:
+                    srv.should_exit = True
+                    try:
+                        await srv_task
+                    finally:
+                        live_file.unlink(missing_ok=True)
+                if rt.failed or not rt.finalized:
+                    raise RuntimeError(f"swarmory host-coordinated run failed (reason={rt.end_reason})")
+                return True
+            finally:
+                rt.close()
+        finally:
+            if seed_tmp is not None:
+                shutil.rmtree(seed_tmp, ignore_errors=True)
+
+    async def _run_in_container(
+        self,
+        *,
+        run_id: str,
+        instruction: str,
+        toml_text: str,
+        workdir: str,
+        environment: BaseEnvironment,
+        cred_env: dict[str, str],
+        use_sub: bool,
+    ) -> None:
         task_dir = f"{_REMOTE_TASK_DIR}/{run_id}"
-        cred_env, use_sub = self._resolve_credentials()
         options = RunOptions(
             path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
             seconds=self._seconds, budget="none" if self._budget is None else self._budget,
@@ -268,10 +538,24 @@ class SwarmoryAgent(BaseAgent):
         )
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:
             tdir = Path(td)
+            tdir.chmod(0o755)
             (tdir / "swarmory.toml").write_text(toml_text, encoding="utf-8")
             (tdir / "instruction.md").write_text(instruction.rstrip() + "\n", encoding="utf-8")
             (tdir / "launch.json").write_text(json.dumps(asdict(options), allow_nan=False), encoding="utf-8")
+            if self._config_path is not None:
+                parsed_cfg = tomllib.loads(toml_text)
+                for ex in parsed_cfg.get("extension") or ():
+                    if isinstance(ex, dict) and ":" in str(ex.get("use", "")):
+                        mod_part = str(ex["use"]).rsplit(":", 1)[0]
+                        if mod_part.endswith(".py") and not Path(mod_part).is_absolute():
+                            src_ext = (self._config_path.parent / mod_part).resolve()
+                            if src_ext.is_file():
+                                dst_ext = (tdir / mod_part).resolve()
+                                if dst_ext.is_relative_to(tdir.resolve()):
+                                    dst_ext.parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copy2(src_ext, dst_ext)
             await environment.upload_dir(tdir, task_dir)
+            await environment.exec(f"chmod -R a+rX {shlex.quote(task_dir)}", user="root", timeout_sec=15)
 
         log_path = shlex.quote(f"{_REMOTE_OUT_DIR}/{run_id}.log")
         exec_cmd = (
@@ -290,6 +574,65 @@ class SwarmoryAgent(BaseAgent):
         if res.return_code != 0:
             tail = (res.stderr or res.stdout or "")[-1200:]
             raise RuntimeError(f"swarmory run failed (rc={res.return_code}): {tail}")
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        pwd_res = await environment.exec("pwd", timeout_sec=15)
+        raw_wd = (pwd_res.stdout or "").strip().splitlines()
+        workdir = raw_wd[-1].strip() if raw_wd else "/app"
+        if not workdir or workdir == "/":
+            workdir = "/app"
+
+        if self._design_text is not None:
+            toml_text = _ensure_sync_workdir_toml(self._design_text, workdir=workdir)
+        else:
+            toml_text = build_local_swarm_toml(
+                model=self._model,
+                harness=self._harness,
+                count=self._count,
+                kit=self._kit,
+                use_git=self._use_git,
+                workdir=workdir,
+                allow_dms=self._allow_dms,
+                midturn_inbox=self._midturn_inbox,
+                no_web=self._no_web,
+                agents_spec=self._agents_spec,
+            )
+
+        run_id = new_run_id()
+        context.metadata = {**(context.metadata or {}), "swarmory": {"run_id": run_id}}
+        cred_env, use_sub = self._resolve_credentials()
+
+        env_kind = _env_kind(environment)
+        if env_kind in DOCKER_LIKE_BACKENDS:
+            used_host = await self._run_host_coordinated(
+                run_id=run_id,
+                instruction=instruction,
+                toml_text=toml_text,
+                workdir=workdir,
+                env_kind=env_kind,
+                environment=environment,
+                cred_env=cred_env,
+                use_sub=use_sub,
+            )
+            if used_host:
+                return
+            # Clean up unused host run folder before falling back to in-container execution.
+            shutil.rmtree(Path(self.logs_dir).resolve() / "swarmory" / run_id, ignore_errors=True)
+
+        await self._run_in_container(
+            run_id=run_id,
+            instruction=instruction,
+            toml_text=toml_text,
+            workdir=workdir,
+            environment=environment,
+            cred_env=cred_env,
+            use_sub=use_sub,
+        )
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Populate cost, tokens, and run metadata from the synced local Swarmory event log."""

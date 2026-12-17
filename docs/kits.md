@@ -129,7 +129,7 @@ enabled = false
 shared_workdir = true
 ```
 
-Both boards remain available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires a local directory and is incompatible with the Git extension and isolated container backends.
+Both boards remain available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires `--sandbox local` or `--container-mode shared-container`, and is incompatible with the Git extension and `separate-container` mode.
 - A USD limit at run, team or agent scope requires a known price for each affected provider model. Specify finite non-negative `input_cost_per_token` and `output_cost_per_token` in a custom entry. With token-only limits, unknown prices are reported in accounting.
 - `max_emits_per_event` limits reactions. A global clock tick has a separate allowance per team. The Task Board batches simultaneous expirations into one notice per affected team.
 
@@ -139,6 +139,7 @@ When running on a Harbor sandbox backend (`--sandbox docker`, `--sandbox modal`,
 
 ```toml
 [sandbox]
+container_mode = "separate-container"  # or "shared-container" to run all agents in one container
 pip = ["pytest", "numpy"]
 apt = ["sqlite3"]
 run = ["ln -sf \"$(command -v python3)\" /usr/local/bin/my-python"]
@@ -150,9 +151,9 @@ memory = 4096
 PYTHONUNBUFFERED = "1"
 ```
 
-- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one cached overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`). It merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides.
+- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one cached overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`). With `container_mode = "separate-container"` (default), it merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides. With `container_mode = "shared-container"`, all agents share one container using `[sandbox]` hardware and keep isolated per-agent `HOME` directories and private git clones under `/var/lib/swarmory-agent/agents/<name>`.
 - On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal coordinator sandbox image so `jobs_ext.py` and custom Extensions have your exact dependencies.
-- On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`) emit a preflight warning.
+- On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`, `container_mode`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.
 
 ## Pairing `swarmory.toml` with a mission

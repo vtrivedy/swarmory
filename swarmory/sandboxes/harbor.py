@@ -19,10 +19,12 @@ DOCKER_LIKE_BACKENDS = frozenset({"docker", "podman"})
 EGRESS_SIDECAR_SERVICE = "harbor-docker-egress-control-sidecar"
 _USER_RE = re.compile(r"^\s*USER\s+(\S+)", re.IGNORECASE)
 _WORKDIR_RE = re.compile(r"^\s*WORKDIR\s+(.+?)\s*$", re.IGNORECASE)
+_SAFE_AGENT_DIR_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+CONTAINER_MODES = ("separate-container", "shared-container")
 _SEED_EXCLUDES = (".git", ".venv", "venv", "node_modules", "__pycache__", ".cache")
 _SEED_MAX_FILE_BYTES = 10 * 1024 * 1024
 _CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "git_client.py", "client.py", "cli.py", "guide.py",
-                        "agent_mcp.py", "mcp_stdio.py", "mcp_events.py")
+                        "agent_mcp.py", "mcp_stdio.py", "mcp_events.py", "story_preview.py")
 _CONTAINER_PKG_DIRS = ("harnesses",)
 
 
@@ -40,21 +42,33 @@ def stage_container_package(src_pkg: Path, dst_pkg: Path) -> Path:
     return dst_pkg
 
 
-def container_bootstrap_cmd(harness: str | tuple[str, ...], *, server_deps: bool = False) -> str:
-    """Build a shell command that installs system packages, agent CLIs, optional server deps, and the swarmory CLI shim."""
+def container_bootstrap_cmd(
+    harness: str | tuple[str, ...],
+    *,
+    server_deps: bool = False,
+    need_git: bool = True,
+) -> str:
+    """Build a shell command that installs missing system packages, agent CLIs, optional server deps, and the swarmory CLI shim."""
+    harnesses = [harness] if isinstance(harness, str) else list(harness)
+    cli_cmds = harness_install_commands(harnesses)
+    need_tools = ["bash", "python3", *(["git"] if need_git else ()), *(["curl"] if cli_cmds else ())]
+    have_tools = " && ".join(f"command -v {t} >/dev/null 2>&1" for t in need_tools)
+    if server_deps:
+        have_tools += " && python3 -c 'import starlette, uvicorn, httpx' >/dev/null 2>&1"
     apt_pip = " && (python3 -m pip --version >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3-pip)" if server_deps else ""
     dnf_pip = " python3-pip" if server_deps else ""
     apk_pip = " py3-pip" if server_deps else ""
-    parts = [
+    pkg_install = (
+        f"({have_tools}) || ("
         "if command -v apt-get >/dev/null 2>&1; then "
         "export DEBIAN_FRONTEND=noninteractive && apt-get update && "
         "apt-get install -y --no-install-recommends bash git ca-certificates curl procps && "
         f"(command -v python3 >/dev/null 2>&1 || apt-get install -y --no-install-recommends python3){apt_pip} && "
         "rm -rf /var/lib/apt/lists/*; "
         f"elif command -v dnf >/dev/null 2>&1; then dnf install -y bash git ca-certificates curl procps-ng python3{dnf_pip} && dnf clean all; "
-        f"elif command -v apk >/dev/null 2>&1; then apk add --no-cache bash git ca-certificates curl procps python3{apk_pip}; fi",
-        *harness_install_commands([harness] if isinstance(harness, str) else harness),
-    ]
+        f"elif command -v apk >/dev/null 2>&1; then apk add --no-cache bash git ca-certificates curl procps python3{apk_pip}; fi)"
+    )
+    parts = [pkg_install, *cli_cmds]
     if server_deps:
         parts.append(
             "python3 -c 'import starlette, uvicorn, httpx' >/dev/null 2>&1 || "
@@ -300,29 +314,38 @@ def prepare_agent_env_dir(
     return env_dir, f"swarmory-{env_hash[:12]}", base_cfg.model_copy(update={"docker_image": None, "workdir": task_workdir}), task_workdir
 
 
-async def _upload_swarmory_runtime(env: Any, staged_pkg: Path) -> None:
-    prep = await env.exec(f"mkdir -p {CODE_DIR} {AGENT_WORKDIR}/home", user="root", timeout_sec=15)
+async def _upload_swarmory_runtime(env: Any, staged_pkg: Path, *, task_workdir: str | None = None, agent_user: str | None = None) -> None:
+    prep = await env.exec(f"mkdir -p {CODE_DIR} {AGENT_WORKDIR}/home {AGENT_WORKDIR}/agents", user="root", timeout_sec=15)
     if prep.return_code != 0: raise SandboxError(f"failed to prepare {CODE_DIR}: {prep.stderr or prep.stdout or prep.return_code}")
     await env.upload_dir(staged_pkg, f"{CODE_DIR}/swarmory")
-    shim = f"{CLI_SHIM_CMD} && chmod 1777 {AGENT_WORKDIR} {AGENT_WORKDIR}/home && chmod -R a+rX {CODE_DIR}"
+    chown_wd = ""
+    if task_workdir and agent_user and agent_user not in ("root", "0"):
+        wq, uq = shlex.quote(task_workdir), shlex.quote(agent_user)
+        chown_wd = f" && if [ -d {wq} ]; then chown -R {uq} {wq}; fi"
+    shim = f"{CLI_SHIM_CMD} && chmod 1777 {AGENT_WORKDIR} {AGENT_WORKDIR}/home {AGENT_WORKDIR}/agents && chmod -R a+rX {CODE_DIR}{chown_wd}"
     res = await env.exec(shim, user="root", timeout_sec=30)
     if res.return_code != 0: raise SandboxError(f"failed to install swarmory CLI shim: {res.stderr or res.stdout or res.return_code}")
 
 
-async def _delete_environment(env: Any, trial_dir: Path) -> None:
+async def _delete_environment(env: Any, trial_dir: Path | None) -> None:
     try:
         if env is not None:
             await env.stop(delete=True)
     except Exception as exc:
-        raise SandboxError(f"failed to delete Harbor environment {trial_dir.name}: {type(exc).__name__}") from exc
+        name = trial_dir.name if trial_dir is not None else "shared"
+        raise SandboxError(f"failed to delete Harbor environment {name}: {type(exc).__name__}") from exc
     finally:
-        shutil.rmtree(trial_dir, ignore_errors=True)
+        if trial_dir is not None:
+            shutil.rmtree(trial_dir, ignore_errors=True)
 
 
 class _Session(NamedTuple):
     worker: asyncio.Task[int]
     cleanup: asyncio.Task[None]
     tags: dict[str, str]
+    shared: bool = False
+    pid_file: str | None = None
+    agent_user: str | None = None
 
 
 class HarborSandbox:
@@ -330,15 +353,28 @@ class HarborSandbox:
 
     def __init__(
         self, kind: str = "docker", *, task_dir: Path | None = None, sandbox_cfg: dict[str, Any] | None = None,
-        harnesses: Iterable[str] = (), cache_root: Path | None = None, work_root: Path | None = None, env_factory: Any = None,
+        harnesses: Iterable[str] = (), container_mode: str | None = None,
+        existing_env: Any = None, existing_workdir: str | None = None, existing_agent_user: str | None = None,
+        cache_root: Path | None = None, work_root: Path | None = None, env_factory: Any = None,
     ) -> None:
         self.kind, self.task_dir = str(kind), Path(task_dir).resolve() if task_dir else None
         self.sandbox_cfg, self.harnesses = dict(sandbox_cfg or {}), tuple(sorted({str(h) for h in harnesses if h}))
+        eff_mode = "shared-container" if existing_env is not None else str(container_mode or self.sandbox_cfg.get("container_mode") or "separate-container")
+        if eff_mode not in CONTAINER_MODES:
+            raise ValueError(f"invalid container_mode {eff_mode!r} (expected one of {CONTAINER_MODES})")
+        self.container_mode = eff_mode
         self.cache_root = Path(cache_root) if cache_root else (Path(tempfile.gettempdir()) / "swarmory-harbor-envs")
         self.work_root = Path(work_root) if work_root else (Path(tempfile.gettempdir()) / "swarmory-harbor-sessions")
         self._env_factory = env_factory
         self._sessions: dict[str, _Session] = {}
         self._pkg_stage_dir: Path | None = None
+        self._shared_lock = asyncio.Lock()
+        self._shared_env: Any = None
+        self._shared_trial_dir: Path | None = None
+        self._shared_task_workdir: str | None = existing_workdir
+        self._shared_agent_user: str | None = existing_agent_user
+        self._attached_env: Any = existing_env
+        self._owns_shared_env: bool = existing_env is None
 
     def _get_staged_pkg(self) -> Path:
         if self._pkg_stage_dir is None or not (self._pkg_stage_dir / "swarmory").is_dir():
@@ -352,49 +388,158 @@ class HarborSandbox:
             shutil.rmtree(self._pkg_stage_dir, ignore_errors=True)
             self._pkg_stage_dir = None
 
-    async def start(self, spec: dict[str, Any]) -> str:
+    async def aclose(self) -> None:
+        """Stop any remaining sessions, delete the shared container if booted, and clean staged files."""
+        errors: list[BaseException] = []
+        for sid in list(self._sessions):
+            try:
+                await self.stop(sid)
+            except BaseException as exc:
+                errors.append(exc)
+        async with self._shared_lock:
+            env, trial_dir, owns = self._shared_env, self._shared_trial_dir, self._owns_shared_env
+            self._shared_env = self._shared_trial_dir = self._shared_task_workdir = self._shared_agent_user = None
+            if owns and (env is not None or trial_dir is not None):
+                try:
+                    await _delete_environment(env, trial_dir)
+                except BaseException as exc:
+                    errors.append(exc)
+        self.close()
+        if errors:
+            raise errors[0]
+
+    async def _boot_env(
+        self, *, sid: str, sb_cfg: dict[str, Any], harnesses: set[str], eff_net: Any, no_web: bool, resources: dict[str, Any],
+    ) -> tuple[Any, Path, str | None, str | None]:
         from harbor.environments.base import NetworkMode, NetworkPolicy
 
-        raw_net, raw_env = validate_net(spec.get("net", "none")), dict(spec.get("env") or {})
-        check_agent_env(raw_env, extra_forbidden=spec.get("forbidden_env") or ())
-        sb_cfg = {**self.sandbox_cfg, **dict(spec.get("sandbox") or {})}
-        spec_harnesses = set(self.harnesses) | ({raw_env["SWARMORY_HARNESS"]} if raw_env.get("SWARMORY_HARNESS") else set())
         env_dir, env_name, env_cfg, task_workdir = await asyncio.to_thread(
-            prepare_agent_env_dir, self.cache_root, task_dir=self.task_dir, sandbox_cfg=sb_cfg, harnesses=spec_harnesses,
+            prepare_agent_env_dir, self.cache_root, task_dir=self.task_dir, sandbox_cfg=sb_cfg, harnesses=harnesses,
         )
         agent_user = _read_task_agent_user(self.task_dir)
-
-        agent_env, eff_net = rewrite_agent_env_urls(raw_env, raw_net, sandbox_kind=self.kind)
-        check_agent_env(agent_env, extra_forbidden=spec.get("forbidden_env") or ())
-        agent_env.update(HOME=f"{AGENT_WORKDIR}/home", SWARMORY_DIR=AGENT_WORKDIR, PYTHONPATH=CODE_DIR)
-        agent_env.pop("SWARMORY_TOKEN_FILE", None)
-        if task_workdir: agent_env.setdefault("SWARMORY_WORKDIR", task_workdir)
-
         net_policy = network_policy_for(eff_net)
-        merged_res = {**{k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg}, **(spec.get("resources") or {})}
-        res_kw, gpu_types = resource_overrides(merged_res)
-        if gpu_types: env_cfg = env_cfg.model_copy(update={"gpu_types": gpu_types})
-
-        cmd_str, timeout_sec = shlex.join(list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))), int(spec.get("timeout") or 3600)
-        log_path = Path(spec["log_path"]) if spec.get("log_path") else None
-        if log_path is not None: log_path.parent.mkdir(parents=True, exist_ok=True)
-
-        sid = f"hb-{self.kind}-{secrets.token_hex(6)}"
+        res_kw, gpu_types = resource_overrides(resources)
+        if gpu_types:
+            env_cfg = env_cfg.model_copy(update={"gpu_types": gpu_types})
         trial_dir = self.work_root / sid
         extra_compose = extra_hosts_compose(trial_dir, sandbox_kind=self.kind, egress_control=(net_policy.network_mode != NetworkMode.PUBLIC))
         env = None
         try:
-            env, _ = _create_trial_env(self.kind, env_dir=env_dir, env_name=env_name, session_id=sid, trial_dir=trial_dir, env_cfg=env_cfg, net_policy=net_policy, extra_compose=extra_compose, res_kw=res_kw, env_factory=self._env_factory)
-            if net_policy.network_mode == NetworkMode.ALLOWLIST and not bool(spec.get("no_web")) and hasattr(env, "capabilities") and not getattr(env.capabilities, "network_allowlist", True):
+            env, _ = _create_trial_env(
+                self.kind, env_dir=env_dir, env_name=env_name, session_id=sid, trial_dir=trial_dir,
+                env_cfg=env_cfg, net_policy=net_policy, extra_compose=extra_compose, res_kw=res_kw, env_factory=self._env_factory,
+            )
+            if net_policy.network_mode == NetworkMode.ALLOWLIST and not no_web and hasattr(env, "capabilities") and not getattr(env.capabilities, "network_allowlist", True):
                 logger.warning("Harbor backend %r lacks network_allowlist; falling back to PUBLIC (no_web=False)", self.kind)
                 extra_compose = extra_hosts_compose(trial_dir, sandbox_kind=self.kind, egress_control=False)
-                env, _ = _create_trial_env(self.kind, env_dir=env_dir, env_name=env_name, session_id=sid, trial_dir=trial_dir, env_cfg=env_cfg, net_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC), extra_compose=extra_compose, res_kw=res_kw, env_factory=self._env_factory)
+                env, _ = _create_trial_env(
+                    self.kind, env_dir=env_dir, env_name=env_name, session_id=sid, trial_dir=trial_dir,
+                    env_cfg=env_cfg, net_policy=NetworkPolicy(network_mode=NetworkMode.PUBLIC),
+                    extra_compose=extra_compose, res_kw=res_kw, env_factory=self._env_factory,
+                )
             await env.start(force_build=False)
-            await _upload_swarmory_runtime(env, self._get_staged_pkg())
+            await _upload_swarmory_runtime(env, self._get_staged_pkg(), task_workdir=task_workdir, agent_user=agent_user)
         except BaseException as exc:
             await _delete_environment(env, trial_dir)
-            if isinstance(exc, asyncio.CancelledError): raise
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise SandboxError(f"HarborSandbox({self.kind}) failed to start: {exc}") from exc
+        return env, trial_dir, task_workdir, agent_user
+
+    async def _ensure_shared_env(
+        self, *, sb_cfg: dict[str, Any], harnesses: set[str], eff_net: Any, no_web: bool,
+    ) -> tuple[Any, str | None, str | None]:
+        async with self._shared_lock:
+            if self._shared_env is not None:
+                return self._shared_env, self._shared_task_workdir, self._shared_agent_user
+            if self._attached_env is not None:
+                await _upload_swarmory_runtime(
+                    self._attached_env,
+                    self._get_staged_pkg(),
+                    task_workdir=self._shared_task_workdir,
+                    agent_user=self._shared_agent_user,
+                )
+                self._shared_env = self._attached_env
+                return self._shared_env, self._shared_task_workdir, self._shared_agent_user
+            shared_sid = f"hb-{self.kind}-shared-{secrets.token_hex(6)}"
+            shared_res = {k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg}
+            env, trial_dir, task_workdir, agent_user = await self._boot_env(
+                sid=shared_sid, sb_cfg=sb_cfg, harnesses=harnesses, eff_net=eff_net, no_web=no_web, resources=shared_res,
+            )
+            self._shared_env = env
+            self._shared_trial_dir = trial_dir
+            self._shared_task_workdir = task_workdir
+            self._shared_agent_user = agent_user
+            return env, task_workdir, agent_user
+
+    async def start(self, spec: dict[str, Any]) -> str:
+        raw_net, raw_env = validate_net(spec.get("net", "none")), dict(spec.get("env") or {})
+        check_agent_env(raw_env, extra_forbidden=spec.get("forbidden_env") or ())
+        sb_cfg = {**self.sandbox_cfg, **dict(spec.get("sandbox") or {})}
+        spec_harnesses = set(self.harnesses) | ({raw_env["SWARMORY_HARNESS"]} if raw_env.get("SWARMORY_HARNESS") else set())
+
+        agent_env, eff_net = rewrite_agent_env_urls(raw_env, raw_net, sandbox_kind=self.kind)
+        check_agent_env(agent_env, extra_forbidden=spec.get("forbidden_env") or ())
+        agent_env.pop("SWARMORY_TOKEN_FILE", None)
+
+        cmd_str, timeout_sec = shlex.join(list(spec.get("cmd") or ("python3", "-m", "swarmory.worker"))), int(spec.get("timeout") or 3600)
+        log_path = Path(spec["log_path"]) if spec.get("log_path") else None
+        if log_path is not None: log_path.parent.mkdir(parents=True, exist_ok=True)
+        tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
+        sid = f"hb-{self.kind}-{secrets.token_hex(6)}"
+
+        if self.container_mode == "shared-container":
+            env, task_workdir, agent_user = await self._ensure_shared_env(
+                sb_cfg=sb_cfg, harnesses=spec_harnesses, eff_net=eff_net, no_web=bool(spec.get("no_web")),
+            )
+            raw_agent = str(agent_env.get("SWARMORY_AGENT") or tags.get("agent") or sid)
+            safe_agent = _SAFE_AGENT_DIR_RE.sub("_", raw_agent).strip(".") or sid
+            agent_dir = f"{AGENT_WORKDIR}/agents/{safe_agent}"
+            agent_home = f"{agent_dir}/home"
+            pid_file = f"{agent_dir}/worker-{secrets.token_hex(4)}.pid"
+            prep_kw: dict[str, Any] = {"timeout_sec": 15, **({"user": agent_user} if agent_user else {})}
+            prep = await env.exec(f"mkdir -p {shlex.quote(agent_dir)} {shlex.quote(agent_home)}", **prep_kw)
+            if prep.return_code != 0:
+                raise SandboxError(f"HarborSandbox({self.kind}) failed to create shared-container dir {agent_dir}: {prep.stderr or prep.stdout or prep.return_code}")
+            agent_env.update(HOME=agent_home, SWARMORY_DIR=agent_dir, PYTHONPATH=CODE_DIR)
+            if sb_cfg.get("shared_workdir"):
+                agent_env["SWARMORY_WORKDIR"] = task_workdir or "/app"
+                exec_cwd = agent_env["SWARMORY_WORKDIR"]
+            else:
+                agent_env.pop("SWARMORY_WORKDIR", None)
+                exec_cwd = agent_dir
+            wrapped_cmd = f"printf '%s\\n' \"$$\" > {shlex.quote(pid_file)} && exec {cmd_str}"
+
+            async def _run_shared_worker() -> int:
+                try:
+                    exec_kw: dict[str, Any] = {"cwd": exec_cwd, "env": agent_env, "timeout_sec": timeout_sec, **({"user": agent_user} if agent_user else {})}
+                    res = await env.exec(wrapped_cmd, **exec_kw)
+                    rc = int(res.return_code)
+                    if log_path is not None and (combined := "".join(p for p in (res.stdout, res.stderr) if p)):
+                        with contextlib.suppress(OSError), log_path.open("a", encoding="utf-8") as fh: fh.write(combined)
+                except Exception as exc:
+                    logger.warning("HarborSandbox(%s) shared exec failed for %s: %s", self.kind, sid, exc)
+                    if log_path is not None:
+                        with contextlib.suppress(OSError), log_path.open("a", encoding="utf-8") as fh: fh.write(f"\n[swarmory] container exec error: {exc}\n")
+                    return 1
+                return rc
+
+            worker = asyncio.create_task(_run_shared_worker())
+
+            async def finish_shared() -> None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+
+            self._sessions[sid] = _Session(worker, asyncio.create_task(finish_shared()), tags, shared=True, pid_file=pid_file, agent_user=agent_user)
+            return sid
+
+        merged_res = {**{k: sb_cfg[k] for k in ("cpu", "memory", "gpu") if k in sb_cfg}, **(spec.get("resources") or {})}
+        env, trial_dir, task_workdir, agent_user = await self._boot_env(
+            sid=sid, sb_cfg=sb_cfg, harnesses=spec_harnesses, eff_net=eff_net, no_web=bool(spec.get("no_web")), resources=merged_res,
+        )
+        agent_env.update(HOME=f"{AGENT_WORKDIR}/home", SWARMORY_DIR=AGENT_WORKDIR, PYTHONPATH=CODE_DIR)
+        if task_workdir:
+            agent_env.setdefault("SWARMORY_WORKDIR", task_workdir)
 
         async def _run_worker() -> int:
             streamed = False
@@ -428,7 +573,6 @@ class HarborSandbox:
             finally:
                 await _delete_environment(env, trial_dir)
 
-        tags = {str(k): str(v) for k, v in (spec.get("tags") or {}).items()}
         self._sessions[sid] = _Session(worker, asyncio.create_task(finish()), tags)
         return sid
 
@@ -448,6 +592,16 @@ class HarborSandbox:
 
     async def stop(self, sandbox_id: str) -> None:
         if session := self._sessions.get(sandbox_id):
+            if session.shared and session.pid_file and self._shared_env is not None and not session.worker.done():
+                pq = shlex.quote(session.pid_file)
+                kill_cmd = (
+                    f"if [ -f {pq} ]; then "
+                    f"p=$(cat {pq} 2>/dev/null); "
+                    f"if [ -n \"$p\" ]; then kill -TERM -- \"-$p\" \"$p\" 2>/dev/null || true; sleep 0.2; kill -KILL -- \"-$p\" \"$p\" 2>/dev/null || true; fi; "
+                    f"rm -f {pq}; fi"
+                )
+                with contextlib.suppress(Exception):
+                    await self._shared_env.exec(kill_cmd, timeout_sec=10, **({"user": session.agent_user} if session.agent_user else {}))
             session.worker.cancel()
             try:
                 await asyncio.shield(session.cleanup)
@@ -480,6 +634,40 @@ class HarborSandbox:
             await _delete_environment(env_inst, trial_dir)
 
 
+async def snapshot_env_workdir(env_inst: Any, workdir: str, dest_dir: Path) -> dict[str, Any]:
+    """Snapshot an already-running container's `workdir` into a host git bundle or extracted seed tree."""
+    dest = Path(dest_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    await env_inst.exec(f"mkdir -p -- {shlex.quote(workdir)}", user="root", timeout_sec=15)
+    if "YES" in ((await env_inst.exec(f"test -d {shlex.quote(workdir)}/.git && command -v git >/dev/null 2>&1 && echo YES || echo NO", timeout_sec=15)).stdout or ""):
+        if (await env_inst.exec(f"git -C {shlex.quote(workdir)} bundle create /tmp/sw-seed.bundle HEAD", timeout_sec=120)).return_code == 0:
+            bundle_host = dest / "container-seed.bundle"
+            await env_inst.download_file("/tmp/sw-seed.bundle", bundle_host)
+            return {"seed_path": None, "bundle_path": bundle_host, "workdir": workdir}
+    py_pack = (
+        f"import os,tarfile; root={workdir!r}; excl={set(_SEED_EXCLUDES)!r}; cap={_SEED_MAX_FILE_BYTES}\n"
+        "with tarfile.open('/tmp/sw-seed.tar','w') as tf:\n"
+        " for c,ds,fs in os.walk(root,followlinks=False):\n"
+        "  ds[:]=[d for d in ds if d not in excl]\n"
+        "  for f in fs:\n"
+        "   fp=os.path.join(c,f)\n"
+        "   try:\n"
+        "    if os.path.islink(fp) or os.path.getsize(fp)<=cap: tf.add(fp,arcname=os.path.relpath(fp,root),recursive=False)\n"
+        "   except OSError: pass\n"
+    )
+    pack_res = await env_inst.exec(f"python3 -c {shlex.quote(py_pack)}", timeout_sec=120)
+    if pack_res.return_code != 0:
+        pack_res = await env_inst.exec(f"tar -cf /tmp/sw-seed.tar {' '.join(f'--exclude={shlex.quote(x)}' for x in _SEED_EXCLUDES)} -C {shlex.quote(workdir)} .", timeout_sec=120)
+    if pack_res.return_code != 0:
+        raise SandboxError(f"failed to snapshot container workdir {workdir!r}: {pack_res.stderr or pack_res.stdout}")
+    tar_host, seed_tree = dest / "container-seed.tar", dest / "seed_tree"
+    seed_tree.mkdir(parents=True, exist_ok=True)
+    await env_inst.download_file("/tmp/sw-seed.tar", tar_host)
+    with tarfile.open(tar_host, "r") as tf:
+        tf.extractall(seed_tree, filter="data")
+    return {"seed_path": seed_tree, "bundle_path": None, "workdir": workdir}
+
+
 async def bootstrap_task_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: str = "docker", env_factory: Any = None) -> dict[str, Any]:
     """Resolve starter files and container workdir for a task or environment/ folder before agent waves launch."""
     tdir = Path(task_dir).resolve()
@@ -501,31 +689,6 @@ async def bootstrap_task_seed(task_dir: Path, dest_dir: Path, *, sandbox_kind: s
     try:
         await env_inst.start(force_build=False)
         workdir = await _resolve_container_workdir(env_inst, env_dir, workdir)
-        await env_inst.exec(f"mkdir -p -- {shlex.quote(workdir)}", user="root", timeout_sec=15)
-        if "YES" in ((await env_inst.exec(f"test -d {shlex.quote(workdir)}/.git && command -v git >/dev/null 2>&1 && echo YES || echo NO", timeout_sec=15)).stdout or ""):
-            if (await env_inst.exec(f"git -C {shlex.quote(workdir)} bundle create /tmp/sw-seed.bundle HEAD", timeout_sec=120)).return_code == 0:
-                bundle_host = dest / "container-seed.bundle"
-                await env_inst.download_file("/tmp/sw-seed.bundle", bundle_host)
-                return {"seed_path": None, "bundle_path": bundle_host, "workdir": workdir}
-        py_pack = (
-            f"import os,tarfile; root={workdir!r}; excl={set(_SEED_EXCLUDES)!r}; cap={_SEED_MAX_FILE_BYTES}\n"
-            "with tarfile.open('/tmp/sw-seed.tar','w') as tf:\n"
-            " for c,ds,fs in os.walk(root,followlinks=False):\n"
-            "  ds[:]=[d for d in ds if d not in excl]\n"
-            "  for f in fs:\n"
-            "   fp=os.path.join(c,f)\n"
-            "   try:\n"
-            "    if os.path.islink(fp) or os.path.getsize(fp)<=cap: tf.add(fp,arcname=os.path.relpath(fp,root),recursive=False)\n"
-            "   except OSError: pass\n"
-        )
-        pack_res = await env_inst.exec(f"python3 -c {shlex.quote(py_pack)}", timeout_sec=120)
-        if pack_res.return_code != 0:
-            pack_res = await env_inst.exec(f"tar -cf /tmp/sw-seed.tar {' '.join(f'--exclude={shlex.quote(x)}' for x in _SEED_EXCLUDES)} -C {shlex.quote(workdir)} .", timeout_sec=120)
-        if pack_res.return_code != 0: raise SandboxError(f"failed to snapshot container workdir {workdir!r}: {pack_res.stderr or pack_res.stdout}")
-        tar_host, seed_tree = dest / "container-seed.tar", dest / "seed_tree"
-        seed_tree.mkdir(parents=True, exist_ok=True)
-        await env_inst.download_file("/tmp/sw-seed.tar", tar_host)
-        with tarfile.open(tar_host, "r") as tf: tf.extractall(seed_tree, filter="data")
-        return {"seed_path": seed_tree, "bundle_path": None, "workdir": workdir}
+        return await snapshot_env_workdir(env_inst, workdir, dest)
     finally:
         await _delete_environment(env_inst, trial_dir)

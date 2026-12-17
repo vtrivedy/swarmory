@@ -110,14 +110,15 @@ swarmory run ./missions/golf \
 # 4. Full experiment from swarmory.toml (auto-loaded when inside ./my-mission)
 swarmory run ./my-mission --config ./swarmory.toml --sandbox local --budget 5.0
 
-# 5. Run a Swarmory team as a Harbor BaseAgent inside any Harbor benchmark job
+# 5. Run a Swarmory team as a Harbor BaseAgent inside any Harbor benchmark job (supports --ak agents="..." or --ak config_path=...)
 harbor run -p ./missions/build -a swarmory.harbor_agent:SwarmoryAgent \
-  -m anthropic/claude-haiku-4-5 --ak count=4 --ak seconds=900 --ak budget=10 --env docker
+  --ak agents="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2" --ak seconds=900 --ak budget=10 --env modal
 ```
 
 Key `swarmory run` flags:
 
-- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses with one co-located server and proxy) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). On `--sandbox modal`, Swarmory starts ephemeral coordinator and proxy sandboxes with disjoint secrets and downloads one run tarball on exit. Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`) to customize container packages and hardware.
+- `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses with one co-located server and proxy) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). On `--sandbox modal`, Swarmory starts ephemeral coordinator and proxy sandboxes with disjoint secrets and downloads one run tarball on exit. Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`, `container_mode`) to customize container packages, layout, and hardware.
+- `--container-mode <separate-container|shared-container>`: for Harbor container backends (`docker`, `modal`, etc.), choose `separate-container` (1 container per agent, default) or `shared-container` (all agents share 1 container with isolated per-agent `HOME` and git clones, keeping coordinator, proxy, and live `swarmory view` outside the container).
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
 - `--no-web`: strip provider-side hosted web search and fetch tools at the proxy.
 - `--budget <usd|none>`: live cache-aware dollar cap using Swarmory's embedded static pricing table plus optional `[prices]` TOML overrides (`402` zero-spin pause when hit; `--budget none` disables the cap). Counts list-price dollars on `--subscription` runs.
@@ -166,7 +167,7 @@ For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for ope
 
 ### Built-in kit (`swarmory/kits/team.toml`)
 
-The `team` kit enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local`. Per-agent `git_access = "read"` blocks Git push and merge.
+The `team` kit enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local` or `--container-mode shared-container`. Per-agent `git_access = "read"` blocks Git push and merge.
 
 Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 

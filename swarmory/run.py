@@ -21,6 +21,7 @@ class RunOptions:
     budget: float | str | None = None
     seconds: int | None = None
     sandbox: str = "local"
+    container_mode: str | None = None
     server_url: str | None = None
     proxy_url: str | None = None
     subscription: bool = False
@@ -149,11 +150,16 @@ def _copy_seed_tree(src_root: Path, dst_root: Path, *, strip_agent_docs: bool = 
 def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> PreparedRun:
     import re
     import tempfile
-    from swarmory.config import KITS_DIR, has_git, load_design, parse_agents_spec
+    from swarmory.config import CONTAINER_MODES, KITS_DIR, has_git, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
     if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR)
     else: design = load_design(parse_agents_spec(args.agents, kit=args.kit), kits_dir=KITS_DIR)
+    if args.container_mode is not None:
+        cm = str(args.container_mode).strip()
+        if cm not in CONTAINER_MODES:
+            raise ValueError(f"error: invalid --container-mode {args.container_mode!r} (expected 'separate-container' or 'shared-container')")
+        design["sandbox"] = {**(design.get("sandbox") or {}), "container_mode": cm}
     if args.no_web:
         design["no_web"] = True
     if args.budget is not None:
@@ -222,11 +228,13 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
     if task_dir is not None:
         cfg["task_dir"] = str(task_dir)
     if (cfg.get("sandbox") or {}).get("shared_workdir"):
-        if args.sandbox != "local":
-            raise ValueError("sandbox.shared_workdir requires --sandbox local")
-        if mission_dir is None:
-            raise ValueError("sandbox.shared_workdir requires a project directory")
-        cfg["project_dir"] = str(mission_dir)
+        cm = (cfg.get("sandbox") or {}).get("container_mode") or "separate-container"
+        if args.sandbox == "local":
+            if mission_dir is None:
+                raise ValueError("sandbox.shared_workdir requires a project directory")
+            cfg["project_dir"] = str(mission_dir)
+        elif cm != "shared-container":
+            raise ValueError("sandbox.shared_workdir requires --sandbox local or --container-mode shared-container")
     elif seed_src is not None:
         cfg["seed_path"] = str(seed_src)
 

@@ -201,9 +201,11 @@ def preflight(
             except ValueError as exc:
                 raise PreflightError(str(exc)) from None
         if norm_kind == "local":
-            container_only = [k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu") if sandbox_cfg.get(k) not in (None, [], {})]
+            container_only = [k for k in ("image", "apt", "pip", "run", "cpu", "memory", "gpu", "container_mode") if sandbox_cfg.get(k) not in (None, [], {})]
             if container_only:
                 warnings.append(f"local sandbox ignores container-only [sandbox] keys: {', '.join(container_only)}")
+        elif sandbox_cfg.get("container_mode") == "shared-container" and any(a.get("resources") for a in agents):
+            warnings.append("shared-container mode uses [sandbox] resources for the shared container and ignores per-agent [agent.resources]")
 
     if norm_kind == "docker" and (env is None or verify_keys):
         if not shutil.which("docker"):
@@ -541,7 +543,9 @@ class AsyncLauncher:
                 self._running.clear()
             finally:
                 try:
-                    if close := getattr(self.sandbox, "close", None):
+                    if aclose := getattr(self.sandbox, "aclose", None):
+                        await aclose()
+                    elif close := getattr(self.sandbox, "close", None):
                         close()
                 except Exception as exc:
                     errors.append(exc)

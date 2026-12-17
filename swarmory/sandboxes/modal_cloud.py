@@ -16,7 +16,7 @@ DEFAULT_APP_NAME, WORK_DIR, SERVER_PORT = "swarmory", "/tmp/swarmory-work", 8000
 SERVER_SIZE, PROXY_SIZE = {"cpu": (1.0, 2.0), "memory": (2048, 4096)}, {"cpu": (0.5, 2.0), "memory": (512, 1024)}
 PROXY_EXACT_KEYS = frozenset({"SWARMORY_PROXY_AUTH", "SWARMORY_UPSTREAM_PROXY_KEY", "SWARMORY_MAX_OAUTH_AGENTS",
                              *(k for r in ROUTES for k in (*r.env_keys, r.login_var, r.upstream_env) if k)})
-SERVER_EXACT_KEYS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_PROXY_AUTH", "MODAL_ENVIRONMENT", "SWARMORY_MODAL_APP"})
+SERVER_EXACT_KEYS = frozenset({"SWARMORY_SECRET", "SWARMORY_OP_TOKEN", "SWARMORY_VIEW_TOKEN", "SWARMORY_PROXY_AUTH", "MODAL_ENVIRONMENT", "MODAL_IMAGE_BUILDER_VERSION", "SWARMORY_MODAL_APP"})
 _SKIP_DIRS, _PKG_RE = frozenset({".git", "__pycache__", "runs", ".venv", "venv", "node_modules"}), re.compile(r"^\s*([A-Za-z0-9._-]+)")
 _BASE_PIP = ("starlette>=0.40", "uvicorn>=0.30", "httpx>=0.27")
 
@@ -214,6 +214,12 @@ async def run_modal_swarm(
     if modal_mod is None and "MODAL_TOKEN_ID" not in server_env:
         with contextlib.suppress(Exception):
             if (tid := m.config.config.get("token_id")) and (tsec := m.config.config.get("token_secret")): server_env.update(MODAL_TOKEN_ID=str(tid), MODAL_TOKEN_SECRET=str(tsec))
+    if "MODAL_IMAGE_BUILDER_VERSION" not in server_env:
+        ibv = None
+        if modal_mod is None:
+            with contextlib.suppress(Exception):
+                ibv = m.config.config.get("image_builder_version")
+        server_env["MODAL_IMAGE_BUILDER_VERSION"] = str(ibv or "2025.06")
     proxy_env = {**split["proxy"], "SWARMORY_PROXY_AUTH": sec["proxy"], "SWARMORY_RUN_ID": run_id, "SWARMORY_SUBSCRIPTION": "1" if subscription else "0", **({"SWARMORY_UPSTREAM_PROXY": upstream_proxy} if upstream_proxy else {}), **({"SWARMORY_RECORD_LLM_DIR": "/tmp/swarmory-llm-calls"} if (record_llm and split_proxy) else {})}
     if subscription and (codex_json := resolve_codex_auth(host_env, allow_default_home=(env is None), require_tokens=True)[0]): proxy_env["CODEX_AUTH_JSON"] = codex_json
     modes: dict[str, str] = {}
@@ -280,6 +286,13 @@ async def run_modal_swarm(
             result = await asyncio.wait_for(_aio(coord_proc.wait), timeout=180.0 if modal_mod is None else 5.0)
             if exit_code is None:
                 exit_code = result
+            if exit_code and hasattr(coord_proc, "stderr"):
+                with contextlib.suppress(Exception):
+                    err_txt = await _aio(coord_proc.stderr.read)
+                    if isinstance(err_txt, bytes):
+                        err_txt = err_txt.decode("utf-8", "replace")
+                    if err_txt and err_txt.strip():
+                        print(f"modal coordinator stderr:\n{err_txt[-2000:]}", file=sys.stderr, flush=True)
         await _sb_exec(coord_sb, "tar", "-czf", "/tmp/swarmory-export.tar.gz", "--exclude=./seed", "--exclude=./task", "--exclude=./.seed-boot", "-C", remote_run, ".")
         exp = await _pull_tar(coord_sb, "/tmp/swarmory-export.tar.gz", run_dir, run_id)
         if record_llm and proxy_sb is not None:

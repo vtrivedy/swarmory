@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 import time
 from typing import Any
@@ -591,9 +592,11 @@ async def test_harbor_launch_runs_the_structured_child_and_propagates_exit(tmp_p
         async def upload_dir(self, src, dst):
             shutil.copytree(src, dst)
 
-        async def exec(self, command, timeout_sec, env=None):
+        async def exec(self, command, timeout_sec, env=None, user=None):
             if command == "pwd":
                 return SimpleNamespace(stdout=str(app))
+            if command.startswith("chmod "):
+                return SimpleNamespace(return_code=0, stdout="", stderr="")
             env = {"PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", "HOME": str(tmp_path),
                    "PYTHONPATH": env["PYTHONPATH"]}
             res = await asyncio.to_thread(subprocess.run, ["sh", "-c", command], timeout=30, env=env, cwd=app,
@@ -613,3 +616,96 @@ async def test_harbor_launch_runs_the_structured_child_and_propagates_exit(tmp_p
     assert run_id in (out / f"{run_id}.log").read_text()
     agent.populate_context_post_run(ctx)
     assert ctx.metadata["swarmory"]["end_reason"] == ("failed" if exit_code else "completed")
+
+
+def test_swarmory_agent_multi_model_agents_spec_and_auto_sync_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from swarmory.harbor_agent import _ensure_sync_workdir_toml
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test")
+    ag = SwarmoryAgent(
+        logs_dir=tmp_path / "logs",
+        agents="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2",
+        subscription=False,
+    )
+    assert ag._harnesses == ("agy", "claude-code")
+    env_out, use_sub = ag._resolve_credentials()
+    assert use_sub is False and env_out == {"ANTHROPIC_API_KEY": "sk-ant-test", "GEMINI_API_KEY": "gem-test"}
+
+    toml_text = build_local_swarm_toml(
+        model="unused", harness="claude-code", count=1, kit="team", use_git=True,
+        workdir="/app", allow_dms=False, midturn_inbox=True, no_web=True,
+        agents_spec="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2",
+    )
+    design = load_design(tomllib.loads(toml_text), kits_dir=KITS_DIR)
+    assert len(design["agents"]) == 4
+    assert {a["harness"] for a in design["agents"]} == {"claude-code", "agy"}
+    assert any(e["use"] == "sync_workdir" for e in design["extension"])
+
+    with pytest.raises(ValueError, match="either agents or config_path"):
+        SwarmoryAgent(logs_dir=tmp_path / "logs", agents="mock:mock=2", config_path=str(tmp_path / "x.toml"))
+
+    custom_git = 'kit = "team"\n[[agent]]\nharness = "mock"\nmodel = "mock"\n'
+    patched = _ensure_sync_workdir_toml(custom_git, workdir="/workspace")
+    patched_design = load_design(tomllib.loads(patched), kits_dir=KITS_DIR)
+    sync_ext = next(e for e in patched_design["extension"] if e["use"] == "sync_workdir")
+    assert sync_ext["target_dir"] == "/workspace" and sync_ext["fallback_to_agent_head"] is True
+
+    # Already disabled or no git: untouched
+    no_git = 'kit = "team"\n[[extension]]\nuse = "git"\nenabled = false\n[[agent]]\nharness = "mock"\n'
+    assert _ensure_sync_workdir_toml(no_git, workdir="/app") == no_git
+
+
+def test_stage_pure_python_server_deps_and_bootstrap_skip(tmp_path: Path):
+    from swarmory.harbor_agent import _stage_swarmory_package
+    from swarmory.sandboxes.harbor import container_bootstrap_cmd
+
+    staged = _stage_swarmory_package(tmp_path / "pkg", include_server_deps=True)
+    assert (staged / "swarmory" / "run.py").is_file()
+    for mod in ("starlette", "uvicorn", "httpx", "anyio", "h11", "httpcore"):
+        assert (staged / mod).is_dir(), f"missing staged pure-python dep {mod}"
+
+    cmd_nogit = container_bootstrap_cmd("mock", server_deps=False, need_git=False)
+    assert "command -v bash >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1" in cmd_nogit
+    assert "starlette" not in cmd_nogit
+
+
+@pytest.mark.asyncio
+async def test_harbor_sandbox_attached_existing_env_does_not_delete_env(tmp_path: Path):
+    from swarmory.sandboxes.harbor import HarborSandbox
+
+    gate = asyncio.Event()
+    calls: list[str] = []
+    stopped = False
+
+    class _AttachedEnv:
+        async def start(self, force_build: bool = False) -> None:
+            raise AssertionError("existing_env must not be started by HarborSandbox")
+
+        async def stop(self, delete: bool = True) -> None:
+            nonlocal stopped
+            stopped = True
+
+        async def upload_dir(self, src: Path | str, dst: str) -> None:
+            calls.append(f"upload:{dst}")
+
+        async def exec(self, command: str, cwd: str | None = None, env: dict[str, str] | None = None, timeout_sec: int | None = None, user: str | None = None) -> Any:
+            calls.append(command)
+            if "exec python3 -m swarmory.worker" in command:
+                await gate.wait()
+            return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+    env = _AttachedEnv()
+    sb = HarborSandbox("docker", existing_env=env, existing_workdir="/app")
+    assert sb.container_mode == "shared-container"
+    sid = await sb.start({
+        "cmd": ["python3", "-m", "swarmory.worker"],
+        "env": {"SWARMORY_AGENT": "ada", "SWARMORY_HAS_GIT": "1"},
+        "net": ["127.0.0.1"],
+        "tags": {"run": "r1", "role": "agent", "agent": "ada"},
+    })
+    await asyncio.sleep(0.02)
+    assert any(c.startswith("upload:/opt/swarmory/swarmory") for c in calls)
+    await sb.aclose()
+    assert not stopped
+    assert sid not in sb._sessions

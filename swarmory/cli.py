@@ -223,6 +223,10 @@ def _coerce_cli_val(raw: str, spec: tuple | list | None = None) -> Any:
             raise ValueError(f"expected bool, got {raw!r}")
         if tag == "list":
             parsed_list = _try_parse_json_list(raw)
+            if spec[1][0] == "record":
+                if parsed_list is None:
+                    raise ValueError("expected a JSON array of objects")
+                return parsed_list
             items = parsed_list if parsed_list is not None else [x.strip() for x in raw.split(",") if x.strip()]
             return [_coerce_cli_val(str(x), spec[1]) for x in items]
     if (low := raw.strip().lower()) in ("true", "false"): return low == "true"
@@ -361,6 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
         ("--sandbox", {"default": "local", "help": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)"}),
+        ("--container-mode", {"choices": ("separate-container", "shared-container"), "default": None, "help": "Container layout for Harbor backends: 'separate-container' (1 container per agent, default) or 'shared-container' (all agents share 1 container)"}),
         ("--server-url", {"default": None, "help": "Optional externally reachable server URL for remote Harbor backends"}),
         ("--proxy-url", {"default": None, "help": "Optional externally reachable proxy URL for remote Harbor backends"}),
         ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (default cap 10; override with --max-oauth-agents or SWARMORY_MAX_OAUTH_AGENTS)"}),

@@ -256,6 +256,32 @@ model = "gemini-4-neon"
 count = 2
 ```
 
+## 5. Shared-container swarms on Harbor and Terminal-Bench tasks
+
+Run a multi-agent swarm inside **one shared container** (Docker locally or Modal in the cloud) while keeping the coordinator, model proxy, and live `swarmory view` outside the container:
+
+```sh
+# Watch a mixed swarm solve a Harbor / Terminal-Bench task in one Docker container
+swarmory run ./path/to/tb-task \
+  --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
+  --sandbox docker --container-mode shared-container \
+  --budget 10 --seconds 1800
+
+# Run the same shared-container swarm on Modal (one cloud worker container, live viewer locally)
+swarmory run ./path/to/tb-task \
+  --agents claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2 \
+  --sandbox modal --container-mode shared-container \
+  --budget 10 --seconds 1800
+
+# Run batch Harbor / Terminal-Bench evaluations with mixed models via Harbor CLI
+harbor run -p ./path/to/tb-task \
+  -a swarmory.harbor_agent:SwarmoryAgent \
+  --ak agents="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2" \
+  --ak budget=10 --ak seconds=900 --env modal
+```
+
+Set `[sandbox] container_mode = "shared-container"` (or `"separate-container"`, the default) in `swarmory.toml` to make the layout part of a reusable config.
+
 ## Custom communication topologies
 
 To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all Extension hooks.

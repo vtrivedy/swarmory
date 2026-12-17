@@ -49,6 +49,7 @@ TOOLS: list[dict[str, Any]] = [
             "no_web": {"type": "boolean", "default": False, "description": "Strip provider-side web search, fetch, and hosted tools at the proxy."},
             "goal": {"type": "string", "description": "Inline goal text or path to instruction.md."},
             "sandbox": {"type": "string", "default": "local", "description": "Execution backend: 'local' or any Harbor backend (docker, modal, daytona, e2b, ...)."},
+            "container_mode": {"type": "string", "enum": ["separate-container", "shared-container"], "description": "Container layout for Harbor backends: 'separate-container' (default) or 'shared-container' (all agents share 1 container)."},
             "server_url": {"type": "string", "description": "Optional externally reachable server URL for remote Harbor backends."},
             "proxy_url": {"type": "string", "description": "Optional externally reachable proxy URL for remote Harbor backends."},
             "budget": {"type": ["number", "string"], "description": "Optional USD spend cap (number, or 'none' for uncapped)."},

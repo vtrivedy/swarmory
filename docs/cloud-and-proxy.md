@@ -43,10 +43,17 @@ Use `--sandbox local` for local processes. To use a container, select a backend 
 
 | Aspect | `--sandbox local` | `--sandbox docker` or `podman` | `--sandbox modal` (or `daytona`, `e2b`, `gke`, `ec2`, ...) |
 | --- | --- | --- | --- |
-| Agent execution | Local OS subprocesses with isolated `HOME` and git clones (zero Docker) | Ephemeral local Harbor containers, one per agent | Ephemeral cloud Harbor containers, one per agent |
+| Agent execution | Local OS subprocesses with isolated `HOME` and git clones (zero Docker) | Ephemeral local Harbor containers (`separate-container`: 1 per agent, default; `shared-container`: all agents share 1 container) | Ephemeral cloud Harbor containers (`separate-container`: 1 per agent, default; `shared-container`: all agents share 1 container) |
 | Network isolation | Host network. Proxy settings alone cannot enforce isolation | Harbor `NetworkPolicy(ALLOWLIST)` restricted to `host.docker.internal` | Harbor `NetworkPolicy(ALLOWLIST)` restricted to coordinator and proxy hosts |
 | Secrets in agents | None (agent and proxy tokens only) | None (agent and proxy tokens only) | None (zero cloud secrets, zero LLM keys) |
 | Server and proxy | One co-located local Starlette server (`InProcessMeter`) | One co-located local Starlette server via `host.docker.internal` | Separate ephemeral Modal coordinator and proxy sandboxes (`HttpMeter`), or external `--server-url` and `--proxy-url` |
+
+### Container layout: `separate-container` vs `shared-container`
+
+For any Harbor container backend (`docker`, `podman`, `modal`, `daytona`, `e2b`, and others), choose how agents map to containers via `--container-mode` or `[sandbox].container_mode` in `swarmory.toml`:
+
+- **`separate-container` (default):** Each agent runs in its own ephemeral container. Restarting or stopping an agent tears down its container.
+- **`shared-container`:** All agents run inside one shared container (useful for multi-GPU boxes or heavy Terminal-Bench task images). Each agent still gets an isolated `HOME`, `SWARMORY_DIR`, and private git checkout under `/var/lib/swarmory-agent/agents/<name>` (or shares `WORKDIR` when `git` is disabled and `shared_workdir = true`). The coordinator, model proxy, and live `swarmory view` stay outside the container, per-agent restarts kill only that agent's process group, and run shutdown deletes the shared container cleanly.
 
 ### Harbor container lifecycle and image caching
 
@@ -67,7 +74,13 @@ When you run `swarmory run ... --sandbox modal` without `--server-url`, `swarmor
 1. **Coordinator sandbox.** Holds server and Modal credentials (zero LLM keys). Runs `events.sqlite`, `traces/traces.sqlite`, bare `store.git`, and `AsyncLauncher` with `HarborSandbox("modal")`.
 2. **Proxy sandbox.** Holds only LLM API keys or `--subscription` OAuth credentials (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_AUTH_JSON`) plus `SWARMORY_PROXY_AUTH`, and meters calls against the coordinator over HTTPS via `HttpMeter`. Zero server or Modal secrets enter the proxy sandbox.
 
-At startup, Swarmory uploads inputs (config, seed, task, brief, and any local `.py` Extensions) in one compressed tarball. When the run finishes or times out, the coordinator runs `stop_extensions`, checkpoints SQLite WAL, packs the run folder (excluding `seed` and `task`) into one tarball, downloads it to `runs/<run-id>/`, and terminates both sandboxes.
+At startup, Swarmory uploads inputs (config, seed, task, brief, and any local `.py` Extensions) in one compressed tarball, forwarding `MODAL_IMAGE_BUILDER_VERSION` (defaulting to `2025.06`) to the coordinator sandbox. When the run finishes or times out, the coordinator runs `stop_extensions`, checkpoints SQLite WAL, packs the run folder (excluding `seed` and `task`) into one tarball, downloads it to `runs/<run-id>/`, and terminates both sandboxes.
+
+### Harbor `SwarmoryAgent` adapter (`harbor run -a swarmory.harbor_agent:SwarmoryAgent`)
+
+- **Host-coordinated mode (Docker/Podman):** When Harbor's task container can reach `host.docker.internal`, `SwarmoryAgent` runs the coordinator and model proxy on the Harbor host and attaches `shared-container` workers directly to Harbor's existing container — keeping API keys out of the container, writing `events.sqlite` live on the host, and exporting the final commit back to `/app` before Harbor's verifier runs.
+- **Zero-`pip` in-container fallback (Modal & `no-network` tasks):** When the container cannot reach the host (such as Modal or strict `network_mode: none`), `SwarmoryAgent` runs inside the container using pre-staged pure-Python server dependencies uploaded from the host (zero `pip install`), and skips `apt-get` whenever `bash`, `python3`, and (if enabled) `git` are already present.
+- Pass `--ak agents="claude-code:...,agy:..."` for mixed rosters or `--ak config_path=./swarmory.toml` for custom configs (`sync_workdir` and local `.py` extensions are wired automatically).
 
 For other remote Harbor backends (`daytona`, `e2b`, `gke`, `ec2`, and others), pass externally reachable `--server-url` and `--proxy-url` endpoints so remote containers can reach your server and proxy.
 

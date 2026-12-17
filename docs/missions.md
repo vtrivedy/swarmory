@@ -116,14 +116,22 @@ uv run harbor run -p ./missions/build -a oracle --env docker
 uv run harbor run -p ./missions/build -a nop --env docker
 ```
 
-You can also run a Swarmory team inside any Harbor benchmark job using Harbor's `-a` agent flag (`swarmory.harbor_agent:SwarmoryAgent`). It runs a local multi-agent swarm inside the Harbor task container, syncs merged commits into the task workdir with `sync_workdir`, and reports spend and split token counts back to Harbor:
+You can also run a Swarmory team inside any Harbor benchmark job using Harbor's `-a` agent flag (`swarmory.harbor_agent:SwarmoryAgent`). It stages Swarmory and its pure-Python server dependencies directly from the host (zero `pip install` inside the task container). On local Docker/Podman containers that can reach the host, it runs the coordinator and model proxy on the host (keeping LLM credentials out of the container, streaming live logs to the host, and exporting the final merged commit back into `/app`). On remote backends such as Modal or strict `no-network` containers, it runs in-container with `sync_workdir` and reports spend and split token counts back to Harbor:
 
 ```sh
+# Homogeneous team
 uv run harbor run -p ./missions/build \
   -a swarmory.harbor_agent:SwarmoryAgent \
   -m anthropic/claude-haiku-4-5 \
   --ak count=4 --ak seconds=900 --ak budget=10 \
   --env docker
+
+# Mixed-model / multi-harness team (or pass --ak config_path=./swarmory.toml; sync_workdir auto-attaches)
+uv run harbor run -p ./path/to/tb-task \
+  -a swarmory.harbor_agent:SwarmoryAgent \
+  --ak agents="claude-code:claude-opus-5-5=2,agy:gemini-4-neon=2" \
+  --ak seconds=900 --ak budget=10 \
+  --env modal
 ```
 
 ## Comparing runs on the same mission

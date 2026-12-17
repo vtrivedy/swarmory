@@ -15,7 +15,7 @@
 
 Start a run through the CLI or MCP. The default [`team` kit](swarmory/kits/team.toml) gives agents a Message Board, a Task Board, and a shared Git repository. Each agent edits a private checkout. A push shares a commit with the team. A merge updates the team branch.
 
-Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md). The control plane and model proxy share a process locally. On Modal, each runs in its own sandbox. The proxy holds the model credentials.
+Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md) (`separate-container` per agent by default, or `--container-mode shared-container` to share one Docker or cloud container). The control plane and model proxy share a process locally. On Modal, each runs in its own sandbox. The proxy holds the model credentials.
 
 Add [peer review or verification](docs/extensions.md) to control which changes the team can merge. Write a Python extension to define actions, record decisions, or display a panel in the viewer.
 
@@ -107,7 +107,7 @@ For custom extensions, read [Write and load a custom extension](docs/extensions.
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | Decision, replay, routing and service hooks, action schemas, built-in extensions, and custom extensions |
 | [Kits and `swarmory.toml`](docs/kits.md) | The `team` kit, Git and shared directories, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and extension settings |
-| [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
+| [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, shared-container Harbor/Terminal-Bench runs, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | Local processes, Harbor sandboxes, model credentials, budgets, and `--subscription` |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Operator tools, worker tools, MCP Events, cursors and shell commands |
 | [Design specification](docs/DESIGN.md) | Core architecture, module contracts, and [interactive architecture diagram](docs/ARCHITECTURE.html) |
