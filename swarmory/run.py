@@ -27,7 +27,7 @@ class RunOptions:
     subscription: bool = False
     max_oauth_agents: int | str | None = None
     upstream_proxy: str | None = None
-    record_llm: bool = False
+    record_llm: bool = True
     strip_agent_docs: bool = False
     out: str = "runs"
 
@@ -211,7 +211,7 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
         brief_text = instr.rstrip() + "\n"
     cli_seconds = args.seconds
     eff_seconds = cli_seconds if cli_seconds is not None else ((design.get("budget") or {}).get("seconds") or 300)
-    cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds}
+    cfg: dict[str, Any] = {**design, "run_id": run_id, "sandbox_kind": args.sandbox, "seconds": eff_seconds, "record_llm": bool(args.record_llm)}
     if (raw_mo := args.max_oauth_agents) is not None:
         s_mo = str(raw_mo).strip().lower()
         try:
@@ -363,7 +363,7 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
             proxy = ProxyServer(
                 meter=InProcessMeter(rt), default_run=cfg["run_id"], subscription=args.subscription,
                 upstream_proxy=args.upstream_proxy,
-                record_llm_dir=(run_dir / "llm_calls") if args.record_llm else None,
+                record_llm_dir=(run_dir / "llm_calls") if args.record_llm else False,
             )
             server_app = create_app(rt, proxy=proxy)
             srv, srv_task, url = await _start_local_uvicorn(server_app, host=bind_host)

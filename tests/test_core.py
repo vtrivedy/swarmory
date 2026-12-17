@@ -511,6 +511,13 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path, op
     rt_budget = open_rt(tmp_path / "with-tb-bud", {"agents": [{"name": "a1"}], "budget": {"ticks": 5}}, extensions=[])
     assert rt_budget.needs_timer_ticks()
 
+    # Deterministic agent name generation via rng_seed (including 0)
+    d_zero_1 = load_design({"rng_seed": 0, "agent": [{"harness": "mock", "model": "mock", "count": 3}]})
+    d_zero_2 = load_design({"rng_seed": 0, "agent": [{"harness": "mock", "model": "mock", "count": 3}]})
+    assert [a["name"] for a in d_zero_1["agents"]] == [a["name"] for a in d_zero_2["agents"]]
+    with pytest.raises(ConfigError, match="rng_seed"):
+        load_design({"rng_seed": True, "agent": [{"harness": "mock", "model": "mock"}]})
+
 
 @pytest.mark.asyncio
 async def test_p0_stop_flushes_commits_multiteam_all_wakeup_meter_locks_and_transitive_needs(tmp_path: Path, open_rt, monkeypatch):

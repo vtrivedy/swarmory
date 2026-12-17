@@ -716,3 +716,18 @@ async def test_harbor_sandbox_attached_existing_env_does_not_delete_env(tmp_path
     await sb.aclose()
     assert not stopped
     assert sid not in sb._sessions
+
+
+def test_swarmory_agent_three_state_budget_and_default_record_llm(tmp_path: Path):
+    ag_default = SwarmoryAgent(logs_dir=tmp_path, model_name="anthropic/claude-opus-5-5")
+    assert ag_default._record_llm is True
+    assert ag_default._effective_budget_for_options(use_sub=True, toml_text='kit = "team"\n') == "none"
+    assert ag_default._effective_budget_for_options(use_sub=False, toml_text='kit = "team"\n') == 10.0
+    assert ag_default._effective_budget_for_options(use_sub=False, toml_text='[budget]\nusd = 4.5\n') is None
+
+    ag_explicit_cap = SwarmoryAgent(logs_dir=tmp_path, model_name="anthropic/claude-opus-5-5", budget="25", record_llm="false")
+    assert ag_explicit_cap._record_llm is False
+    assert ag_explicit_cap._effective_budget_for_options(use_sub=True, toml_text='[budget]\nusd = 4.5\n') == 25.0
+
+    ag_explicit_none = SwarmoryAgent(logs_dir=tmp_path, model_name="anthropic/claude-opus-5-5", budget="none")
+    assert ag_explicit_none._effective_budget_for_options(use_sub=False, toml_text='[budget]\nusd = 4.5\n') == "none"

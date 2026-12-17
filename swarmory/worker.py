@@ -372,16 +372,29 @@ class AgentWorker:
             },
         )
         parser, all_events, pending, last_flush = self.harness.make_parser(), [], [], time.monotonic()
+        pending_lock = threading.Lock()
+        _TRACE_CHUNK = 200
 
         def _flush(force: bool = False) -> None:
             nonlocal last_flush
-            if not pending or (not force and (time.monotonic() - last_flush) < self.trace_flush_interval):
-                return
-            batch = list(pending)
-            pending.clear()
-            last_flush = time.monotonic()
-            with contextlib.suppress(Exception):
-                self.client.append_traces(batch)
+            with pending_lock:
+                if not pending or (not force and (time.monotonic() - last_flush) < self.trace_flush_interval):
+                    return
+                last_flush = time.monotonic()
+                while pending:
+                    chunk = pending[:_TRACE_CHUNK]
+                    try:
+                        self.client.append_traces(chunk)
+                    except Exception as exc:
+                        status = getattr(exc, "status", None)
+                        if status in (400, 413):
+                            self._log_diag(f"turn={turn} dropped {len(chunk)} trace event(s) (HTTP {status})")
+                            del pending[:len(chunk)]
+                            continue
+                        break
+                    del pending[:len(chunk)]
+                    if not force:
+                        break
 
         with out_f.open("w", encoding="utf-8") as raw_out, err_f.open("wb") as raw_err:
             proc = self.running = subprocess.Popen(
@@ -396,10 +409,11 @@ class AgentWorker:
                     raw_out.flush()
                     if parsed := parser(line):
                         ts = round(time.time(), 3)
-                        for ev in parsed:
-                            norm = {"ts": ts, "turn": turn, **ev}
-                            all_events.append(norm)
-                            pending.append(norm)
+                        with pending_lock:
+                            for ev in parsed:
+                                norm = {"ts": ts, "turn": turn, **ev}
+                                all_events.append(norm)
+                                pending.append(norm)
                     _flush(force=False)
 
             rt = threading.Thread(target=_reader, name=f"trace-{self.client.agent}", daemon=True)
@@ -410,7 +424,7 @@ class AgentWorker:
                 self._terminate(proc)
                 proc.wait()
             finally:
-                rt.join(timeout=5.0)
+                rt.join(timeout=15.0)
                 if proc.stdout is not None:
                     with contextlib.suppress(Exception):
                         proc.stdout.close()

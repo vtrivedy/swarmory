@@ -227,7 +227,10 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
     raw_agents = list(design.get("agent") or [])
     explicit_names = {str(a["name"]).lower() for a in raw_agents if isinstance(a, dict) and a.get("name")}
     need_auto = sum(int(a.get("count", 1)) for a in raw_agents if isinstance(a, dict) and not a.get("name") and type(a.get("count", 1)) is int and a.get("count", 1) > 0)
-    auto_iter = iter(n for n in pick_agent_names(need_auto + len(explicit_names) + len(taken)) if n.lower() not in explicit_names | taken) if need_auto else iter(())
+    rng_seed = design.get("rng_seed")
+    if rng_seed is not None and type(rng_seed) is not int:
+        raise ConfigError("design.rng_seed: expected int")
+    auto_iter = iter(n for n in pick_agent_names(need_auto + len(explicit_names) + len(taken), seed=rng_seed) if n.lower() not in explicit_names | taken) if need_auto else iter(())
     out: list[dict[str, Any]] = []
     for i, a in enumerate(raw_agents):
         p = f"design.agent[{i}]"

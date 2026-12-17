@@ -66,9 +66,23 @@ def _parse_bool(val: Any, default: bool) -> bool:
     return default
 
 
+_UNSET = object()
+
+
 def _parse_budget(val: Any, default: float | None = 10.0) -> float | None:
     if val is None:
         return default
+    s = str(val).strip().lower()
+    if s in ("none", "null", "off", "uncapped", "unlimited", ""):
+        return None
+    return float(s)
+
+
+def _parse_budget_override(val: Any) -> float | None | object:
+    if val is _UNSET:
+        return _UNSET
+    if val is None:
+        return None
     s = str(val).strip().lower()
     if s in ("none", "null", "off", "uncapped", "unlimited", ""):
         return None
@@ -255,9 +269,9 @@ class SwarmoryAgent(BaseAgent):
         midturn_inbox: bool | str = True,
         no_web: bool | str = True,
         seconds: int | str = 900,
-        budget: float | str | None = 10.0,
+        budget: Any = _UNSET,
         subscription: bool | str | None = None,
-        record_llm: bool | str = False,
+        record_llm: bool | str = True,
         in_container: bool | str = False,
         config_path: str | None = None,
         **kwargs: Any,
@@ -277,9 +291,10 @@ class SwarmoryAgent(BaseAgent):
         self._midturn_inbox = _parse_bool(midturn_inbox, True)
         self._no_web = _parse_bool(no_web, True)
         self._seconds = max(30, int(seconds))
-        self._budget = _parse_budget(budget, 10.0)
+        self._budget_override = _parse_budget_override(budget)
+        self._budget = None if self._budget_override is _UNSET else self._budget_override
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
-        self._record_llm = _parse_bool(record_llm, False)
+        self._record_llm = _parse_bool(record_llm, True)
         self._in_container = _parse_bool(in_container, False)
         self._config_path = Path(config_path).expanduser().resolve() if config_path else None
         self._design_text = self._config_path.read_text(encoding="utf-8") if self._config_path else None
@@ -378,6 +393,15 @@ class SwarmoryAgent(BaseAgent):
         if current_user and current_user not in ("root", "0"):
             await environment.exec(f"chown -R {shlex.quote(current_user)} {shlex.quote(workdir)}", user="root", timeout_sec=30)
 
+    def _effective_budget_for_options(self, *, use_sub: bool, toml_text: str) -> float | str | None:
+        """Resolve budget override: explicit override > custom config budget > uncapped (OAuth) / $10 (API)."""
+        if self._budget_override is not _UNSET:
+            return "none" if self._budget_override is None else float(self._budget_override)  # type: ignore[arg-type]
+        raw = tomllib.loads(toml_text)
+        if isinstance(raw.get("budget"), dict) and "usd" in raw["budget"]:
+            return None
+        return "none" if use_sub else 10.0
+
     async def _run_host_coordinated(
         self,
         *,
@@ -405,11 +429,12 @@ class SwarmoryAgent(BaseAgent):
 
         design = load_design(tomllib.loads(toml_text), kits_dir=KITS_DIR)
         design["no_web"] = bool(self._no_web or design.get("no_web"))
-        if self._budget is None:
+        eff_budget = self._effective_budget_for_options(use_sub=use_sub, toml_text=toml_text)
+        if eff_budget == "none":
             if isinstance(design.get("budget"), dict):
                 design["budget"].pop("usd", None)
-        else:
-            design.setdefault("budget", {})["usd"] = float(self._budget)
+        elif isinstance(eff_budget, (int, float)):
+            design.setdefault("budget", {})["usd"] = float(eff_budget)
 
         # Strip sync_workdir from host Runtime (container /app is synced via upload_dir on exit).
         host_exts_cfg = [
@@ -437,6 +462,7 @@ class SwarmoryAgent(BaseAgent):
             "sandbox_kind": env_kind,
             "sandbox": sb_cfg,
             "seconds": self._seconds,
+            "record_llm": self._record_llm,
             "brief": instruction.rstrip() + "\n",
             "extension": saved_exts,
         }
@@ -464,7 +490,7 @@ class SwarmoryAgent(BaseAgent):
                     meter=InProcessMeter(rt),
                     default_run=run_id,
                     subscription=use_sub,
-                    record_llm_dir=(run_dir / "llm_calls") if self._record_llm else None,
+                    record_llm_dir=(run_dir / "llm_calls") if self._record_llm else False,
                 )
                 app = create_app(rt, proxy=proxy)
                 srv, srv_task, url = await _start_local_uvicorn(app, host=bind_host)
@@ -542,9 +568,10 @@ class SwarmoryAgent(BaseAgent):
         use_sub: bool,
     ) -> None:
         task_dir = f"{_REMOTE_TASK_DIR}/{run_id}"
+        eff_budget = self._effective_budget_for_options(use_sub=use_sub, toml_text=toml_text)
         options = RunOptions(
             path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
-            seconds=self._seconds, budget="none" if self._budget is None else self._budget,
+            seconds=self._seconds, budget=eff_budget,
             subscription=use_sub, no_web=self._no_web, record_llm=self._record_llm, out=_REMOTE_OUT_DIR,
         )
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:

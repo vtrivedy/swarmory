@@ -57,6 +57,7 @@ def test_fork_flush_loads_as_external_plugin_and_tracks_horizon_clock(tmp_path: 
     )
     try:
         rt_time.started_at -= 40.0
+        assert rt_time.needs_timer_ticks() is True
         prog, axis, _ = ff._clock(rt_time)
         assert axis == "seconds" and 0.38 <= prog <= 0.50
     finally:

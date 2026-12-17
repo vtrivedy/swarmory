@@ -914,3 +914,10 @@ async def test_record_llm_survives_cancellation_during_settle(tmp_path: Path):
         assert row["call_id"] == "c-codex-1" and row["agent"] == "terra-1" and row["model"] == "gpt-6.1-terra"
     finally:
         await p.aclose()
+
+    # Explicit record_llm_dir=False overrides SWARMORY_RECORD_LLM_DIR env var.
+    p_off = ProxyServer(env={"SWARMORY_RECORD_LLM_DIR": str(rec_dir)}, default_run="run-1", record_llm_dir=False)
+    try:
+        assert p_off.record_llm_dir is None
+    finally:
+        await p_off.aclose()

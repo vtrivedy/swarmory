@@ -371,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--subscription", {"action": "store_true", "help": "Use local OAuth/subscription credentials (default cap 10; override with --max-oauth-agents or SWARMORY_MAX_OAUTH_AGENTS)"}),
         ("--max-oauth-agents", {"default": None, "help": "Max agents allowed under --subscription (int, or 0/'none' for unlimited; default 10)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
-        ("--record-llm", {"action": "store_true", "help": "Record raw LLM request/response payloads to llm_calls/"}),
+        ("--record-llm", {"action": argparse.BooleanOptionalAction, "default": True, "help": "Record raw LLM request/response payloads to llm_calls/ (default: enabled; pass --no-record-llm to disable)"}),
         ("--strip-agent-docs", {"action": "store_true", "help": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy"}),
         ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
     ): pr.add_argument(f, **kw)

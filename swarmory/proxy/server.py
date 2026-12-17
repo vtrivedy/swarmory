@@ -232,7 +232,7 @@ class ProxyServer:
         default_run: str | None = None,
         subscription: bool = False,
         upstream_proxy: str | None = None,
-        record_llm_dir: str | Path | None = None,
+        record_llm_dir: str | Path | bool | None = None,
         oauth_dir: str | Path | None = None,
         upstream_timeout: float = 900.0,
         charge_retries: int = 8,
@@ -248,7 +248,7 @@ class ProxyServer:
         self.env = dict(os.environ if env is None else env)
         self.default_run, self.subscription = default_run, subscription
         self.upstream_proxy = (upstream_proxy or self.env.get("SWARMORY_UPSTREAM_PROXY") or "").strip() or None
-        rec = record_llm_dir or self.env.get("SWARMORY_RECORD_LLM_DIR")
+        rec = None if record_llm_dir is False else (record_llm_dir or self.env.get("SWARMORY_RECORD_LLM_DIR"))
         self.record_llm_dir = Path(rec) if rec else None
         self.charge_retries, self.pause_retries = max(1, int(charge_retries)), max(1, int(pause_retries))
         self.outage_base_s, self.max_cached_runs = float(outage_base_s), max(1, int(max_cached_runs))

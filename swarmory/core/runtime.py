@@ -17,7 +17,7 @@ from swarmory.models import is_model_snapshot, model_provider
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
-from .extensions import Act, ExtensionHost, RunView
+from .extensions import Act, BaseExtension, ExtensionHost, RunView
 
 logger = logging.getLogger(__name__)
 
@@ -851,9 +851,14 @@ class Runtime:
             return True
         from swarmory.extensions import BUILTIN_EXTENSIONS
         for ext in self.exts.list:
-            if getattr(ext, "needs_ticks", False):
+            flag_ticks = getattr(ext, "needs_ticks", None)
+            if flag_ticks is True:
                 return True
-            if ext.name not in BUILTIN_EXTENSIONS and type(ext).react is not BaseExtension.react:
+            if flag_ticks is False:
+                continue
+            if ext.name not in BUILTIN_EXTENSIONS and (
+                type(ext).react is not BaseExtension.react or callable(getattr(ext, "on_commit", None))
+            ):
                 return True
         return False
 

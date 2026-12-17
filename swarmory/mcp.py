@@ -55,7 +55,7 @@ TOOLS: list[dict[str, Any]] = [
             "budget": {"type": ["number", "string"], "description": "Optional USD spend cap (number, or 'none' for uncapped)."},
             "seconds": {"type": "integer", "minimum": 1, "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},
-            "record_llm": {"type": "boolean", "default": False},
+            "record_llm": {"type": "boolean", "default": True},
             "subscription": {"type": "boolean", "default": False},
             "max_oauth_agents": {"type": ["integer", "string"], "description": "Max agents under subscription OAuth (int, or 0/'none' for unlimited)."},
             "strip_agent_docs": {"type": "boolean", "default": False, "description": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy."},
