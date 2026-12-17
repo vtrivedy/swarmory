@@ -569,14 +569,14 @@ class Git(TeamScopedExtension[_TeamGitState]):
         branch = str(agent.get("branch") or self.team_branch(team))
         lines = [
             "## Git", "",
-            f"- Private checkout of `{branch}`. Sync with `git pull --rebase origin {branch}`; inspect team pushes with `swarmory_read(view=\"git\")`.",
+            f"- Private checkout of `{branch}`. Sync with `git pull --rebase origin {branch}`; inspect pushes with `git_status` (or `swarmory_read(view=\"git\")`).",
         ]
         if access != "write":
             lines.append("- Read-only Git access.")
         else:
             lines.append(f"- Push with `git push origin HEAD:refs/agents/{name}/head`.")
             if view.can_act(name, "git.merge"):
-                lines.append(f"- Merge a pushed commit into `{branch}` via `git.merge`.")
+                lines.append(f"- Merge a pushed commit into `{branch}` via `git_merge` (or `git.merge`).")
         return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:

@@ -1,6 +1,7 @@
-"""Worker-only MCP surface. Uses an existing session and no operator credentials."""
+"""Worker-only MCP surface. Uses an existing session and no operator credentials (stdlib only)."""
 from __future__ import annotations
 
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from swarmory.mcp_events import Feed, integer
 from swarmory.mcp_stdio import MCPServer
 
 _BASE_TOOLS: list[dict[str, Any]] = [
-    {"name": "swarmory_read", "description": "Read shared state (default overview, actions, or an extension name like message-board, git, or task-board).",
+    {"name": "swarmory_read", "description": "Read shared state (overview, actions, or an extension name like message-board, git, task-board, board).",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "view": {"type": "string", "default": "overview"}, "params": {"type": "object"},
      }}},
@@ -19,11 +20,60 @@ _BASE_TOOLS: list[dict[str, Any]] = [
          "key": {"type": "string", "description": "Optional idempotency key."},
          "body": {"type": "object"}, "to": {"type": "string"}, "on": {"type": "integer"},
      }}},
-    {"name": "swarmory_inbox", "description": "Read and acknowledge pending messages/events (pass after to replay without acknowledging).",
+    {"name": "swarmory_inbox", "description": "Read and acknowledge pending routed events (pass after to replay without acknowledging).",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
      }}},
 ]
+
+_TOOL_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
+_ACTION_ALIASES: dict[str, str] = {
+    "task-board.open": "open_task",
+    "task-board.release": "release_task",
+    "task-board.close": "close_task",
+    "board.publish": "publish_finding",
+    "git.merge": "git_merge",
+}
+
+
+def _spec_to_json_schema(spec: Any) -> tuple[dict[str, Any], bool]:
+    """Convert a Swarmory FieldSpec tuple/list into `(json_schema_prop, is_required)`."""
+    if not isinstance(spec, (list, tuple)) or not spec:
+        return {"type": "string"}, True
+    tag = spec[0]
+    if tag == "opt":
+        inner, _ = _spec_to_json_schema(spec[1])
+        return inner, False
+    if tag in ("str", "agent"):
+        return {"type": "string"}, True
+    if tag == "int":
+        return {"type": "integer"}, True
+    if tag == "float":
+        return {"type": "number"}, True
+    if tag == "bool":
+        return {"type": "boolean"}, True
+    if tag == "enum":
+        return {"type": "string", "enum": [str(v) for v in spec[1]]}, True
+    if tag == "list":
+        item_schema, _ = _spec_to_json_schema(spec[1])
+        return {"type": "array", "items": item_schema}, True
+    return {"type": "string"}, True
+
+
+def _schema_for_action(verb: str, fields: dict[str, Any]) -> dict[str, Any]:
+    props: dict[str, Any] = {}
+    required: list[str] = []
+    for fname, spec in fields.items():
+        prop, req = _spec_to_json_schema(spec)
+        props[fname] = prop
+        if req:
+            required.append(fname)
+    if "key" not in props:
+        props["key"] = {"type": "string", "description": "Optional idempotency key."}
+    schema: dict[str, Any] = {"type": "object", "additionalProperties": False, "properties": props}
+    if required:
+        schema["required"] = required
+    return schema
 
 
 def _messaging_tools(*, with_channels: bool) -> list[dict[str, Any]]:
@@ -37,9 +87,11 @@ def _messaging_tools(*, with_channels: bool) -> list[dict[str, Any]]:
     return [
         {"name": "send_message", "description": "Send a message to teammates (mention @name to wake) or DM a peer via `to`.",
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["text"], "properties": send_props}},
-        {"name": "read_messages", "description": "Read and acknowledge pending incoming messages (pass after to replay without acknowledging).",
+        {"name": "read_messages", "description": "Read routed message history (including your DMs) without consuming the inbox cursor.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-             "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+             "after": {"type": "integer", "minimum": 0, "description": "Read messages after this sequence number (omit for most recent)."},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max messages to return (default 50)."},
+             "thread_id": {"type": "string", "description": "Optional thread ID filter."},
          }}},
     ]
 
@@ -52,22 +104,150 @@ class AgentMCPServer(MCPServer):
         super().__init__()
         self.client = client
         self._resolved_tools: list[dict[str, Any]] | None = None
+        self._direct_map: dict[str, str] = {}
+
+    def _resolve_tools(self) -> list[dict[str, Any]]:
+        if self._resolved_tools is not None:
+            return self._resolved_tools
+        try:
+            schemas = self.client.schemas()
+        except Exception:
+            schemas = {}
+        if not isinstance(schemas, dict):
+            schemas = {}
+
+        native: list[dict[str, Any]] = []
+        seen: set[str] = {t["name"] for t in _BASE_TOOLS}
+        direct_map: dict[str, str] = {}
+
+        if "message-board.send" in schemas:
+            with_ch = "message-board.create" in schemas
+            for t in _messaging_tools(with_channels=with_ch):
+                native.append(t)
+                seen.add(t["name"])
+
+        # Direct task claiming tool (atomic claim_next when id omitted, explicit claim when id passed).
+        can_claim = "task-board.claim" in schemas
+        can_claim_next = "task-board.claim_next" in schemas
+        if can_claim or can_claim_next:
+            cprops: dict[str, Any] = {"lease_seconds": {"type": "integer"}, "key": {"type": "string"}}
+            if can_claim:
+                cprops["id"] = {"type": "string", "description": "Specific task ID to claim."}
+            if can_claim_next:
+                cprops["tags"] = {"type": "array", "items": {"type": "string"}, "description": "Tag filter for atomic claim_next."}
+            cschema: dict[str, Any] = {"type": "object", "additionalProperties": False, "properties": cprops}
+            if can_claim and not can_claim_next:
+                cschema["required"] = ["id"]
+            native.append({
+                "name": "claim_task",
+                "description": "Claim a task by `id`, or omit `id` to atomically claim the next ready task.",
+                "inputSchema": cschema,
+            })
+            seen.add("claim_task")
+
+        if any(k.startswith("task-board.") for k in schemas):
+            native.append({
+                "name": "list_tasks",
+                "description": "List tasks on the task board (optional status/tag/assignee/ready_only filters).",
+                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+                    "status": {"type": "string"},
+                    "tag": {"type": "string"},
+                    "assignee": {"type": "string"},
+                    "ready_only": {"type": "boolean"},
+                }},
+            })
+            seen.add("list_tasks")
+
+        if "board.publish" in schemas:
+            native.append({
+                "name": "read_board",
+                "description": "Read published findings and metrics from the team findings board.",
+                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+                    "topic": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                }},
+            })
+            seen.add("read_board")
+
+        if "git.merge" in schemas:
+            native.append({
+                "name": "git_status",
+                "description": "Inspect the team Git branch tip, recent pushes, and merges.",
+                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+            })
+            seen.add("git_status")
+
+        # Auto-expose remaining actions via ActionCatalog schemas (skipping messaging/claim already wrapped above).
+        skip = {"message-board.send", "task-board.claim", "task-board.claim_next"}
+        for verb, fields in sorted(schemas.items()):
+            if verb in skip or not isinstance(fields, dict):
+                continue
+            if verb.startswith("message-board."):
+                continue
+            tool_name = _ACTION_ALIASES.get(verb) or _TOOL_NAME_RE.sub("_", verb).strip("_")
+            if not tool_name or tool_name in seen:
+                continue
+            seen.add(tool_name)
+            direct_map[tool_name] = (verb, "key" in fields)
+            native.append({
+                "name": tool_name,
+                "description": f"Execute `{verb}`.",
+                "inputSchema": _schema_for_action(verb, fields),
+            })
+
+        self._direct_map = direct_map
+        self._resolved_tools = [*native, *_BASE_TOOLS]
+        return self._resolved_tools
 
     @property
     def tools(self) -> list[dict[str, Any]]:  # type: ignore[override]
-        if self._resolved_tools is None:
-            resolved = list(_BASE_TOOLS)
-            try:
-                schemas = self.client.schemas()
-            except Exception:
-                schemas = {}
-            if isinstance(schemas, dict) and "message-board.send" in schemas:
-                with_ch = "message-board.create" in schemas
-                resolved = [*_messaging_tools(with_channels=with_ch), *resolved]
-            self._resolved_tools = resolved
-        return self._resolved_tools
+        return self._resolve_tools()
+
+    def _read_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = integer(args.get("limit", 50), "limit", 1)
+        if limit > 200:
+            raise ValueError("limit cannot exceed 200")
+        thread_flt = (args.get("thread_id") or "").strip() or None
+        explicit_after = "after" in args
+        cursor = integer(args["after"], "after", 0) if explicit_after else 0
+
+        matched: list[dict[str, Any]] = []
+        last_seq = 0
+        scanned = cursor
+        for _ in range(40):
+            page = self.client.peek(scanned, 200)
+            evs = page.get("events") or []
+            last_seq = int(page.get("last_seq") or last_seq)
+            if not evs:
+                scanned = max(scanned, last_seq)
+                break
+            for ev in evs:
+                scanned = max(scanned, int(ev.get("seq") or 0))
+                if ev.get("kind") != "a.message-board.send":
+                    continue
+                body = ev.get("body") or {}
+                if thread_flt and body.get("thread_id") != thread_flt:
+                    continue
+                matched.append({
+                    "seq": ev.get("seq"),
+                    "ts": ev.get("ts"),
+                    "from": ev.get("by"),
+                    "to": ev.get("to"),
+                    "channel": body.get("channel") or "general",
+                    "thread_id": body.get("thread_id"),
+                    "text": body.get("text", ""),
+                })
+                if explicit_after and len(matched) >= limit:
+                    return {"messages": matched, "cursor": scanned, "last_seq": last_seq, "has_more": scanned < last_seq}
+            if scanned >= last_seq:
+                break
+
+        if not explicit_after and len(matched) > limit:
+            matched = matched[-limit:]
+        return {"messages": matched, "cursor": scanned, "last_seq": last_seq, "has_more": scanned < last_seq}
 
     def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        self._resolve_tools()
         if name == "send_message":
             body: dict[str, Any] = {"text": args["text"]}
             if args.get("channel"):
@@ -75,7 +255,33 @@ class AgentMCPServer(MCPServer):
             if args.get("thread_id"):
                 body["thread_id"] = args["thread_id"]
             return self.client.act("message-board.send", body, key=f"msg-{uuid4().hex[:12]}", to=args.get("to"))
-        if name in ("read_messages", "swarmory_inbox"):
+        if name == "read_messages":
+            return self._read_messages(args)
+        if name == "claim_task":
+            has_id = bool(args.get("id"))
+            has_tags = args.get("tags") is not None
+            if has_id and has_tags:
+                raise ValueError("specify either id or tags, not both")
+            key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
+            body_out = {k: v for k, v in args.items() if k != "key"}
+            verb = "task-board.claim" if has_id else "task-board.claim_next"
+            return self.client.act(verb, body_out, key=key)
+        if name == "list_tasks":
+            return self.client.state("task-board", dict(args))
+        if name == "read_board":
+            return self.client.state("board", dict(args))
+        if name == "git_status":
+            return self.client.state("git")
+        if name in self._direct_map:
+            verb, body_has_key = self._direct_map[name]
+            if body_has_key:
+                key = f"act-{uuid4().hex[:12]}"
+                body_out = dict(args)
+            else:
+                key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
+                body_out = {k: v for k, v in args.items() if k != "key"}
+            return self.client.act(verb, body_out, key=key)
+        if name == "swarmory_inbox":
             limit = integer(args.get("limit", 50), "limit", 1)
             if limit > 500:
                 raise ValueError("limit cannot exceed 500")

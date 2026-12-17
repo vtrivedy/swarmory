@@ -1,5 +1,6 @@
 """Strict TOML loaders for design, kits, limits, sandbox, and agent specs."""
 from dataclasses import asdict, dataclass
+import json
 import math
 from pathlib import Path
 import random
@@ -297,16 +298,31 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+DELIVERY_MODES = frozenset({"midturn", "turn_boundary", "pull"})
+
+
 def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
-    data = tomllib.loads((src / "swarmory.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+    if isinstance(src, Path):
+        p = src / "swarmory.toml" if src.is_dir() else src
+        raw_txt = p.read_text(encoding="utf-8")
+        data = json.loads(raw_txt) if p.suffix.lower() == ".json" else tomllib.loads(raw_txt)
+    else:
+        data = dict(src)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
-        "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
+        "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "delivery", "prices",
     }
     _strict(data, allowed, set(), "design")
     for bk in ("midturn_inbox", "no_web"):
         if bk in data and type(data[bk]) is not bool:
             raise ConfigError(f"design.{bk}: expected bool")
+    delivery = data.get("delivery")
+    if delivery is not None:
+        if type(delivery) is not str or delivery not in DELIVERY_MODES:
+            raise ConfigError(f"design.delivery: expected one of {sorted(DELIVERY_MODES)}, got {delivery!r}")
+        if "midturn_inbox" in data and bool(data["midturn_inbox"]) != (delivery == "midturn"):
+            raise ConfigError(f"design.delivery={delivery!r} conflicts with midturn_inbox={data['midturn_inbox']!r}")
+        data["midturn_inbox"] = (delivery == "midturn")
     if "prices" in data and not isinstance(data["prices"], dict):
         raise ConfigError("design.prices: expected table")
     sandbox = load_sandbox(data["sandbox"]) if "sandbox" in data else None
@@ -328,6 +344,10 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     from swarmory.extensions import BUILTIN_EXTENSIONS
 
     exts, kit_defaults = expand_kits(data, kits_dir)
+    if delivery == "pull":
+        for ex in exts:
+            if isinstance(ex, dict) and ex.get("use") == "message-board" and "wake_on_message" not in ex:
+                ex["wake_on_message"] = False
     for i, ex in enumerate(exts):
         if not isinstance(ex, dict) or "use" not in ex:
             raise ConfigError(f"design.extension[{i}]: missing 'use'")
@@ -351,6 +371,12 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         branch = (git or {}).get("default_branch", "main") if t["name"] == "default" else t["name"]
         teams_out.append({"branch": branch, **t})
     agents = expand_agents({**data, "team": teams_out})
+    agent_names = {a["name"] for a in agents}
+    for ex in exts:
+        if isinstance(ex, dict) and ex.get("use") == "message-board" and ex.get("topology") == "star":
+            hub = ex.get("hub")
+            if agent_names and hub not in agent_names:
+                raise ConfigError(f"message-board.hub: unknown hub agent {hub!r}")
     out = {k: v for k, v in data.items() if k not in ("agent", "team")}
     out["extension"] = exts
     if kit_defaults.get("disabled_extensions"):

@@ -97,7 +97,7 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 
 def test_builtin_extension_registry_is_lean():
-    assert set(BUILTIN_EXTENSIONS) == {"message-board", "task-board", "git", "verify", "review", "sync_workdir"}
+    assert set(BUILTIN_EXTENSIONS) == {"board", "message-board", "task-board", "git", "verify", "review", "sync_workdir"}
 
 
 @pytest.mark.asyncio
@@ -1396,6 +1396,46 @@ def test_chat_kit_and_channels_disabled(tmp_path):
         rt.act("alice", act_bytes("message-board.send", "m2", {"text": "dm"}, to="bob"))
         assert_refusal(rt, "alice", "message-board.send", "m3", {"channel": "secret", "text": "no"}, "channels_disabled")
         assert_refusal(rt, "alice", "message-board.create", "c1", {"name": "eng"}, "unknown_action")
+
+
+def test_star_topology_pull_delivery_and_findings_board(tmp_path):
+    # Star topology restricts worker->worker DMs and isolates worker reads to hub+self; pull suppresses message wakes.
+    cfg = load_design({
+        "delivery": "pull",
+        "extension": [
+            {"use": "message-board", "allow_dms": True, "channels": False, "topology": "star", "hub": "lead"},
+            {"use": "board"},
+        ],
+        "agent": [{"name": "lead"}, {"name": "w1"}, {"name": "w2"}],
+    })
+    assert cfg["midturn_inbox"] is False
+    with open_rt(tmp_path / "star", cfg, load_extensions(cfg["extension"])[0]) as rt:
+        # Worker cannot DM another worker
+        assert_refusal(rt, "w1", "message-board.send", "bad-dm", {"text": "secret"}, "topology_restricted", to="w2")
+        # Worker message routes only to self + hub and does not wake under delivery="pull"
+        e_w1 = rt.act("w1", act_bytes("message-board.send", "m1", {"text": "report to @lead"}))
+        assert rt.woke_count(e_w1.seq) == 0
+        assert any(ev["seq"] == e_w1.seq for ev in rt.peek("lead", after=0, limit=50)["events"])
+        assert not any(ev["seq"] == e_w1.seq for ev in rt.peek("w2", after=0, limit=50)["events"])
+        # Non-hub read_state hides other workers' messages
+        w2_snap = rt.ext("message-board").read_state({}, rt.view(viewer_agent="w2"))
+        assert not any("report to @lead" in m["text"] for m in w2_snap["channels"]["general"]["recent"])
+        # Operator steer still wakes under pull delivery
+        e_op = rt.op({"action": "steer", "key": "op1", "to": "w1", "text": "go"})
+        assert rt.woke_count(e_op.seq) == 1
+        # Findings board stores structured metrics quietly
+        e_b = rt.act("w1", act_bytes("board.publish", "b1", {"topic": "b1-dp", "summary": "dp weight 100", "metrics": "cost=2.86e11"}))
+        assert rt.woke_count(e_b.seq) == 0
+        bsnap = rt.ext("board").read_state({}, rt.view(viewer_agent="lead"))
+        assert bsnap["total"] == 1 and bsnap["latest"]["b1-dp"]["metrics"] == "cost=2.86e11"
+
+    # topology=none refuses messaging cleanly
+    cfg_none = load_design({
+        "extension": [{"use": "message-board", "topology": "none"}],
+        "agent": [{"name": "a"}, {"name": "b"}],
+    })
+    with open_rt(tmp_path / "none", cfg_none, load_extensions(cfg_none["extension"])[0]) as rt:
+        assert_refusal(rt, "a", "message-board.send", "n1", {"text": "hi"}, "messaging_disabled")
 
 
 def test_failed_merge_replay_recovers_initial_tip_without_rewinding_success(tmp_path: Path):

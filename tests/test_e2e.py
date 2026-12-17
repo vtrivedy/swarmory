@@ -81,7 +81,7 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
     assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_review_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
-    assert set(get_extensions_registry()) == {"git", "message-board", "task-board", "verify", "review", "sync_workdir"}
+    assert set(get_extensions_registry()) == {"board", "git", "message-board", "task-board", "verify", "review", "sync_workdir"}
     for name in ("claude-code", "codex", "agy", "mock"):
         assert get_harness(name).name == name
     for kind in ("local", "docker"):

@@ -72,8 +72,18 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     """Slack-style channels with thread_id, @mentions, quiet create/invite, optional DMs, and scrollable history."""
 
     name = "message-board"
-    replay_fields = ("history_limit", "allow_dms", "general_wakes_all", "channels")
+    replay_fields = ("history_limit", "allow_dms", "general_wakes_all", "channels", "topology", "hub", "wake_on_message")
     needs: tuple[str, ...] = ()
+
+    @classmethod
+    def validate_options(cls, opts: dict[str, Any]) -> dict[str, Any]:
+        out = dict(opts)
+        topo = str(out.get("topology") or "mesh").strip().lower()
+        if topo not in ("mesh", "star", "none"):
+            raise ValueError(f"topology: expected 'mesh', 'star', or 'none', got {topo!r}")
+        if topo == "star" and not (isinstance(out.get("hub"), str) and out["hub"].strip()):
+            raise ValueError("hub: required non-empty agent name when topology='star'")
+        return out
 
     def __init__(
         self,
@@ -82,12 +92,23 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         general_wakes_all: bool = False,
         allow_dms: bool = False,
         channels: bool = True,
+        topology: str = "mesh",
+        hub: str | None = None,
+        wake_on_message: bool = True,
     ) -> None:
+        topo = str(topology or "mesh").strip().lower()
+        if topo not in ("mesh", "star", "none"):
+            raise ValueError(f"invalid topology {topology!r}")
+        if topo == "star" and not (hub and str(hub).strip()):
+            raise ValueError("hub is required when topology='star'")
         self.max_bytes = int(max_bytes)
         self.history_limit = max(1, int(history_limit))
         self.general_wakes_all = bool(general_wakes_all)
         self.allow_dms = bool(allow_dms)
         self.channels = bool(channels)
+        self.topology = topo
+        self.hub = str(hub).strip() if hub else None
+        self.wake_on_message = bool(wake_on_message)
         super().__init__(_TeamChannels)
         send_schema: dict[str, Any] = {
             "channel": ("opt", ("str", 40)),
@@ -199,7 +220,14 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
                     return Refusal("not_found", f"unknown member {member!r} in team", 404)
             return None
         if act.kind == "a.message-board.send":
+            if self.topology == "none":
+                return Refusal("messaging_disabled", "messaging is disabled (topology=none)", 403)
             cname = body.get("channel") or "general"
+            if self.topology == "star" and act.by != self.hub:
+                if act.to is not None and act.to not in ("all", team, self.hub):
+                    return Refusal("topology_restricted", f"star topology: direct messages from workers must target @{self.hub}", 403)
+                if act.to is None and cname != "general":
+                    return Refusal("topology_restricted", f"star topology: workers may only message @{self.hub}", 403)
             if act.to is not None and act.to not in ("all", team):
                 if not self.allow_dms:
                     return Refusal("dms_disabled", "private DMs are disabled; post in a channel with @<teammate> instead", 403)
@@ -246,8 +274,17 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         broadcast, raw_mentions = parse_mentions(ev.body.get("text", ""))
         mentioned = [m for m in raw_mentions if m in agents_set and m != ev.by]
 
+        if self.topology == "star" and ev.by != self.hub and self.hub in agents_set:
+            wake_agents = (self.hub,) if (self.wake_on_message and self.hub != ev.by) else ()
+            return RouteDirective(
+                topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{self.hub}"))),
+                wake_topics=(),
+                wake_agents=wake_agents,
+                suppress_wake=(not wake_agents),
+            )
+
         if ev.to is not None and ev.to in agents_set:
-            wake_agents = (ev.to,) if ev.to != ev.by else ()
+            wake_agents = (ev.to,) if (self.wake_on_message and ev.to != ev.by) else ()
             return RouteDirective(
                 topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{ev.to}"))),
                 wake_topics=(),
@@ -264,19 +301,24 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
             wake_set.update(p for p in st.threads[tid].participants if p in agents_set and p != ev.by)
         if cname != "general" or self.general_wakes_all or broadcast:
             wake_set.update(a for a in members if a != ev.by)
-        wake_agents = tuple(sorted(wake_set))
+        wake_agents = tuple(sorted(wake_set)) if self.wake_on_message else ()
         return RouteDirective(topics=topics, wake_topics=(), wake_agents=wake_agents, suppress_wake=(not wake_agents))
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
-        if not view.can_act(agent["name"], "message-board.send"):
+        if not view.can_act(agent["name"], "message-board.send") or self.topology == "none":
             return ""
-        dm_line = "- DM a peer with `send_message(text=..., to=\"<name>\")` (or top-level `to`)." if self.allow_dms else "- DMs are disabled."
-        return "\n".join([
+        lines = [
             "## Messaging", "",
-            "- Teammates cannot see your assistant replies; use `send_message` and `read_messages` (or `message-board.send`).",
-            "- Mention `@name` to wake a peer. End your turn when waiting for a reply; incoming messages wake you.",
-            dm_line,
-        ])
+            "- Teammates cannot see your assistant replies; use `send_message` and `read_messages`.",
+        ]
+        if self.topology == "star" and agent["name"] != self.hub:
+            lines.append(f"- Star topology: send messages to `@{self.hub}` (or `to=\"{self.hub}\"`).")
+        elif not self.wake_on_message:
+            lines.append("- Pull delivery: messages do not auto-wake peers; call `read_messages()` to check updates.")
+        else:
+            lines.append("- Mention `@name` to wake a peer. End your turn when waiting for a reply; incoming messages wake you.")
+            lines.append('- DM a peer with `send_message(text=..., to="<name>")` (or top-level `to`).' if self.allow_dms else "- DMs are disabled.")
+        return "\n".join(lines)
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         channels = state.get("channels") or {}
@@ -316,11 +358,19 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         before: int | None,
     ) -> dict[str, Any]:
         st, team_agents = self._team(team), agents_in_team(view, team)
+        viewer = view.viewer_agent
+        star_filter = self.topology == "star" and viewer is not None and viewer != self.hub
+
+        def _visible(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not star_filter:
+                return msgs
+            return [m for m in msgs if m.get("by") in (viewer, self.hub)]
+
         if th_flt:
             tr = st.threads.get(th_flt)
             if tr is None:
                 return {"team": team, "thread_id": th_flt, "found": False, "messages": [], "has_more": False, "next_before": None}
-            page, has_more, next_before = _paginate_messages(tr.messages, before, limit)
+            page, has_more, next_before = _paginate_messages(_visible(tr.messages), before, limit)
             return {
                 "team": team, "thread_id": tr.thread_id, "channel": tr.channel, "found": True,
                 "participants": sorted(tr.participants), "count": tr.count,
@@ -330,7 +380,7 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
             rec = st.channels.get(ch_flt)
             if rec is None:
                 return {"team": team, "channel": ch_flt, "found": False, "messages": [], "has_more": False, "next_before": None}
-            page, has_more, next_before = _paginate_messages(rec.messages, before, limit)
+            page, has_more, next_before = _paginate_messages(_visible(rec.messages), before, limit)
             return {
                 "team": team, "channel": rec.name, "about": rec.about, "found": True,
                 "members": sorted(self._members_of(st, rec.name, team_agents)),
@@ -341,13 +391,14 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         summary: dict[str, Any] = {}
         for cname, rec in sorted(st.channels.items()):
             members = sorted(self._members_of(st, cname, team_agents))
+            vis = _visible(rec.messages)
             entry: dict[str, Any] = {"name": rec.name, "about": rec.about, "member_count": len(members), "total_messages": rec.total_messages}
             if compact:
-                entry["recent"] = [{"seq": m["seq"], "by": m["by"], "text": m["text"][:160], "thread_id": m["thread_id"]} for m in rec.messages[-min(limit, 5):]]
+                entry["recent"] = [{"seq": m["seq"], "by": m["by"], "text": m["text"][:160], "thread_id": m["thread_id"]} for m in vis[-min(limit, 5):]]
             else:
-                entry["members"], entry["recent"] = members, rec.messages[-limit:]
+                entry["members"], entry["recent"] = members, vis[-limit:]
             summary[cname] = entry
-        out: dict[str, Any] = {"team": team, "channels": summary, "thread_count": len(st.threads), "allow_dms": self.allow_dms}
+        out: dict[str, Any] = {"team": team, "channels": summary, "thread_count": len(st.threads), "allow_dms": self.allow_dms, "topology": self.topology}
         if not compact:
             out["threads"] = {tid: {"channel": tr.channel, "root_seq": tr.root_seq, "participants": sorted(tr.participants), "count": tr.count} for tid, tr in sorted(st.threads.items())}
         return out

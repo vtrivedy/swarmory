@@ -180,7 +180,7 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
                 send("tools/call", 1, name=tool, arguments=kwargs)
                 return recv()["result"]
             send("tools/list", 0)
-            assert {t["name"] for t in recv()["result"]["tools"]} == {"swarmory_act", "swarmory_read", "swarmory_inbox"}
+            assert {t["name"] for t in recv()["result"]["tools"]} == {"claim_task", "list_tasks", "swarmory_act", "swarmory_read", "swarmory_inbox"}
             assert call("swarmory_stop")["isError"]
             assert set(call("swarmory_read", view="actions")["structuredContent"]) == {"task-board.claim_next"}
             assert call("swarmory_act", action="task-board.open", key="nope", body={"title": "no"})["isError"]
@@ -307,29 +307,63 @@ def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
 
 def test_direct_messaging_mcp_tools_without_channels(tmp_path):
     import os
-    from swarmory.extensions import MessageBoard
+    from swarmory.extensions import BoardExtension, MessageBoard, TaskBoard
     from test_harnesses import _LiveServer
 
-    cfg = {"agents": [{"name": "ada"}, {"name": "bea"}]}
-    with _LiveServer(Runtime(tmp_path, cfg, SEC, [MessageBoard(allow_dms=True, channels=False)])) as live:
+    cfg = {"agents": [{"name": "ada"}, {"name": "bea"}, {"name": "cam"}]}
+    exts = [MessageBoard(allow_dms=True, channels=False), TaskBoard(), BoardExtension()]
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, exts)) as live:
         rt = live.rt
         ada_env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("ada"),
                    "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "ada")}
         bea_env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("bea"),
                    "SWARMORY_AGENT": "bea", "SWARMORY_DIR": str(tmp_path / "bea")}
-        with pipe(env=ada_env) as (send_a, recv_a), pipe(env=bea_env) as (send_b, recv_b):
+        cam_env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("cam"),
+                   "SWARMORY_AGENT": "cam", "SWARMORY_DIR": str(tmp_path / "cam")}
+        with pipe(env=ada_env) as (send_a, recv_a), pipe(env=bea_env) as (send_b, recv_b), pipe(env=cam_env) as (send_c, recv_c):
             send_a("tools/list", 1)
             tools = {t["name"]: t for t in recv_a()["result"]["tools"]}
-            assert {"send_message", "read_messages"} <= set(tools)
+            assert {"send_message", "read_messages", "open_task", "claim_task", "release_task", "close_task", "list_tasks", "publish_finding", "read_board"} <= set(tools)
             assert "channel" not in tools["send_message"]["inputSchema"]["properties"]
 
-            send_a("tools/call", 2, name="send_message", arguments={"text": "ping @bea", "to": "bea"})
+            send_a("tools/call", 2, name="send_message", arguments={"text": "secret dm for @bea", "to": "bea"})
             sent = recv_a()["result"]
             assert not sent["isError"] and sent["structuredContent"]["kind"] == "a.message-board.send"
 
+            # read_messages is non-consuming (does not create .seen_cursor) and enforces DM privacy (bea sees it, cam does not).
             send_b("tools/call", 3, name="read_messages", arguments={})
-            inbox = recv_b()["result"]
-            assert not inbox["isError"] and "ping @bea" in json.dumps(inbox["structuredContent"])
+            inbox_b = recv_b()["result"]
+            assert not inbox_b["isError"] and "secret dm for @bea" in json.dumps(inbox_b["structuredContent"])
+            assert not (tmp_path / "bea" / ".seen_cursor").exists()
+
+            send_c("tools/call", 4, name="read_messages", arguments={})
+            inbox_c = recv_c()["result"]
+            assert not inbox_c["isError"] and "secret dm for @bea" not in json.dumps(inbox_c["structuredContent"])
+
+            # Direct native task & board tools
+            send_a("tools/call", 5, name="open_task", arguments={"title": "Bench B1", "tags": ["opt"]})
+            opened = recv_a()["result"]
+            assert not opened["isError"] and opened["structuredContent"]["result"]["id"] == "i1"
+
+            send_b("tools/call", 6, name="claim_task", arguments={"tags": ["opt"]})
+            claimed = recv_b()["result"]
+            assert not claimed["isError"] and claimed["structuredContent"]["result"]["id"] == "i1"
+
+            send_b("tools/call", 7, name="release_task", arguments={"id": "i1", "note": "handoff"})
+            assert not recv_b()["result"]["isError"]
+
+            send_a("tools/call", 8, name="claim_task", arguments={"id": "i1"})
+            assert not recv_a()["result"]["isError"]
+
+            send_a("tools/call", 9, name="close_task", arguments={"id": "i1", "resolution": "done"})
+            assert not recv_a()["result"]["isError"]
+
+            send_a("tools/call", 10, name="publish_finding", arguments={"topic": "k1", "summary": "improved", "metrics": "1.2x"})
+            assert not recv_a()["result"]["isError"]
+
+            send_b("tools/call", 11, name="read_board", arguments={"topic": "k1"})
+            board_b = recv_b()["result"]
+            assert not board_b["isError"] and board_b["structuredContent"]["latest"]["k1"]["metrics"] == "1.2x"
 
 
 if __name__ == "__main__":

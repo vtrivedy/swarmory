@@ -278,7 +278,7 @@ class TaskBoard(TeamScopedExtension[_TeamIssues]):
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         if not any(view.can_act(agent["name"], verb) for verb in ("task-board.claim", "task-board.claim_next")):
             return ""
-        return "## Tasks\n\n- Optional task board enabled (`task-board.open`, `claim`, `claim_next`, `close`, `release`). Inspect with `swarmory_read(view=\"task-board\")`."
+        return "## Tasks\n\n- Use `open_task`, `list_tasks`, `claim_task(id?, tags?)`, `release_task`, and `close_task`."
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:
         c = state.get("counts") or {}
