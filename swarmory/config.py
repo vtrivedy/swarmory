@@ -310,12 +310,17 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         data = dict(src)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
-        "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "delivery", "prices",
+        "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "delivery",
+        "stop_when_idle", "idle_grace_seconds", "prices",
     }
     _strict(data, allowed, set(), "design")
-    for bk in ("midturn_inbox", "no_web"):
+    for bk in ("midturn_inbox", "no_web", "stop_when_idle"):
         if bk in data and type(data[bk]) is not bool:
             raise ConfigError(f"design.{bk}: expected bool")
+    if "idle_grace_seconds" in data:
+        ig = data["idle_grace_seconds"]
+        if type(ig) is bool or not isinstance(ig, (int, float)) or ig < 0:
+            raise ConfigError("design.idle_grace_seconds: expected non-negative number")
     delivery = data.get("delivery")
     if delivery is not None:
         if type(delivery) is not str or delivery not in DELIVERY_MODES:

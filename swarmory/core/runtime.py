@@ -71,6 +71,8 @@ class Runtime:
         self._service_loop: asyncio.AbstractEventLoop | None = None
         self._service_rt: Any = None
         self._commit_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_commits: int = 0
+        self._idle_parked: dict[str, tuple[int, int]] = {}
         self._view_factory = view_factory or RunView
         self.exts = ExtensionHost(extensions or [])
         self.record_deliveries = bool(self.config.get("record_deliveries", False))
@@ -171,17 +173,23 @@ class Runtime:
                 logger.exception("extension on_commit failed", exc_info=t.exception())
 
         def _invoke() -> None:
-            for fn in callbacks:
-                try:
-                    res = fn(events, srt)
-                    if inspect.isawaitable(res):
-                        task = loop.create_task(res)
-                        self._commit_tasks.add(task)
-                        task.add_done_callback(_done)
-                except Exception as exc:
-                    self.service_errors.append(f"on_commit: {type(exc).__name__}")
-                    logger.exception("extension on_commit failed")
+            try:
+                for fn in callbacks:
+                    try:
+                        res = fn(events, srt)
+                        if inspect.isawaitable(res):
+                            task = loop.create_task(res)
+                            self._commit_tasks.add(task)
+                            task.add_done_callback(_done)
+                    except Exception as exc:
+                        self.service_errors.append(f"on_commit: {type(exc).__name__}")
+                        logger.exception("extension on_commit failed")
+            finally:
+                with self.lock:
+                    self._pending_commits = max(0, self._pending_commits - 1)
 
+        with self.lock:
+            self._pending_commits += 1
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -189,13 +197,18 @@ class Runtime:
         if running is loop:
             _invoke()
         else:
-            loop.call_soon_threadsafe(_invoke)
+            try:
+                loop.call_soon_threadsafe(_invoke)
+            except RuntimeError:
+                with self.lock:
+                    self._pending_commits = max(0, self._pending_commits - 1)
 
     async def flush_commits(self) -> None:
         """Wait through completion callbacks without giving a waiter ownership of the work."""
         await asyncio.sleep(0)  # Pick up commits dispatched from other threads.
-        while self._commit_tasks:
-            await asyncio.wait(tuple(self._commit_tasks))
+        while self._pending_commits > 0 or self._commit_tasks:
+            if self._commit_tasks:
+                await asyncio.wait(tuple(self._commit_tasks))
             await asyncio.sleep(0)
 
     def _boot(self) -> None:
@@ -295,6 +308,7 @@ class Runtime:
         self.session_options[name] = options
         self.agent_states[name] = "waiting" if generation else "removed"
         self.active_turns.pop(name, None)
+        self._idle_parked.pop(name, None)
         self.heartbeats.pop(name, None)
         self.budgets.answered.discard(name)
         self.budgets.declined.pop(name, None)
@@ -315,6 +329,7 @@ class Runtime:
             name = body["agent"]
             self.worker_exits[name] = body
             self.active_turns.pop(name, None)
+            self._idle_parked.pop(name, None)
             if body["retry"]:
                 self._set_session(name, body["session"] + 1, fresh_session=True)
             else:
@@ -333,6 +348,13 @@ class Runtime:
             self.budgets.declined.pop(agent, None)
             if body.get("status") != "paused" and self.agent_states.get(agent) != "removed":
                 self.agent_states[agent] = "waiting"
+            if body.get("status", "ok") == "ok" and self.agent_states.get(agent) == "waiting":
+                cur_gen = self.sessions.get(agent, 0)
+                prev = self._idle_parked.get(agent)
+                prev_cur = prev[1] if (prev is not None and prev[0] == cur_gen) else 0
+                self._idle_parked[agent] = (cur_gen, max(prev_cur, self.turn_cursors[agent]))
+            else:
+                self._idle_parked.pop(agent, None)
         elif kind in ("op.stop", "sys.stopping", "sys.end"):
             self.ended = True
             if kind == "sys.end":
@@ -528,6 +550,8 @@ class Runtime:
 
             if wake_only and events and not should_wake and not has_more:
                 return _reply("ok", after, (), False, wake=False)
+            if events and should_wake:
+                self._idle_parked.pop(agent, None)
             if self.record_deliveries and events and not self.read_only:
                 self.append(
                     "core",
@@ -553,6 +577,7 @@ class Runtime:
                     raw_t = req.get("turn")
                     t_num = int(raw_t) if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0 else (self.turns[agent] + 1)
                     self.active_turns[agent] = max(self.active_turns.get(agent, 0), t_num)
+                    self._idle_parked.pop(agent, None)
                 elif st == "waiting":
                     self.active_turns.pop(agent, None)
             return {
@@ -722,6 +747,7 @@ class Runtime:
                                     priced=req.get("priced", True))
             self.agent_states[agent] = "working"
             self.active_turns[agent] = result["turn"]
+            self._idle_parked.pop(agent, None)
             return {**result, "call_id": call_id, "est_usd": float(est)}
 
     def _call_origin(self, req: dict[str, Any], call_id: str, kind: str, key: str) -> dict[str, int]:
@@ -909,8 +935,81 @@ class Runtime:
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
+    def mark_parked(self, agent: str, cursor: int, session: int | None = None) -> None:
+        """Record that a worker is parked in /deliver waiting for wakes after `cursor`."""
+        with self.lock:
+            cur_gen = self.sessions.get(agent, 0)
+            if cur_gen <= 0 or (session is not None and session != cur_gen):
+                return
+            if self.ended or self.agent_states.get(agent) != "waiting" or agent in self.active_turns:
+                return
+            prev = self._idle_parked.get(agent)
+            prev_cur = prev[1] if (prev is not None and prev[0] == cur_gen) else 0
+            self._idle_parked[agent] = (cur_gen, max(prev_cur, int(cursor)))
+
+    def _has_pending_wake(self, agent: str, after: int) -> bool:
+        topics = self.inbox_topics(agent)
+        view = self.view(viewer_agent=agent)
+        cur = max(0, int(after))
+        while True:
+            events, next_cur, has_more = self.log.query_topics(topics, after=cur, limit=200)
+            if not events:
+                return False
+            targets = self.log.wake_targets([ev.seq for ev in events])
+            if any(agent in targets.get(ev.seq, ()) and self.exts.wake_pending(ev, view) for ev in events):
+                return True
+            if not has_more or next_cur <= cur:
+                return False
+            cur = next_cur
+
+    def idle_state(self) -> dict[str, Any]:
+        """Return whether every active agent is cleanly parked with zero pending work or wakes."""
+        with self.lock:
+            if self.ended:
+                return {"idle": False, "reasons": ["ended"]}
+            if self.read_only:
+                return {"idle": False, "reasons": ["read_only"]}
+            reasons: list[str] = []
+            if self._pending_commits > 0 or self._commit_tasks:
+                reasons.append("pending_commits")
+            if self.budgets.holds:
+                reasons.append("inflight_calls")
+            for ext in self.exts.list:
+                fn = getattr(ext, "has_pending_work", None)
+                if callable(fn) and fn():
+                    reasons.append(f"ext_pending:{ext.name}")
+            active = [
+                name for name in self.agents
+                if self.sessions.get(name, 0) > 0 and self.agent_states.get(name) in ("waiting", "working")
+            ]
+            if not active:
+                return {"idle": False, "reasons": ["no_active_agents"]}
+            for name in active:
+                if self.budgets.paused_wait(name) > 0.0:
+                    reasons.append(f"paused:{name}")
+                    continue
+                if self.agent_states.get(name) != "waiting" or name in self.active_turns:
+                    reasons.append(f"working:{name}")
+                    continue
+                parked = self._idle_parked.get(name)
+                if parked is None or parked[0] != self.sessions.get(name):
+                    reasons.append(f"not_parked:{name}")
+                    continue
+                if self._has_pending_wake(name, parked[1]):
+                    reasons.append(f"pending_wake:{name}")
+            return {"idle": not reasons, "reasons": reasons}
+
+    def try_end_idle(self) -> bool:
+        """Atomically end the run with reason='idle' iff the run is still quiescent under the runtime lock."""
+        with self.lock:
+            if not self.idle_state()["idle"]:
+                return False
+            self.end("idle")
+            return True
+
     def status(self) -> dict[str, Any]:
         with self.lock:
+            idle_info = self.idle_state()
             return {
                 "run_id": self.config.get("run_id") or self.folder.name,
                 "tick": self.tick,
@@ -918,6 +1017,8 @@ class Runtime:
                 "end_reason": self.end_reason,
                 "finalized": self.finalized,
                 "failed": self.failed,
+                "idle": idle_info["idle"],
+                "idle_reasons": idle_info["reasons"],
                 "service_errors": list(self.service_errors),
                 "unsettled_calls": self.unsettled_calls if self.finalized else len(self.budgets.holds),
                 "worker_exits": dict(self.worker_exits),

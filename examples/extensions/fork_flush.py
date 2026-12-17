@@ -223,6 +223,9 @@ class ForkFlushExtension(BaseExtension):
         self._monitor_task: asyncio.Task[Any] | None = None
         self._stepping = False
 
+    def has_pending_work(self) -> bool:
+        return bool(self._stepping or self._next_trigger_idx < len(self.triggers) or self._parked_teams)
+
     def _effective_selector(self, rt: Any) -> str:
         if self.selector != "auto":
             return self.selector

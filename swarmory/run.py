@@ -28,6 +28,7 @@ class RunOptions:
     max_oauth_agents: int | str | None = None
     upstream_proxy: str | None = None
     record_llm: bool = True
+    stop_when_idle: bool = False
     strip_agent_docs: bool = False
     out: str = "runs"
 
@@ -36,7 +37,7 @@ class RunOptions:
         return cls(**{f.name: getattr(args, f.name) for f in fields(cls)})
 
     def __post_init__(self) -> None:
-        for option in ("no_web", "record_llm", "subscription", "strip_agent_docs"):
+        for option in ("no_web", "record_llm", "stop_when_idle", "subscription", "strip_agent_docs"):
             if type(getattr(self, option)) is not bool:
                 raise ValueError(f"{option} must be a boolean")
         if not isinstance(self.out, str) or not self.out.strip():
@@ -162,6 +163,8 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
         design["sandbox"] = {**(design.get("sandbox") or {}), "container_mode": cm}
     if args.no_web:
         design["no_web"] = True
+    if args.stop_when_idle:
+        design["stop_when_idle"] = True
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):

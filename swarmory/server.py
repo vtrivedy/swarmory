@@ -227,11 +227,14 @@ def create_app(
             evs = srt.hub.capture(topics, agent)
             left = deadline - time.monotonic()
             srt.auth_agent(req)  # A session may have changed during the long poll.
+            session = runtime.sessions.get(agent, 0)
             res = runtime.deliver(agent, after=after, limit=limit, wake_only=(wait > 0 and not until_ready))
             ready = res["events"] and (res.get("wake", True) or res.get("has_more"))
             if ready or res["status"] in ("ended", "paused", "removed") or (until_ready and res["status"] == "ok") or left <= 0:
                 return JSONResponse(res)
             until_ready = until_ready or res["status"] in ("budget_spent", "wait")
+            if wait > 0 and not until_ready and res["status"] == "ok":
+                runtime.mark_parked(agent, after, session)
             tasks = [asyncio.create_task(e.wait()) for e in evs]
             try:
                 await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)

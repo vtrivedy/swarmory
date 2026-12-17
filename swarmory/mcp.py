@@ -56,6 +56,7 @@ TOOLS: list[dict[str, Any]] = [
             "seconds": {"type": "integer", "minimum": 1, "description": "Optional wall-clock timeout seconds."},
             "out": {"type": "string", "default": "./runs", "description": "Output parent directory for run folder."},
             "record_llm": {"type": "boolean", "default": True},
+            "stop_when_idle": {"type": "boolean", "default": False, "description": "Stop automatically once all active agents are parked with no pending wakes."},
             "subscription": {"type": "boolean", "default": False},
             "max_oauth_agents": {"type": ["integer", "string"], "description": "Max agents under subscription OAuth (int, or 0/'none' for unlimited)."},
             "strip_agent_docs": {"type": "boolean", "default": False, "description": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy."},
@@ -66,6 +67,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {"name": "swarmory_runs", "description": "List Swarmory runs inside a directory with status, spend, agents, and Git merges.", "inputSchema": _schema({"out": {"type": "string", "default": "./runs"}, "limit": {"type": "integer", "default": 20}})},
     {"name": "swarmory_status", "description": "Get self-explaining status, spend, git summary, and per-agent state for a run.", "inputSchema": _schema({"run": {"type": "string"}, "trust_extensions": {"type": "boolean", "default": False}}, ["run"])},
+    {
+        "name": "swarmory_wait_idle",
+        "description": "Observationally wait up to timeout_seconds for a live run to become idle (all active agents parked with no pending wakes) or end, after an optional event sequence barrier. Never stops the run.",
+        "inputSchema": _schema({
+            "run": {"type": "string"},
+            "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 25},
+            "after_seq": {"type": "integer", "minimum": 0, "default": 0, "description": "Optional minimum event seq (e.g. from swarmory_steer) to observe before reporting idle."},
+        }, ["run"]),
+    },
     {
         "name": "swarmory_inspect",
         "description": "Read-only inspection of a run: summary, events (filter by kinds or on and follow cursor), commits, commit diff, trace search, chronological agent_trace, brief, or extension state.",
@@ -157,6 +167,8 @@ class SwarmoryMCPServer(MCPServer):
             return self._list_runs(Path(a.get("out") or "./runs"), int(a.get("limit") or 20))
         if name == "swarmory_status":
             return build_status_report(Path(a["run"]), trust_extensions=bool(a.get("trust_extensions", False)))
+        if name == "swarmory_wait_idle":
+            return self._wait_idle(a)
         if name == "swarmory_inspect":
             return self._inspect(a)
         if name in ("swarmory_steer", "swarmory_budget", "swarmory_agent", "swarmory_stop"):
@@ -253,6 +265,66 @@ class SwarmoryMCPServer(MCPServer):
             except Exception as exc:
                 items.append({"run_id": d.name, "run_dir": str(d), "error": str(exc)})
         return {"out": str(root), "runs": items}
+
+    def _wait_idle(self, a: dict[str, Any]) -> dict[str, Any]:
+        folder = Path(a["run"]).expanduser().resolve()
+        timeout = max(0.0, min(25.0, float(a.get("timeout_seconds", 25.0))))
+        after_seq = max(0, integer(a.get("after_seq", 0), "after_seq"))
+        deadline = time.monotonic() + timeout
+        last_st: dict[str, Any] = {}
+        while True:
+            live = read_live_meta(folder)
+            st: dict[str, Any] | None = None
+            if (base := str(live.get("server_url") or "").strip()) and (tok := str(live.get("view_token") or live.get("op_token") or "").strip()):
+                try:
+                    st = AgentClient(base, tok, "mcp", timeout=2.0, max_retries=1).status()
+                except (ConnectionError, OSError, Refused):
+                    st = None
+            if st is None:
+                if has_local_events(folder):
+                    rep = build_status_report(folder)
+                    st = {
+                        "run_id": rep["run_id"],
+                        "ended": rep["ended"],
+                        "end_reason": rep.get("end_reason"),
+                        "idle": False,
+                        "idle_reasons": ["ended" if rep["ended"] else "offline"],
+                        "last_seq": rep.get("last_seq", 0),
+                    }
+                else:
+                    st = {"ended": False, "idle": False, "idle_reasons": ["not_started"], "last_seq": 0}
+            last_st = st
+            if st.get("ended"):
+                return {
+                    "state": "ended",
+                    "idle": False,
+                    "ended": True,
+                    "end_reason": st.get("end_reason"),
+                    "last_seq": int(st.get("last_seq", 0)),
+                    "idle_reasons": list(st.get("idle_reasons") or []),
+                    "status": st,
+                }
+            if int(st.get("last_seq", 0)) >= after_seq and st.get("idle") is True:
+                return {
+                    "state": "idle",
+                    "idle": True,
+                    "ended": False,
+                    "end_reason": None,
+                    "last_seq": int(st.get("last_seq", 0)),
+                    "idle_reasons": [],
+                    "status": st,
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "state": "timeout",
+                    "idle": False,
+                    "ended": False,
+                    "end_reason": None,
+                    "last_seq": int(st.get("last_seq", 0)),
+                    "idle_reasons": list(st.get("idle_reasons") or []),
+                    "status": last_st,
+                }
+            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
 
     def feed(self, arguments: dict[str, Any]) -> Feed:
         run = Path(arguments["run"]).expanduser().resolve()

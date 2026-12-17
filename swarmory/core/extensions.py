@@ -180,6 +180,9 @@ class BaseExtension:
     def format_overview(self, state: dict[str, Any], view: "RunView") -> str | None:
         return None
 
+    def has_pending_work(self) -> bool:
+        return False
+
 
 class RunView:
     """Read-only, team-scoped window into Runtime state."""

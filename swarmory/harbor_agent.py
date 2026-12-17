@@ -272,6 +272,7 @@ class SwarmoryAgent(BaseAgent):
         budget: Any = _UNSET,
         subscription: bool | str | None = None,
         record_llm: bool | str = True,
+        stop_when_idle: bool | str = False,
         in_container: bool | str = False,
         config_path: str | None = None,
         **kwargs: Any,
@@ -295,6 +296,7 @@ class SwarmoryAgent(BaseAgent):
         self._budget = None if self._budget_override is _UNSET else self._budget_override
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
         self._record_llm = _parse_bool(record_llm, True)
+        self._stop_when_idle = _parse_bool(stop_when_idle, False)
         self._in_container = _parse_bool(in_container, False)
         self._config_path = Path(config_path).expanduser().resolve() if config_path else None
         self._design_text = self._config_path.read_text(encoding="utf-8") if self._config_path else None
@@ -463,6 +465,7 @@ class SwarmoryAgent(BaseAgent):
             "sandbox": sb_cfg,
             "seconds": self._seconds,
             "record_llm": self._record_llm,
+            "stop_when_idle": bool(self._stop_when_idle or design.get("stop_when_idle", False)),
             "brief": instruction.rstrip() + "\n",
             "extension": saved_exts,
         }
@@ -572,7 +575,8 @@ class SwarmoryAgent(BaseAgent):
         options = RunOptions(
             path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
             seconds=self._seconds, budget=eff_budget,
-            subscription=use_sub, no_web=self._no_web, record_llm=self._record_llm, out=_REMOTE_OUT_DIR,
+            subscription=use_sub, no_web=self._no_web, record_llm=self._record_llm,
+            stop_when_idle=self._stop_when_idle, out=_REMOTE_OUT_DIR,
         )
         with tempfile.TemporaryDirectory(prefix="sw-harbor-cfg-") as td:
             tdir = Path(td)

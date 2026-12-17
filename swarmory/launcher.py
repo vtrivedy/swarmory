@@ -339,6 +339,8 @@ class AsyncLauncher:
         max_restarts: int = 5,
         reconcile_interval: float = 0.25,
         run_timeout_seconds: float | None = None,
+        stop_when_idle: bool | None = None,
+        idle_grace_seconds: float | None = None,
     ) -> None:
         self.rt = runtime
         self.sandbox = sandbox
@@ -350,6 +352,9 @@ class AsyncLauncher:
         self.max_restarts = max(0, int(max_restarts))
         self.reconcile_interval = max(0.02, float(reconcile_interval))
         self.run_timeout_seconds = run_timeout_seconds
+        self.stop_when_idle = bool(self.rt.config.get("stop_when_idle", False)) if stop_when_idle is None else bool(stop_when_idle)
+        raw_grace = self.rt.config.get("idle_grace_seconds", 2.0) if idle_grace_seconds is None else idle_grace_seconds
+        self.idle_grace_seconds = max(0.0, float(raw_grace))
 
         self.run_id: str = str(self.rt.config.get("run_id") or self.rt.folder.name)
         self._running: dict[str, tuple[int, str]] = {}
@@ -558,6 +563,7 @@ class AsyncLauncher:
         try:
             await self.start_waves()
             deadline = time.monotonic() + float(eff_timeout) if eff_timeout is not None else None
+            idle_since: float | None = None
             while not self.rt.ended and not self._stop_event.is_set():
                 remaining = deadline - time.monotonic() if deadline is not None else self.reconcile_interval
                 if remaining <= 0:
@@ -574,6 +580,18 @@ class AsyncLauncher:
                     failed = states.count("failed")
                     self.rt.end("failed" if failed == len(states) else "partial_failure" if failed else "completed")
                     break
+                if self.stop_when_idle and not self.rt.ended:
+                    if self.rt.idle_state()["idle"]:
+                        now_m = time.monotonic()
+                        if idle_since is None:
+                            idle_since = now_m
+                        elif (now_m - idle_since) >= self.idle_grace_seconds:
+                            await self.rt.flush_commits()
+                            if self.rt.try_end_idle():
+                                break
+                            idle_since = None
+                    else:
+                        idle_since = None
         except BaseException:
             self.rt.end("coordinator_failed")
             raise
