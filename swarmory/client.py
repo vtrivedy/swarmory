@@ -357,6 +357,9 @@ class AgentClient:
     def schemas(self) -> dict[str, Any]:
         return self._request_json("GET", "/schemas")
 
+    def read_tools(self) -> list[dict[str, Any]]:
+        return self._request_json("GET", "/read-tools")
+
     def download_seed_bundle(self, dest: Path | str) -> Path:
         out = Path(dest)
         out.parent.mkdir(parents=True, exist_ok=True)

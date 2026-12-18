@@ -151,6 +151,9 @@ class Runtime:
             return self.exts.actions
         return self.exts.catalog.for_agent(self.agents[agent])
 
+    def read_tools(self) -> list[dict[str, Any]]:
+        return self.exts.read_tool_specs()
+
     def bind_service_loop(self, loop: asyncio.AbstractEventLoop | None, srt: Any = None) -> None:
         """Bind an asyncio loop so `ServiceExtension.on_commit(events, srt)` runs asynchronously after commits."""
         self._service_loop = loop

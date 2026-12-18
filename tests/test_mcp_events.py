@@ -366,6 +366,64 @@ def test_direct_messaging_mcp_tools_without_channels(tmp_path):
             assert not board_b["isError"] and board_b["structuredContent"]["latest"]["k1"]["metrics"] == "1.2x"
 
 
+def test_custom_extension_auto_exposes_symmetric_read_and_write_mcp_tools(tmp_path):
+    import os
+    from swarmory.core import BaseExtension, Event, RunView
+    from test_harnesses import _LiveServer
+
+    class MetricsExt(BaseExtension):
+        name = "exp-metrics"
+        actions = {"exp-metrics.log": {"metric": ("str", 64), "value": ("float", 0.0, 100.0)}}
+
+        def __init__(self):
+            self.rows: list[dict] = []
+
+        def apply_event(self, ev: Event) -> None:
+            if ev.kind == "a.exp-metrics.log":
+                self.rows.append({"by": ev.by, **ev.body})
+
+        def read_state(self, params: dict, view: RunView) -> dict:
+            flt = params.get("metric")
+            rows = [r for r in self.rows if not flt or r["metric"] == flt]
+            return {"count": len(rows), "rows": rows}
+
+    class NamedReadExt(BaseExtension):
+        name = "custom-store"
+        read_tool = {
+            "name": "lookup_store",
+            "description": "Look up a key.",
+            "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"k": {"type": "string"}}},
+        }
+
+        def read_state(self, params: dict, view: RunView) -> dict:
+            return {"got": params.get("k")}
+
+    class WriteOnlyExt(BaseExtension):
+        name = "ping-only"
+        actions = {"ping-only.hit": {"note": ("str", 32)}}
+
+    cfg = {"agents": [{"name": "ada"}]}
+    exts = [MetricsExt(), NamedReadExt(), WriteOnlyExt()]
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, exts)) as live:
+        env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": live.rt.agent_token("ada"),
+               "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "ada")}
+        with pipe(env=env) as (send, recv):
+            send("tools/list", 1)
+            tools = {t["name"]: t for t in recv()["result"]["tools"]}
+            assert {"exp_metrics_log", "read_exp_metrics", "lookup_store", "ping_only_hit"} <= set(tools)
+            assert "read_ping_only" not in tools
+            assert tools["lookup_store"]["inputSchema"]["properties"] == {"k": {"type": "string"}}
+
+            send("tools/call", 2, name="exp_metrics_log", arguments={"metric": "loss", "value": 0.42})
+            assert not recv()["result"]["isError"]
+            send("tools/call", 3, name="read_exp_metrics", arguments={"metric": "loss"})
+            res = recv()["result"]
+            assert not res["isError"] and res["structuredContent"] == {"count": 1, "rows": [{"by": "ada", "metric": "loss", "value": 0.42}]}
+            send("tools/call", 4, name="lookup_store", arguments={"k": "alpha"})
+            res2 = recv()["result"]
+            assert not res2["isError"] and res2["structuredContent"] == {"got": "alpha"}
+
+
 if __name__ == "__main__":
     # A deterministic replacement for model inference. Each worker has its own real MCP subprocess.
     from swarmory.worker import AgentWorker

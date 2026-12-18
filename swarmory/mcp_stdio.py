@@ -34,17 +34,20 @@ def _check_arguments(tools: list[dict[str, Any]], name: str, args: dict[str, Any
     schema = next((tool["inputSchema"] for tool in tools if tool["name"] == name), None)
     if schema is None:
         raise ValueError(f"unknown tool: {name!r}")
-    props = schema["properties"]
+    props = schema.get("properties") or {}
     if missing := set(schema.get("required", ())) - args.keys():
         raise ValueError(f"missing arguments: {sorted(missing)}")
-    if unknown := args.keys() - props.keys():
-        raise ValueError(f"unknown arguments: {sorted(unknown)}")
+    if not schema.get("additionalProperties", False):
+        if unknown := args.keys() - props.keys():
+            raise ValueError(f"unknown arguments: {sorted(unknown)}")
     types = {"boolean": (bool,), "number": (int, float), "integer": (int,), "object": (dict,),
              "array": (list,), "string": (str,)}
     for field, value in args.items():
-        spec = props[field]
-        expected = spec["type"]
-        if not any(type(value) in types[t] for t in ([expected] if isinstance(expected, str) else expected)):
+        spec = props.get(field)
+        if spec is None:
+            continue
+        expected = spec.get("type")
+        if expected is not None and not any(type(value) in types[t] for t in ([expected] if isinstance(expected, str) else expected)):
             raise ValueError(f"argument {field} must have type {expected}")
         if "enum" in spec and value not in spec["enum"]:
             raise ValueError(f"invalid argument {field}, expected one of {spec['enum']}")

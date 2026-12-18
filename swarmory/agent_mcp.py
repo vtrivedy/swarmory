@@ -105,6 +105,7 @@ class AgentMCPServer(MCPServer):
         self.client = client
         self._resolved_tools: list[dict[str, Any]] | None = None
         self._direct_map: dict[str, tuple[str, bool]] = {}
+        self._read_map: dict[str, str] = {}
 
     def _resolve_tools(self) -> list[dict[str, Any]]:
         if self._resolved_tools is not None:
@@ -115,10 +116,17 @@ class AgentMCPServer(MCPServer):
             schemas = {}
         if not isinstance(schemas, dict):
             schemas = {}
+        try:
+            read_specs = self.client.read_tools()
+        except Exception:
+            read_specs = []
+        if not isinstance(read_specs, list):
+            read_specs = []
 
         native: list[dict[str, Any]] = []
         seen: set[str] = {t["name"] for t in _BASE_TOOLS}
         direct_map: dict[str, tuple[str, bool]] = {}
+        read_map: dict[str, str] = {}
 
         if "message-board.send" in schemas:
             with_ch = "message-board.create" in schemas
@@ -145,37 +153,21 @@ class AgentMCPServer(MCPServer):
             })
             seen.add("claim_task")
 
-        if any(k.startswith("task-board.") for k in schemas):
+        # Auto-expose native read tools declared by active extensions (built-in and custom alike).
+        for spec in read_specs:
+            if not isinstance(spec, dict):
+                continue
+            ext_name = str(spec.get("ext") or "").strip()
+            tool_name = str(spec.get("name") or "").strip()
+            if not ext_name or not tool_name or tool_name in seen:
+                continue
+            seen.add(tool_name)
+            read_map[tool_name] = ext_name
             native.append({
-                "name": "list_tasks",
-                "description": "List tasks on the task board (optional status/tag/assignee/ready_only filters).",
-                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-                    "status": {"type": "string"},
-                    "tag": {"type": "string"},
-                    "assignee": {"type": "string"},
-                    "ready_only": {"type": "boolean"},
-                }},
+                "name": tool_name,
+                "description": str(spec.get("description") or f"Read state from `{ext_name}`."),
+                "inputSchema": spec.get("inputSchema") or {"type": "object", "additionalProperties": True, "properties": {}},
             })
-            seen.add("list_tasks")
-
-        if "board.publish" in schemas:
-            native.append({
-                "name": "read_board",
-                "description": "Read published findings and metrics from the team findings board.",
-                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-                    "topic": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-                }},
-            })
-            seen.add("read_board")
-
-        if "git.merge" in schemas:
-            native.append({
-                "name": "git_status",
-                "description": "Inspect the team Git branch tip, recent pushes, and merges.",
-                "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
-            })
-            seen.add("git_status")
 
         # Auto-expose remaining actions via ActionCatalog schemas (skipping messaging/claim already wrapped above).
         skip = {"message-board.send", "task-board.claim", "task-board.claim_next"}
@@ -196,6 +188,7 @@ class AgentMCPServer(MCPServer):
             })
 
         self._direct_map = direct_map
+        self._read_map = read_map
         self._resolved_tools = [*native, *_BASE_TOOLS]
         return self._resolved_tools
 
@@ -297,12 +290,9 @@ class AgentMCPServer(MCPServer):
             body_out = {k: v for k, v in args.items() if k != "key" and (k != "id" or has_id)}
             verb = "task-board.claim" if has_id else "task-board.claim_next"
             return self.client.act(verb, body_out, key=key)
-        if name == "list_tasks":
-            return self.client.state("task-board", dict(args))
-        if name == "read_board":
-            return self.client.state("board", dict(args))
-        if name == "git_status":
-            return self.client.state("git")
+        if name in self._read_map:
+            params = {k: v for k, v in args.items() if v is not None} if args else None
+            return self.client.state(self._read_map[name], params or None)
         if name in self._direct_map:
             verb, body_has_key = self._direct_map[name]
             if body_has_key:

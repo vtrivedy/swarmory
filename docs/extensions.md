@@ -133,7 +133,7 @@ The [registry](../swarmory/extensions/__init__.py) loads these built-ins.
 | `review` | Git | Peer commit review (`review.ask`, `review.submit`) that gates `git.merge` when `require_review = true`. |
 | `sync_workdir` | Git | Live per-merge delta sync from `branch` into a directory (`target_dir`, default `/app`); for end-of-run export only, prefer `git` with `export_dir`. |
 
-Every action registered by a built-in or custom plugin is automatically exposed as a typed native MCP tool inside workers (`publish_finding`, `claim_task`, `git_merge`, or `<ext>_<verb>` for custom plugins) alongside `swarmory_act` and `swarmory_read`.
+Every action registered by a built-in or custom plugin is automatically exposed as a typed native MCP tool inside workers (`publish_finding`, `claim_task`, `git_merge`, or `<ext>_<verb>` for custom plugins), and every plugin implementing `read_state()` automatically exposes a native read MCP tool (`read_board`, `list_tasks`, `git_status`, `read_<ext>`, or a custom `read_tool = {"name": ..., "description": ..., "inputSchema": ...}` spec) alongside `swarmory_act` and `swarmory_read`.
 
 Use the same extension name in `use`, `needs`, `view.ext()`, state reads and actions. For example, a merge policy declares `needs = ("git",)` and checks `git.merge`. The Git extension resolves the full commit before the policy runs. See [how publication works](DESIGN.md#git-is-the-publication-boundary).
 

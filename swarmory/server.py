@@ -283,6 +283,10 @@ def create_app(
         info = srt.auth_view(req)
         return JSONResponse(runtime.action_schemas(info["name"] if info else None))
 
+    async def handle_read_tools(req: Request) -> Response:
+        srt.auth_view(req)
+        return JSONResponse(runtime.read_tools())
+
     async def handle_brief_md(req: Request) -> Response:
         srt.auth_view(req)
         text = srt.viewer.brief_text()
@@ -329,6 +333,7 @@ def create_app(
         Route("/healthz", lambda _r: JSONResponse({"ok": True, "run_id": runtime.config.get("run_id") or runtime.folder.name, "ended": runtime.ended, "stop_done": srt._stop_done}), methods=["GET"]),
         Route("/guide", handle_guide, methods=["GET"]),
         Route("/schemas", handle_schemas, methods=["GET"]),
+        Route("/read-tools", handle_read_tools, methods=["GET"]),
         Route("/instruction.md", handle_brief_md, methods=["GET"]),
         Route("/act", handle_act, methods=["POST"]),
         Route("/deliver", handle_deliver, methods=["GET"]),

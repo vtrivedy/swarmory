@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 import time
 from typing import Any, Protocol, runtime_checkable
 
@@ -10,6 +11,7 @@ from .auth import RESERVED_NS, Refusal
 from .event_log import Event
 
 FieldSpec = tuple[Any, ...]
+_READ_TOOL_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 FORBIDDEN_EMIT = RESERVED_NS + ("a.",)
 
@@ -154,6 +156,7 @@ class BaseExtension:
     name: str = ""
     needs: tuple[str, ...] = ()
     actions: dict[str, dict[str, FieldSpec]] = {}
+    read_tool: dict[str, Any] | bool | None = None
     team_scoped: bool = False
 
     def apply_event(self, ev: Event) -> None:
@@ -350,6 +353,35 @@ class ExtensionHost:
     def wake_pending(self, ev: Event, view: RunView) -> bool:
         """A routed wake can become obsolete before receipt. Its audience never expands."""
         return all(check(ev, view) for check in self._wake_checks)
+
+    def read_tool_specs(self) -> list[dict[str, Any]]:
+        """Return native MCP read tool specs for extensions that expose `read_state`."""
+        out: list[dict[str, Any]] = []
+        for ext in self.list:
+            spec = getattr(ext, "read_tool", None)
+            if spec is False:
+                continue
+            has_read = (
+                callable(getattr(ext, "async_read_state", None))
+                or (
+                    callable(getattr(ext, "read_state", None))
+                    and getattr(type(ext), "read_state", None) is not BaseExtension.read_state
+                )
+            )
+            if spec is None and not has_read:
+                continue
+            default_name = f"read_{_READ_TOOL_RE.sub('_', ext.name).strip('_')}"
+            default_schema = {"type": "object", "additionalProperties": True, "properties": {}}
+            if isinstance(spec, dict):
+                name = str(spec.get("name") or default_name)
+                desc = str(spec.get("description") or f"Read state from `{ext.name}`.")
+                schema = spec.get("inputSchema") or default_schema
+            else:
+                name = default_name
+                desc = f"Read state from `{ext.name}`."
+                schema = default_schema
+            out.append({"ext": ext.name, "name": name, "description": desc, "inputSchema": schema})
+        return out
 
     def apply_event(self, ev: Event) -> None:
         for ext in self.list:

@@ -20,6 +20,18 @@ class BoardExtension(TeamScopedExtension[_TeamBoard]):
     name = "board"
     replay_fields = ("max_entries",)
     needs: tuple[str, ...] = ()
+    read_tool = {
+        "name": "read_board",
+        "description": "Read published findings and metrics from the team findings board.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "topic": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+        },
+    }
 
     def __init__(self, max_entries: int = 200, max_bytes: int = 2048) -> None:
         self.max_entries = max(1, int(max_entries))

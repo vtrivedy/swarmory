@@ -74,6 +74,7 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     name = "message-board"
     replay_fields = ("history_limit", "allow_dms", "general_wakes_all", "channels", "topology", "hub", "wake_on_message")
     needs: tuple[str, ...] = ()
+    read_tool = False
 
     @classmethod
     def validate_options(cls, opts: dict[str, Any]) -> dict[str, Any]:

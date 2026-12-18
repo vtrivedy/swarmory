@@ -104,6 +104,11 @@ class Git(TeamScopedExtension[_TeamGitState]):
 
     name = "git"
     replay_fields = ("default_branch",)
+    read_tool = {
+        "name": "git_status",
+        "description": "Inspect the team Git branch tip, recent pushes, and merges.",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+    }
 
     @staticmethod
     def validate_options(options: dict[str, Any]) -> dict[str, Any]:

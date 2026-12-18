@@ -68,7 +68,7 @@ Register `{"command":"swarmory","args":["mcp"]}` in your MCP client.
 3. Check the outcome of each `git.merge` request (`on` on `git.merged` or `git.merge_failed`) and inspect summaries via `swarmory_inspect(what="summary")`.
 4. Pass the saved directory as `run` to [steer, restart/add/remove agents, or stop the team](docs/cli-and-mcp.md).
 
-Workers get native MCP tools generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `claim_task`, `git_merge`, plus `<ext>_<verb>` for custom plugins) alongside `swarmory_read`, `swarmory_act`, and `swarmory_inbox`. They decide how to divide the work.
+Workers get native MCP tools generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `claim_task`, `git_merge`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins) alongside `swarmory_read`, `swarmory_act`, and `swarmory_inbox`. They decide how to divide the work.
 
 ### Use a subscription locally
 

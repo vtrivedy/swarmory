@@ -83,6 +83,20 @@ class TaskBoard(TeamScopedExtension[_TeamIssues]):
     replay_fields = ("lease_seconds",)
     needs: tuple[str, ...] = ()
     needs_ticks: bool = True
+    read_tool = {
+        "name": "list_tasks",
+        "description": "List tasks on the task board (optional status/tag/assignee/ready_only filters).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "status": {"type": "string"},
+                "tag": {"type": "string"},
+                "assignee": {"type": "string"},
+                "ready_only": {"type": "boolean"},
+            },
+        },
+    }
 
     def __init__(self, lease_seconds: float = 300.0, max_bytes: int = 4096) -> None:
         super().__init__(_TeamIssues)
