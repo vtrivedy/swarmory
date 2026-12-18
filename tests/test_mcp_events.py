@@ -462,6 +462,11 @@ def test_standard_json_schema_actions_validate_expose_mcp_and_coerce_cli(tmp_pat
     cfg = {"agents": [{"name": "ada"}]}
     with _LiveServer(Runtime(tmp_path, cfg, SEC, [JsonSchemaExt()])) as live:
         rt = live.rt
+        # /guide renders cleanly for standard JSON Schema actions (never crashes with KeyError)
+        from swarmory.client import AgentClient
+        guide_md = AgentClient(live.url, rt.agent_token("ada"), "ada").fetch_text("/guide")
+        assert "`exp.record`" in guide_md and "score number(0.0..1.0)" in guide_md and "tags?[]" in guide_md
+
         # CLI flag coercion against standard JSON Schema
         cli_body = _parse_act_body(
             "exp.record", None, None,

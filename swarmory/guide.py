@@ -62,8 +62,21 @@ def format_skills_section(skills: Iterable[tuple[str, str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _field_hint(name: str, spec: tuple[Any, ...]) -> str:
+def _field_hint(name: str, spec: Any) -> str:
     """Compact MCP body hint. The actions view has the full schema."""
+    if isinstance(spec, dict):
+        t = spec.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), "any")
+        if "enum" in spec:
+            return f"{name}={'|'.join(map(str, spec['enum']))}"
+        if t == "array":
+            return f"{name}[]"
+        if t in ("integer", "number"):
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            rng = f"({'' if lo is None else lo}..{'' if hi is None else hi})" if (lo is not None or hi is not None) else ""
+            return f"{name} {t}{rng}"
+        return name if t in (None, "string") else f"{name} {t}"
     if spec[0] == "opt":
         return _field_hint(name + "?", spec[1])
     if spec[0] == "list":
@@ -168,7 +181,14 @@ def generate_guide(
     if enabled_verbs and not only_simple_msg:
         lines += ["", "## Actions", ""]
         for verb, schema in sorted(enabled_verbs.items()):
-            fields = ", ".join(_field_hint(k, sp) for k, sp in schema.items())
+            if isinstance(schema, dict) and schema.get("type") == "object" and isinstance(schema.get("properties"), dict):
+                req = set(schema.get("required") or ())
+                fields = ", ".join(
+                    _field_hint(k if k in req else f"{k}?", sp)
+                    for k, sp in schema["properties"].items()
+                )
+            else:
+                fields = ", ".join(_field_hint(k, sp) for k, sp in schema.items())
             lines.append(f"- `{verb}` {fields}".rstrip())
 
     if skills_section := format_skills_section(skills or ()):
