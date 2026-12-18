@@ -1,6 +1,6 @@
 # Extensions
 
-Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. The default team uses three extensions for chat, tickets and code. Review, verification and workdir sync depend on Git.
+Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. The default `team` kit enables messaging and Git; add `board`, `task-board`, `review`, `verify`, or custom plugins via `plugins = [...]`. Review, verification, and workdir sync depend on Git.
 
 ## Hooks
 

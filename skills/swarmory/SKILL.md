@@ -93,7 +93,7 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm on an open-ended mission (kit=team: Git + Message Board + Task Board)
+# 1. Default swarm on an open-ended mission (kit=team: Git + Message Board; add --plugins board,tasks as needed)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6.3-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300

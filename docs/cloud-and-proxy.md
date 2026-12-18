@@ -44,9 +44,9 @@ Use `--sandbox local` for local processes. To use a container, select a backend 
 | Aspect | `--sandbox local` | `--sandbox docker` or `podman` | `--sandbox modal` (or `daytona`, `e2b`, `gke`, `ec2`, ...) |
 | --- | --- | --- | --- |
 | Agent execution | Local OS subprocesses with isolated `HOME` and git clones (zero Docker) | Ephemeral local Harbor containers (`separate-container`: 1 per agent, default; `shared-container`: all agents share 1 container) | Ephemeral cloud Harbor containers (`separate-container`: 1 per agent, default; `shared-container`: all agents share 1 container) |
-| Network isolation | Host network. Proxy settings alone cannot enforce isolation | Harbor `NetworkPolicy(ALLOWLIST)` restricted to `host.docker.internal` | Harbor `NetworkPolicy(ALLOWLIST)` restricted to coordinator and proxy hosts |
-| Secrets in agents | None (agent and proxy tokens only) | None (agent and proxy tokens only) | None (zero cloud secrets, zero LLM keys) |
-| Server and proxy | One co-located local Starlette server (`InProcessMeter`) | One co-located local Starlette server via `host.docker.internal` | Separate ephemeral Modal coordinator and proxy sandboxes (`HttpMeter`), or external `--server-url` and `--proxy-url` |
+| Network isolation | Host network. Proxy settings alone cannot enforce isolation | Harbor `NetworkPolicy(ALLOWLIST)` restricted to `host.docker.internal` | `separate-container`: Harbor `NetworkPolicy(ALLOWLIST)` restricted to coordinator and proxy hosts. `shared-container`: single container runs the proxy itself and uses outbound HTTPS (`NetworkMode.PUBLIC`). |
+| Secrets in agents | None (agent and proxy tokens only) | None (agent and proxy tokens only) | `separate-container`: zero cloud secrets or LLM keys in agent sandboxes. `shared-container`: coordinator and proxy share the single container (`separate-container` isolates credentials into disjoint sandboxes). |
+| Server and proxy | One co-located local Starlette server (`InProcessMeter`) | One co-located local Starlette server via `host.docker.internal` | `separate-container`: separate ephemeral Modal coordinator and proxy sandboxes (`HttpMeter`), or external `--server-url`/`--proxy-url`. `shared-container`: co-located inside the single Modal container. |
 
 ### Container layout: `separate-container` vs `shared-container`
 

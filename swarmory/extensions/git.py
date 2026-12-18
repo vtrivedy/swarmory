@@ -91,6 +91,7 @@ class _TeamGitState:
         self.commit_author: dict[str, str] = {}
         self.latest_agent_head: dict[str, str] = {}
         self.last_push: str | None = None
+        self.last_push_seq: int = 0
         self.merges: deque[dict[str, Any]] = deque(maxlen=100)
         self.failed_merges: deque[dict[str, Any]] = deque(maxlen=50)
         self.total_pushes: int = 0
@@ -170,7 +171,6 @@ class Git(TeamScopedExtension[_TeamGitState]):
         self._seed_bundle: Path | None = None
         self._team_branches: dict[str, str] = {}
         self._branch_tips: dict[str, str] = {}
-        self._last_push_any: str | None = None
         self._http_sem: asyncio.Semaphore | None = None
         self._sync_rt: Any = None
         self._unsettled_merges: dict[int, Event] = {}
@@ -498,7 +498,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
             if agent and sha:
                 st.pushed_by_agent[agent].add(sha)
                 st.commit_author.setdefault(sha, agent)
-                st.latest_agent_head[agent] = st.last_push = self._last_push_any = sha
+                st.latest_agent_head[agent] = st.last_push = sha
+                st.last_push_seq = ev.seq
                 st.total_pushes += 1
         elif kind == "git.reset":
             self._branch_tips[body["branch"]] = body["tip"]
@@ -508,6 +509,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
             for team, state in self._teams.items():
                 if team == ev.team or self.team_branch(team) == body["branch"]:
                     state.last_push = None
+                    state.last_push_seq = 0
         elif kind == "git.merged":
             if ev.on is not None:
                 self._unsettled_merges.pop(ev.on, None)
@@ -612,17 +614,36 @@ class Git(TeamScopedExtension[_TeamGitState]):
         self._http_sem = asyncio.Semaphore(self.http_concurrency)
         await self.on_commit(list(self._unsettled_merges.values()), rt)
 
+    def resolve_export_commit(
+        self,
+        *,
+        branch: str | None = None,
+        fallback_to_agent_head: bool | None = None,
+    ) -> tuple[str | None, str]:
+        """Resolve the commit SHA to export for `branch` (default: `default_branch`), honoring reset-safe fallback."""
+        br = branch or self.default_branch
+        fb = self.fallback_to_agent_head if fallback_to_agent_head is None else bool(fallback_to_agent_head)
+        seed = self.seed_sha()
+        tip = self.branch_tip(br)
+        if tip and tip != seed:
+            return tip, "branch"
+        if not fb:
+            return None, "branch"
+        owning = [tm for tm in sorted(self._teams) if self.team_branch(tm) == br]
+        candidates = owning or sorted(self._teams)
+        best_seq, best_sha = 0, None
+        for tm in candidates:
+            st = self._teams[tm]
+            if st.last_push and st.last_push != seed and st.last_push_seq >= best_seq:
+                best_seq, best_sha = st.last_push_seq, st.last_push
+        return (best_sha, "agent_head") if best_sha else (None, "branch")
+
     async def on_stop(self, rt: Any, reason: str) -> None:
         if self._sync_rt is not None:
             await self._sync_rt.flush_commits()
         if self.export_dir is not None and self._store_path is not None and self._store_path.exists():
-            seed = self.seed_sha()
-            target = self.branch_tip(self.default_branch)
-            source = "branch"
-            if (not target or target == seed) and self.fallback_to_agent_head and self._last_push_any and self._last_push_any != seed:
-                target = self._last_push_any
-                source = "agent_head"
-            if target and target != seed:
+            target, source = self.resolve_export_commit(branch=self.default_branch)
+            if target:
                 from swarmory.extensions.sync_workdir import sync_commit_to_dir
                 await asyncio.to_thread(
                     sync_commit_to_dir, self._store_path, target, self.export_dir, base_ref="refs/seed",

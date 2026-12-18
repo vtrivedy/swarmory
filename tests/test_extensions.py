@@ -1429,13 +1429,14 @@ def test_star_topology_pull_delivery_and_findings_board(tmp_path):
         bsnap = rt.ext("board").read_state({}, rt.view(viewer_agent="lead"))
         assert bsnap["total"] == 1 and bsnap["latest"]["b1-dp"]["metrics"] == "cost=2.86e11"
 
-    # topology=none refuses messaging cleanly
+    # topology=none disables all messaging actions cleanly
     cfg_none = load_design({
         "extension": [{"use": "message-board", "topology": "none"}],
         "agent": [{"name": "a"}, {"name": "b"}],
     })
     with open_rt(tmp_path / "none", cfg_none, load_extensions(cfg_none["extension"])[0]) as rt:
-        assert_refusal(rt, "a", "message-board.send", "n1", {"text": "hi"}, "messaging_disabled")
+        assert rt.action_schemas("a") == {}
+        assert_refusal(rt, "a", "message-board.send", "n1", {"text": "hi"}, "unknown_action")
 
 
 def test_failed_merge_replay_recovers_initial_tip_without_rewinding_success(tmp_path: Path):

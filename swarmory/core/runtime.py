@@ -515,13 +515,32 @@ class Runtime:
     def inbox_topics(self, agent: str) -> tuple[str, ...]:
         return ("all", f"team:{self.agents[agent]['team']}", f"agent:{agent}")
 
-    def peek(self, agent: str, after: int, limit: int) -> dict[str, Any]:
+    def peek(
+        self,
+        agent: str,
+        after: int,
+        limit: int,
+        *,
+        tail: bool = False,
+        kind: str | None = None,
+        before: int | None = None,
+    ) -> dict[str, Any]:
         """Read an independent MCP subscription without scheduling or acknowledging worker turns."""
         with self.lock:
             topics = self.inbox_topics(agent)
+            head = self.log.topic_head(topics)
+            if tail:
+                events, cursor, more = self.log.query_topics_tail(topics, limit=limit, kind=kind, before=before)
+                return {
+                    "events": [e.to_dict(include_meta=False) for e in events],
+                    "cursor": max(cursor, head) if before is None else cursor,
+                    "has_more": more,
+                    "last_seq": head,
+                    "run_id": self.config["run_id"],
+                }
             events, cursor, more = self.log.query_topics(topics, after=after, limit=limit)
             return {"events": [e.to_dict(include_meta=False) for e in events], "cursor": cursor,
-                    "has_more": more, "last_seq": self.log.topic_head(topics), "run_id": self.config["run_id"]}
+                    "has_more": more, "last_seq": head, "run_id": self.config["run_id"]}
 
     def deliver(self, agent: str, after: int = 0, limit: int = 50, *, wake_only: bool = False) -> dict[str, Any]:
         def _reply(status: str, cur: int = after, evs: Any = (), more: bool = False, **extra: Any) -> dict[str, Any]:
@@ -982,8 +1001,12 @@ class Runtime:
                 name for name in self.agents
                 if self.sessions.get(name, 0) > 0 and self.agent_states.get(name) in ("waiting", "working")
             ]
+            has_failed = any(
+                self.sessions.get(name, 0) > 0 and self.agent_states.get(name) == "failed"
+                for name in self.agents
+            )
             if not active:
-                return {"idle": False, "reasons": ["no_active_agents"]}
+                return {"idle": False, "reasons": ["no_active_agents"], "has_failed": has_failed}
             for name in active:
                 if self.budgets.paused_wait(name) > 0.0:
                     reasons.append(f"paused:{name}")
@@ -991,20 +1014,24 @@ class Runtime:
                 if self.agent_states.get(name) != "waiting" or name in self.active_turns:
                     reasons.append(f"working:{name}")
                     continue
+                if self.exts.wake_at(name, 0, self.view(viewer_agent=name)) is None:
+                    # Extension explicitly holds this agent parked (e.g. retired branch team).
+                    continue
                 parked = self._idle_parked.get(name)
                 if parked is None or parked[0] != self.sessions.get(name):
                     reasons.append(f"not_parked:{name}")
                     continue
                 if self._has_pending_wake(name, parked[1]):
                     reasons.append(f"pending_wake:{name}")
-            return {"idle": not reasons, "reasons": reasons}
+            return {"idle": not reasons, "reasons": reasons, "has_failed": has_failed}
 
     def try_end_idle(self) -> bool:
-        """Atomically end the run with reason='idle' iff the run is still quiescent under the runtime lock."""
+        """Atomically end the run with reason='idle' (or 'partial_failure' if a worker failed) under the lock."""
         with self.lock:
-            if not self.idle_state()["idle"]:
+            st = self.idle_state()
+            if not st["idle"]:
                 return False
-            self.end("idle")
+            self.end("partial_failure" if st.get("has_failed") else "idle")
             return True
 
     def status(self) -> dict[str, Any]:

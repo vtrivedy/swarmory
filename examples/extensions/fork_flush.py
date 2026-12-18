@@ -224,7 +224,17 @@ class ForkFlushExtension(BaseExtension):
         self._stepping = False
 
     def has_pending_work(self) -> bool:
-        return bool(self._stepping or self._next_trigger_idx < len(self.triggers) or self._parked_teams)
+        if self._stepping:
+            return True
+        if self._phase == "fanout" and self.fork and len(self._branch_teams) > 1:
+            return True
+        if self._next_trigger_idx < len(self.triggers):
+            if self._sync_rt is None:
+                return True
+            _, _, info = self._clock(self._sync_rt)
+            if float(info.get("total") or 0.0) > 0.0:
+                return True
+        return False
 
     def _effective_selector(self, rt: Any) -> str:
         if self.selector != "auto":

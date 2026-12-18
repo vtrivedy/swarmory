@@ -12,7 +12,6 @@ from __future__ import annotations
 from dataclasses import asdict
 import asyncio
 import contextlib
-import importlib.metadata
 import json
 import logging
 import os
@@ -38,7 +37,6 @@ from swarmory.run import RunOptions, _start_local_uvicorn, new_run_id
 from swarmory.sandboxes.harbor import (
     CODE_DIR,
     DOCKER_LIKE_BACKENDS,
-    PACKAGE_DIR,
     HarborSandbox,
     container_bootstrap_cmd,
     rewrite_loopback_url,
@@ -66,15 +64,6 @@ def _parse_bool(val: Any, default: bool) -> bool:
 
 
 _UNSET = object()
-
-
-def _parse_budget(val: Any, default: float | None = 10.0) -> float | None:
-    if val is None:
-        return default
-    s = str(val).strip().lower()
-    if s in ("none", "null", "off", "uncapped", "unlimited", ""):
-        return None
-    return float(s)
 
 
 def _parse_budget_override(val: Any) -> float | None | object:
@@ -337,16 +326,13 @@ class SwarmoryAgent(BaseAgent):
         current_user: str | None,
     ) -> None:
         from swarmory.extensions.sync_workdir import sync_commit_to_dir
-        from swarmory.gitutil import run_git
+        from swarmory.verifier import compute_commit_delta
 
         if seed_sha and target_sha != seed_sha:
-            deleted = [
-                ln.strip()
-                for ln in (run_git(store_path, "diff", "--name-only", "--diff-filter=D", f"{seed_sha}..{target_sha}", check=False) or "").splitlines()
-                if ln.strip()
-            ]
-            if deleted:
-                rm_args = " ".join(shlex.quote(f"{workdir.rstrip('/')}/{p.lstrip('/')}") for p in deleted)
+            remove_paths, _ = compute_commit_delta(store_path, target_sha, base_ref="refs/seed")
+            for off in range(0, len(remove_paths), 100):
+                chunk = remove_paths[off : off + 100]
+                rm_args = " ".join(shlex.quote(f"{workdir.rstrip('/')}/{p.lstrip('/')}") for p in chunk)
                 await environment.exec(f"rm -rf -- {rm_args}", user="root", timeout_sec=30)
 
         with tempfile.TemporaryDirectory(prefix="sw-harbor-export-") as td:
@@ -373,12 +359,14 @@ class SwarmoryAgent(BaseAgent):
                 )
                 git_norm = next((e for e in norm.get("extension") or () if isinstance(e, dict) and e.get("use") == "git"), {})
                 if not has_sync and not git_norm.get("export_dir"):
-                    exts.append({
+                    git_patch: dict[str, Any] = {
                         "use": "git",
                         "default_branch": str(git_norm.get("default_branch") or "main"),
                         "export_dir": workdir,
-                        "fallback_to_agent_head": True,
-                    })
+                    }
+                    if "fallback_to_agent_head" not in git_norm:
+                        git_patch["fallback_to_agent_head"] = True
+                    exts.append(git_patch)
                     raw = {**raw, "extension": exts}
             if self._delivery is not None:
                 raw = {**raw, "delivery": self._delivery}
@@ -387,10 +375,15 @@ class SwarmoryAgent(BaseAgent):
                 raw = {**raw, "stop_when_idle": True}
             return raw
 
+        if self._agents_spec:
+            roster = parse_agents_spec(self._agents_spec, kit=self._kit)["agent"]
+        else:
+            roster = [{"harness": self._harness, "model": self._model, "count": self._count}]
+
         raw_out: dict[str, Any] = {
             "no_web": self._no_web,
             "stop_when_idle": self._stop_when_idle,
-            "team": [{"name": "default", "branch": "main"}],
+            "agent": roster,
         }
         if self._delivery is not None:
             raw_out["delivery"] = self._delivery
@@ -403,16 +396,22 @@ class SwarmoryAgent(BaseAgent):
                 *self._plugins,
             ]
             raw_out["plugins"] = plugins_list
-            probe_norm = load_design({**raw_out, "agent": [{"harness": "mock", "model": "mock"}]}, kits_dir=KITS_DIR)
-            if has_git(probe_norm):
-                if include_export:
-                    raw_out.setdefault("extension", []).append({
-                        "use": "git", "export_dir": workdir, "fallback_to_agent_head": True,
-                    })
+            norm = load_design(raw_out, kits_dir=KITS_DIR)
+            if has_git(norm):
+                git_norm = next((e for e in norm.get("extension") or () if isinstance(e, dict) and e.get("use") == "git"), {})
+                branch = str(git_norm.get("default_branch") or "main")
+                raw_out["team"] = [{"name": "default", "branch": branch}]
+                if include_export and not git_norm.get("export_dir"):
+                    git_patch = {"use": "git", "default_branch": branch, "export_dir": workdir}
+                    if "fallback_to_agent_head" not in git_norm:
+                        git_patch["fallback_to_agent_head"] = True
+                    raw_out.setdefault("extension", []).append(git_patch)
             else:
+                raw_out["team"] = [{"name": "default", "branch": "main"}]
                 raw_out["sandbox"] = {"shared_workdir": True}
         else:
             raw_out["kit"] = self._kit
+            raw_out["team"] = [{"name": "default", "branch": "main"}]
             exts_list: list[dict[str, Any]] = [
                 {"use": "message-board", "allow_dms": self._allow_dms, "channels": False},
             ]
@@ -427,11 +426,6 @@ class SwarmoryAgent(BaseAgent):
                 exts_list.append({"use": "git", "enabled": False})
                 raw_out["sandbox"] = {"shared_workdir": True}
             raw_out["extension"] = exts_list
-
-        if self._agents_spec:
-            raw_out["agent"] = parse_agents_spec(self._agents_spec, kit=self._kit)["agent"]
-        else:
-            raw_out["agent"] = [{"harness": self._harness, "model": self._model, "count": self._count}]
         return raw_out
 
     def _effective_budget_for_options(
@@ -547,6 +541,7 @@ class SwarmoryAgent(BaseAgent):
                 app = create_app(rt, proxy=proxy)
                 srv, srv_task, url = await _start_local_uvicorn(app, host=bind_host)
                 live_file = run_dir / "live.json"
+                current_user: str | None = None
                 try:
                     probe_url = rewrite_loopback_url(url, sandbox_kind=env_kind).rstrip("/") + "/healthz"
                     probe_cmd = (
@@ -580,19 +575,6 @@ class SwarmoryAgent(BaseAgent):
                         op_token=rt.op_token, view_token=rt.view_token,
                     )
                     await launcher.run(timeout_seconds=self._seconds)
-
-                    if git_enabled and (git_ext := rt.ext("git")) is not None:
-                        seed_sha = git_ext.seed_sha()
-                        target_sha = git_ext.branch_tip(git_branch)
-                        if not target_sha or target_sha == seed_sha:
-                            # Fallback to latest pushed agent head, matching sync_workdir fallback_to_agent_head=True.
-                            st_git = git_ext._team("default")
-                            if st_git.last_push and st_git.last_push != seed_sha:
-                                target_sha = st_git.last_push
-                        if target_sha and target_sha != seed_sha:
-                            await self._export_commit_to_container(
-                                environment, git_ext.store_path, seed_sha, target_sha, workdir, current_user,
-                            )
                 finally:
                     srv.should_exit = True
                     try:
@@ -601,6 +583,13 @@ class SwarmoryAgent(BaseAgent):
                         live_file.unlink(missing_ok=True)
                 if rt.failed or not rt.finalized:
                     raise RuntimeError(f"swarmory host-coordinated run failed (reason={rt.end_reason})")
+                # Export AFTER server lifespan finishes LIFO stop_extensions() (flushing merges and fork_flush promotions).
+                if git_enabled and (git_ext := rt.ext("git")) is not None:
+                    target_sha, _ = git_ext.resolve_export_commit(branch=git_branch)
+                    if target_sha:
+                        await self._export_commit_to_container(
+                            environment, git_ext.store_path, git_ext.seed_sha(), target_sha, workdir, current_user,
+                        )
                 return True
             finally:
                 rt.close()

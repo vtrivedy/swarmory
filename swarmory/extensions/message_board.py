@@ -115,7 +115,9 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
             "text": ("str", self.max_bytes),
             "thread_id": ("opt", ("str", 64)),
         }
-        if self.channels:
+        if self.topology == "none":
+            self.actions = {}
+        elif self.channels:
             self.actions = {
                 "message-board.create": {
                     "name": ("str", 40),
@@ -193,6 +195,8 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
     def check_action(self, act: Act, view: RunView) -> Refusal | None:
         if not act.kind.startswith("a.message-board."):
             return None
+        if self.topology == "none":
+            return Refusal("messaging_disabled", "messaging is disabled (topology=none)", 403)
         team = act.team or "default"
         st, body = self._team(team), act.body
         team_set = set(agents_in_team(view, team))
@@ -220,16 +224,17 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
                     return Refusal("not_found", f"unknown member {member!r} in team", 404)
             return None
         if act.kind == "a.message-board.send":
-            if self.topology == "none":
-                return Refusal("messaging_disabled", "messaging is disabled (topology=none)", 403)
             cname = body.get("channel") or "general"
             if self.topology == "star" and act.by != self.hub:
+                if self.hub not in team_set:
+                    return Refusal("topology_restricted", f"star topology: hub {self.hub!r} is not in team {team!r}", 403)
                 if act.to is not None and act.to not in ("all", team, self.hub):
                     return Refusal("topology_restricted", f"star topology: direct messages from workers must target @{self.hub}", 403)
                 if act.to is None and cname != "general":
                     return Refusal("topology_restricted", f"star topology: workers may only message @{self.hub}", 403)
             if act.to is not None and act.to not in ("all", team):
-                if not self.allow_dms:
+                star_to_hub = (self.topology == "star" and act.to == self.hub)
+                if not self.allow_dms and not star_to_hub:
                     return Refusal("dms_disabled", "private DMs are disabled; post in a channel with @<teammate> instead", 403)
                 if act.to not in team_set:
                     return Refusal("not_found", f"unknown recipient {act.to!r} in team", 404)
@@ -274,7 +279,9 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         broadcast, raw_mentions = parse_mentions(ev.body.get("text", ""))
         mentioned = [m for m in raw_mentions if m in agents_set and m != ev.by]
 
-        if self.topology == "star" and ev.by != self.hub and self.hub in agents_set:
+        if self.topology == "star" and ev.by != self.hub:
+            if self.hub not in agents_set:
+                return RouteDirective(topics=(), wake_topics=(), wake_agents=(), suppress_wake=True)
             wake_agents = (self.hub,) if (self.wake_on_message and self.hub != ev.by) else ()
             return RouteDirective(
                 topics=tuple(dict.fromkeys((f"agent:{ev.by}", f"agent:{self.hub}"))),
@@ -370,21 +377,26 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
             tr = st.threads.get(th_flt)
             if tr is None:
                 return {"team": team, "thread_id": th_flt, "found": False, "messages": [], "has_more": False, "next_before": None}
-            page, has_more, next_before = _paginate_messages(_visible(tr.messages), before, limit)
+            vis_th = _visible(tr.messages)
+            if star_filter and not vis_th:
+                return {"team": team, "thread_id": th_flt, "found": False, "messages": [], "has_more": False, "next_before": None}
+            page, has_more, next_before = _paginate_messages(vis_th, before, limit)
+            parts = sorted({m["by"] for m in vis_th}) if star_filter else sorted(tr.participants)
             return {
                 "team": team, "thread_id": tr.thread_id, "channel": tr.channel, "found": True,
-                "participants": sorted(tr.participants), "count": tr.count,
+                "participants": parts, "count": len(vis_th) if star_filter else tr.count,
                 "messages": page, "has_more": has_more, "next_before": next_before,
             }
         if ch_flt:
             rec = st.channels.get(ch_flt)
             if rec is None:
                 return {"team": team, "channel": ch_flt, "found": False, "messages": [], "has_more": False, "next_before": None}
-            page, has_more, next_before = _paginate_messages(_visible(rec.messages), before, limit)
+            vis_ch = _visible(rec.messages)
+            page, has_more, next_before = _paginate_messages(vis_ch, before, limit)
             return {
                 "team": team, "channel": rec.name, "about": rec.about, "found": True,
                 "members": sorted(self._members_of(st, rec.name, team_agents)),
-                "total_messages": rec.total_messages,
+                "total_messages": len(vis_ch) if star_filter else rec.total_messages,
                 "messages": page, "has_more": has_more, "next_before": next_before,
             }
 
@@ -392,13 +404,26 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         for cname, rec in sorted(st.channels.items()):
             members = sorted(self._members_of(st, cname, team_agents))
             vis = _visible(rec.messages)
-            entry: dict[str, Any] = {"name": rec.name, "about": rec.about, "member_count": len(members), "total_messages": rec.total_messages}
+            entry: dict[str, Any] = {
+                "name": rec.name, "about": rec.about, "member_count": len(members),
+                "total_messages": len(vis) if star_filter else rec.total_messages,
+            }
             if compact:
                 entry["recent"] = [{"seq": m["seq"], "by": m["by"], "text": m["text"][:160], "thread_id": m["thread_id"]} for m in vis[-min(limit, 5):]]
             else:
                 entry["members"], entry["recent"] = members, vis[-limit:]
             summary[cname] = entry
-        out: dict[str, Any] = {"team": team, "channels": summary, "thread_count": len(st.threads), "allow_dms": self.allow_dms, "topology": self.topology}
+        vis_threads: dict[str, dict[str, Any]] = {}
+        for tid, tr in sorted(st.threads.items()):
+            vis_th = _visible(tr.messages)
+            if star_filter and not vis_th:
+                continue
+            vis_threads[tid] = {
+                "channel": tr.channel, "root_seq": tr.root_seq,
+                "participants": sorted({m["by"] for m in vis_th}) if star_filter else sorted(tr.participants),
+                "count": len(vis_th) if star_filter else tr.count,
+            }
+        out: dict[str, Any] = {"team": team, "channels": summary, "thread_count": len(vis_threads), "allow_dms": self.allow_dms, "topology": self.topology}
         if not compact:
-            out["threads"] = {tid: {"channel": tr.channel, "root_seq": tr.root_seq, "participants": sorted(tr.participants), "count": tr.count} for tid, tr in sorted(st.threads.items())}
+            out["threads"] = vis_threads
         return out

@@ -219,7 +219,11 @@ def create_app(
         agent = info["name"]
         after, limit, wait = max(0, int(req.query_params.get("after", "0"))), min(500, max(1, int(req.query_params.get("limit", "50")))), min(MAX_WAIT_S, max(0.0, float(req.query_params.get("wait", "0"))))
         if req.query_params.get("peek") == "1":
-            return JSONResponse(runtime.peek(agent, after, limit))
+            tail = req.query_params.get("tail") == "1"
+            kind_flt = (req.query_params.get("kind") or "").strip() or None
+            raw_before = req.query_params.get("before")
+            before_val = int(raw_before) if raw_before is not None and raw_before.strip().isdigit() else None
+            return JSONResponse(runtime.peek(agent, after, limit, tail=tail, kind=kind_flt, before=before_val))
         topics = runtime.inbox_topics(agent)
         deadline = time.monotonic() + wait
         until_ready = req.query_params.get("until_ready") == "1"

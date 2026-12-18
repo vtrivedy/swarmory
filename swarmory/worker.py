@@ -373,28 +373,59 @@ class AgentWorker:
         )
         parser, all_events, pending, last_flush = self.harness.make_parser(), [], [], time.monotonic()
         pending_lock = threading.Lock()
+        flush_lock = threading.Lock()
         _TRACE_CHUNK = 200
+        _TRACE_MAX_BYTES = 1_000_000
+
+        def _take_chunk(max_items: int, max_bytes: int) -> list[dict[str, Any]]:
+            with pending_lock:
+                if not pending:
+                    return []
+                out: list[dict[str, Any]] = []
+                total = 0
+                for item in pending[:max_items]:
+                    sz = len(json.dumps(item, ensure_ascii=False).encode("utf-8")) + 1
+                    if out and total + sz > max_bytes:
+                        break
+                    out.append(item)
+                    total += sz
+                return out
 
         def _flush(force: bool = False) -> None:
             nonlocal last_flush
-            with pending_lock:
-                if not pending or (not force and (time.monotonic() - last_flush) < self.trace_flush_interval):
+            if not flush_lock.acquire(blocking=force):
+                return
+            try:
+                if not force and (time.monotonic() - last_flush) < self.trace_flush_interval:
                     return
                 last_flush = time.monotonic()
-                while pending:
-                    chunk = pending[:_TRACE_CHUNK]
+                max_items, max_bytes = _TRACE_CHUNK, _TRACE_MAX_BYTES
+                while True:
+                    chunk = _take_chunk(max_items, max_bytes)
+                    if not chunk:
+                        break
                     try:
                         self.client.append_traces(chunk)
                     except Exception as exc:
                         status = getattr(exc, "status", None)
+                        if status == 413 and len(chunk) > 1:
+                            max_items = max(1, len(chunk) // 2)
+                            max_bytes = max(4096, max_bytes // 2)
+                            continue
                         if status in (400, 413):
                             self._log_diag(f"turn={turn} dropped {len(chunk)} trace event(s) (HTTP {status})")
-                            del pending[:len(chunk)]
+                            with pending_lock:
+                                del pending[:len(chunk)]
+                            max_items, max_bytes = _TRACE_CHUNK, _TRACE_MAX_BYTES
                             continue
                         break
-                    del pending[:len(chunk)]
+                    with pending_lock:
+                        del pending[:len(chunk)]
+                    max_items, max_bytes = _TRACE_CHUNK, _TRACE_MAX_BYTES
                     if not force:
                         break
+            finally:
+                flush_lock.release()
 
         with out_f.open("w", encoding="utf-8") as raw_out, err_f.open("wb") as raw_err:
             proc = self.running = subprocess.Popen(
@@ -414,7 +445,8 @@ class AgentWorker:
                                 norm = {"ts": ts, "turn": turn, **ev}
                                 all_events.append(norm)
                                 pending.append(norm)
-                    _flush(force=False)
+                    if (time.monotonic() - last_flush) >= self.trace_flush_interval:
+                        _flush(force=False)
 
             rt = threading.Thread(target=_reader, name=f"trace-{self.client.agent}", daemon=True)
             rt.start()
@@ -431,7 +463,9 @@ class AgentWorker:
                 self.running = None
 
         code = _exit_code(proc.returncode)
-        term_err, tokens = self.harness.terminal_error(all_events), self.harness.used_tokens(all_events)
+        with pending_lock:
+            events_snapshot = list(all_events)
+        term_err, tokens = self.harness.terminal_error(events_snapshot), self.harness.used_tokens(events_snapshot)
 
         err_tail = ""
         if code != 0 or term_err is not None:
@@ -445,7 +479,8 @@ class AgentWorker:
             if err_tail:
                 tag = "auth_error" if AUTH_ERROR_RE.search(err_tail) else "session_error"
                 self._log_diag(f"turn={turn} {tag} exit={code}: {err_tail.splitlines()[-1][:240]}")
-                pending.append({"ts": round(time.time(), 3), "turn": turn, "kind": "stderr", "file": err_f.name, "text": err_tail})
+                with pending_lock:
+                    pending.append({"ts": round(time.time(), 3), "turn": turn, "kind": "stderr", "file": err_f.name, "text": err_tail})
 
         _flush(force=True)
         if code == 0 and term_err is None and tokens > 0:
@@ -453,7 +488,7 @@ class AgentWorker:
                 self.resumable.touch()
         elif not was_resumed and tokens == 0 and (code != 0 or term_err is not None):
             self._clear_empty_conversations()
-        return code, all_events, term_err, err_tail
+        return code, events_snapshot, term_err, err_tail
 
     def live(self) -> None:
         if "SWARMORY_LAST_CURSOR" in self.env:

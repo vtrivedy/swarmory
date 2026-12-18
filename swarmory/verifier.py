@@ -18,6 +18,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -31,6 +32,8 @@ from swarmory.sandboxes.local import LocalSandbox
 
 MAX_STDOUT_BYTES = 16384
 logger = logging.getLogger(__name__)
+_LOCAL_VERIFY_LOCK = asyncio.Lock()
+_SAFE_LOCAL_VERIFY_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER", "SHELL")
 
 
 @dataclass(frozen=True)
@@ -273,53 +276,142 @@ async def _verify_commit_local(
     metric: str = "reward",
     pass_threshold: float | None = None,
     timeout: float | None = None,
+    allow_host_local: bool = False,
 ) -> VerifyResult:
-    """Run a Harbor task's tests/test.sh locally inside an already-containerized environment (no Docker-in-Docker)."""
+    """Run a Harbor task's tests/test.sh locally inside an authorized container (no Docker-in-Docker)."""
     started = time.monotonic()
+    in_container = os.environ.get("SWARMORY_IN_CONTAINER") == "1"
+    if not in_container and not allow_host_local:
+        return VerifyResult(
+            ok=False, reward=None, rewards={},
+            error="local verification requires running inside an authorized container (SWARMORY_IN_CONTAINER=1)",
+            seconds=round(time.monotonic() - started, 3),
+        )
     tdir = Path(task_dir).resolve()
+    if (tdir / "steps").is_dir():
+        return VerifyResult(ok=False, reward=None, rewards={}, error="step-based Harbor tasks are unsupported in local verifier", seconds=round(time.monotonic() - started, 3))
     test_sh = tdir / "tests" / "test.sh"
     if not test_sh.is_file():
         return VerifyResult(ok=False, reward=None, rewards={}, error=f"missing {test_sh}", seconds=round(time.monotonic() - started, 3))
-    with tempfile.TemporaryDirectory(prefix="sw-verify-local-") as td:
-        work = Path(td) / "work"
-        work.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, work)
-        logs_v = Path("/logs/verifier") if os.environ.get("SWARMORY_IN_CONTAINER") == "1" else (Path(td) / "logs_verifier")
-        logs_v.mkdir(parents=True, exist_ok=True)
-        for rf in ("reward.json", "reward.txt"):
-            (logs_v / rf).unlink(missing_ok=True)
-        env = {**os.environ, "TEST_DIR": str(tdir / "tests"), "VERIFIER_LOG_DIR": str(logs_v)}
-        proc = await asyncio.create_subprocess_exec(
-            "bash", str(test_sh), cwd=str(work), env=env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
+    task_cfg = read_task_toml(tdir)
+    ver_cfg = task_cfg.get("verifier") if isinstance(task_cfg.get("verifier"), dict) else {}
+    if isinstance(ver_cfg.get("environment"), dict) and ver_cfg["environment"]:
+        return VerifyResult(ok=False, reward=None, rewards={}, error="separate verifier environment is unsupported in local verifier", seconds=round(time.monotonic() - started, 3))
+    eff_timeout = float(timeout) if timeout is not None else float(ver_cfg.get("timeout_sec") or 180.0)
+    declared_wd = str(((task_cfg.get("environment") or {}) if isinstance(task_cfg.get("environment"), dict) else {}).get("workdir") or "/app")
+
+    async with _LOCAL_VERIFY_LOCK:
         try:
-            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout or 180.0)
-        except asyncio.TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            return VerifyResult(ok=False, reward=None, rewards={}, error="local verifier timed out", seconds=round(time.monotonic() - started, 3))
-        stdout = (out_b or b"").decode("utf-8", errors="replace")[-MAX_STDOUT_BYTES:]
-        raw_rewards: dict[str, Any] = {}
-        if (rj := logs_v / "reward.json").is_file():
-            try:
-                parsed = json.loads(rj.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    raw_rewards = parsed
-            except (OSError, ValueError):
-                pass
-        elif (rt := logs_v / "reward.txt").is_file():
-            try:
-                raw_rewards = {"reward": float(rt.read_text(encoding="utf-8").strip())}
-            except (OSError, ValueError):
-                pass
-        if not raw_rewards and proc.returncode == 0:
-            raw_rewards = {"reward": 1.0}
-        elif not raw_rewards:
-            raw_rewards = {"reward": 0.0}
-        ok, primary, rewards = evaluate_rewards(raw_rewards, metric=metric, pass_threshold=pass_threshold)
-        return VerifyResult(ok=ok, reward=primary, rewards=rewards, stdout=stdout, error=None, seconds=round(time.monotonic() - started, 3))
+            with tempfile.TemporaryDirectory(prefix="sw-verify-local-") as td:
+                td_p = Path(td)
+                app_backup: Path | None = None
+                tests_backup: Path | None = None
+                created_tests_link = False
+                if in_container:
+                    work = Path(declared_wd)
+                    logs_v = Path("/logs/verifier")
+                    if work.exists() and not work.is_symlink():
+                        app_backup = td_p / "app_backup"
+                        await asyncio.to_thread(shutil.copytree, work, app_backup, symlinks=True)
+                        for child in list(work.iterdir()):
+                            if child.is_symlink() or not child.is_dir():
+                                child.unlink(missing_ok=True)
+                            else:
+                                shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        work.mkdir(parents=True, exist_ok=True)
+                    tests_mount = Path("/tests")
+                    if tests_mount.exists() or tests_mount.is_symlink():
+                        tests_backup = td_p / "tests_backup"
+                        if tests_mount.is_symlink():
+                            tests_backup.write_text(os.readlink(tests_mount), encoding="utf-8")
+                            tests_mount.unlink()
+                        else:
+                            await asyncio.to_thread(shutil.move, str(tests_mount), str(tests_backup))
+                    os.symlink(str(tdir / "tests"), str(tests_mount))
+                    created_tests_link = True
+                    run_script = str(tests_mount / "test.sh")
+                    test_dir_env = str(tests_mount)
+                else:
+                    work = td_p / "work"
+                    work.mkdir(parents=True, exist_ok=True)
+                    logs_v = td_p / "logs_verifier"
+                    run_script = str(test_sh)
+                    test_dir_env = str(tdir / "tests")
+
+                try:
+                    await asyncio.to_thread(extract_tree_to_dir, store_path, commit_sha, work)
+                    logs_v.mkdir(parents=True, exist_ok=True)
+                    for rf in ("reward.json", "reward.txt"):
+                        (logs_v / rf).unlink(missing_ok=True)
+                    clean_env = {k: v for k, v in os.environ.items() if k in _SAFE_LOCAL_VERIFY_ENV}
+                    clean_env.update({"TEST_DIR": test_dir_env, "VERIFIER_LOG_DIR": str(logs_v)})
+                    proc = await asyncio.create_subprocess_exec(
+                        "bash", run_script, cwd=str(work), env=clean_env,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    try:
+                        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=eff_timeout)
+                    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        return VerifyResult(ok=False, reward=None, rewards={}, error="local verifier timed out", seconds=round(time.monotonic() - started, 3))
+                    stdout = (out_b or b"").decode("utf-8", errors="replace")[-MAX_STDOUT_BYTES:]
+                    raw_rewards: dict[str, Any] = {}
+                    if (rj := logs_v / "reward.json").is_file():
+                        try:
+                            parsed = json.loads(rj.read_text(encoding="utf-8"))
+                            if isinstance(parsed, dict):
+                                raw_rewards = parsed
+                        except (OSError, ValueError):
+                            pass
+                    elif (rt_f := logs_v / "reward.txt").is_file():
+                        try:
+                            raw_rewards = {"reward": float(rt_f.read_text(encoding="utf-8").strip())}
+                        except (OSError, ValueError):
+                            pass
+                    if not raw_rewards:
+                        return VerifyResult(
+                            ok=False, reward=None, rewards={}, stdout=stdout,
+                            error=f"local verifier produced no valid reward (exit={proc.returncode})",
+                            seconds=round(time.monotonic() - started, 3),
+                        )
+                    ok, primary, rewards = evaluate_rewards(raw_rewards, metric=metric, pass_threshold=pass_threshold)
+                    if primary is None:
+                        return VerifyResult(
+                            ok=False, reward=None, rewards=rewards, stdout=stdout,
+                            error=f"local verifier reward missing metric {metric!r}",
+                            seconds=round(time.monotonic() - started, 3),
+                        )
+                    return VerifyResult(ok=ok, reward=primary, rewards=rewards, stdout=stdout, error=None, seconds=round(time.monotonic() - started, 3))
+                finally:
+                    if in_container:
+                        if created_tests_link:
+                            with contextlib.suppress(OSError):
+                                Path("/tests").unlink(missing_ok=True)
+                            if tests_backup is not None:
+                                with contextlib.suppress(OSError):
+                                    if tests_backup.is_file():
+                                        os.symlink(tests_backup.read_text(encoding="utf-8"), "/tests")
+                                    elif tests_backup.is_dir():
+                                        await asyncio.to_thread(shutil.move, str(tests_backup), "/tests")
+                        if app_backup is not None and app_backup.is_dir():
+                            with contextlib.suppress(OSError):
+                                for child in list(work.iterdir()):
+                                    if child.is_symlink() or not child.is_dir():
+                                        child.unlink(missing_ok=True)
+                                    else:
+                                        shutil.rmtree(child, ignore_errors=True)
+                                await asyncio.to_thread(shutil.copytree, app_backup, work, symlinks=True, dirs_exist_ok=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return VerifyResult(ok=False, reward=None, rewards={}, error=f"local verifier error: {exc}", seconds=round(time.monotonic() - started, 3))
 
 
 async def verify_commit(
@@ -333,11 +425,13 @@ async def verify_commit(
     timeout: float | None = None,
     base_ref: str = "refs/seed",
     env_factory: Any = None,
+    allow_host_local: bool = False,
 ) -> VerifyResult:
     """Verify a git commit against a Harbor task in a fresh verifier environment."""
     if env_kind == "local":
         return await _verify_commit_local(
-            task_dir, store_path, commit_sha, metric=metric, pass_threshold=pass_threshold, timeout=timeout,
+            task_dir, store_path, commit_sha, metric=metric, pass_threshold=pass_threshold,
+            timeout=timeout, allow_host_local=allow_host_local,
         )
     from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
     from harbor.verifier.verifier import Verifier

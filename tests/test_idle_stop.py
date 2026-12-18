@@ -158,6 +158,21 @@ def test_idle_state_blocks_on_async_on_commit_and_ext_pending_work(tmp_path: Pat
     asyncio.run(_run())
 
 
+def test_idle_stop_preserves_partial_failure_on_crashed_worker(tmp_path: Path) -> None:
+    rt = _rt(tmp_path, [{"name": "alice", "team": "default"}, {"name": "bob", "team": "default"}])
+    try:
+        rt.turn_end("alice", {"turn": 1, "status": "ok", "meta": {"seen_cursor": 1}})
+        rt.append("core", "sys.worker_exit", {"agent": "bob", "session": 1, "exit_code": 1, "attempt": 6, "retry": False}, key="#exit:bob")
+        st = rt.idle_state()
+        assert st["idle"] is True
+        assert st["has_failed"] is True
+        assert rt.try_end_idle() is True
+        assert rt.end_reason == "partial_failure"
+        assert rt.failed is True
+    finally:
+        rt.close()
+
+
 def test_fork_flush_has_pending_work() -> None:
     import importlib.util
 
@@ -167,16 +182,17 @@ def test_fork_flush_has_pending_work() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     ext = mod.ForkFlushExtension(triggers=(0.33, 0.67))
+    ext._branch_teams = ["t1", "t2"]
+    # Initial fanout blocks idle even if triggers exhausted.
     assert ext.has_pending_work() is True
     ext._next_trigger_idx = len(ext.triggers)
+    assert ext.has_pending_work() is True  # Still in multi-team fanout!
+    # Once trunk selected on final round, parked loser teams no longer block idle!
+    ext._phase = "trunk"
+    ext._parked_teams.add("t2")
     assert ext.has_pending_work() is False
     ext._stepping = True
     assert ext.has_pending_work() is True
-    ext._stepping = False
-    ext._parked_teams.add("t1")
-    assert ext.has_pending_work() is True
-    ext._parked_teams.clear()
-    assert ext.has_pending_work() is False
 
 
 def test_stop_when_idle_live_mock_run(tmp_path: Path) -> None:

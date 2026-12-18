@@ -141,11 +141,13 @@ def generate_guide(
         lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {', '.join(teammates)}")
 
     only_simple_msg = set(enabled_verbs) == {"message-board.send"}
+    mb_ext = next((e for e in ext_list if getattr(e, "name", "") == "message-board"), None)
+    pull_mode = (design or {}).get("delivery") == "pull" or (mb_ext is not None and not getattr(mb_ext, "wake_on_message", True))
     if enabled_verbs and not only_simple_msg:
         lines += [
             "", "## Swarmory Tools", "",
             "- Use Swarmory MCP: `swarmory_act(action, body, to?)`, `swarmory_read(view?)`, `swarmory_inbox()`.",
-            "- End your turn when waiting for a peer reply; incoming messages and events wake you.",
+            ("- Pull delivery: messages do not auto-wake you; check `read_messages()` or `swarmory_read()` for updates." if pull_mode else "- End your turn when waiting for a peer reply; incoming messages and events wake you."),
         ]
     elif not enabled_verbs and teammates:
         lines += [

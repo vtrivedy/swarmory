@@ -104,7 +104,7 @@ class AgentMCPServer(MCPServer):
         super().__init__()
         self.client = client
         self._resolved_tools: list[dict[str, Any]] | None = None
-        self._direct_map: dict[str, str] = {}
+        self._direct_map: dict[str, tuple[str, bool]] = {}
 
     def _resolve_tools(self) -> list[dict[str, Any]]:
         if self._resolved_tools is not None:
@@ -118,7 +118,7 @@ class AgentMCPServer(MCPServer):
 
         native: list[dict[str, Any]] = []
         seen: set[str] = {t["name"] for t in _BASE_TOOLS}
-        direct_map: dict[str, str] = {}
+        direct_map: dict[str, tuple[str, bool]] = {}
 
         if "message-board.send" in schemas:
             with_ch = "message-board.create" in schemas
@@ -209,12 +209,53 @@ class AgentMCPServer(MCPServer):
             raise ValueError("limit cannot exceed 200")
         thread_flt = (args.get("thread_id") or "").strip() or None
         explicit_after = "after" in args
-        cursor = integer(args["after"], "after", 0) if explicit_after else 0
 
+        def _fmt(ev: dict[str, Any]) -> dict[str, Any]:
+            body = ev.get("body") or {}
+            return {
+                "seq": ev.get("seq"),
+                "ts": ev.get("ts"),
+                "from": ev.get("by"),
+                "to": ev.get("to"),
+                "channel": body.get("channel") or "general",
+                "thread_id": body.get("thread_id"),
+                "text": body.get("text", ""),
+            }
+
+        if not explicit_after:
+            # Reverse audience-scoped tail scan: always returns newest messages even after >8k events.
+            collected: list[dict[str, Any]] = []
+            before: int | None = None
+            last_seq = 0
+            has_older = False
+            while len(collected) < limit:
+                batch_sz = limit if thread_flt is None else min(200, max(limit * 2, 50))
+                page = self.client.peek(0, batch_sz, tail=True, kind="a.message-board.send", before=before)
+                evs = page.get("events") or []
+                last_seq = max(last_seq, int(page.get("last_seq") or 0))
+                has_older = bool(page.get("has_more"))
+                if not evs:
+                    break
+                for ev in reversed(evs):
+                    if ev.get("kind") != "a.message-board.send":
+                        continue
+                    if thread_flt and (ev.get("body") or {}).get("thread_id") != thread_flt:
+                        continue
+                    collected.append(_fmt(ev))
+                    if len(collected) >= limit:
+                        break
+                oldest = int(evs[0].get("seq") or 0)
+                if not has_older or oldest <= 1 or (before is not None and oldest >= before):
+                    break
+                before = oldest
+            collected.reverse()
+            return {"messages": collected, "cursor": last_seq, "last_seq": last_seq, "has_more": False}
+
+        cursor = integer(args["after"], "after", 0)
         matched: list[dict[str, Any]] = []
         last_seq = 0
         scanned = cursor
-        for _ in range(40):
+        while True:
             page = self.client.peek(scanned, 200)
             evs = page.get("events") or []
             last_seq = int(page.get("last_seq") or last_seq)
@@ -225,25 +266,13 @@ class AgentMCPServer(MCPServer):
                 scanned = max(scanned, int(ev.get("seq") or 0))
                 if ev.get("kind") != "a.message-board.send":
                     continue
-                body = ev.get("body") or {}
-                if thread_flt and body.get("thread_id") != thread_flt:
+                if thread_flt and (ev.get("body") or {}).get("thread_id") != thread_flt:
                     continue
-                matched.append({
-                    "seq": ev.get("seq"),
-                    "ts": ev.get("ts"),
-                    "from": ev.get("by"),
-                    "to": ev.get("to"),
-                    "channel": body.get("channel") or "general",
-                    "thread_id": body.get("thread_id"),
-                    "text": body.get("text", ""),
-                })
-                if explicit_after and len(matched) >= limit:
+                matched.append(_fmt(ev))
+                if len(matched) >= limit:
                     return {"messages": matched, "cursor": scanned, "last_seq": last_seq, "has_more": scanned < last_seq}
             if scanned >= last_seq:
                 break
-
-        if not explicit_after and len(matched) > limit:
-            matched = matched[-limit:]
         return {"messages": matched, "cursor": scanned, "last_seq": last_seq, "has_more": scanned < last_seq}
 
     def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -258,12 +287,14 @@ class AgentMCPServer(MCPServer):
         if name == "read_messages":
             return self._read_messages(args)
         if name == "claim_task":
-            has_id = bool(args.get("id"))
+            has_id = "id" in args and args["id"] is not None
+            if has_id and (not isinstance(args["id"], str) or not args["id"].strip()):
+                raise ValueError("id must be a non-empty task ID string")
             has_tags = args.get("tags") is not None
             if has_id and has_tags:
                 raise ValueError("specify either id or tags, not both")
             key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
-            body_out = {k: v for k, v in args.items() if k != "key"}
+            body_out = {k: v for k, v in args.items() if k != "key" and (k != "id" or has_id)}
             verb = "task-board.claim" if has_id else "task-board.claim_next"
             return self.client.act(verb, body_out, key=key)
         if name == "list_tasks":

@@ -147,7 +147,7 @@ enabled = false
 shared_workdir = true
 ```
 
-Both boards remain available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires `--sandbox local` or `--container-mode shared-container`, and is incompatible with the Git extension and `separate-container` mode.
+Messaging (and any enabled plugins such as `board` or `task-board`) remains available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires `--sandbox local` or `--container-mode shared-container`, and is incompatible with the Git extension and `separate-container` mode.
 - A USD limit at run, team or agent scope requires a known price for each affected provider model. Specify finite non-negative `input_cost_per_token` and `output_cost_per_token` in a custom entry. With token-only limits, unknown prices are reported in accounting.
 - `max_emits_per_event` limits reactions. A global clock tick has a separate allowance per team. The Task Board batches simultaneous expirations into one notice per affected team.
 

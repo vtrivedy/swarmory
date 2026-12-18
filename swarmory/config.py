@@ -380,7 +380,9 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     exts, kit_defaults = expand_kits(data, kits_dir)
     if delivery == "pull":
         for ex in exts:
-            if isinstance(ex, dict) and ex.get("use") == "message-board" and "wake_on_message" not in ex:
+            if isinstance(ex, dict) and ex.get("use") == "message-board":
+                if ex.get("wake_on_message") is True:
+                    raise ConfigError("design.delivery='pull' conflicts with message-board.wake_on_message=true")
                 ex["wake_on_message"] = False
     for i, ex in enumerate(exts):
         if not isinstance(ex, dict) or "use" not in ex:
@@ -406,11 +408,14 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         teams_out.append({"branch": branch, **t})
     agents = expand_agents({**data, "team": teams_out})
     agent_names = {a["name"] for a in agents}
+    teams_with_agents = {a["team"] for a in agents}
     for ex in exts:
-        if isinstance(ex, dict) and ex.get("use") == "message-board" and ex.get("topology") == "star":
+        if isinstance(ex, dict) and ex.get("use") == "message-board" and str(ex.get("topology") or "").strip().lower() == "star":
             hub = ex.get("hub")
             if agent_names and hub not in agent_names:
                 raise ConfigError(f"message-board.hub: unknown hub agent {hub!r}")
+            if len(teams_with_agents) > 1:
+                raise ConfigError("message-board.topology='star' requires all agents to share the hub's team")
     out = {k: v for k, v in data.items() if k not in ("agent", "team")}
     out["extension"] = exts
     if kit_defaults.get("disabled_extensions"):

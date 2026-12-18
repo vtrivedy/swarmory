@@ -156,22 +156,22 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
     from swarmory.config import CONTAINER_MODES, KITS_DIR, has_git, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
-    if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR)
+    if args.config:
+        cfg_p = Path(args.config).expanduser()
+        if args.delivery is not None:
+            import tomllib
+            raw_txt = cfg_p.read_text(encoding="utf-8")
+            raw_data = json.loads(raw_txt) if cfg_p.suffix.lower() == ".json" else tomllib.loads(raw_txt)
+            raw_data["delivery"] = args.delivery
+            raw_data.pop("midturn_inbox", None)
+            design = load_design(raw_data, kits_dir=KITS_DIR)
+        else:
+            design = load_design(cfg_p, kits_dir=KITS_DIR)
     else:
         raw_spec = parse_agents_spec(args.agents, kit=args.kit, plugins=args.plugins)
         if args.delivery is not None:
             raw_spec["delivery"] = args.delivery
         design = load_design(raw_spec, kits_dir=KITS_DIR)
-    if args.config and args.delivery is not None:
-        from swarmory.config import DELIVERY_MODES
-        if args.delivery not in DELIVERY_MODES:
-            raise ValueError(f"error: invalid --delivery {args.delivery!r} (expected one of {sorted(DELIVERY_MODES)})")
-        design["delivery"] = args.delivery
-        design["midturn_inbox"] = (args.delivery == "midturn")
-        if args.delivery == "pull":
-            for ex in design.get("extension") or ():
-                if isinstance(ex, dict) and ex.get("use") == "message-board":
-                    ex["wake_on_message"] = False
     if args.container_mode is not None:
         cm = str(args.container_mode).strip()
         if cm not in CONTAINER_MODES:

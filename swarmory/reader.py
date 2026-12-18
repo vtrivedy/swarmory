@@ -134,6 +134,7 @@ class _MetricsFold(BaseExtension):
         self.last_error, self.last_act_ts, self.paused_until = {}, {}, {}
         self.messages_sent: dict[str, int] = {}
         self.llm_charged: dict[str, int] = {}
+        self.llm_charge_ids: dict[str, set[str]] = {}
         self.scores, self.best_score, self.ext_activity = [], {}, {}
         self.token_usage = {"input": 0, "cached": 0, "written": 0, "written_1h": 0, "output": 0}
 
@@ -166,6 +167,8 @@ class _MetricsFold(BaseExtension):
                 self.last_act_ts[an] = ev.ts
                 if ev.by == "proxy":
                     self.llm_charged[an] = self.llm_charged.get(an, 0) + 1
+                    if cid := b.get("call_id"):
+                        self.llm_charge_ids.setdefault(an, set()).add(str(cid))
         elif kind.startswith("a.") and ev.by in self.agents:
             self.last_act_ts[ev.by] = ev.ts
             if kind == "a.message-board.send":
@@ -225,6 +228,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
                 "last_error": m.last_error.get(an), "last_act_ts": m.last_act_ts.get(an, rt.started_at),
                 "messages_sent": int(m.messages_sent.get(an, 0)),
                 "llm_charged": int(m.llm_charged.get(an, 0)),
+                "llm_charge_ids": sorted(m.llm_charge_ids.get(an, ())),
             } for an, info in rt.agents.items()
         }
         view = rt.view(now=rt.last_event_ts if rt.last_event_ts is not None else time.time())
@@ -253,6 +257,23 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         }
 
 
+def read_terminal_state(run_dir: Path) -> dict[str, Any]:
+    """Lightweight O(1) SQLite lookup for run termination without replaying the entire event log."""
+    run = Path(run_dir)
+    db = run / "events.sqlite"
+    if db.is_file():
+        with closing(connect_sqlite_ro(db)) as conn:
+            last_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
+            row = conn.execute(
+                "SELECT kind, body_json FROM events WHERE kind IN ('sys.end', 'sys.stopping', 'op.stop') ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        if row is not None:
+            body = json.loads(row[1])
+            return {"ended": True, "end_reason": body.get("reason"), "last_seq": last_seq}
+        return {"ended": False, "end_reason": None, "last_seq": last_seq}
+    return {"ended": False, "end_reason": None, "last_seq": 0}
+
+
 def coordinator_present(run_dir: Path) -> bool:
     # The writer lock also covers an embedded Runtime with no HTTP endpoint.
     import fcntl
@@ -268,8 +289,8 @@ def coordinator_present(run_dir: Path) -> bool:
         return bool(read_live_meta(run_dir))
 
 
-def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
-    f, now = fold_run_state(run_dir, trust_extensions=trust_extensions), time.time()
+def _status_report_from_fold(run_dir: Path, f: dict[str, Any]) -> dict[str, Any]:
+    now = time.time()
     agents, gs = f["agents"], f["git_summary"]
     agent_views = {a: (i, *effective_agent_state(i, now)) for a, i in sorted(agents.items())}
     paused = [a for a, (_i, st, _w) in agent_views.items() if st == "paused"]
@@ -304,31 +325,64 @@ def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dic
     }
 
 
+def build_status_report(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
+    return _status_report_from_fold(run_dir, fold_run_state(run_dir, trust_extensions=trust_extensions))
+
+
 def llm_calls_summary(run_dir: Path, agents: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Compare recorded raw LLM JSONL lines in `llm_calls/` against eligible proxy `budget.charge` events."""
+    """Stream `llm_calls/*.jsonl`, validate JSON records, and compare distinct `(agent, call_id)` pairs against charges."""
     calls_dir = Path(run_dir) / "llm_calls"
-    per_agent: dict[str, dict[str, int]] = {}
-    recorded_by_agent: dict[str, int] = {}
+    per_agent: dict[str, dict[str, Any]] = {}
+    recorded_counts: dict[str, int] = {}
+    recorded_ids: dict[str, set[str]] = {}
     if calls_dir.is_dir():
         for jf in sorted(calls_dir.glob("*.jsonl")):
+            valid = 0
+            ids: set[str] = set()
             try:
-                cnt = sum(1 for ln in jf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+                with jf.open(encoding="utf-8", errors="replace") as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        valid += 1
+                        if cid := obj.get("call_id"):
+                            ids.add(str(cid))
             except OSError:
-                cnt = 0
-            recorded_by_agent[jf.stem] = cnt
-    all_names = sorted(set(agents) | set(recorded_by_agent))
+                pass
+            recorded_counts[jf.stem] = len(ids) if ids else valid
+            recorded_ids[jf.stem] = ids
+    all_names = sorted(set(agents) | set(recorded_counts))
     total_rec = total_chg = 0
+    all_complete = True
     for name in all_names:
-        rec = int(recorded_by_agent.get(name, 0))
-        chg = int((agents.get(name) or {}).get("llm_charged", 0))
-        per_agent[name] = {"recorded": rec, "charged": chg}
+        rec = int(recorded_counts.get(name, 0))
+        raw_a = agents.get(name) or {}
+        chg = int(raw_a.get("llm_charged", 0))
+        chg_ids = set(raw_a.get("llm_charge_ids") or ())
+        rec_ids = recorded_ids.get(name) or set()
+        if chg == 0:
+            is_complete = True
+        elif chg_ids and rec_ids:
+            is_complete = chg_ids.issubset(rec_ids)
+        else:
+            is_complete = rec >= chg
+        per_agent[name] = {"recorded": rec, "charged": chg, "complete": is_complete}
         total_rec += rec
         total_chg += chg
+        if not is_complete:
+            all_complete = False
     return {
         "dir_exists": calls_dir.is_dir(),
         "recorded": total_rec,
         "charged": total_chg,
-        "complete": total_rec >= total_chg,
+        "complete": all_complete,
         "per_agent": per_agent,
     }
 
@@ -343,9 +397,9 @@ def _trace_tool_counts(run_dir: Path) -> dict[str, int]:
         try:
             with jf.open(encoding="utf-8", errors="replace") as fh:
                 for line in fh:
-                    if '"tool_call"' in line:
+                    if '"tool"' in line or '"tool_call"' in line:
                         try:
-                            if json.loads(line).get("kind") == "tool_call":
+                            if json.loads(line).get("kind") in ("tool", "tool_call"):
                                 c += 1
                         except ValueError:
                             pass
@@ -355,27 +409,52 @@ def _trace_tool_counts(run_dir: Path) -> dict[str, int]:
     return counts
 
 
+def _team_snapshots(snap: Any) -> list[dict[str, Any]]:
+    if not isinstance(snap, dict):
+        return []
+    if isinstance(snap.get("teams"), dict):
+        return [v for v in snap["teams"].values() if isinstance(v, dict)]
+    return [snap]
+
+
 def inspect_run(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, Any]:
-    """Return a single JSON-safe research summary of a Swarmory run (outcomes, comms, board, git, traces, llm_calls)."""
+    """Return a single JSON-safe research summary of a Swarmory run (single event-log fold)."""
     run = Path(run_dir).resolve()
-    rep = build_status_report(run, trust_extensions=trust_extensions)
     f = fold_run_state(run, trust_extensions=trust_extensions)
+    rep = _status_report_from_fold(run, f)
     llm_info = llm_calls_summary(run, f["agents"])
     tool_counts = _trace_tool_counts(run)
 
     sections = f.get("sections") or {}
-    board_snap = sections.get("board") if isinstance(sections.get("board"), dict) else None
-    board_entries = (board_snap.get("entries") or []) if board_snap else []
-    board_topics = sorted((board_snap.get("latest") or {}).keys()) if board_snap else []
+    board_total = 0
+    board_topics_set: set[str] = set()
+    for bsnap in _team_snapshots(sections.get("board")):
+        if isinstance(bsnap.get("total"), int):
+            board_total += int(bsnap["total"])
+        else:
+            board_total += len(bsnap.get("entries") or ())
+        if isinstance(bsnap.get("latest"), dict):
+            board_topics_set.update(str(k) for k in bsnap["latest"].keys())
 
-    tb_snap = sections.get("task-board") if isinstance(sections.get("task-board"), dict) else None
-    tb_tasks = (tb_snap.get("tasks") or []) if tb_snap else []
-    task_counts = {
-        "total": len(tb_tasks),
-        "open": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "open"),
-        "claimed": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "claimed"),
-        "done": sum(1 for t in tb_tasks if isinstance(t, dict) and t.get("status") == "done"),
-    }
+    task_counts = {"total": 0, "open": 0, "claimed": 0, "done": 0}
+    for tbs in _team_snapshots(sections.get("task-board")):
+        if isinstance(cts := tbs.get("counts"), dict):
+            task_counts["total"] += int(cts.get("total", 0))
+            task_counts["open"] += int(cts.get("open", 0))
+            task_counts["claimed"] += int(cts.get("claimed", 0))
+            task_counts["done"] += int(cts.get("closed", cts.get("done", 0)))
+        else:
+            for item in tbs.get("issues") or tbs.get("tasks") or ():
+                if not isinstance(item, dict):
+                    continue
+                task_counts["total"] += 1
+                st_t = item.get("status")
+                if st_t == "open":
+                    task_counts["open"] += 1
+                elif st_t == "claimed":
+                    task_counts["claimed"] += 1
+                elif st_t in ("closed", "done"):
+                    task_counts["done"] += 1
 
     agents_out: dict[str, dict[str, Any]] = {}
     for name, a_rep in rep["agents"].items():
@@ -415,7 +494,7 @@ def inspect_run(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, A
             "broadcasts": f["broadcasts"],
             "active_speakers": f["active_speakers"],
         },
-        "board": {"entries": len(board_entries), "topics": board_topics},
+        "board": {"entries": board_total, "topics": sorted(board_topics_set)},
         "tasks": task_counts,
         "git": rep["git_summary"],
         "scores": rep["scores"],

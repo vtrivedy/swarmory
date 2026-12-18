@@ -336,6 +336,41 @@ class EventLog:
         next_cursor = max(after, page[-1].seq) if page else after
         return page, next_cursor, len(rows) > limit
 
+    def query_topics_tail(
+        self,
+        topics: tuple[str, ...],
+        *,
+        limit: int = 50,
+        kind: str | None = None,
+        before: int | None = None,
+    ) -> tuple[list[Event], int, bool]:
+        """Return newest `(events, head_cursor, has_older)` in ascending seq order across `topics`."""
+        if not topics or limit <= 0:
+            return [], 0, False
+        ecols = ",".join(f"e.{col}" for col in _COLS.split(","))
+        placeholders = ",".join("?" for _ in topics)
+        where = [f"t.topic IN ({placeholders})"]
+        params: list[Any] = [*topics]
+        if kind:
+            where.append("e.kind = ?")
+            params.append(kind)
+        if before is not None:
+            where.append("t.event_seq < ?")
+            params.append(int(before))
+        sql = (
+            f"SELECT DISTINCT {ecols} "
+            f"FROM event_topics t JOIN events e ON e.seq = t.event_seq "
+            f"WHERE {' AND '.join(where)} "
+            f"ORDER BY e.seq DESC LIMIT ?"
+        )
+        params.append(int(limit) + 1)
+        with self.lock:
+            rows = self.conn.execute(sql, tuple(params)).fetchall()
+        has_older = len(rows) > limit
+        page = [_row_to_event(r) for r in reversed(rows[:limit])]
+        head_cursor = page[-1].seq if page else 0
+        return page, head_cursor, has_older
+
     def iter_events(self, after: int = 0, limit: int | None = None, *, kinds: tuple[str, ...] = ()) -> list[Event]:
         sql = f"SELECT {_COLS} FROM events WHERE seq > ?"
         params: tuple[Any, ...] = (int(after),)

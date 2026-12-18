@@ -773,8 +773,14 @@ def _exportable_design_dict(cfg: dict[str, Any], *, rewritten_exts: list[dict[st
             out[k] = cfg[k]
     if "delivery" not in out and "midturn_inbox" in cfg:
         out["midturn_inbox"] = bool(cfg["midturn_inbox"])
-    if (cfg.get("sandbox") or {}).get("shared_workdir"):
-        out["sandbox"] = {"shared_workdir": True}
+    sb_out: dict[str, Any] = {}
+    raw_sb = cfg.get("sandbox") or {}
+    if raw_sb.get("shared_workdir"):
+        sb_out["shared_workdir"] = True
+    if raw_sb.get("env"):
+        sb_out["env"] = dict(raw_sb["env"])
+    if sb_out:
+        out["sandbox"] = sb_out
     return out
 
 
@@ -791,12 +797,11 @@ def _collect_container_credentials(
 
     src = os.environ if env is None else env
     out: dict[str, str] = {}
-    if upstream_proxy and (ukey := (src.get("SWARMORY_UPSTREAM_PROXY_KEY") or "").strip()):
-        out["SWARMORY_UPSTREAM_PROXY_KEY"] = ukey
     if lim := (src.get("SWARMORY_MAX_OAUTH_AGENTS") or "").strip():
         out["SWARMORY_MAX_OAUTH_AGENTS"] = lim
 
     seen_providers: set[str] = set()
+    uses_openai = False
     for hname in harnesses:
         if not hname or hname == "mock":
             continue
@@ -807,6 +812,12 @@ def _collect_container_credentials(
         route = next((r for r in ROUTES if r.name == prov), None)
         if route is None:
             continue
+        if route.name == "openai":
+            uses_openai = True
+            if upstream_proxy:
+                continue
+        if route.upstream_env and (u_url := (src.get(route.upstream_env) or "").strip()):
+            out[route.upstream_env] = u_url
         if subscription and route.login_var and hname in OAUTH_HARNESSES:
             if route.login_var == "CODEX_AUTH_JSON":
                 codex_json, _ = resolve_codex_auth(src, allow_default_home=(env is None), require_tokens=True)
@@ -819,7 +830,12 @@ def _collect_container_credentials(
                 if val := (src.get(k) or "").strip():
                     out[k] = val
                     break
+    if upstream_proxy and uses_openai and (ukey := (src.get("SWARMORY_UPSTREAM_PROXY_KEY") or "").strip()):
+        out["SWARMORY_UPSTREAM_PROXY_KEY"] = ukey
     return out
+
+
+_EXPORT_ALLOWLIST = ("events.sqlite", "events.sqlite-wal", "events.sqlite-shm", "config.json", "instruction.md", "traces", "llm_calls", "store.git", "ext", "task")
 
 
 async def run_single_container_swarm(
@@ -839,7 +855,8 @@ async def run_single_container_swarm(
 ) -> dict[str, Any]:
     """Run Coordinator + Proxy + all agent workers inside ONE Harbor/Modal container and export artifacts back."""
     from harbor.environments.base import NetworkMode, NetworkPolicy
-    from swarmory.run import RunOptions, _bundle_local_extensions
+    from swarmory.config import has_git
+    from swarmory.run import RunOptions, _bundle_local_extensions, _copy_seed_tree
     from swarmory.verifier import has_harbor_verifier
 
     run_id = str(cfg.get("run_id") or run_dir.name)
@@ -880,11 +897,14 @@ async def run_single_container_swarm(
         await env.exec(f"chmod -R a+rX {shlex.quote(CODE_DIR)}", user="root", timeout_sec=30)
 
         workdir = await _resolve_container_workdir(env, env_dir, task_workdir)
+        git_on = has_git(cfg)
+        shared_wd = bool(sb_cfg.get("shared_workdir"))
         with tempfile.TemporaryDirectory(prefix="sw-single-in-") as in_td:
             tdir = Path(in_td)
             tdir.chmod(0o755)
             rewritten = _bundle_local_extensions(tdir, list(cfg.get("extension") or ()), ext_base_dir, strict=True)
-            if task_dir is not None and has_harbor_verifier(task_dir):
+            has_verify_ext = any(isinstance(e, dict) and e.get("use") == "verify" for e in rewritten)
+            if has_verify_ext and task_dir is not None and has_harbor_verifier(task_dir):
                 vt_dst = tdir / "verify_task"
                 vt_dst.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(task_dir / "task.toml", vt_dst / "task.toml")
@@ -894,10 +914,12 @@ async def run_single_container_swarm(
                     ({**e, "task_dir": f"{remote_task}/verify_task"} if isinstance(e, dict) and e.get("use") == "verify" else e)
                     for e in rewritten
                 ]
-            if seed_path is not None and Path(seed_path).is_dir():
-                shutil.copytree(seed_path, tdir / "seed")
-                launch_path: str | None = f"{remote_task}/seed"
-            elif task_dir is not None:
+            if shared_wd and task_dir is not None:
+                launch_path: str | None = workdir
+            elif seed_path is not None and Path(seed_path).is_dir() and (git_on or shared_wd):
+                await asyncio.to_thread(_copy_seed_tree, Path(seed_path), tdir / "seed")
+                launch_path = f"{remote_task}/seed"
+            elif task_dir is not None and git_on:
                 launch_path = workdir
             else:
                 launch_path = None
@@ -929,22 +951,41 @@ async def run_single_container_swarm(
             f"rc=0; python3 -m swarmory.run {shlex.quote(run_id)} < {shlex.quote(remote_task + '/launch.json')} "
             f"> {shlex.quote(log_remote)} 2>&1 || rc=$?; cat {shlex.quote(log_remote)}; exit \"$rc\""
         )
-        res = await env.exec(
-            cmd,
-            env={
-                **cred_env,
-                "PYTHONPATH": CODE_DIR,
-                "PYTHONUNBUFFERED": "1",
-                "SWARMORY_IN_CONTAINER": "1",
-            },
-            timeout_sec=int(seconds) + 180,
-        )
+        timed_out = False
+        exec_rc = 0
+        combined_log = ""
+        try:
+            res = await env.exec(
+                cmd,
+                env={
+                    **cred_env,
+                    "PYTHONPATH": CODE_DIR,
+                    "PYTHONUNBUFFERED": "1",
+                    "SWARMORY_IN_CONTAINER": "1",
+                },
+                timeout_sec=int(seconds) + 180,
+            )
+            exec_rc = int(res.return_code)
+            combined_log = "".join(p for p in (res.stdout, res.stderr) if p)
+        except asyncio.TimeoutError:
+            timed_out = True
+            exec_rc = 124
+            with contextlib.suppress(Exception):
+                lr = await env.exec(f"cat {shlex.quote(log_remote)} 2>/dev/null || true", timeout_sec=30)
+                combined_log = "".join(p for p in (lr.stdout, lr.stderr) if p)
+        if combined_log:
+            (run_dir / "container.log").write_text(combined_log, encoding="utf-8")
+
         remote_run = f"{remote_out}/{run_id}"
         remote_tar = f"/tmp/swarmory-export-{run_id}.tar.gz"
-        tar_res = await env.exec(
-            f"test -d {shlex.quote(remote_run)} && tar -czf {shlex.quote(remote_tar)} -C {shlex.quote(remote_run)} .",
-            timeout_sec=120,
+        allow_list_sh = " ".join(shlex.quote(name) for name in _EXPORT_ALLOWLIST)
+        tar_cmd = (
+            f"cd {shlex.quote(remote_run)} && items=''; "
+            f"for p in {allow_list_sh}; do [ -e \"$p\" ] && items=\"$items $p\"; done; "
+            f"[ -n \"$items\" ] && tar -czf {shlex.quote(remote_tar)} $items"
         )
+        tar_res = await env.exec(tar_cmd, timeout_sec=120)
+        exported_ok = False
         if tar_res.return_code == 0:
             with tempfile.TemporaryDirectory(prefix="sw-single-exp-") as exp_td:
                 local_tar = Path(exp_td) / "out.tar.gz"
@@ -956,9 +997,17 @@ async def run_single_container_swarm(
                         and not Path(rel).is_absolute() and ".." not in Path(rel).parts
                     ]
                     tf.extractall(run_dir, members=members, filter="data")
-        if res.stdout:
-            (run_dir / "container.log").write_text(res.stdout, encoding="utf-8")
-        return {"run_id": run_id, "exit_code": int(res.return_code), "containers": 1, "sandbox_kind": sandbox_kind}
+            exported_ok = (run_dir / "events.sqlite").is_file() or bool(env_factory is not None)
+        if not exported_ok and exec_rc == 0:
+            exec_rc = 1
+        return {
+            "run_id": run_id,
+            "exit_code": exec_rc,
+            "timed_out": timed_out,
+            "exported": exported_ok,
+            "containers": 1,
+            "sandbox_kind": sandbox_kind,
+        }
     finally:
         await _delete_environment(env, trial_dir)
         shutil.rmtree(work_root, ignore_errors=True)

@@ -16,7 +16,7 @@ from swarmory.run import RunOptions, new_run_id
 from swarmory.client import AgentClient, Refused, build_op_payload, post_op, read_live_meta, resolve_op_target
 from swarmory.reader import (
     build_status_report, coordinator_present, has_event_source, has_local_events,
-    inspect_run, iter_sqlite_events, load_run_config, read_event_topics,
+    inspect_run, iter_sqlite_events, load_run_config, read_event_topics, read_terminal_state,
 )
 from swarmory.mcp_events import Feed, FILTERS, integer
 from swarmory.mcp_stdio import MCPServer, ToolFailure
@@ -182,9 +182,15 @@ class SwarmoryMCPServer(MCPServer):
             url, token = resolve_op_target(run=a.pop("run"))
             return post_op(url, token, build_op_payload(action, **a))
         if name == "swarmory_diff":
+            from swarmory.config import has_git
             branch = str(a.get("branch") or "main")
-            run_p = Path(a["run"])
+            run_p = Path(a["run"]).expanduser().resolve()
+            if not run_p.is_dir() or not has_event_source(run_p):
+                raise FileNotFoundError(f"run directory not found or missing event log: {run_p}")
             if not (run_p / "store.git").is_dir():
+                cfg = load_run_config(run_p)
+                if has_git(cfg):
+                    raise FileNotFoundError(f"missing store.git in git-enabled run {run_p}")
                 return {"branch": branch, "has_git": False, "diff": "", "truncated": False}
             txt = git_diff_run(run_p, branch=branch, stat=bool(a.get("stat", True)))
             return {"branch": branch, "has_git": True, "diff": txt[:131072], "truncated": len(txt) > 131072}
@@ -278,23 +284,25 @@ class SwarmoryMCPServer(MCPServer):
         deadline = time.monotonic() + timeout
         last_st: dict[str, Any] = {}
         while True:
+            remaining = max(0.0, deadline - time.monotonic())
             live = read_live_meta(folder)
             st: dict[str, Any] | None = None
             if (base := str(live.get("server_url") or "").strip()) and (tok := str(live.get("view_token") or live.get("op_token") or "").strip()):
+                req_timeout = min(2.0, max(0.15, remaining)) if timeout > 0 else 0.15
                 try:
-                    st = AgentClient(base, tok, "mcp", timeout=2.0, max_retries=1).status()
+                    st = AgentClient(base, tok, "mcp", timeout=req_timeout, max_retries=0).status()
                 except (ConnectionError, OSError, Refused):
                     st = None
             if st is None:
                 if has_local_events(folder):
-                    rep = build_status_report(folder)
+                    term = read_terminal_state(folder)
                     st = {
-                        "run_id": rep["run_id"],
-                        "ended": rep["ended"],
-                        "end_reason": rep.get("end_reason"),
+                        "run_id": folder.name,
+                        "ended": term["ended"],
+                        "end_reason": term["end_reason"],
                         "idle": False,
-                        "idle_reasons": ["ended" if rep["ended"] else "offline"],
-                        "last_seq": rep.get("last_seq", 0),
+                        "idle_reasons": ["ended" if term["ended"] else "offline"],
+                        "last_seq": term["last_seq"],
                     }
                 else:
                     st = {"ended": False, "idle": False, "idle_reasons": ["not_started"], "last_seq": 0}

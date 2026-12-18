@@ -17,6 +17,7 @@ from swarmory.core import Runtime
 from swarmory.extensions.board import BoardExtension
 from swarmory.extensions.git import Git
 from swarmory.extensions.message_board import MessageBoard
+from swarmory.extensions.task_board import TaskBoard
 from swarmory.extensions.verify import VerifyExtension
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.mcp import SwarmoryMCPServer
@@ -39,16 +40,27 @@ def test_inspect_run_json_safe_llm_completeness_and_no_git_diff(tmp_path: Path, 
             {"name": "bob", "team": "default", "harness": "codex", "model": "gpt-6.1-terra"},
         ],
     }
-    with closing(Runtime(run_dir, cfg, _secrets(), extensions=[MessageBoard(allow_dms=True), BoardExtension()])) as rt:
+    with closing(Runtime(run_dir, cfg, _secrets(), extensions=[MessageBoard(allow_dms=True), BoardExtension(), TaskBoard()])) as rt:
         rt.act("alice", json.dumps({"action": "message-board.send", "key": "m1", "body": {"text": "hello team"}}).encode())
         rt.act("bob", json.dumps({"action": "board.publish", "key": "b1", "body": {"topic": "bench", "summary": "ok", "metrics": "ms=12"}}).encode())
+        t1 = rt.act("alice", json.dumps({"action": "task-board.open", "key": "t1", "body": {"title": "fix bug"}}).encode())
+        tid = t1.meta["result"]["id"]
+        rt.act("bob", json.dumps({"action": "task-board.claim", "key": "tc1", "body": {"id": tid}}).encode())
+        rt.act("bob", json.dumps({"action": "task-board.close", "key": "tcl1", "body": {"id": tid, "note": "done"}}).encode())
         rt.internal_charge({"agent": "alice", "call_id": "c1", "usd": 0.12, "tokens": 500})
         rt.internal_charge({"agent": "bob", "call_id": "c2", "usd": 0.08, "tokens": 400})
         rt.end("idle")
 
-    # Write 1 recorded call for alice and 1 for bob -> complete=True.
+    # Write real harness trace ("kind": "tool") and 1 recorded call for alice + 1 for bob.
+    (run_dir / "traces").mkdir(parents=True)
+    (run_dir / "traces" / "alice.jsonl").write_text('{"kind":"tool","name":"bash"}\n{"kind":"text","text":"hi"}\n', encoding="utf-8")
     (run_dir / "llm_calls").mkdir(parents=True)
-    (run_dir / "llm_calls" / "alice.jsonl").write_text('{"call_id":"c1"}\n', encoding="utf-8")
+    (run_dir / "llm_calls" / "alice.jsonl").write_text('{"call_id":"c1"}\n{"call_id":"c1-extra"}\n', encoding="utf-8")
+    # Missing bob's c2 must mark complete=False even though total recorded (2) >= total charged (2)!
+    ins_missing = inspect_run(run_dir)
+    assert ins_missing["llm_calls"]["complete"] is False
+    assert ins_missing["llm_calls"]["per_agent"]["bob"]["complete"] is False
+
     (run_dir / "llm_calls" / "bob.jsonl").write_text('{"call_id":"c2"}\n', encoding="utf-8")
 
     # fold_run_state must be JSON-serializable (no Python set in active_speakers).
@@ -64,8 +76,8 @@ def test_inspect_run_json_safe_llm_completeness_and_no_git_diff(tmp_path: Path, 
     assert ins["messages"]["active_speakers"] == ["alice"]
     assert ins["board"]["entries"] == 1
     assert ins["board"]["topics"] == ["bench"]
-    assert ins["llm_calls"]["recorded"] == 2
-    assert ins["llm_calls"]["charged"] == 2
+    assert ins["tasks"] == {"total": 1, "open": 0, "claimed": 0, "done": 1}
+    assert ins["agents"]["alice"]["tool_calls"] == 1
     assert ins["llm_calls"]["complete"] is True
     assert ins["agents"]["alice"]["messages_sent"] == 1
 
@@ -74,13 +86,17 @@ def test_inspect_run_json_safe_llm_completeness_and_no_git_diff(tmp_path: Path, 
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["llm_calls"]["complete"] is True
 
-    # CLI `swarmory diff` & MCP `swarmory_diff` on a no-Git run exit cleanly without FileNotFoundError.
+    # CLI `swarmory diff` & MCP `swarmory_diff` on a valid no-Git run exit cleanly; invalid path errors.
     assert cli_main(["diff", str(run_dir)]) == 0
     assert "no git repository" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli_main(["diff", str(tmp_path / "does-not-exist")])
     srv = SwarmoryMCPServer()
     try:
         diff_res = srv.call_tool("swarmory_diff", {"run": str(run_dir)})
         assert diff_res["has_git"] is False and diff_res["diff"] == ""
+        with pytest.raises(FileNotFoundError):
+            srv.call_tool("swarmory_diff", {"run": str(tmp_path / "does-not-exist")})
     finally:
         srv.shutdown()
 
@@ -116,11 +132,22 @@ async def test_verify_local_in_container_avoids_docker_in_docker(tmp_path: Path,
     blob_sha = (raw_blob.decode() if isinstance(raw_blob, bytes) else str(raw_blob)).strip()
     c_win = commit_tree(git_ext.store_path, build_tree(git_ext.store_path, {"answer.txt": ("100644", blob_sha, 7)}), [seed_sha], "solve")
 
-    monkeypatch.delenv("SWARMORY_IN_CONTAINER", raising=False)  # Use temp VERIFIER_LOG_DIR on host test.
-    res = await verify_commit(task_dir, git_ext.store_path, c_win, env_kind="local")
+    # Without SWARMORY_IN_CONTAINER=1 (and without allow_host_local=True), local verification is refused.
+    monkeypatch.delenv("SWARMORY_IN_CONTAINER", raising=False)
+    refused = await verify_commit(task_dir, git_ext.store_path, c_win, env_kind="local")
+    assert refused.ok is False and refused.error is not None and "SWARMORY_IN_CONTAINER" in refused.error
+
+    # With allow_host_local=True, runs with allowlisted env (no host secrets) and reads reward.txt strictly.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret-must-not-leak")
+    res = await verify_commit(task_dir, git_ext.store_path, c_win, env_kind="local", allow_host_local=True)
     assert res.error is None
     assert res.ok is True
     assert res.reward == pytest.approx(1.0)
+
+    # Missing reward file on exit 0 must NOT fabricate reward=1.0!
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    no_rew = await verify_commit(task_dir, git_ext.store_path, c_win, env_kind="local", allow_host_local=True)
+    assert no_rew.ok is False and no_rew.reward is None and no_rew.error is not None
 
 
 @pytest.mark.asyncio

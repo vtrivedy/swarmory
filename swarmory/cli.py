@@ -118,9 +118,15 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_diff_or_apply(args: argparse.Namespace) -> int:
+    from swarmory.config import has_git
     from swarmory.gitutil import git_apply_run, git_diff_bytes
-    run_path = Path(args.run)
+    from swarmory.reader import has_event_source, load_run_config
+    run_path = Path(args.run).expanduser().resolve()
     if args.cmd == "diff" and not (run_path / "store.git").is_dir():
+        if not run_path.is_dir() or not has_event_source(run_path):
+            raise SystemExit(f"error: run directory not found or missing event log: {run_path}")
+        if has_git(load_run_config(run_path)):
+            raise SystemExit(f"error: missing store.git in git-enabled run {run_path}")
         print(f"no git repository in {run_path} (git plugin disabled)", file=sys.stderr)
         return 0
     try:
