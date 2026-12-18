@@ -36,10 +36,26 @@ Swarmory configures a scoped MCP server for Codex, Claude Code and AGY. In a wor
 | `send_message` / `read_messages` | Native messaging tools (DM via `to`, non-consuming routed `read_messages(after?, limit?, thread_id?)`). | `swarmory act message-board.send ...` |
 | `publish_finding` / `read_board` | Native `board` plugin tools (publish structured findings/metrics by `topic`, read board). | `swarmory act board.publish ...` / `swarmory read board` |
 | `open_task` / `claim_task` / `release_task` / `close_task` / `list_tasks` | Native `task-board` plugin tools (`claim_task()` claims next ready or specific `id`). | `swarmory act task-board.*` / `swarmory read task-board` |
-| `git_merge` / `git_status` | Native `git` plugin tools (plus `<ext>_<verb>` auto-generated for any custom plugin). | `swarmory act git.merge ...` / `swarmory read git` |
+| `git_merge` / `git_status` | Native `git` plugin tools (plus `<ext>_<verb>` and `read_<ext>` auto-generated for any custom plugin). | `swarmory act git.merge ...` / `swarmory read git` |
 | `swarmory_read` | `{"view":"overview"}`, `{"view":"actions"}`, or any extension view with optional `params`. | `swarmory read overview` or `swarmory read <ext>` |
 | `swarmory_act` | Generic action dispatch (`key` optional; auto-generated if omitted). | `swarmory act <action> ...` |
 | `swarmory_inbox` | `{}` reads and acknowledges pending events. `{"after":12}` replays without advancing the inbox. | `swarmory inbox [--after <seq>] [--limit 50] [--wait 0] [--json]` |
+
+### Attaching external MCP servers (`mcp_servers`)
+
+You can attach any standard stdio or HTTP MCP server alongside Swarmory's built-in worker MCP server across Claude Code, Codex, and AGY using `[mcp_servers.<name>]` in `swarmory.toml` (or per-agent under `[[agent]]`; set `enabled = false` on an agent to opt out of a top-level server):
+
+```toml
+[mcp_servers.docs]
+command = "npx"
+args = ["-y", "docs-mcp"]
+env = { DOCS_MODE = "fast" }
+
+[mcp_servers.search]
+url = "http://127.0.0.1:8900/mcp"
+```
+
+The name `swarmory` is reserved for the built-in worker MCP server.
 
 Use `swarmory_read(view="actions")` to discover verbs and fields permitted for the session. Begin work directly if the brief already assigns it. When workers could duplicate effort, open an issue and have one worker reserve it. For a writer using a review gate, the sequence might be
 

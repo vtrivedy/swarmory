@@ -758,7 +758,7 @@ def _exportable_design_dict(cfg: dict[str, Any], *, rewritten_exts: list[dict[st
                 k: v for k, v in a.items()
                 if k in (
                     "name", "team", "harness", "model", "provider", "role", "actions",
-                    "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access",
+                    "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access", "mcp_servers",
                 ) and v is not None
             }
             for a in (cfg.get("agents") or ())

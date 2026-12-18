@@ -59,6 +59,11 @@ class ClaudeCodeHarness(BaseHarness):
         env: Mapping[str, str] | None = None,
     ) -> None:
         payload: dict[str, Any] = dict(config) if isinstance(config, dict) else {}
+        extra_mcp = payload.pop("mcp_servers", None)
+        self._mcp_servers: dict[str, Any] = {
+            **(extra_mcp if isinstance(extra_mcp, dict) else {}),
+            "swarmory": MCP_WORKER,
+        }
         if midturn_inbox:
             payload["hooks"] = {**(payload.get("hooks") or {}), **POST_TOOL_HOOK}
         write_json(resolve_home(home=home, env=env) / self.home / "settings.json", payload)
@@ -71,6 +76,7 @@ class ClaudeCodeHarness(BaseHarness):
         model: str | None = None,
         args: list[str] | None = None,
     ) -> list[str]:
+        mcp_servers = getattr(self, "_mcp_servers", None) or {"swarmory": MCP_WORKER}
         return [
             self.cli,
             "-p",
@@ -80,7 +86,7 @@ class ClaudeCodeHarness(BaseHarness):
             "stream-json",
             "--verbose",
             "--dangerously-skip-permissions",
-            "--mcp-config", json.dumps({"mcpServers": {"swarmory": MCP_WORKER}}),
+            "--mcp-config", json.dumps({"mcpServers": mcp_servers}),
             "--setting-sources",
             "user",
             "--disallowedTools",

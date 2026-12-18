@@ -96,6 +96,12 @@ def build_agent_env(
     reset_to: str | None = None,
     fresh_session: bool = False,
 ) -> dict[str, str]:
+    raw_setup = dict(agent["setup"]) if isinstance(agent.get("setup"), dict) else (agent.get("setup") if agent.get("setup") is not None else None)
+    if agent.get("mcp_servers"):
+        base_setup = dict(raw_setup) if isinstance(raw_setup, dict) else {}
+        base_mcp = dict(base_setup.get("mcp_servers")) if isinstance(base_setup.get("mcp_servers"), dict) else {}
+        base_setup["mcp_servers"] = {**base_mcp, **agent["mcp_servers"]}
+        raw_setup = base_setup
     env: dict[str, str] = {
         "SWARMORY_SERVER_URL": server_url, "SWARMORY_PROXY_URL": proxy_url,
         "SWARMORY_TOKEN": agent_token, "SWARMORY_PROXY_TOKEN": proxy_token,
@@ -106,7 +112,7 @@ def build_agent_env(
         "SWARMORY_GUIDE": f"{server_url}/guide",
         "SWARMORY_ARGS": json.dumps(agent.get("args") or {}),
         "SWARMORY_RESUME": "0" if agent.get("resume") is False else "1",
-        "SWARMORY_SETUP": json.dumps(agent.get("setup")) if agent.get("setup") is not None else "",
+        "SWARMORY_SETUP": json.dumps(raw_setup) if raw_setup is not None else "",
         "SWARMORY_DEADLINE": str(round(deadline, 1)),
         "SWARMORY_MIDTURN_INBOX": "1" if cfg.get("midturn_inbox") else "0",
     }

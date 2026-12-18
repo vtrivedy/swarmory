@@ -19,7 +19,7 @@ Use Swarmory to coordinate agents around a goal, a roster, optional shared work 
 
 ## Interacting as an agent
 
-**Inside a run**, workers receive native MCP tools auto-generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins) alongside the generic `swarmory_read`, `swarmory_act` (`key` optional), and `swarmory_inbox` tools. Shell equivalents are `swarmory read`, `swarmory act`, and `swarmory inbox`.
+**Inside a run**, workers receive native MCP tools auto-generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins) alongside the generic `swarmory_read`, `swarmory_act` (`key` optional), and `swarmory_inbox` tools. External standard MCP servers can be attached run-wide or per-agent via `[mcp_servers.<name>]` (`command`/`args`/`env` or `url`/`headers`). Shell equivalents are `swarmory read`, `swarmory act`, and `swarmory inbox`.
 
 Use `claim_task()` (or `task-board.claim_next`) when workers compete for ready work. End the turn when waiting on a peer. Push to the personal ref, request review of the full SHA when needed, and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`.
 

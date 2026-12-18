@@ -102,10 +102,98 @@ def parse_field(val: Any, spec: tuple[Any, ...], agents: set[str], max_str_bytes
     raise Refusal("bad_schema", f"invalid {tag} field")
 
 
+def is_json_schema_action(schema: Any) -> bool:
+    """Return True when an action schema is a standard JSON Schema object (`type: 'object'`, `properties`)."""
+    return isinstance(schema, dict) and schema.get("type") == "object" and isinstance(schema.get("properties"), dict)
+
+
+def parse_json_schema_field(val: Any, prop: dict[str, Any], agents: set[str], max_str_bytes: int) -> Any:
+    """Validate one action body field against a standard JSON Schema property dict."""
+    if not isinstance(prop, dict):
+        raise Refusal("bad_schema", "invalid property schema")
+    raw_type = prop.get("type")
+    types = [raw_type] if isinstance(raw_type, str) else (list(raw_type) if isinstance(raw_type, list) else None)
+    if val is None:
+        if types is None or "null" in types:
+            return None
+        raise Refusal("bad_schema", "field may not be null")
+
+    if "enum" in prop and val not in prop["enum"]:
+        raise Refusal("bad_schema", "invalid enum field")
+
+    if types is not None:
+        allowed = [t for t in types if t != "null"]
+        matched = False
+        for t in allowed:
+            if t == "string" and type(val) is str:
+                matched = True
+            elif t == "integer" and type(val) is int:
+                matched = True
+            elif t == "number" and type(val) in (int, float) and math.isfinite(val):
+                matched = True
+            elif t == "boolean" and type(val) is bool:
+                matched = True
+            elif t == "array" and type(val) is list:
+                matched = True
+            elif t == "object" and type(val) is dict:
+                matched = True
+        if not matched:
+            raise Refusal("bad_schema", f"invalid {'/'.join(allowed) or 'value'} field")
+
+    if type(val) is str:
+        if "\x00" in val:
+            raise Refusal("bad_schema", "invalid str field")
+        max_len = min(int(prop["maxLength"]), max_str_bytes) if "maxLength" in prop else max_str_bytes
+        if len(val.encode()) > max_len:
+            raise Refusal("bad_schema", "str field exceeds maxLength")
+        if "minLength" in prop and len(val) < int(prop["minLength"]):
+            raise Refusal("bad_schema", "str field shorter than minLength")
+        if prop.get("x-swarmory-agent") and val not in agents:
+            raise Refusal("bad_schema", "invalid agent field")
+        return val
+
+    if type(val) in (int, float):
+        if not math.isfinite(val):
+            raise Refusal("bad_schema", "invalid numeric field")
+        if "minimum" in prop and float(val) < float(prop["minimum"]):
+            raise Refusal("bad_schema", "numeric field below minimum")
+        if "maximum" in prop and float(val) > float(prop["maximum"]):
+            raise Refusal("bad_schema", "numeric field above maximum")
+        return float(val) if (types == ["number"] or (types and "number" in types and "integer" not in types)) else val
+
+    if type(val) is list:
+        max_items = min(int(prop["maxItems"]), MAX_LIST_LEN) if "maxItems" in prop else MAX_LIST_LEN
+        if len(val) > max_items:
+            raise Refusal("bad_schema", "array exceeds maxItems")
+        item_schema = prop.get("items")
+        if isinstance(item_schema, dict):
+            return [parse_json_schema_field(x, item_schema, agents, max_str_bytes) for x in val]
+        return list(val)
+
+    if type(val) is dict:
+        if len(json.dumps(val, separators=(",", ":")).encode()) > max_str_bytes:
+            raise Refusal("bad_schema", "object field exceeds size cap")
+        sub_props = prop.get("properties")
+        if isinstance(sub_props, dict):
+            allow_extra = bool(prop.get("additionalProperties", False))
+            if not allow_extra and (set(val) - set(sub_props)):
+                raise Refusal("bad_schema", "unknown nested object field")
+            req_sub = [k for k in (prop.get("required") or ()) if k not in val]
+            if req_sub:
+                raise Refusal("bad_schema", f"missing nested field {req_sub[0]}")
+            out_obj: dict[str, Any] = {}
+            for k, v in val.items():
+                out_obj[k] = parse_json_schema_field(v, sub_props[k], agents, max_str_bytes) if k in sub_props else v
+            return out_obj
+        return dict(val)
+
+    return val
+
+
 def parse_act(
     raw: bytes,
     team: str,
-    actions: dict[str, dict[str, tuple[Any, ...]]],
+    actions: dict[str, dict[str, Any]],
     agents: set[str],
     audiences: set[str],
     max_act_bytes: int,
@@ -149,17 +237,36 @@ def parse_act(
             raise Refusal("bad_schema", "meta.result is reserved for the coordinator")
 
     schema = actions[action]
-    if type(body) is not dict or (set(body) & RESERVED_FIELDS) or (set(body) - set(schema)):
-        raise Refusal("bad_schema", "unknown or reserved body field")
+    if is_json_schema_action(schema):
+        props = schema["properties"]
+        allow_extra = bool(schema.get("additionalProperties", False))
+        if type(body) is not dict or (set(body) & RESERVED_FIELDS) or (not allow_extra and (set(body) - set(props))):
+            raise Refusal("bad_schema", "unknown or reserved body field")
+        missing = [k for k in (schema.get("required") or ()) if k not in body]
+        if missing:
+            raise Refusal("bad_schema", f"missing field {missing[0]}")
+        parsed_body: dict[str, Any] = {}
+        for k, prop in props.items():
+            if k in body:
+                parsed_body[k] = parse_json_schema_field(body[k], prop, agents, max_str_bytes)
+            elif isinstance(prop, dict) and "default" in prop:
+                parsed_body[k] = prop["default"]
+        if allow_extra:
+            for k, v in body.items():
+                if k not in props:
+                    parsed_body[k] = v
+    else:
+        if type(body) is not dict or (set(body) & RESERVED_FIELDS) or (set(body) - set(schema)):
+            raise Refusal("bad_schema", "unknown or reserved body field")
 
-    missing = [k for k, sp in schema.items() if k not in body and sp[0] != "opt"]
-    if missing:
-        raise Refusal("bad_schema", f"missing field {missing[0]}")
+        missing = [k for k, sp in schema.items() if k not in body and sp[0] != "opt"]
+        if missing:
+            raise Refusal("bad_schema", f"missing field {missing[0]}")
 
-    parsed_body = {
-        k: (parse_field(body[k], sp, agents, max_str_bytes) if k in body else None)
-        for k, sp in schema.items()
-    }
+        parsed_body = {
+            k: (parse_field(body[k], sp, agents, max_str_bytes) if k in body else None)
+            for k, sp in schema.items()
+        }
     return {
         "action": action,
         "kind": f"a.{action}",

@@ -685,8 +685,11 @@ class Runtime:
                 if type(raw) is not dict or not raw.get("name") or raw.get("count", 1) != 1:
                     raise Refusal("bad_schema", "add requires one named agent")
                 teams = self.config.get("teams") or [{"name": t} for t in self.teams]
+                add_spec: dict[str, Any] = {"agent": [raw], "team": teams}
+                if self.config.get("mcp_servers"):
+                    add_spec["mcp_servers"] = self.config["mcp_servers"]
                 try:
-                    [agent] = expand_agents({"agent": [raw], "team": teams})
+                    [agent] = expand_agents(add_spec)
                     if not previous:
                         if agent["name"].lower() in {n.lower() for n in self.agents}:
                             raise ValueError("add requires a unique agent name")

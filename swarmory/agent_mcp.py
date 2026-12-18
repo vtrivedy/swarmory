@@ -60,8 +60,24 @@ def _spec_to_json_schema(spec: Any) -> tuple[dict[str, Any], bool]:
     return {"type": "string"}, True
 
 
+def _is_json_schema_action(fields: dict[str, Any]) -> bool:
+    return fields.get("type") == "object" and isinstance(fields.get("properties"), dict)
+
+
 def _schema_for_action(verb: str, fields: dict[str, Any]) -> dict[str, Any]:
-    props: dict[str, Any] = {}
+    if _is_json_schema_action(fields):
+        props = {k: dict(v) if isinstance(v, dict) else v for k, v in fields["properties"].items()}
+        if "key" not in props:
+            props["key"] = {"type": "string", "description": "Optional idempotency key."}
+        schema: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": bool(fields.get("additionalProperties", False)),
+            "properties": props,
+        }
+        if fields.get("required"):
+            schema["required"] = list(fields["required"])
+        return schema
+    props = {}
     required: list[str] = []
     for fname, spec in fields.items():
         prop, req = _spec_to_json_schema(spec)
@@ -70,7 +86,7 @@ def _schema_for_action(verb: str, fields: dict[str, Any]) -> dict[str, Any]:
             required.append(fname)
     if "key" not in props:
         props["key"] = {"type": "string", "description": "Optional idempotency key."}
-    schema: dict[str, Any] = {"type": "object", "additionalProperties": False, "properties": props}
+    schema = {"type": "object", "additionalProperties": False, "properties": props}
     if required:
         schema["required"] = required
     return schema
@@ -180,10 +196,12 @@ class AgentMCPServer(MCPServer):
             if not tool_name or tool_name in seen:
                 continue
             seen.add(tool_name)
-            direct_map[tool_name] = (verb, "key" in fields)
+            body_has_key = ("key" in fields["properties"]) if _is_json_schema_action(fields) else ("key" in fields)
+            direct_map[tool_name] = (verb, body_has_key)
+            desc = (str(fields["description"]) if _is_json_schema_action(fields) and fields.get("description") else f"Execute `{verb}`.")
             native.append({
                 "name": tool_name,
-                "description": f"Execute `{verb}`.",
+                "description": desc,
                 "inputSchema": _schema_for_action(verb, fields),
             })
 

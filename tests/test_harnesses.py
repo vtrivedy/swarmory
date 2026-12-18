@@ -535,3 +535,85 @@ def test_worker_inplace_workdir_preserves_excludes_across_reset_to(tmp_path: Pat
         assert not (workdir / "scratch.tmp").exists()
         assert (workdir / ".venv" / "bin" / "python").is_file()
         assert (workdir / "pretrained.bin").read_bytes() == b"MODEL_WEIGHTS"
+
+
+def test_external_mcp_servers_config_passthrough_and_all_harnesses(tmp_path: Path):
+    from swarmory.config import ConfigError, load_design
+    from swarmory.launcher import build_agent_env
+    from swarmory.sandboxes.harbor import _exportable_design_dict
+
+    cfg = load_design({
+        "mcp_servers": {
+            "docs": {"command": "npx", "args": ["-y", "docs-mcp"], "env": {"DOCS_MODE": "fast"}},
+            "remote": {"url": "http://127.0.0.1:8900/mcp", "headers": {"X-Test": "1"}},
+        },
+        "agent": [
+            {"name": "ada", "harness": "claude-code", "model": "claude-sonnet-4-6"},
+            {
+                "name": "bea",
+                "harness": "agy",
+                "model": "gemini-2.5-pro",
+                "mcp_servers": {
+                    "remote": {"enabled": False},
+                    "local_py": {"command": "python3", "args": ["-m", "my_mcp"]},
+                },
+            },
+            {"name": "cam", "harness": "codex", "model": "gpt-5.4"},
+        ],
+    })
+
+    ada, bea, cam = cfg["agents"]
+    assert set(ada["mcp_servers"]) == {"docs", "remote"}
+    assert set(bea["mcp_servers"]) == {"docs", "local_py"}
+    assert set(cam["mcp_servers"]) == {"docs", "remote"}
+
+    # Validation rejects reserved name, invalid server specs, and SWARMORY_* env overrides
+    for bad in (
+        {"swarmory": {"command": "evil"}},
+        {"empty": {}},
+        {"both": {"command": "npx", "url": "http://localhost:8000"}},
+        {"badenv": {"command": "npx", "env": {"SWARMORY_TOKEN": "leak"}}},
+    ):
+        with pytest.raises(ConfigError):
+            load_design({"mcp_servers": bad, "agent": [{"name": "a", "harness": "mock"}]})
+
+    # build_agent_env merges mcp_servers into SWARMORY_SETUP and _exportable_design_dict keeps them
+    env_ada = build_agent_env(
+        ada, cfg, server_url="http://127.0.0.1:8080", proxy_url="http://127.0.0.1:8081",
+        agent_token="t", proxy_token="p", deadline=9999999999.0, git_enabled=False,
+    )
+    setup_ada = json.loads(env_ada["SWARMORY_SETUP"])
+    assert setup_ada["mcp_servers"]["docs"]["command"] == "npx"
+    exported = _exportable_design_dict(cfg, rewritten_exts=[])
+    roundtripped = load_design(exported)
+    assert set(roundtripped["agents"][0]["mcp_servers"]) == {"docs", "remote"}
+    assert set(roundtripped["agents"][1]["mcp_servers"]) == {"docs", "local_py"}
+
+    # Claude Code, AGY, and Codex all attach external MCP servers without clobbering `swarmory`
+    llm = Endpoint("http://127.0.0.1:8081", "tok")
+    work = tmp_path / "work"
+    work.mkdir()
+
+    cc = ClaudeCodeHarness()
+    cc_home = tmp_path / "cc_home"
+    cc.setup(work, llm, home=cc_home, config=setup_ada)
+    cc_settings = json.loads((cc_home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert "mcp_servers" not in cc_settings
+    cc_cmd = cc.cmd("hello")
+    mcp_json = json.loads(cc_cmd[cc_cmd.index("--mcp-config") + 1])
+    assert set(mcp_json["mcpServers"]) == {"docs", "remote", "swarmory"}
+    assert mcp_json["mcpServers"]["swarmory"]["command"] == "swarmory"
+
+    agy = AgyHarness()
+    agy_home = tmp_path / "agy_home"
+    agy.setup(work, llm, home=agy_home, config={"mcp_servers": bea["mcp_servers"]})
+    agy_settings = json.loads((agy_home / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+    assert "mcp_servers" not in agy_settings
+    agy_mcp = json.loads((agy_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+    assert set(agy_mcp["mcpServers"]) == {"docs", "local_py", "swarmory"}
+
+    codex = CodexHarness()
+    codex_home = tmp_path / "codex_home"
+    codex.setup(work, llm, home=codex_home, config={"mcp_servers": cam["mcp_servers"]})
+    codex_cfg = tomllib.loads((codex_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert set(codex_cfg["mcp_servers"]) == {"docs", "remote", "swarmory"}

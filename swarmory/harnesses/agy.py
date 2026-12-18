@@ -53,10 +53,15 @@ class AgyHarness(BaseHarness):
                     if md.name not in exclude:
                         exclude.append(md.name)
         settings = {"modelProvider": "gemini", **(config if isinstance(config, dict) else {})}
+        extra_mcp = settings.pop("mcp_servers", None)
+        mcp_servers = {
+            **(extra_mcp if isinstance(extra_mcp, dict) else {}),
+            "swarmory": MCP_WORKER,
+        }
         for rel, val in (
             ("antigravity-cli/settings.json", settings),
             ("config/hooks.json", hooks),
-            ("config/mcp_config.json", {"mcpServers": {"swarmory": MCP_WORKER}}),
+            ("config/mcp_config.json", {"mcpServers": mcp_servers}),
             ("config/rules.json", {"exclude": exclude}),
         ):
             write_json(agy_home / rel, val)

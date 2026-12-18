@@ -90,6 +90,67 @@ def _strict(data: Any, allowed: set[str], required: set[str], path: str) -> None
             raise ConfigError(f"{path}.{k}: missing required key")
 
 
+def load_mcp_servers(raw: Any, path: str, *, allow_disable: bool = False) -> dict[str, dict[str, Any]]:
+    """Validate `[mcp_servers.<name>]` table for external MCP server passthrough."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: expected table mapping server names to configs")
+    allowed_keys = {"command", "args", "env", "env_vars", "cwd", "url", "headers", "type", "enabled", "timeout", "startup_timeout_sec", "tool_timeout_sec"}
+    out: dict[str, dict[str, Any]] = {}
+    for name, cfg in raw.items():
+        if type(name) is not str or not name.strip():
+            raise ConfigError(f"{path}: server name must be a non-empty string")
+        if name.strip().lower() == "swarmory":
+            raise ConfigError(f"{path}.{name}: 'swarmory' is reserved for the built-in worker MCP server")
+        sp = f"{path}.{name}"
+        _strict(cfg, allowed_keys, set(), sp)
+        entry: dict[str, Any] = {}
+        if "enabled" in cfg:
+            if type(cfg["enabled"]) is not bool:
+                raise ConfigError(f"{sp}.enabled: expected bool")
+            entry["enabled"] = cfg["enabled"]
+        has_cmd = "command" in cfg
+        has_url = "url" in cfg
+        if has_cmd and has_url:
+            raise ConfigError(f"{sp}: specify either 'command' or 'url', not both")
+        if not has_cmd and not has_url:
+            if allow_disable and cfg.get("enabled") is False:
+                out[name] = {"enabled": False}
+                continue
+            raise ConfigError(f"{sp}: expected 'command' (stdio) or 'url' (HTTP/SSE)")
+        for sk in ("command", "url", "cwd", "type"):
+            if sk in cfg:
+                if type(cfg[sk]) is not str or not cfg[sk].strip():
+                    raise ConfigError(f"{sp}.{sk}: expected non-empty string")
+                entry[sk] = cfg[sk].strip()
+        for lk in ("args", "env_vars"):
+            if lk in cfg:
+                if not isinstance(cfg[lk], list) or not all(type(x) is str for x in cfg[lk]):
+                    raise ConfigError(f"{sp}.{lk}: expected list[str]")
+                entry[lk] = list(cfg[lk])
+        for dk in ("env", "headers"):
+            if dk in cfg:
+                if not isinstance(cfg[dk], dict):
+                    raise ConfigError(f"{sp}.{dk}: expected table of string values")
+                clean_d: dict[str, str] = {}
+                for ek, ev in cfg[dk].items():
+                    if type(ek) is not str or not ek or type(ev) is not str:
+                        raise ConfigError(f"{sp}.{dk}.{ek!r}: expected string key and string value")
+                    if dk == "env" and ek.upper().startswith("SWARMORY_"):
+                        raise ConfigError(f"{sp}.env.{ek}: SWARMORY_* variables are reserved")
+                    clean_d[ek] = ev
+                entry[dk] = clean_d
+        for nk in ("timeout", "startup_timeout_sec", "tool_timeout_sec"):
+            if nk in cfg:
+                nv = cfg[nk]
+                if type(nv) is bool or not isinstance(nv, (int, float)) or not math.isfinite(nv) or nv <= 0:
+                    raise ConfigError(f"{sp}.{nk}: expected positive number")
+                entry[nk] = nv
+        out[name] = entry
+    return out
+
+
 def load_limits(raw: dict[str, Any] | None = None) -> Limits:
     data = raw or {}
     fields = set(Limits.__dataclass_fields__)
@@ -249,6 +310,7 @@ def validate_budget(budget: Any) -> None:
 def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
     teams = {t["name"]: t for t in (design.get("team") or [{"name": "default"}])}
     taken = {name.lower() for name in teams}
+    top_mcp = load_mcp_servers(design.get("mcp_servers"), "design.mcp_servers") if "mcp_servers" in design else {}
     raw_agents = list(design.get("agent") or [])
     explicit_names = {str(a["name"]).lower() for a in raw_agents if isinstance(a, dict) and a.get("name")}
     need_auto = sum(int(a.get("count", 1)) for a in raw_agents if isinstance(a, dict) and not a.get("name") and type(a.get("count", 1)) is int and a.get("count", 1) > 0)
@@ -262,7 +324,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         _strict(
             a,
             {"name", "team", "count", "harness", "model", "provider", "role", "actions",
-             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access"},
+             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access", "mcp_servers"},
             set(),
             p,
         )
@@ -304,6 +366,13 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
             norm_args = {"cli_args": list(raw_args)}
         else:
             raise ConfigError(f"{p}.args: expected table or list[str]")
+        agent_mcp = load_mcp_servers(a.get("mcp_servers"), f"{p}.mcp_servers", allow_disable=True) if "mcp_servers" in a else {}
+        merged_mcp = {k: dict(v) for k, v in top_mcp.items() if v.get("enabled") is not False}
+        for k, v in agent_mcp.items():
+            if v.get("enabled") is False:
+                merged_mcp.pop(k, None)
+            else:
+                merged_mcp[k] = dict(v)
         branch = teams.get(tm, {}).get("branch", "main" if tm == "default" else tm)
         for idx in range(1, count + 1):
             name = next(auto_iter) if raw_name is None else (f"{raw_name}-{idx}" if count > 1 else raw_name)
@@ -316,6 +385,8 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
             for k in ("harness", "model", "provider", "role", "cmd", "resume", "setup", "private_prompt", "git_access"):
                 if k in a:
                     agent[k] = a[k]
+            if merged_mcp:
+                agent["mcp_servers"] = {k: dict(v) for k, v in merged_mcp.items()}
             if resources is not None:
                 agent["resources"] = dict(resources)
             out.append(agent)
@@ -335,7 +406,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     allowed = {
         "tick", "team", "agent", "budget", "kit", "plugins", "extension", "limits",
         "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "delivery",
-        "stop_when_idle", "idle_grace_seconds", "prices",
+        "stop_when_idle", "idle_grace_seconds", "prices", "mcp_servers",
     }
     _strict(data, allowed, set(), "design")
     if "plugins" in data:
@@ -359,6 +430,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         data["midturn_inbox"] = (delivery == "midturn")
     if "prices" in data and not isinstance(data["prices"], dict):
         raise ConfigError("design.prices: expected table")
+    top_mcp = load_mcp_servers(data["mcp_servers"], "design.mcp_servers") if "mcp_servers" in data else None
     sandbox = load_sandbox(data["sandbox"]) if "sandbox" in data else None
     if "tick" in data:
         _strict(data["tick"], {"driver", "interval_seconds"}, {"driver"}, "design.tick")
@@ -425,6 +497,8 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     out["limits"] = limits.to_dict()
     if sandbox is not None:
         out["sandbox"] = sandbox
+    if top_mcp is not None:
+        out["mcp_servers"] = top_mcp
     out["no_web"] = eff_no_web
     return out
 

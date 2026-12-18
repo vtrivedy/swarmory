@@ -241,8 +241,32 @@ def _try_parse_json_list(raw: str) -> list[Any] | None:
     return parsed if isinstance(parsed, list) else None
 
 
-def _coerce_cli_val(raw: str, spec: tuple | list | None = None) -> Any:
-    if spec is not None:
+def _coerce_cli_val(raw: str, spec: tuple | list | dict | None = None) -> Any:
+    if isinstance(spec, dict):
+        t = spec.get("type")
+        if isinstance(t, list):
+            t = next((x for x in t if x != "null"), None)
+        if t == "string": return raw
+        if t == "integer": return int(raw)
+        if t == "number": return float(raw)
+        if t == "boolean":
+            if (low := raw.strip().lower()) in ("true", "1", "yes"): return True
+            if low in ("false", "0", "no"): return False
+            raise ValueError(f"expected bool, got {raw!r}")
+        if t == "array":
+            parsed_list = _try_parse_json_list(raw)
+            items = parsed_list if parsed_list is not None else [x.strip() for x in raw.split(",") if x.strip()]
+            item_spec = spec.get("items") if isinstance(spec.get("items"), dict) else None
+            return [_coerce_cli_val(str(x), item_spec) for x in items]
+        if t == "object":
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"expected JSON object ({exc})") from None
+            if not isinstance(parsed, dict):
+                raise ValueError("expected JSON object")
+            return parsed
+    elif spec is not None:
         tag = spec[0]
         if tag == "opt": return _coerce_cli_val(raw, spec[1])
         if tag in ("str", "enum", "agent"): return raw
@@ -279,7 +303,10 @@ def _parse_act_body(
     *,
     schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    schema, body = (schemas or {}).get(action, {}), {}
+    raw_schema = (schemas or {}).get(action, {})
+    is_js = isinstance(raw_schema, dict) and raw_schema.get("type") == "object" and isinstance(raw_schema.get("properties"), dict)
+    schema = raw_schema["properties"] if is_js else raw_schema
+    body: dict[str, Any] = {}
     if raw_json is not None:
         try: parsed = json.loads(raw_json)
         except ValueError as exc: raise SystemExit(f"error: --json must be a valid JSON object ({exc})") from None
@@ -289,10 +316,15 @@ def _parse_act_body(
     if raw_body is not None: pairs.setdefault("body", []).append(raw_body)
     for fn, vals in pairs.items():
         sp = schema.get(fn)
-        is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
+        if isinstance(sp, dict):
+            st = sp.get("type")
+            is_list = st == "array" or (isinstance(st, list) and "array" in st)
+            esp: Any = sp.get("items") if (is_list and isinstance(sp.get("items"), dict)) else None
+        else:
+            is_list = sp is not None and (sp[0] == "list" or (sp[0] == "opt" and sp[1][0] == "list"))
+            esp = (sp[1] if sp[0] == "list" else sp[1][1]) if is_list else None
         try:
             if is_list or len(vals) > 1:
-                esp = (sp[1] if sp[0] == "list" else sp[1][1]) if is_list else None
                 items: list[Any] = []
                 for v in vals:
                     parsed_list = _try_parse_json_list(v)

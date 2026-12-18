@@ -47,18 +47,26 @@ If an Extension needs background async work, post-commit side effects, or custom
 
 ## Action schema types
 
-Declare `actions` as a mapping from local names to field specs. For example, `log` on `decisions` registers `decisions.log`. Fully qualified names must belong to the same extension. The owner validates an action first. Its refusal ends the request. Other extensions then check the resolved proposal in dependency order. The runtime validates MCP and CLI submissions before calling `check_action`. Workers see their allowed verbs at `GET /schemas` and `swarmory_read(view="actions")`. The CLI caches these schemas for typed flags.
+Declare `actions` as a mapping from local names to **standard JSON Schema objects** (`{"type": "object", "properties": {...}, "required": [...]}`) — the exact same format used by MCP `inputSchema`. Compact legacy tuple specs are also supported.
 
-| Spec | Meaning |
-| --- | --- |
-| `("str", max_bytes)` | UTF-8 string up to `max_bytes` bytes. |
-| `("int", lo, hi)` | Integer from `lo` to `hi` inclusive. |
-| `("float", lo, hi)` | Finite number from `lo` to `hi` inclusive. |
-| `("bool",)` | Boolean (`True` or `False`). |
-| `("enum", ("a", "b"))` | One of the listed strings. |
-| `("agent",)` | Name of an agent visible to the caller. |
-| `("opt", inner_spec)` | Optional field matching `inner_spec` or `None`. |
-| `("list", scalar_spec, max_len)` | List of up to `max_len` items (at most 256). |
+```python
+actions = {
+	"log": {
+		"type": "object",
+		"description": "Record a team decision.",
+		"required": ["topic", "decision"],
+		"properties": {
+			"topic": {"type": "string", "maxLength": 120},
+			"decision": {"type": "string", "maxLength": 1000},
+			"tags": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+		},
+	}
+}
+```
+
+For example, `log` on `decisions` registers `decisions.log` and automatically exposes `decisions_log` as a native MCP tool (with its description and JSON Schema preserved verbatim). The runtime validates MCP and CLI submissions before calling `check_action`, and workers see their allowed schemas at `GET /schemas` and `swarmory_read(view="actions")`.
+
+Legacy tuple specs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("agent",)`, `("opt", inner)`, `("list", item, max_len)`) remain supported for existing plugins.
 
 ## Write and load a custom extension
 

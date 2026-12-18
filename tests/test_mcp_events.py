@@ -424,6 +424,87 @@ def test_custom_extension_auto_exposes_symmetric_read_and_write_mcp_tools(tmp_pa
             assert not res2["isError"] and res2["structuredContent"] == {"got": "alpha"}
 
 
+def test_standard_json_schema_actions_validate_expose_mcp_and_coerce_cli(tmp_path):
+    import os
+    import pytest
+    from swarmory.cli import _parse_act_body
+    from swarmory.core import BaseExtension, Event, Refusal, RunView
+    from test_harnesses import _LiveServer
+
+    class JsonSchemaExt(BaseExtension):
+        name = "exp"
+        actions = {
+            "exp.record": {
+                "type": "object",
+                "description": "Record a benchmark metric.",
+                "required": ["metric", "score"],
+                "properties": {
+                    "metric": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+                    "mode": {"type": "string", "enum": ["train", "eval"], "default": "eval"},
+                    "meta_obj": {"type": "object", "properties": {"step": {"type": "integer", "minimum": 0}}},
+                    "note": {"type": ["string", "null"]},
+                },
+            }
+        }
+
+        def __init__(self):
+            self.items: list[dict] = []
+
+        def apply_event(self, ev: Event) -> None:
+            if ev.kind == "a.exp.record":
+                self.items.append(ev.body)
+
+        def read_state(self, params: dict, view: RunView) -> dict:
+            return {"items": self.items}
+
+    cfg = {"agents": [{"name": "ada"}]}
+    with _LiveServer(Runtime(tmp_path, cfg, SEC, [JsonSchemaExt()])) as live:
+        rt = live.rt
+        # CLI flag coercion against standard JSON Schema
+        cli_body = _parse_act_body(
+            "exp.record", None, None,
+            ["--metric", "acc", "--score", "0.85", "--tags", "fast,v2", "--meta-obj", '{"step": 4}'],
+            schemas=rt.action_schemas("ada"),
+        )
+        assert cli_body == {"metric": "acc", "score": 0.85, "tags": ["fast", "v2"], "meta_obj": {"step": 4}}
+
+        # Direct runtime validation checks
+        with pytest.raises(Refusal):
+            rt.act("ada", json.dumps({"action": "exp.record", "key": "bad1", "body": {"metric": "acc", "score": 1.5}}).encode())
+        with pytest.raises(Refusal):
+            rt.act("ada", json.dumps({"action": "exp.record", "key": "bad2", "body": {"metric": "acc", "score": True}}).encode())
+        with pytest.raises(Refusal):
+            rt.act("ada", json.dumps({"action": "exp.record", "key": "bad3", "body": {"metric": "acc", "score": 0.5, "unknown": 1}}).encode())
+        with pytest.raises(Refusal):
+            rt.act("ada", json.dumps({"action": "exp.record", "key": "bad4", "body": {"metric": "a\x00b", "score": 0.5}}).encode())
+
+        env = {**os.environ, "SWARMORY_SERVER_URL": live.url, "SWARMORY_TOKEN": rt.agent_token("ada"),
+               "SWARMORY_AGENT": "ada", "SWARMORY_DIR": str(tmp_path / "ada")}
+        with pipe(env=env) as (send, recv):
+            send("tools/list", 1)
+            tools = {t["name"]: t for t in recv()["result"]["tools"]}
+            assert "exp_record" in tools and "read_exp" in tools
+            assert tools["exp_record"]["description"] == "Record a benchmark metric."
+            assert tools["exp_record"]["inputSchema"]["required"] == ["metric", "score"]
+            assert tools["exp_record"]["inputSchema"]["properties"]["score"]["maximum"] == 1.0
+
+            send("tools/call", 2, name="exp_record", arguments={
+                "metric": "pass_at_1", "score": 0.9, "tags": ["opus"], "meta_obj": {"step": 10}, "note": None,
+            })
+            res = recv()["result"]
+            assert not res["isError"]
+            assert res["structuredContent"]["body"] == {
+                "metric": "pass_at_1", "score": 0.9, "tags": ["opus"], "mode": "eval",
+                "meta_obj": {"step": 10}, "note": None,
+            }
+
+            send("tools/call", 3, name="read_exp", arguments={})
+            rd = recv()["result"]
+            assert not rd["isError"] and len(rd["structuredContent"]["items"]) == 1
+
+
 if __name__ == "__main__":
     # A deterministic replacement for model inference. Each worker has its own real MCP subprocess.
     from swarmory.worker import AgentWorker

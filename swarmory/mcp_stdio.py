@@ -41,7 +41,7 @@ def _check_arguments(tools: list[dict[str, Any]], name: str, args: dict[str, Any
         if unknown := args.keys() - props.keys():
             raise ValueError(f"unknown arguments: {sorted(unknown)}")
     types = {"boolean": (bool,), "number": (int, float), "integer": (int,), "object": (dict,),
-             "array": (list,), "string": (str,)}
+             "array": (list,), "string": (str,), "null": (type(None),)}
     for field, value in args.items():
         spec = props.get(field)
         if spec is None:
