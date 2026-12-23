@@ -102,12 +102,25 @@ def parse_field(val: Any, spec: tuple[Any, ...], agents: set[str], max_str_bytes
     raise Refusal("bad_schema", f"invalid {tag} field")
 
 
+def resolve_team(to: Any, teams: dict[str, set[str]]) -> str:
+    """Return the one team an act lands in. `teams` maps the caller's teams, home first, to their members."""
+    if to is None or to == "all":
+        if len(teams) > 1:
+            raise Refusal("which_team", f"you are in several teams, set `to` to one of {', '.join(teams)}")
+        return next(iter(teams))
+    if type(to) is str:
+        shared = [to] if to in teams else [team for team, members in teams.items() if to in members]
+        if len(shared) == 1:
+            return shared[0]
+        if shared:
+            raise Refusal("which_team", f"you share several teams with {to}, set `to` to one of {', '.join(shared)}")
+    raise Refusal("bad_schema", f"invalid audience, `to` takes one of your teams ({', '.join(teams)}) or an agent in one")
+
+
 def parse_act(
     raw: bytes,
-    team: str,
+    teams: dict[str, set[str]],
     actions: dict[str, dict[str, tuple[Any, ...]]],
-    agents: set[str],
-    audiences: set[str],
     max_act_bytes: int,
     max_str_bytes: int,
 ) -> dict[str, Any]:
@@ -138,8 +151,7 @@ def parse_act(
     body = req.get("body")
     meta = req.get("meta")
 
-    if to is not None and (type(to) is not str or to not in audiences):
-        raise Refusal("bad_schema", "invalid audience")
+    team = resolve_team(to, teams)
     if on is not None and (type(on) is not int or on < 1):
         raise Refusal("bad_schema", "invalid on sequence")
     if meta is not None:
@@ -157,7 +169,7 @@ def parse_act(
         raise Refusal("bad_schema", f"missing field {missing[0]}")
 
     parsed_body = {
-        k: (parse_field(body[k], sp, agents, max_str_bytes) if k in body else None)
+        k: (parse_field(body[k], sp, teams[team], max_str_bytes) if k in body else None)
         for k, sp in schema.items()
     }
     return {

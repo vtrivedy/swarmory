@@ -2,6 +2,7 @@
 from pathlib import Path
 from typing import Any
 
+from swarmory.core import teams_of
 from swarmory.reader import iter_sqlite_events, read_event_topics
 
 
@@ -10,7 +11,7 @@ def explain_event(run_dir: Path, agent: str, seq: int | None = None) -> dict[str
     run = Path(run_dir).resolve()
     events, _ = iter_sqlite_events(run)
     topics_by_seq = read_event_topics(run)
-    agent_team: dict[str, str] = {}
+    agent_team: dict[str, tuple[str, ...]] = {}
     cursors: list[tuple[int, int, str]] = []
     refusals: list[dict[str, Any]] = []
 
@@ -18,9 +19,9 @@ def explain_event(run_dir: Path, agent: str, seq: int | None = None) -> dict[str
         k, b, m = ev.kind, ev.body, ev.meta
         if k == "sys.boot":
             for a in b.get("agents") or ():
-                agent_team[a["name"]] = a.get("team", "default")
+                agent_team[a["name"]] = teams_of(a)
         elif k == "op.add":
-            agent_team[b["agent"]["name"]] = b["agent"].get("team", "default")
+            agent_team[b["agent"]["name"]] = teams_of(b["agent"])
         elif k == "sys.refusal" and (b.get("agent") == agent or ev.to == agent):
             refusals.append({"seq": ev.seq, "action": b.get("action"), "kind": b.get("kind"), "text": b.get("text")})
         elif k == "sys.deliver" and b.get("agent") == agent:
@@ -31,9 +32,9 @@ def explain_event(run_dir: Path, agent: str, seq: int | None = None) -> dict[str
             except (TypeError, ValueError):
                 pass
 
-    team = agent_team.get(agent, "default")
-    all_teams = sorted(set(agent_team.values()) or {"default"})
-    my_topics = {"all", f"team:{team}", f"agent:{agent}"}
+    mine = agent_team.get(agent, ("default",))
+    all_teams = sorted(set().union(*agent_team.values()) or {"default"})
+    my_topics = {"all", *(f"team:{t}" for t in mine), f"agent:{agent}"}
     seen_up_to = max((c for _, c, _ in cursors), default=0)
 
     out: list[dict[str, Any]] = []
@@ -64,6 +65,6 @@ def explain_event(run_dir: Path, agent: str, seq: int | None = None) -> dict[str
         })
 
     return {
-        "run": run.name, "agent": agent, "team": team, "teams": all_teams,
+        "run": run.name, "agent": agent, "team": mine[0], "teams": all_teams,
         "seen_up_to": seen_up_to, "checkpoints": len(cursors), "refusals": refusals, "events": out,
     }

@@ -80,8 +80,10 @@ class ReviewExtension(TeamScopedExtension[_TeamReviews]):
             commit = act.result.get("commit")
             if not commit:
                 return Refusal("bad_schema", "commit is required for review gate")
-            if requesters := st.change_requesters.get(commit):
-                return Refusal("changes_requested", f"commit {commit[:12]} has changes requested by {', '.join(sorted(requesters))}", 403)
+            branch = act.result["branch"]
+            if any(other.change_requesters.get(commit) for team, other in self._teams.items() if git_ext.team_branch(team) == branch):
+                who = ", ".join(sorted(st.change_requesters.get(commit, ()))) or f"another team that publishes to {branch}"
+                return Refusal("changes_requested", f"commit {commit[:12]} has changes requested by {who}", 403)
             author = git_ext.author_of_commit(commit, act.team)
             peer_approvers = st.approvers.get(commit, set()) - {act.by, author}
             if len(peer_approvers) < self.min_approvals:

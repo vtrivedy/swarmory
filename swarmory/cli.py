@@ -127,6 +127,48 @@ def _cmd_fork(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kit_label(kit: Any) -> str:
+    if not isinstance(kit, dict): return ",".join(kit) if isinstance(kit, list) else str(kit or "-")
+    return f"{kit['use']}({', '.join(f'{k}={v}' for k, v in kit.items() if k != 'use')})"
+
+
+def _kit_arg(args: argparse.Namespace) -> Any:
+    """`--kit swarm-of-swarms --set squads=3` is the TOML `kit = { use = "swarm-of-swarms", squads = 3 }`."""
+    if not args.set: return args.kit
+    if not args.kit: raise SystemExit("error: --set needs --kit")
+    options: dict[str, Any] = {}
+    for item in args.set:
+        name, eq, raw = item.partition("=")
+        if not eq: raise SystemExit(f"error: --set {item!r}: expected OPTION=VALUE")
+        try: options[name] = json.loads(raw)
+        except ValueError: options[name] = raw
+    return {"use": args.kit, **options}
+
+
+def _cmd_kits(args: argparse.Namespace) -> int:
+    import inspect
+    from swarmory.config import KITS_DIR, ConfigError, load_design, parse_agents_spec
+    from swarmory.core import teams_of
+    from swarmory.kits import KITS
+
+    if not args.kit:
+        for name, fn in KITS.items():
+            options = ", ".join(f"{p.name}={p.default!r}" for p in list(inspect.signature(fn).parameters.values())[1:])
+            print(f"  {name:16s} {inspect.getdoc(fn).splitlines()[0]}" + (f" [{options}]" if options else ""))
+        for preset in sorted(KITS_DIR.glob("*.toml")):
+            print(f"  {preset.stem:16s} {preset.read_text().splitlines()[0].lstrip('# ')}")
+        return 0
+    try:
+        design = load_design(parse_agents_spec(args.agents, kit=_kit_arg(args)))
+    except (ConfigError, OSError) as exc:
+        raise SystemExit(f"error: {exc}") from None
+    if args.json: print(json.dumps({k: design[k] for k in ("teams", "agents", "extension")}, indent=2)); return 0
+    for a in design["agents"]:
+        marks = [*(a["actions"] or ()), *(["sleeps until woken"] if a.get("idle_start") else [])]
+        print(f"  {a['name']:20s} {' + '.join(teams_of(a))}" + (f"  ({', '.join(marks)})" if marks else ""))
+    return 0
+
+
 def _cmd_compare(args: argparse.Namespace) -> int:
     from swarmory.tools import compare_runs
 
@@ -140,7 +182,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     cap_s = f"${res['budget_usd']:.4f}" if res["budget_usd"] is not None else "uncapped"
     print(f"compare (budget={cap_s})")
     for r in res["runs"]:
-        print(f"  {r['run']:24s} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_agent_rate']:.0%} merges={r['merges']} scores={r['best_score']}")
+        print(f"  {r['run']:24s} kit={_kit_label(r['kit'])} usd=${r['usd']:.4f} msgs={r['messages']} bcast={r['broadcasts']} silent={r['silent_agent_rate']:.0%} merges={r['merges']} scores={r['best_score']}")
     return 0
 
 
@@ -313,10 +355,11 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     client = AgentClient.from_env()
     res = client.deliver(after=args.after, limit=args.limit, wait=0.0 if args.hook else float(args.wait))
     events = res.get("events") or []
+    where = lambda e: f"{e['team']}/" if e.get("team") not in (None, client.team) else ""
     if args.hook:
         events = [e for e in events if e.get("by") != client.agent]
         if not events: return 0
-        text = "New swarm updates:\n" + "\n".join(f"[{e.get('seq')}] {e.get('by')} {e.get('kind')}: {json.dumps(e.get('body') or {}, separators=(',', ':'))}" for e in events)
+        text = "New swarm updates:\n" + "\n".join(f"[{e.get('seq')}] {where(e)}{e.get('by')} {e.get('kind')}: {json.dumps(e.get('body') or {}, separators=(',', ':'))}" for e in events)
         try:
             from swarmory.harnesses import get_harness
             out = get_harness(os.environ.get("SWARMORY_HARNESS", "claude-code")).inbox(text)
@@ -325,7 +368,7 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
         return 0
     if args.json: print(json.dumps(res, indent=2))
     else:
-        for e in events: print(f"#{e.get('seq')} {e.get('by')} {e.get('kind')} {json.dumps(e.get('body') or {})}")
+        for e in events: print(f"#{e.get('seq')} {where(e)}{e.get('by')} {e.get('kind')} {json.dumps(e.get('body') or {})}")
     return 0
 
 
@@ -333,6 +376,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     import asyncio
     from swarmory.run import RunOptions, run
 
+    args.kit = _kit_arg(args)
     try:
         return asyncio.run(run(RunOptions.from_cli(args)))
     except ValueError as exc:
@@ -356,7 +400,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("--goal", {"help": "Inline mission goal text or path to an instruction.md file"}),
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
-        ("--kit", {"default": "team", "help": "Topology kit preset when using --agents (default: 'team')"}),
+        ("--kit", {"default": None, "help": "How the agents work together: a name from `swarmory kits` or ./file.py:function. Replaces the kit in --config (default: team)"}),
+        ("--set", {"action": "append", "metavar": "OPTION=VALUE", "help": "Kit option, e.g. --set squads=3 (repeatable)"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
         ("--seconds", {"type": int, "default": None, "help": "Wall-clock run timeout in seconds (default: budget.seconds or 300)"}),
@@ -371,6 +416,13 @@ def build_parser() -> argparse.ArgumentParser:
         ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
     ): pr.add_argument(f, **kw)
     pr.set_defaults(fn=_cmd_run)
+
+    pk = sub.add_parser("kits", help="List kits, or show the teams and agents one makes")
+    pk.add_argument("kit", nargs="?", help="Kit name or ./file.py:function")
+    pk.add_argument("--agents", default="mock:mock=4", help="Agent spec, as in `swarmory run` (default: mock:mock=4)")
+    pk.add_argument("--set", action="append", metavar="OPTION=VALUE", help="Kit option (repeatable)")
+    pk.add_argument("--json", action="store_true", help="Output the full teams, agents and extensions")
+    pk.set_defaults(fn=_cmd_kits)
 
     ps = sub.add_parser("status", help="Show self-explaining run status")
     ps.add_argument("run", help="Path to run directory")
@@ -408,11 +460,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("name", help="Agent name")
         _op_flags(p)
         if sc == "add":
-            p.add_argument("--team", default="default", help="Team name (default: default)")
+            p.add_argument("--team", default="default", help="Home team (default: default)")
+            p.add_argument("--teams", nargs="+", help="Other teams it also belongs to")
             p.add_argument("--harness", help="Agent CLI name (claude-code, codex, agy, mock)")
             p.add_argument("--model", help="Model identifier")
             p.add_argument("--role", help="Role in the team's instructions")
-            p.add_argument("--actions", nargs="*", help="Allowed action names. Supply no names for read-only access")
+            p.add_argument("--actions", nargs="*", help="Allowed action names, or '!name' to forbid one. Supply no names for read-only access")
             p.add_argument("--git-access", choices=("read", "write"), help="Agent Git permissions")
         elif sc == "restart":
             p.add_argument("--reset-to", default=None, help="Git ref or SHA to reset checkout to")

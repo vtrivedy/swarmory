@@ -29,6 +29,19 @@ The [CLI](../swarmory/cli.py), [operator MCP server](../swarmory/mcp.py) and [Ha
 
 An event's `seq` is its identity within a run. `on` links a reply or later outcome to the request. A batch root identifies writes committed together. A fork includes the whole batch containing its requested cut. It can legitimately end before a later asynchronous outcome.
 
+## Actors, teams and structure
+
+An agent is an actor: a stable name, an inbox with its own cursor, a fenced session, a budget and private state. A team is a place, never an actor. It has a topic, one copy of each team-scoped extension's state, a branch and an optional budget.
+
+Membership is the only relation between them. `team` is an agent's home and `teams` lists the others. Peers, a star, a pipeline and a swarm of swarms are different membership sets, so no code path knows which one is running. [Kits](kits.md) are functions that produce these sets.
+
+- **One event, one team.** `ev.team` picks the state copy and the audience. The sender chooses it with `to`, which is part of the retry identity. `ev.team` is empty for run-level events and for a change to an agent in several teams, such as `sys.turn.end` or `op.remove`.
+- **Visible means a member.** An agent reads an event routed to `all`, to itself or to one of its teams, and team state only as a member. Wake targets are a subset of that audience.
+- **Permission belongs to the agent.** Its `actions` and the extension's `allows_action` must agree. Git rechecks them, in the same team, just before publishing.
+- **A push belongs to the agent, a rule to the branch.** Each agent has one head, visible to everyone it shares a team with. Review and scoring rules hold across all teams that publish to a branch.
+- **Spend counts once.** It goes to the run, the home team and the agent, so team totals add up to the run.
+- **Structure is data in the log.** `sys.boot` and `op.add` record it. Replay and fork rebuild it without a kit or any other launch-time code.
+
 ## Work, attention and recovery
 
 - Team-scoped visibility and the decision to wake are separate. An issue claim receipt stays readable without scheduling a second turn. A review request can wake eligible peers. A stale request can be vetoed at delivery after a peer has already replied.

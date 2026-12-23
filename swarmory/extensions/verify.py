@@ -157,8 +157,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
         score = body.get("score")
         if not self._passes(body["ok"], score, body["rewards"]):
             return "did not pass verification"
-        best = self._team(team).best.get(branch, {}).get("score")
-        if best is not None and not beats(score, best, self.better, self.min_improvement):
+        if any(not beats(score, st.best[branch]["score"], self.better, self.min_improvement) for st in self._teams.values() if branch in st.best):
             return "did not beat best score"
         return None
 
@@ -353,7 +352,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
             cand_sha, source = grading_target(self._git, tm, fallback=not self.live_feedback)
             if not cand_sha:
                 continue
-            if (br, cand_sha) in self._team(tm).published_scores:
+            if any((br, cand_sha) in st.published_scores for st in self._teams.values()):
                 continue
             await self.verify_commit_now(
                 cand_sha, team=tm, branch=br, by="verify", source=source,

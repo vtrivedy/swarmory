@@ -13,13 +13,15 @@ class AgentMCPServer(MCPServer):
     tools = [
         {"name": "swarmory_read", "description": "Read team state. Start with overview. Use actions for available verbs and body fields, or a view like message-board, task-board, review or git.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-             "view": {"type": "string", "default": "overview"}, "params": {"type": "object"},
+             "view": {"type": "string", "default": "overview"},
+             "params": {"type": "object", "description": "View options. {\"team\": \"<team>\"} reads another team you belong to."},
          }}},
         {"name": "swarmory_act", "description": "Submit one action. Reuse key only for the exact same request. Read result for IDs and leases. For asynchronous work, match follow-up events by on == seq.",
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action", "key"], "properties": {
              "action": {"type": "string", "description": "Action name, e.g. task-board.claim_next or message-board.send."},
              "key": {"type": "string", "description": "Unique, stable retry key."},
-             "body": {"type": "object"}, "to": {"type": "string"}, "on": {"type": "integer"},
+             "body": {"type": "object"}, "on": {"type": "integer"},
+             "to": {"type": "string", "description": "The team this lands in. Required if you are in several."},
          }}},
         {"name": "swarmory_inbox", "description": "Read and acknowledge pending messages and action results. Use after to replay from a sequence without marking them read.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {

@@ -109,7 +109,7 @@ class Feed:
             data["body"] = {"run_id": self.run_id}
         elif row["kind"] == "op.add":
             agent = row["body"]["agent"]
-            public = ("name", "team", "model", "harness", "role", "actions", "git_access")
+            public = ("name", "team", "teams", "model", "harness", "role", "actions", "git_access")
             data["body"] = {"agent": {k: agent[k] for k in public if k in agent}}
         return data
 

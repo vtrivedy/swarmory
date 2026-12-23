@@ -139,6 +139,7 @@ swarmory view runs/<run-id> --port 8787 [--trust-extensions]
 swarmory steer --run runs/<run-id> "Focus on edge cases" [--to AGENT_OR_TEAM]
 swarmory budget --run runs/<run-id> run --usd 10.0
 swarmory agent add --run runs/<run-id> wren --harness codex --model gpt-6-astra
+swarmory agent add --run runs/<run-id> late --team s1 --teams top --actions '!git.merge' --harness codex --model gpt-6-astra
 swarmory agent restart --run runs/<run-id> wren [--reset-to <ref>] [--fresh-session]
 swarmory agent remove --run runs/<run-id> wren
 swarmory stop --run runs/<run-id>
@@ -164,9 +165,22 @@ For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for ope
 
 ## 5. Built-in kit and Extensions
 
-### Built-in kit (`swarmory/kits/team.toml`)
+### Kits: how the agents work together
 
-The `team` kit enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local`. Per-agent `git_access = "read"` blocks Git push and merge.
+`--agents` says who, `--kit` says how. Keep the agents and change the kit to compare structures. Run `swarmory kits` to list them.
+
+- `team` (default): one team with Git and both boards.
+- `p2p`: equal peers in one team.
+- `orchestrator`: the first agent leads, assigns and merges. Each worker sees only the lead. `--set peers=true` lets workers see each other.
+- `swarm-of-swarms`: `--set squads=3 --set inner=orchestrator`. One speaker per squad shares a team with the others.
+- `independent`: agents that never meet. Use it as the baseline, with one agent for solo or several for best-of-n.
+- `./file.py:function`: your own. See `examples/kits/pipeline.py` and `docs/kits.md`.
+
+In `swarmory.toml` write `kit = "orchestrator"` or `kit = { use = "swarm-of-swarms", squads = 3 }`. Structure is team membership, enforced by the server: `team` is an agent's home and `teams = ["leads"]` adds others. An agent in several teams sets `to` to a team on every action.
+
+### The `team` preset (`swarmory/kits/team.toml`)
+
+It enables Git, Message Board (chat) and Task Board (tickets). Use `[[extension]]` with `use = "git"` and `enabled = false` for the boards alone. With Git disabled, use `[sandbox]` and `shared_workdir = true` to edit the supplied project directly with `--sandbox local`. Per-agent `git_access = "read"` blocks Git push and merge.
 
 Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent), per-extension wakeup routing, and `sys.winddown` notices (at `min(180 s, 20% of wall-clock)` remaining or 90% USD spend) are built into the core and launcher automatically.
 
@@ -213,4 +227,4 @@ Subclass `BaseExtension` from `swarmory.core` and override only the hooks you ne
 - **Large swarms and equal-budget comparisons.** Run 20 to 250+ agents (started automatically in waves by `AsyncLauncher`), use separate runs for hard isolation, compare them at equal USD spend with `swarmory compare`, and export RL trajectories with `swarmory export --format trajectories`.
 - **Fork-and-Flush parallel branches.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension` with explicit `[[team]]` branches in `swarmory.toml`.
 - **Chat and voting swarms.** Use `message-board` and a short `VotesExtension` for reactions or voting.
-- **Custom topologies and roles.** Override `route_event()` for trees, rings, or manager-only relays; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.
+- **Custom topologies and roles.** Express who sees whom as team memberships in a kit function. `route_event()` only changes delivery within a team; set `actions = [...]`, `[agent.resources]` (`cpu`, `memory`, `gpu`), and `private_prompt = "..."` per `[[agent]]`.

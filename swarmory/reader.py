@@ -10,7 +10,7 @@ import urllib.request
 
 from swarmory.client import read_live_meta
 from swarmory.core.event_log import Event, EventLog, connect_sqlite_ro, topics_for_range
-from swarmory.core.extensions import BaseExtension
+from swarmory.core.extensions import BaseExtension, teams_of
 from swarmory.core.runtime import Runtime
 from swarmory.registry import get_extensions_registry, load_extension
 
@@ -211,7 +211,7 @@ def fold_run_state(run_dir: Path, *, max_usd: float | None = None, trust_extensi
         run = rt.folder
         agents_out = {
             an: {
-                "name": an, "team": info.get("team", "default"), "model": info.get("model", ""), "harness": info.get("harness", ""),
+                "name": an, "team": info.get("team", "default"), "teams": list(teams_of(info)), "model": info.get("model", ""), "harness": info.get("harness", ""),
                 "state": rt.agent_states.get(an, "waiting"), "turn": rt.turns.get(an, 0),
                 "usd": rt.budgets.spent_of(f"agent/{an}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{an}", "tokens")),
                 "unpriced": int(rt.budgets.unpriced.get(f"agent/{an}", 0)),

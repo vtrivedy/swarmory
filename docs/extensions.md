@@ -28,6 +28,21 @@ Use a receipt for an immediate decision. For example, `task-board.claim_next` st
 
 Each extension can emit reactions only in its own namespace. For example, `decisions` can emit `decisions.recorded`. The runtime reserves `sys.*`, `op.*`, `budget.*` and `a.*`. Request termination explicitly with `{"stop_run":true,"reason":"..."}` on a follow-up. A name ending in `.stop` alone has no effect. `[limits].max_emits_per_event` bounds reactions. On a global `sys.tick`, a notice addressed to its own team counts against that team's allowance. Global notices count against every team.
 
+### Teams
+
+An agent can [belong to several teams](kits.md#teams-are-the-structure). An action lands in exactly one, and `act.team`, `ev.team` and `view.viewer_team` all name it. Subclass `TeamScopedExtension`, key state by `ev.team` and use `agents_in_team(view, ev.team)`, and an extension needs nothing else. `self._team(ev.team)` returns that team's copy of your state. Test membership with `agents_in_team`. `view.team(name)` gives the home team in an unscoped view.
+
+To carry something across teams without an agent, react with a follow-up addressed to the other team. It commits with its cause and links back through `on`.
+
+```python
+def react(self, ev, view):
+    if ev.kind == "git.merged" and ev.team == "alpha":
+        return [EmittedEvent("relay.landed", {"tip": ev.body["tip"]}, to="leads", team="leads")]
+    return []
+```
+
+An extension that is not team-scoped decides what each caller sees. Check `view.viewer_team` in `read_state`.
+
 ### Agent prompts
 
 - `guide_md(agent, view) -> str`: returns Markdown appended to each agent's `/guide`.

@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 from swarmory.core import (
-    Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, flag, scope_team, unwrap_runtime,
+    Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, flag, teams_of, unwrap_runtime,
 )
 from swarmory.gitutil import GIT_ENV, commit_tree, run_git, validate_merge_tree
 
@@ -82,15 +82,13 @@ def commit_error_refusal(err: str | None, raw_commit: str | None, agent: str) ->
     if err == "ambiguous":
         return Refusal("bad_schema", f"short commit {raw_commit!r} is ambiguous; pass full 40-char SHA")
     label = str(raw_commit)[:12] if raw_commit else "HEAD"
-    return Refusal("not_pushed", f"commit {label} was not pushed by agent {agent!r}")
+    return Refusal("not_pushed", f"commit {label} was not pushed by agent {agent!r}. Push it to refs/agents/{agent}/head, then ask again")
 
 
 class _TeamGitState:
     def __init__(self) -> None:
-        self.pushed_by_agent: dict[str, set[str]] = defaultdict(set)
-        self.commit_author: dict[str, str] = {}
-        self.latest_agent_head: dict[str, str] = {}
         self.last_push: str | None = None
+        self.last_push_seq: int = 0
         self.merges: deque[dict[str, Any]] = deque(maxlen=100)
         self.failed_merges: deque[dict[str, Any]] = deque(maxlen=50)
         self.total_pushes: int = 0
@@ -156,6 +154,9 @@ class Git(TeamScopedExtension[_TeamGitState]):
         self.verify_cmd = list(verify_cmd) if verify_cmd else None
         self.verify_timeout = float(verify_timeout)
 
+        self._seats: dict[str, tuple[str, ...]] = {}  # An agent's teams, home first.
+        self._heads: dict[str, str] = {}
+        self._pushers: dict[str, list[str]] = defaultdict(list)  # Agents that pushed a commit, first one first.
         self._push_times: dict[str, deque[float]] = defaultdict(deque)
         self._branch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._folder: Path | None = None
@@ -204,18 +205,19 @@ class Git(TeamScopedExtension[_TeamGitState]):
         return self._rev_parse(f"refs/agents/{agent}/head")
 
     def has_push(self, agent: str, sha: str, team: str | None = None) -> bool:
-        return any(sha in st.pushed_by_agent.get(agent, ()) for st in self._team_states(team))
+        return agent in self._pushers.get(sha, ())
+
+    def _in_team(self, agent: str, team: str | None) -> bool:
+        return team is None or team in self._seats.get(agent, (team,))
 
     def resolve_agent_commit(
         self, agent: str, raw_commit: str | None, team: str | None = None, *, fallback_to_branch: bool = False,
     ) -> tuple[str | None, str | None]:
         """Resolve omitted/HEAD/short-SHA commit pushed by agent (or branch/seed if `fallback_to_branch`)."""
-        states = self._team_states(team)
         c = (raw_commit or "").strip()
         if not c or c.upper() == "HEAD":
-            for st in states:
-                if head := st.latest_agent_head.get(agent):
-                    return head, None
+            if head := self._heads.get(agent):
+                return head, None
             if fallback_to_branch and (fb := self.branch_tip(self.team_branch(team)) or self.seed_sha()):
                 return fb, None
             return None, "not_pushed"
@@ -223,10 +225,10 @@ class Git(TeamScopedExtension[_TeamGitState]):
         if not SHORT_SHA_RE.match(cl):
             return None, "bad_schema"
         if len(cl) == 40:
-            if self.has_push(agent, cl, team=team):
+            if self.has_push(agent, cl):
                 return cl, None
         else:
-            matches = {s for st in states for s in st.pushed_by_agent.get(agent, ()) if s.startswith(cl)}
+            matches = {s for s, pushers in self._pushers.items() if s.startswith(cl) and agent in pushers}
             if len(matches) == 1:
                 return next(iter(matches)), None
             if len(matches) > 1:
@@ -238,10 +240,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
         return None, "not_pushed"
 
     def author_of_commit(self, sha: str, team: str | None = None) -> str | None:
-        for st in self._team_states(team):
-            if sha in st.commit_author:
-                return st.commit_author[sha]
-        return None
+        """The first member of `team` who pushed the commit."""
+        return next((a for a in self._pushers.get(sha, ()) if self._in_team(a, team)), None)
 
     def _configure_bare_repo(self, repo: Path) -> None:
         for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
@@ -318,8 +318,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
         ).splitlines())
         desired = {ref: seed for ref in actual if ref.startswith("refs/heads/")}
         desired.update({f"refs/heads/{b}": tip for b, tip in self._branch_tips.items()})
-        for st in self._teams.values():
-            desired.update({f"refs/agents/{a}/head": tip for a, tip in st.latest_agent_head.items()})
+        desired.update({f"refs/agents/{a}/head": tip for a, tip in self._heads.items()})
         self._update_refs(store, actual, desired)
 
     @staticmethod
@@ -340,7 +339,10 @@ class Git(TeamScopedExtension[_TeamGitState]):
         return rt.append(self.name, "git.merged", {"branch": branch, "commit": commit, "tip": tip, "old_tip": old_tip, "by": by}, key=key, on=on, team=team)
 
     def last_push(self, team: str) -> str | None:
-        return self._team(team).last_push
+        """Newest push by any team that publishes to the same branch."""
+        branch = self.team_branch(team)
+        pushed = [st for t, st in self._teams.items() if st.last_push and self.team_branch(t) == branch]
+        return max(pushed, key=lambda st: st.last_push_seq).last_push if pushed else None
 
     def reset_branch(
         self, branch: str, new_sha: str, *, rt: Any, by: str, key: str,
@@ -359,7 +361,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
             old = self.branch_tip(branch)
             if not old:
                 raise ValueError(f"unknown branch {branch!r}")
-            heads = self._team(team).latest_agent_head if team and reset_agent_heads else {}
+            heads = {a: tip for a, tip in self._heads.items() if self._seats.get(a, (team,))[0] == team} if reset_agent_heads else {}
             agents = sorted(heads)
             target = f"refs/heads/{branch}"
             before = {target: old}
@@ -430,7 +432,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
                          {**values, "message": ev.body.get("message")}, result=values)
             if rt.agent_states.get(ev.by) == "removed":
                 return self._emit_merge_failed(rt, ev, branch, commit, old, "agent_removed")
-            if refusal := rt.exts.check_action(action, rt.view(viewer_agent=ev.by), requested=ev.kind.removeprefix("a.")):
+            if refusal := rt.exts.check_action(action, rt.view(viewer_agent=ev.by, viewer_team=ev.team), requested=ev.kind.removeprefix("a.")):
                 return self._emit_merge_failed(rt, ev, branch, commit, old, refusal.kind)
             ref, key = f"refs/heads/{branch}", f"#merge:{ev.seq}"
             if old != tip and run_git(self.store_path, "update-ref", ref, tip, old, check=False) is None:
@@ -481,22 +483,28 @@ class Git(TeamScopedExtension[_TeamGitState]):
                     return outcome
             return self._emit_merge_failed(rt, ev, branch, commit, self.branch_tip(branch), "cas_contention")
 
+    def _record_head(self, agent: str, sha: str) -> None:
+        self._heads[agent] = sha
+        if agent not in self._pushers[sha]:
+            self._pushers[sha].append(agent)
+
     def apply_event(self, ev: Event) -> None:
         kind, st, body = ev.kind, self._team(ev.team), ev.body
         if kind == "sys.boot":
             self._team_branches = {t["name"]: t["branch"] for t in body["teams"] if t.get("branch")}
+            self._seats = {a["name"]: teams_of(a) for a in body.get("agents") or ()}
+        elif kind == "op.add":
+            self._seats[body["agent"]["name"]] = teams_of(body["agent"])
         elif kind == "git.push":
             agent, sha = body.get("agent") or ev.by, body.get("sha")
             if agent and sha:
-                st.pushed_by_agent[agent].add(sha)
-                st.commit_author.setdefault(sha, agent)
-                st.latest_agent_head[agent] = st.last_push = sha
+                self._record_head(agent, sha)
+                st.last_push, st.last_push_seq = sha, ev.seq
                 st.total_pushes += 1
         elif kind == "git.reset":
             self._branch_tips[body["branch"]] = body["tip"]
             for agent in body["reset_agents"]:
-                st.latest_agent_head[agent] = body["tip"]
-                st.pushed_by_agent[agent].add(body["tip"])
+                self._record_head(agent, body["tip"])
             for team, state in self._teams.items():
                 if team == ev.team or self.team_branch(team) == body["branch"]:
                     state.last_push = None
@@ -557,9 +565,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
             return RouteDirective(topics=())
         if ev.kind in ("git.merged", "git.merge_failed"):
             author = ev.body.get("by")
-            target = scope_team(view, ev.team)
-            team_agents = set(view.agents) if target is None else {a for a in view.agents if view.team(a) == target}
-            return RouteDirective(wake_topics=(), wake_agents=(author,)) if (author and author in team_agents) else _SILENT
+            return RouteDirective(wake_topics=(), wake_agents=(author,)) if author in agents_in_team(view, ev.team) else _SILENT
         return None
 
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
@@ -574,7 +580,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
         if access != "write":
             lines.append("- You have read-only Git access. Fetch and inspect without editing or pushing.")
         else:
-            lines.append("- Push to share a commit with teammates. Merge to update the team branch.")
+            lines.append("- Push to share a commit with teammates." + (" Merge to update the team branch." if view.can_act(name, "git.merge") else ""))
             lines.append(f"- Commit focused changes and push with `git push origin HEAD:refs/agents/{name}/head`.")
             if view.can_act(name, "git.merge"):
                 lines.append(f"- Call `git.merge` with the pushed commit SHA to merge into `{branch}`. Wait for `git.merged`. If you receive `git.merge_failed`, read `reason` and resolve the problem before retrying.")
@@ -697,15 +703,18 @@ class Git(TeamScopedExtension[_TeamGitState]):
     def _hides_teams(self, sync_rt: Any) -> bool:
         return len(sync_rt.teams) > 1 or len(self._team_branches) > 1
 
-    def _hide_refs_args(self, sync_rt: Any, agent: str, team: str) -> list[str]:
+    def _hide_refs_args(self, sync_rt: Any, agent: str) -> list[str]:
         """Build `-c uploadpack.hideRefs=...` / `-c receive.hideRefs=...` flags to isolate multi-team refs."""
-        team_br = self.team_branch(team)
+        teams = teams_of(sync_rt.agents[agent])
+        branches = sorted({self.team_branch(t) for t in teams})
         args: list[str] = []
         if self._hides_teams(sync_rt):
-            teammates = sorted(a for a, info in sync_rt.agents.items() if info.get("team") == team)
-            if team_br != self.default_branch:
+            teammates = sorted(set().union(*(sync_rt.members[t] for t in teams)))
+            if self.default_branch not in branches:
                 args += ["-c", "uploadpack.hideRefs=HEAD"]
-            args += ["-c", "uploadpack.hideRefs=refs/", "-c", f"uploadpack.hideRefs=!refs/heads/{team_br}"]
+            args += ["-c", "uploadpack.hideRefs=refs/"]
+            for br in branches:
+                args += ["-c", f"uploadpack.hideRefs=!refs/heads/{br}"]
             for tm_ag in teammates:
                 args += ["-c", f"uploadpack.hideRefs=!refs/agents/{tm_ag}/head"]
             args += ["-c", "receive.hideRefs=refs/", "-c", f"receive.hideRefs=!refs/agents/{agent}/head"]
@@ -743,7 +752,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
             git_cmd = ["git"]
             for k, v in (*GIT_BARE_CONFIG, ("receive.maxInputSize", str(self.max_push_bytes))):
                 git_cmd += ["-c", f"{k}={v}"]
-            git_cmd += self._hide_refs_args(sync_rt, agent, team)
+            git_cmd += self._hide_refs_args(sync_rt, agent)
             git_cmd.append("http-backend")
 
             env = {
@@ -881,6 +890,6 @@ class Git(TeamScopedExtension[_TeamGitState]):
             "recent_merges": list(st.merges)[-5 if compact else -20:],
         }
         if not compact:
-            out["agent_heads"] = dict(st.latest_agent_head)
+            out["agent_heads"] = {a: tip for a, tip in self._heads.items() if self._in_team(a, team)}
             out["recent_failed_merges"] = list(st.failed_merges)[-20:]
         return out

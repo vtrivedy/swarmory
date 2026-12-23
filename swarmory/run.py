@@ -16,7 +16,7 @@ class RunOptions:
     goal: str | None = None
     config: str | None = None
     agents: str | None = None
-    kit: str = "team"
+    kit: str | dict[str, Any] | None = None  # Replaces the kit in config. Without either, `team`.
     no_web: bool = False
     budget: float | str | None = None
     seconds: int | None = None
@@ -76,7 +76,9 @@ _VERIFY_META_KEYS = frozenset({"live_feedback", "metric", "better", "min_improve
 
 
 def _canonical_hash_design(cfg: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in cfg.items() if k not in _CONFIG_HASH_EPHEMERAL_KEYS}
+    # Extension code is hashed on its own, so where the file lives does not matter.
+    exts = [{**e, "use": Path(e["use"]).name if os.path.isabs(e["use"]) else e["use"]} for e in cfg.get("extension") or ()]
+    return {k: v for k, v in {**cfg, "extension": exts}.items() if k not in _CONFIG_HASH_EPHEMERAL_KEYS}
 
 
 def _is_stripped_seed_file(name: str, *, strip_agent_docs: bool = False) -> bool:
@@ -152,8 +154,10 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
     from swarmory.config import KITS_DIR, has_git, load_design, parse_agents_spec
     from swarmory.verifier import has_harbor_env, has_harbor_verifier, is_harbor_task, read_harbor_instruction, read_swarmory_metadata
 
-    if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR)
-    else: design = load_design(parse_agents_spec(args.agents, kit=args.kit), kits_dir=KITS_DIR)
+    if args.config and args.kit is not None:
+        print(f"note: kit {args.kit!r} replaces the one in {args.config}", file=sys.stderr)
+    if args.config: design = load_design(Path(args.config).expanduser(), kits_dir=KITS_DIR, kit=args.kit)
+    else: design = load_design(parse_agents_spec(args.agents, kit=args.kit or "team"), kits_dir=KITS_DIR)
     if args.no_web:
         design["no_web"] = True
     if args.budget is not None:

@@ -23,7 +23,7 @@ from typing import Any
 from harbor.agents.base import AgentCapabilities, AgentContext, BaseAgent
 from harbor.environments.base import BaseEnvironment
 
-from swarmory.config import load_design
+from swarmory.config import kit_call, load_design
 from swarmory.harnesses import get_harness
 from swarmory.proxy.credentials import ROUTES
 from swarmory.models import model_provider, strip_provider
@@ -70,12 +70,17 @@ def _stage_swarmory_package(dest_root: Path) -> Path:
     return dst
 
 
+def _toml(value: Any) -> str:
+    """JSON is already TOML, except for tables."""
+    return "{ " + ", ".join(f"{k} = {_toml(v)}" for k, v in value.items()) + " }" if isinstance(value, dict) else json.dumps(value)
+
+
 def build_local_swarm_toml(
     *,
     model: str,
     harness: str,
     count: int,
-    kit: str,
+    kit: str | dict[str, Any],
     use_git: bool,
     workdir: str,
     allow_dms: bool,
@@ -84,7 +89,7 @@ def build_local_swarm_toml(
 ) -> str:
     """Render a minimal local-mode `swarmory.toml` for execution inside a Harbor container."""
     lines = [
-        f"kit = {json.dumps(kit)}",
+        f"kit = {_toml(kit)}",
         f"no_web = {'true' if no_web else 'false'}",
         f"midturn_inbox = {'true' if midturn_inbox else 'false'}",
         "",
@@ -92,15 +97,9 @@ def build_local_swarm_toml(
         'driver = "timer"',
         "interval_seconds = 30",
         "",
-        "[[team]]",
-        'name = "default"',
-        'branch = "main"',
-        "",
-        "[[extension]]",
-        'use = "message-board"',
-        f"allow_dms = {'true' if allow_dms else 'false'}",
-        "",
     ]
+    if allow_dms:
+        lines += ["[[extension]]", 'use = "message-board"', "allow_dms = true", ""]
     if use_git:
         lines += [
             "[[extension]]",
@@ -147,7 +146,7 @@ class SwarmoryAgent(BaseAgent):
         *,
         count: int | str = 4,
         harness: str | None = None,
-        kit: str = "team",
+        kit: str | dict[str, Any] | None = None,
         git: bool | str = True,
         allow_dms: bool | str = False,
         midturn_inbox: bool | str = True,
@@ -163,7 +162,6 @@ class SwarmoryAgent(BaseAgent):
         self._model = strip_provider(model_name) or "claude-haiku-4-5"
         default = {"openai": "codex", "google": "agy"}.get(model_provider(model_name), "claude-code")
         self._harness = (harness or default).strip()
-        self._kit = str(kit or "team")
         self._use_git = _parse_bool(git, True)
         self._allow_dms = _parse_bool(allow_dms, False)
         self._midturn_inbox = _parse_bool(midturn_inbox, True)
@@ -173,9 +171,20 @@ class SwarmoryAgent(BaseAgent):
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
         self._design_text = Path(config_path).expanduser().read_text(encoding="utf-8") if config_path else None
         self._harnesses = (self._harness,)
+        self._kit = kit if config_path else kit or "team"
+        text = self._design_text if self._design_text is not None else self._local_toml("/app")
+        data = tomllib.loads(text)
+        if (call := kit_call(data.get("kit") if self._kit is None else self._kit)) and ":" in call[0]:
+            raise ValueError(f"kit {call[0]!r}: only packaged kits run inside a Harbor container, since the file is not uploaded")
+        design = load_design(data, kit=self._kit)  # Report mistakes here, not after the container is built.
         if self._design_text is not None:
-            design = load_design(tomllib.loads(self._design_text))
             self._harnesses = tuple(sorted({a["harness"] for a in design["agents"] if a.get("harness")}))
+
+    def _local_toml(self, workdir: str) -> str:
+        return build_local_swarm_toml(
+            model=self._model, harness=self._harness, count=self._count, kit=self._kit, use_git=self._use_git, workdir=workdir,
+            allow_dms=self._allow_dms, midturn_inbox=self._midturn_inbox, no_web=self._no_web,
+        )
 
     @staticmethod
     def name() -> str:
@@ -242,27 +251,14 @@ class SwarmoryAgent(BaseAgent):
         if not workdir or workdir == "/":
             workdir = "/app"
 
-        if self._design_text is not None:
-            toml_text = self._design_text
-        else:
-            toml_text = build_local_swarm_toml(
-                model=self._model,
-                harness=self._harness,
-                count=self._count,
-                kit=self._kit,
-                use_git=self._use_git,
-                workdir=workdir,
-                allow_dms=self._allow_dms,
-                midturn_inbox=self._midturn_inbox,
-                no_web=self._no_web,
-            )
+        toml_text = self._local_toml(workdir) if self._design_text is None else self._design_text
 
         run_id = new_run_id()
         context.metadata = {**(context.metadata or {}), "swarmory": {"run_id": run_id}}
         task_dir = f"{_REMOTE_TASK_DIR}/{run_id}"
         cred_env, use_sub = self._resolve_credentials()
         options = RunOptions(
-            path=workdir, config=f"{task_dir}/swarmory.toml", goal=f"{task_dir}/instruction.md",
+            path=workdir, config=f"{task_dir}/swarmory.toml", kit=self._kit if self._design_text is not None else None, goal=f"{task_dir}/instruction.md",
             seconds=self._seconds, budget="none" if self._budget is None else self._budget,
             subscription=use_sub, no_web=self._no_web, out=_REMOTE_OUT_DIR,
         )

@@ -14,6 +14,7 @@ from starlette.routing import Route
 
 from swarmory.core.auth import Refusal
 from swarmory.core.event_log import topics_for_range
+from swarmory.core.extensions import teams_of
 from swarmory.gitutil import read_git_blob_checked, run_git
 from swarmory.paths import check_path, norm_rel_path
 from swarmory.reader import (
@@ -150,7 +151,7 @@ class ViewerState:
             hb, pw = rt.heartbeats.get(name), rt.budgets.paused_wait(name)
             state = "paused" if (pw > 0 and rt.agent_states.get(name) in ("waiting", "working")) else rt.agent_states.get(name, "waiting")
             agents_out.append({
-                "name": name, "team": info.get("team", "default"), "model": info.get("model", ""),
+                "name": name, "team": info.get("team", "default"), "teams": list(teams_of(info)), "model": info.get("model", ""),
                 "harness": info.get("harness", ""), "state": state, "turn": rt.display_turn(name),
                 "usd": rt.budgets.spent_of(f"agent/{name}", "usd"), "tokens": int(rt.budgets.spent_of(f"agent/{name}", "tokens")),
                 "heartbeat_age_s": round(now_wall - hb, 1) if hb else None, "paused_wait_s": round(pw, 1) if pw > 0 else 0.0,
@@ -184,11 +185,11 @@ class ViewerState:
         for name, i in sorted(f["agents"].items()):
             state, wait_s = effective_agent_state(i, now)
             agents_out.append({
-                "name": name, "team": i["team"], "model": i["model"], "harness": i["harness"],
+                "name": name, "team": i["team"], "teams": i["teams"], "model": i["model"], "harness": i["harness"],
                 "state": state, "turn": i["turn"], "usd": i["usd"], "tokens": i["tokens"],
                 "heartbeat_age_s": None, "paused_wait_s": wait_s,
             })
-        teams = sorted({a["team"] for a in agents_out} or {"default"})
+        teams = f["teams"] or ["default"]
         return {
             "mode": "offline", "run_id": f["run_id"], "config_hash": f["config_hash"], "tick": f["tick"], "ended": f["ended"],
             "end_reason": f["end_reason"], "worker_exits": f["worker_exits"], "failed": f["failed"], "finalized": f["finalized"],

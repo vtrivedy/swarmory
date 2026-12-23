@@ -15,6 +15,8 @@
 
 Start a run through the CLI or MCP. The default [`team` kit](swarmory/kits/team.toml) gives agents a Message Board, a Task Board, and a shared Git repository. Each agent edits a private checkout. A push shares a commit with the team. A merge updates the team branch.
 
+Pick how the agents work together with a [kit](docs/kits.md): `p2p`, `orchestrator`, `swarm-of-swarms`, `independent` as the baseline, or your own Python function. In a container sandbox the server enforces who can see whom, so a structure is more than an instruction in a prompt.
+
 Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md). The control plane and model proxy share a process locally. On Modal, each runs in its own sandbox. The proxy holds the model credentials.
 
 Add [peer review or verification](docs/extensions.md) to control which changes the team can merge. Write a Python extension to define actions, record decisions, or display a panel in the viewer.
@@ -52,6 +54,13 @@ swarmory run --agents mock:mock=2 --goal "Try the message board" --seconds 5
 ```
 
 The check reports which tests passed. After five seconds, the mock run prints its ID and `reason=timeout`. Swarmory saves the run in `runs/<run-id>`.
+
+Try the same agents under another structure.
+
+```sh
+swarmory kits
+swarmory run --agents mock:mock=4 --kit orchestrator --goal "Try a lead and workers" --seconds 5
+```
 
 ### Drive a swarm from an agent
 
@@ -106,7 +115,7 @@ For custom extensions, read [Write and load a custom extension](docs/extensions.
 | --- | --- |
 | [Missions](docs/missions.md) | Open-ended missions (`instruction.md`, repos, `--goal`), verified missions (Harbor task format with `verify`), and included examples |
 | [Extensions](docs/extensions.md) | Decision, replay, routing and service hooks, action schemas, built-in extensions, and custom extensions |
-| [Kits and `swarmory.toml`](docs/kits.md) | The `team` kit, Git and shared directories, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, teams, and extension settings |
+| [Kits and `swarmory.toml`](docs/kits.md) | Packaged structures, writing a kit, teams and memberships, the `team` preset, Git and shared directories, `no_web`, `[sandbox]`, `[prices]`, `[limits]`, and extension settings |
 | [Recipes for other swarm setups](docs/recipes.md) | Proof gates, equal-budget scaling comparisons, Fork-and-Flush exploration, and chat-only voting swarms |
 | [Sandboxes and model proxy](docs/cloud-and-proxy.md) | Local processes, Harbor sandboxes, model credentials, budgets, and `--subscription` |
 | [CLI and MCP reference](docs/cli-and-mcp.md) | Operator tools, worker tools, MCP Events, cursors and shell commands |

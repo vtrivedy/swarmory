@@ -33,6 +33,19 @@ INTERNAL_KINDS = frozenset({
 })
 
 
+def teams_of(agent: dict[str, Any]) -> tuple[str, ...]:
+    """An agent's teams, home first."""
+    home = agent.get("team") or "default"
+    return (home, *(t for t in sorted(agent.get("teams") or ()) if t != home))
+
+
+def verb_allowed(rules: list[str] | None, action: str) -> bool:
+    """None allows every verb and an empty list none. `!verb` forbids one, and a list of only those allows the rest."""
+    if rules is None:
+        return True
+    return f"!{action}" not in rules and (action in rules or bool(rules) and all(r.startswith("!") for r in rules))
+
+
 class ActionCatalog:
     """Resolve short names once and keep each schema with its owner."""
 
@@ -47,9 +60,16 @@ class ActionCatalog:
                 self.schemas[verb] = dict(fields)
                 self.owners[verb] = ext
 
+    def check_bans(self, agent: dict[str, Any]) -> None:
+        """A misspelled `!verb` would quietly allow what it means to forbid."""
+        spaces = {verb.partition(".")[0] for verb in self.owners}
+        for rule in agent.get("actions") or ():
+            space, dot, _ = rule[1:].partition(".")
+            if rule.startswith("!") and rule[1:] not in self.owners and (not dot or space in spaces):
+                raise ValueError(f"agent {agent.get('name')!r}: {rule!r} forbids no known action")
+
     def permits(self, agent: dict[str, Any], action: str) -> bool:
-        allowed = agent.get("actions")
-        if action not in self.owners or (allowed is not None and action not in allowed):
+        if action not in self.owners or not verb_allowed(agent.get("actions"), action):
             return False
         check = getattr(self.owners[action], "allows_action", None)
         return check is None or check(agent, action)
@@ -199,9 +219,7 @@ class RunView:
         self.now: float = time.time() if now is None else float(now)
         self.started_at: float = rt.started_at
         self.last_seq: int = rt.log.last_seq()
-        self.agents: tuple[str, ...] = tuple(
-            sorted(a for a, info in rt.agents.items() if viewer_team is None or info["team"] == viewer_team)
-        )
+        self.agents: tuple[str, ...] = tuple(sorted(rt.agents if viewer_team is None else rt.members.get(viewer_team, ())))
         if viewer_team is not None:
             self.teams: tuple[str, ...] = (viewer_team,) if viewer_team in rt.teams else ()
         else:
@@ -209,9 +227,21 @@ class RunView:
 
     def _check_agent(self, agent: str) -> dict[str, Any]:
         info = self._rt.agents[agent]
-        if self.viewer_team is not None and info["team"] != self.viewer_team:
+        if self.viewer_team is not None and self.viewer_team not in teams_of(info):
             raise PermissionError(f"team scope: cross-team read denied for agent {agent!r}")
         return info
+
+    def members(self, team: str) -> tuple[str, ...]:
+        if self.viewer_team not in (None, team):
+            raise PermissionError(f"team scope: cross-team read denied for team {team!r}")
+        return tuple(sorted(self._rt.members.get(team, ())))
+
+    def scopes(self) -> list["RunView"]:
+        """This view, then one per other team the viewer belongs to."""
+        if self.viewer_agent is None:
+            return [self]
+        others = [t for t in teams_of(self._rt.agents[self.viewer_agent]) if t != self.viewer_team]
+        return [self, *(self._rt.view(viewer_agent=self.viewer_agent, viewer_team=t, now=self.now) for t in others)]
 
     def _canon_scope(self, scope: str) -> str:
         if scope in self._rt.agents:
@@ -231,7 +261,9 @@ class RunView:
         return scope
 
     def team(self, agent: str) -> str:
-        return self._check_agent(agent)["team"]
+        """The team this view sees the agent in, or its home team from an unscoped view."""
+        home = self._check_agent(agent)["team"]
+        return home if self.viewer_team is None else self.viewer_team
 
     def agent_info(self, agent: str) -> dict[str, Any]:
         return dict(self._check_agent(agent))
@@ -424,7 +456,7 @@ class ExtensionHost:
             allowed_agents = {t[6:] for t in topics if t.startswith("agent:")}
             wake_agents = {
                 a for a in wake_agents
-                if a in allowed_agents or (a in agents and agents[a]["team"] in allowed_teams)
+                if a in allowed_agents or (a in agents and not allowed_teams.isdisjoint(teams_of(agents[a])))
             }
 
         dedup_topics = list(dict.fromkeys(topics))
@@ -440,9 +472,9 @@ class ExtensionHost:
 
     def react(self, ev: Event, view: RunView, max_emit: int) -> list[tuple[str, EmittedEvent]]:
         emitted: list[tuple[str, EmittedEvent]] = []
-        # A single clock tick services every board. Charge team notices to
-        # that team's allowance, and global reactions to every allowance.
-        teams = set(view.teams) if ev.kind == "sys.tick" else set()
+        # A clock tick and a removal service every board. Charge team notices
+        # to that team's allowance, and global reactions to every allowance.
+        teams = set(view.teams) if ev.kind in ("sys.tick", "op.remove") else set()
         per_team: dict[str, int] = {}
         shared = largest = 0
         for ext in self.list:

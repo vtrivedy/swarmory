@@ -443,7 +443,7 @@ def build_op_payload(action: str, *, key: str | None = None, **kwargs: Any) -> d
             raise ValueError("specify --usd and/or --tokens")
         req.update(scope=kwargs.get("scope") or "run", limits=limits)
     elif action == "add":
-        fields = ("harness", "model", "role", "actions", "git_access")
+        fields = ("teams", "harness", "model", "role", "actions", "git_access")
         req["agent"] = {"name": kwargs["name"], "team": kwargs.get("team") or "default",
                         **{k: kwargs[k] for k in fields if kwargs.get(k) is not None}}
     elif action in ("remove", "restart"):

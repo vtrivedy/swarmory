@@ -140,7 +140,7 @@ class MessageBoard(TeamScopedExtension[_TeamChannels]):
         elif ev.kind == "a.message-board.send":
             cname, text, tid = body.get("channel") or "general", body.get("text", ""), body.get("thread_id")
             st.speakers.add(by)
-            if cname == "general" and ev.to in (None, "all"):
+            if cname == "general" and ev.to in (None, "all", team):
                 st.broadcasts += 1
             broadcast, mentions = parse_mentions(text)
             msg = {

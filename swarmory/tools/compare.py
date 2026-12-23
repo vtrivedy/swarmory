@@ -2,7 +2,7 @@
 from pathlib import Path
 from typing import Any
 
-from swarmory.reader import fold_run_state
+from swarmory.reader import fold_run_state, load_run_config
 
 
 def run_metrics(run_dir: Path, *, max_usd: float | None = None, trust_extensions: bool = False) -> dict[str, Any]:
@@ -14,7 +14,7 @@ def run_metrics(run_dir: Path, *, max_usd: float | None = None, trust_extensions
     silent_rate = round((n_agents - len(f["active_speakers"] & agents)) / n_agents, 4) if n_agents else 0.0
     gs = f["git_summary"]
     return {
-        "run": run.name, "path": str(run), "agents": n_agents,
+        "run": run.name, "path": str(run), "kit": load_run_config(run).get("kit"), "agents": n_agents,
         "usd": f["spent"]["usd"], "tokens": f["spent"]["tokens"], "unpriced": f["spent"]["unpriced"], "turns": f["turns"],
         "messages": f["messages"], "broadcasts": f["broadcasts"], "silent_agent_rate": silent_rate,
         "merges": gs["merges"], "failed_merges": gs["failed_merges"],
