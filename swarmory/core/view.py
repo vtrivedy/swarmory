@@ -31,7 +31,7 @@ def agents_in_team(view: RunView, team: str | None) -> tuple[str, ...]:
     target = scope_team(view, team)
     if target is None:
         return tuple(view.agents)
-    return tuple(a for a in view.agents if view.team(a) == target)
+    return view.members(target)
 
 
 def snapshot_teams(

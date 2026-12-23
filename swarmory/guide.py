@@ -109,9 +109,10 @@ def generate_guide(
     view: Any = None,
 ) -> str:
     """Render a concise Markdown agent guide by delegating to each extension's `guide_md(agent, view)`."""
-    from swarmory.core.extensions import ActionCatalog
+    from swarmory.core.extensions import ActionCatalog, teams_of
 
     ext_list = list(extensions)
+    scopes = view.scopes() if view is not None else []
     enabled_verbs = view.action_schemas(agent["name"]) if view is not None else ActionCatalog(ext_list).for_agent(agent)
 
     name, team = str(agent["name"]), str(agent.get("team", "default"))
@@ -119,6 +120,7 @@ def generate_guide(
     teams = {team} | {str(t["name"]) if isinstance(t, dict) else str(t) for t in ((design or {}).get("teams") or (design or {}).get("team") or ()) if t}
     teams |= {str(a["team"]) for a in raw_agents if isinstance(a, dict) and a.get("team")}
     multi_team = len(teams) > 1
+    branches = {str(t["name"]): t.get("branch") for t in (design or {}).get("teams") or () if isinstance(t, dict)}
     eff_view = view if view is not None else _MinimalGuideView(agent, ext_list, raw_agents, enabled_verbs)
 
     lines = [f"# Swarmory Agent Guide: {name}", ""]
@@ -128,22 +130,28 @@ def generate_guide(
         lines.append(f"- Model: `{agent['model']}`")
     if agent.get("role"):
         lines.append(f"- Role: {agent['role']}")
-    teammates = [
-        f"`{a}`" if isinstance(a, str) else (
-            f"`{a['name']}` ({', '.join(str(x) for x in (a.get('model'), a.get('role')) if x)})"
-            if (a.get("model") or a.get("role")) else f"`{a['name']}`"
-        )
-        for a in raw_agents
-        if (isinstance(a, str) and a != name)
-        or (isinstance(a, dict) and a.get("name") and a["name"] != name and str(a.get("team") or "default") == team)
-    ]
-    if teammates:
-        lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {', '.join(teammates)}")
+    def who(a: Any) -> str:
+        about = ", ".join(str(a[k]) for k in ("model", "role") if a.get(k)) if isinstance(a, dict) else ""
+        return f"`{a['name'] if isinstance(a, dict) else a}`" + (f" ({about})" if about else "")
+
+    def mates(t: str) -> str:
+        return ", ".join(who(a) for a in raw_agents if (a != name if isinstance(a, str) else a.get("name") not in (None, name) and t in teams_of(a)))
+
+    if len(mine := teams_of(agent)) == 1 and mates(team):
+        lines.append(f"- {'Teammates in `' + team + '`' if multi_team else 'Teammates'}: {mates(team)}")
+    if any(map(mates, mine)):
         lines += [
             "", "## Team Workflow", "",
             "- Start assigned work directly. Check for overlap before editing shared files.",
             "- Share evidence that unblocks peers. End your turn while waiting for a reply. Relevant events wake you.",
         ]
+    if len(mine) > 1:
+        lines += ["", "## Your teams", "",
+                  "Members of one team cannot see another, so you carry what one needs to know from the other. Set `to` to the team on every action. "
+                  'To read a team other than your home, pass `params={"team": "<team>"}` or `--team <team>` in the shell. '
+                  "Events from other teams start with `<team>/`. Every team has its own task IDs."]
+        for i, t in enumerate(mine):
+            lines.append(f"- `{t}`{' (home)' if not i else ''}, branch `{branches.get(t) or t}`, with {mates(t) or 'nobody else'}.")
 
     lines += [
         "", "## Coordination", "",
@@ -168,8 +176,16 @@ def generate_guide(
         lines += ["", "## Private Instructions", "", private_prompt]
 
     for provider in ext_list:
-        if (fn := getattr(provider, "guide_md", None)) and (md := (fn(agent, eff_view) or "").strip()):
-            lines += ["", md]
+        if not (fn := getattr(provider, "guide_md", None)):
+            continue
+        said: dict[str, list[str]] = {}
+        for s in scopes or [eff_view]:
+            seat = agent if s is eff_view else {**agent, "team": s.viewer_team, "branch": branches.get(s.viewer_team) or s.viewer_team}
+            if md := (fn(seat, s) or "").strip():
+                said.setdefault(md, []).append(s.viewer_team)
+        for md, where in said.items():
+            title, _, rest = md.partition("\n")
+            lines += ["", md if len(where) == len(scopes or [eff_view]) else f"{title} (in {', '.join(f'`{t}`' for t in where)})\n{rest}"]
     if enabled_verbs:
         lines += ["", "## Allowed actions", "", "Body fields marked `?` are optional. `[]` means a JSON array.", ""]
         for verb, schema in sorted(enabled_verbs.items()):

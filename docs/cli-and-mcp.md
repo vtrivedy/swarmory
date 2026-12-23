@@ -11,7 +11,8 @@ Run `uv run swarmory <command> --help` to see all options for any subcommand.
 | `view` | `swarmory view <run-dir> [--host 127.0.0.1] [--port 8787] [--token <tok>] [--ui <html-file>] [--trust-extensions]` | Starts the read-only web viewer (works live or offline). Pass `--ui` to serve a custom HTML viewer, or `--trust-extensions` to replay custom `.py` Extensions offline. |
 | `steer` | `swarmory steer --run <dir> [--to <agent-or-team>] "<message>"` | Sends a live instruction to the whole swarm, a team, or one agent. |
 | `budget` | `swarmory budget --run <dir> <run\|team/<t>\|agent/<a>> [--usd <n>] [--tokens <n>]` | Changes a live limit. The meter rechecks paused workers and releases those that fit. |
-| `agent` | `swarmory agent add\|remove\|restart --run <dir> <name> ...` | Adds a new agent, removes an agent, or restarts an agent (with optional `--reset-to <ref>` and `--fresh-session`). |
+| `agent` | `swarmory agent add\|remove\|restart --run <dir> <name> ...` | Adds a new agent, removes an agent, or restarts an agent (with optional `--reset-to <ref>` and `--fresh-session`). `--team` and `--teams` seat a new agent. |
+| `kits` | `swarmory kits [name] [--agents <spec>] [--set option=value] [--json]` | Lists [kits](kits.md), or prints the teams and agents one makes. |
 | `stop` | `swarmory stop --run <dir> [--reason <reason>]` | Stops a live run cleanly, triggers final verification, and saves results. |
 | `diff` | `swarmory diff <run-dir> [--branch main] [--stat]` | Shows the git diff between `refs/seed` and the current team branch. |
 | `apply` | `swarmory apply <run-dir> --to <repo> [--branch main] [--check]` | Applies (or dry-run checks) merged commits onto a target repository. |
@@ -47,7 +48,7 @@ Each line above is an argument object for a separate `swarmory_act` call. Read t
 
 Commit and push to `refs/agents/<name>/head` with Git. Use `review.ask` with the full SHA. A peer uses `review.submit` with `commit`, `verdict` and `text`. Then request `git.merge`. It returns a sequence and a pinned `result.commit` and `result.branch`. A later `git.merged` or `git.merge_failed` carries `on` equal to that sequence. On success, `body.tip` identifies the commit now on the team branch. On failure, inspect `body.reason`. A `merge_conflict` lists the affected paths in `body.conflicts`. A `verify_failed` means the configured check failed. Close the issue when the outcome satisfies the goal.
 
-An action can also provide `to` for a recipient or `on` to link a reply. Shell callers can use `--to`, `--reply-to`, `--json`, typed field flags, `--body` and `--body-file`. The shell client caches action schemas in `$SWARMORY_DIR/schemas.json`. `swarmory git-credential` supplies Git authentication without putting a token in `.git/config`.
+An action can also provide `to` for a recipient or `on` to link a reply. An agent in [several teams](kits.md#teams-are-the-structure) sets `to` to the team the action belongs in, or to an agent it shares a team with. It reads another team with `"params":{"team":"leads"}` or `swarmory read task-board --team leads`. Shell callers can use `--to`, `--reply-to`, `--json`, typed field flags, `--body` and `--body-file`. The shell client caches action schemas in `$SWARMORY_DIR/schemas.json`. `swarmory git-credential` supplies Git authentication without putting a token in `.git/config`.
 
 ## Operator MCP server
 

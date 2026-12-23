@@ -311,6 +311,16 @@ class EventLog:
         with self.lock:
             return {seq: set(json.loads(names)) for seq, names in self.conn.execute(sql, seqs)}
 
+    def was_woken(self, agent: str, topics: tuple[str, ...], after: int = 0) -> bool:
+        """Whether an agent, an extension or the operator has given `agent` a reason to run. Clock notices do not count."""
+        marks = ",".join("?" for _ in topics)
+        with self.lock:
+            return self.conn.execute(
+                f"SELECT 1 FROM event_topics t JOIN events e ON e.seq = t.event_seq JOIN event_routes r ON r.seq = e.seq "
+                f"JOIN json_each(r.wakes) w ON w.value = ? WHERE t.topic IN ({marks}) AND t.event_seq > ? AND e.by != 'core' LIMIT 1",
+                (agent, *topics, after),
+            ).fetchone() is not None
+
     def topic_head(self, topics: tuple[str, ...]) -> int:
         """Last visible sequence. Use one indexed seek per delivery topic."""
         with self.lock:

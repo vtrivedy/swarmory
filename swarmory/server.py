@@ -140,17 +140,21 @@ class ServerRuntime:
 def build_overview(rt: Runtime, view: Any) -> dict[str, Any]:
     sections: dict[str, Any] = {}
     formatted: dict[str, str] = {}
-    for name, ext in rt.exts.by_name.items():
-        if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, view)):
-            sections[name] = snap
-            if (fmt := getattr(ext, "format_overview", None)) and (line := fmt(snap, view)):
-                formatted[name] = str(line)
+    for scope in view.scopes():
+        where = "" if scope is view else f"{scope.viewer_team}/"
+        for name, ext in rt.exts.by_name.items():
+            if (fn := getattr(ext, "read_state", None)) and (snap := fn({"compact": True}, scope)):
+                line = fmt(snap, scope) if (fmt := getattr(ext, "format_overview", None)) else None
+                if line:
+                    formatted[where + name] = where + str(line)
+                if not where:  # A summary line is enough for the others. Read one with ?team=.
+                    sections[name] = snap
     return {
         "tick": view.tick,
         "last_seq": view.last_seq,
         "ended": rt.ended,
-        "agents": list(view.agents),
-        "teams": list(view.teams),
+        "agents": sorted({a for scope in view.scopes() for a in scope.agents}),
+        "teams": [t for scope in view.scopes() for t in scope.teams],
         "sections": sections,
         "formatted": formatted,
     }
@@ -250,7 +254,7 @@ def create_app(
         if ext is None:
             return _err(404, "not_found", f"unknown extension {name!r}")
         with runtime.lock:
-            view = runtime.view(viewer_agent=ai["name"] if ai else None)
+            view = runtime.view(viewer_agent=ai["name"], viewer_team=req.query_params.get("team")) if ai else runtime.view()
             if not (fn := getattr(ext, "async_read_state", None)):
                 return JSONResponse(ext.read_state(dict(req.query_params), view) if hasattr(ext, "read_state") else {})
         return JSONResponse(await fn(dict(req.query_params), view))
@@ -260,7 +264,7 @@ def create_app(
         ai = srt.auth_agent(req)
         with runtime.lock:
             v = runtime.view(viewer_agent=ai["name"])
-            vis_agents = [runtime.agents[a] for a in v.agents if a in runtime.agents]
+            vis_agents = [runtime.agents[a] for a in sorted({a for s in v.scopes() for a in s.agents})]
             text = generate_guide(
                 ai, extensions=runtime.exts.list,
                 design=runtime.config, agents=vis_agents, view=v,

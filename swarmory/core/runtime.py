@@ -17,7 +17,7 @@ from swarmory.models import is_model_snapshot, model_provider
 from .auth import ACT_KEY_RE, Refusal, make_token, parse_act, valid_agent_name, verify_token
 from .budgets import Budgets, scopes_for
 from .event_log import Event, EventLog, KeyMismatch, payload_hash
-from .extensions import Act, ExtensionHost, RunView
+from .extensions import Act, ExtensionHost, RunView, teams_of
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,7 @@ class Runtime:
         self.started_at = time.time()
         self.agents: dict[str, dict[str, Any]] = {}
         self.teams: set[str] = {t["name"] for t in (self.config.get("teams") or ()) if isinstance(t, dict) and t.get("name")}
+        self.members: dict[str, set[str]] = defaultdict(set)
         self.sessions: dict[str, int] = {}
         self.session_options: dict[str, dict[str, Any]] = {}
         self.worker_exits: dict[str, dict[str, Any]] = {}
@@ -103,6 +104,7 @@ class Runtime:
         self.turn_cursors: dict[str, int] = defaultdict(int)
         self.active_turns: dict[str, int] = {}
         self.last_turn_tick: dict[str, int] = {}
+        self.idle_until: dict[str, int] = defaultdict(int)  # Nothing up to here has woken an idle_start agent.
 
         init_limits: dict[str, dict[str, float]] = {"run": dict(self.config.get("budget") or {})}
         for team_cfg in self.config.get("teams") or ():
@@ -201,7 +203,9 @@ class Runtime:
 
     def _boot(self) -> None:
         agents = [dict(a) for a in (self.config.get("agents") or [])]
-        all_teams = sorted((self.teams | {a.get("team", "default") for a in agents}) or {"default"})
+        for agent in agents:
+            self.exts.catalog.check_bans(agent)
+        all_teams = sorted(self.teams.union(*map(teams_of, agents)) or {"default"})
         team_specs = {team["name"]: team for team in self.config.get("teams", ())}
         self.append(
             "core",
@@ -277,8 +281,11 @@ class Runtime:
         if self._fault:
             raise RuntimeError("run projection failed, reopen the run") from self._fault
         effective_team = viewer_team
-        if effective_team is None and viewer_agent is not None:
-            effective_team = self.agents[viewer_agent]["team"]
+        if viewer_agent is not None:
+            mine = teams_of(self.agents[viewer_agent])
+            effective_team = effective_team or mine[0]
+            if effective_team not in mine:
+                raise PermissionError(f"team scope: {viewer_agent!r} is not in team {viewer_team!r}")
         return self._view_factory(self, viewer_agent=viewer_agent, viewer_team=effective_team, now=now)
 
     def _register_agent(self, raw: dict[str, Any]) -> None:
@@ -286,7 +293,9 @@ class Runtime:
         if not valid_agent_name(info.get("name")):
             raise Refusal("bad_schema", f"invalid agent name {info.get('name')!r}")
         self.agents[info["name"]] = info
-        self.teams.add(info["team"])
+        for team in teams_of(info):
+            self.teams.add(team)
+            self.members[team].add(info["name"])
         self._set_session(info["name"], 1)
         if info.get("budget"):
             self.budgets.update_limits(f"agent/{info['name']}", info["budget"])
@@ -357,6 +366,7 @@ class Runtime:
         elif kind == "op.restart":
             name = body["agent"]
             self.worker_exits.pop(name, None)
+            self.agents[name].pop("idle_start", None)  # The operator wants it running.
             self._set_session(name, self.sessions[name] + 1, reset_to=body.get("reset_to"),
                               fresh_session=bool(body.get("fresh_session")))
         elif kind == "op.budget":
@@ -379,10 +389,8 @@ class Runtime:
         if "all" in wake_topics:
             woken = active
         else:
-            woken = {
-                a for a in active
-                if f"team:{self.agents[a]['team']}" in wake_topics or f"agent:{a}" in wake_topics
-            } | (wake_agents & active)
+            named = [t.partition(":")[::2] for t in wake_topics]
+            woken = active & wake_agents.union(*(self.members.get(n, ()) if scope == "team" else {n} for scope, n in named))
         self.log.record_route(ev.seq, root, topics, woken)
 
         if ev.kind in ("sys.end", "sys.stopping", "sys.tick", "op.stop", "op.budget"):
@@ -466,13 +474,9 @@ class Runtime:
         if self.read_only:
             raise PermissionError("runtime is read-only")
         with self.lock:
-            info = self.agents[agent]
-            team = info["team"]
-            visible_agents = {a for a, i in self.agents.items() if i["team"] == team}
-            parsed = parse_act(
-                raw, team, self.exts.actions,
-                visible_agents, visible_agents | {team, "all"}, self.max_act_bytes, self.max_str_bytes,
-            )
+            parsed = parse_act(raw, {t: self.members[t] for t in teams_of(self.agents[agent])}, self.exts.actions,
+                               self.max_act_bytes, self.max_str_bytes)
+            team = parsed["team"]
             if (prev := self.log.find_key(agent, parsed["kind"], parsed["key"])) is not None:
                 if prev[1] != payload_hash(parsed["to"], parsed["on"], parsed["body"]):
                     raise KeyMismatch("key mismatch")
@@ -481,7 +485,7 @@ class Runtime:
             if self.ended or self.agent_states.get(agent) in ("removed", "exited", "failed"):
                 raise Refusal("run_ended", "agent is no longer active", 409)
             action = Act(agent, parsed["action"], parsed["kind"], parsed["key"], parsed["to"], parsed["on"], team, parsed["body"], parsed["meta"])
-            act_view = self.view(viewer_agent=agent)
+            act_view = self.view(viewer_agent=agent, viewer_team=team)
             refusal = self.exts.check_action(action, act_view)
             if refusal is not None:
                 self.append(
@@ -495,7 +499,12 @@ class Runtime:
                                team=team, meta=meta, ts=act_view.now)
 
     def inbox_topics(self, agent: str) -> tuple[str, ...]:
-        return ("all", f"team:{self.agents[agent]['team']}", f"agent:{agent}")
+        return ("all", *(f"team:{t}" for t in teams_of(self.agents[agent])), f"agent:{agent}")
+
+    def lifecycle_team(self, agent: str) -> str | None:
+        """A change to an agent in several teams belongs to all of them, which the log writes as no team."""
+        teams = teams_of(self.agents[agent])
+        return teams[0] if len(teams) == 1 else None
 
     def peek(self, agent: str, after: int, limit: int) -> dict[str, Any]:
         """Read an independent MCP subscription without scheduling or acknowledging worker turns."""
@@ -519,6 +528,10 @@ class Runtime:
             team = self.agents[agent]["team"]
             if reason := self.budgets.blocked(agent, team):
                 return _reply("budget_spent", reason=reason)
+            if self.agents[agent].get("idle_start") and not self.turns[agent]:
+                if not self.log.was_woken(agent, self.inbox_topics(agent), self.idle_until[agent]):
+                    self.idle_until[agent] = self.log.last_seq()
+                    return _reply("wait", wake=False)
 
             events, cursor, has_more = self.log.query_topics(self.inbox_topics(agent), after=after, limit=limit)
 
@@ -597,7 +610,7 @@ class Runtime:
                 if reason := self.budgets.blocked(agent, team):
                     return {"status": "budget_spent", "reason": reason}
                 return {"status": "no_model_answer", "wait_s": 0}
-            self.append("core", "sys.turn.end", record, key=key, team=team, meta=dict(req.get("meta") or {}))
+            self.append("core", "sys.turn.end", record, key=key, team=self.lifecycle_team(agent), meta=dict(req.get("meta") or {}))
             return {"status": "ok", "tick": self.tick, "turn": turn_num}
 
     def op(self, req: dict[str, Any]) -> Event:
@@ -644,6 +657,7 @@ class Runtime:
                 teams = self.config.get("teams") or [{"name": t} for t in self.teams]
                 try:
                     [agent] = expand_agents({"agent": [raw], "team": teams})
+                    self.exts.catalog.check_bans(agent)
                     if not previous:
                         if agent["name"].lower() in {n.lower() for n in self.agents}:
                             raise ValueError("add requires a unique agent name")
@@ -658,7 +672,7 @@ class Runtime:
                 name = str(req.get("agent", ""))
                 if name not in self.agents or (not previous and not self.sessions[name]):
                     raise Refusal("bad_schema", f"unknown or removed agent {name!r}")
-                team = self.agents[name]["team"]
+                team = self.lifecycle_team(name)
                 if action == "remove":
                     return self.append("op", "op.remove", {"agent": name}, key=key, team=team)
                 rbody = {"agent": name, "reset_to": req.get("reset_to"), "fresh_session": bool(req.get("fresh_session"))}
@@ -671,6 +685,9 @@ class Runtime:
             limits = req.get("limits")
             if scope not in {"run", *(f"team/{t}" for t in self.teams), *(f"agent/{a}" for a in self.agents)}:
                 raise Refusal("bad_schema", f"unknown budget scope {scope!r}")
+            kind, _, name = scope.partition("/")
+            if kind == "team" and self.members[name] and all(self.agents[a]["team"] != name for a in self.members[name]):
+                raise Refusal("bad_schema", f"spend counts toward an agent's home team, and no agent lives in {name!r}")
             try:
                 validate_budget(limits)
             except ValueError as exc:

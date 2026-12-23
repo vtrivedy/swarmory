@@ -693,12 +693,12 @@ button.drow:hover { background: var(--hover); }
   }
   function dmKey(a, b) { return [a, b].sort().join("\u2194"); }
 
-  function agentCanSeeEvent(ev, agent, agentTeam, agentSet, multiTeam) {
+  function agentCanSeeEvent(ev, agent, agentTeams, agentSet, multiTeam) {
     if (ev.by === agent) return true;
     const topics = Array.isArray(ev.topics) ? ev.topics : null;
     if (topics && topics.length > 0) {
       if (topics.includes("all")) return true;
-      if (agentTeam && topics.includes("team:" + agentTeam)) return true;
+      if ([...agentTeams].some(t => topics.includes("team:" + t))) return true;
       if (topics.includes("agent:" + agent)) return true;
       return false;
     }
@@ -706,7 +706,7 @@ button.drow:hover { background: var(--hover); }
     if (ev.kind === "budget.charge") return (ev.body && ev.body.agent === agent);
     if (ev.kind === "sys.refusal") return (ev.body && ev.body.agent === agent) || ev.to === agent;
     if (ev.to && agentSet.has(ev.to)) return ev.to === agent;
-    if (multiTeam && ev.team && agentTeam && ev.team !== agentTeam) return false;
+    if (multiTeam && ev.team && !agentTeams.has(ev.team)) return false;
     return true;
   }
 
@@ -722,7 +722,7 @@ button.drow:hover { background: var(--hover); }
       for (const a of S.summary.agents) {
         teamsSet.add(a.team || "default");
         agentsMap.set(a.name, {
-          name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
+          name: a.name, team: a.team || "default", teams: new Set([a.team || "default", ...(a.teams || [])]), model: a.model || "", harness: a.harness || "",
           state: a.state || "waiting", turn: Number(a.turn || 0), usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
           pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
           pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
@@ -738,7 +738,7 @@ button.drow:hover { background: var(--hover); }
           teamsSet.add(a.team || "default");
           if (!agentsMap.has(a.name)) {
             agentsMap.set(a.name, {
-              name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
+              name: a.name, team: a.team || "default", teams: new Set([a.team || "default", ...(a.teams || [])]), model: a.model || "", harness: a.harness || "",
               state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
               pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
               pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
@@ -751,7 +751,7 @@ button.drow:hover { background: var(--hover); }
         teamsSet.add(a.team || "default");
         if (!agentsMap.has(a.name)) {
           agentsMap.set(a.name, {
-            name: a.name, team: a.team || "default", model: a.model || "", harness: a.harness || "",
+            name: a.name, team: a.team || "default", teams: new Set([a.team || "default", ...(a.teams || [])]), model: a.model || "", harness: a.harness || "",
             state: "waiting", turn: 0, usd: 0, tokens: 0, inTok: 0, cachedTok: 0, outTok: 0, calls: 0, totalMs: 0,
             pubMsgs: 0, privMsgs: 0, issuesOpened: 0, issuesClaimed: 0, issuesClosed: 0,
             pushes: 0, merges: 0, failedMerges: 0, refusals: 0,
@@ -767,7 +767,7 @@ button.drow:hover { background: var(--hover); }
     allAgentNames.forEach(n => agentIdx(n, allAgentNames));
     const allAgentSet = new Set(allAgentNames);
 
-    const visibleAgents = allAgentNames.filter(n => tFilt === "ALL" || agentsMap.get(n).team === tFilt);
+    const visibleAgents = allAgentNames.filter(n => tFilt === "ALL" || agentsMap.get(n).teams.has(tFilt));
     const visAgentSet = new Set(visibleAgents);
 
     const channels = new Map();
@@ -1385,7 +1385,7 @@ button.drow:hover { background: var(--hover); }
     const byTeam = new Map();
     for (const name of M.visibleAgents) {
       const st = M.agentsMap.get(name);
-      const tm = (st && st.team) || "default";
+      const tm = S.teamFilter === "ALL" ? (st && st.team) || "default" : S.teamFilter;
       if (!byTeam.has(tm)) byTeam.set(tm, []);
       byTeam.get(tm).push(st);
     }
@@ -1421,7 +1421,7 @@ button.drow:hover { background: var(--hover); }
     let teamsHtml = "";
     if (multiTeamAll) {
       const cards = M.teams.map(tm => {
-        const tAgents = M.visibleAgents.map(n => M.agentsMap.get(n)).filter(a => a && a.team === tm);
+        const tAgents = M.visibleAgents.map(n => M.agentsMap.get(n)).filter(a => a && a.teams.has(tm));
         const tUsd = tAgents.reduce((s, a) => s + a.usd, 0);
         const tMerges = tAgents.reduce((s, a) => s + a.merges, 0);
         const tPushes = tAgents.reduce((s, a) => s + a.pushes, 0);
@@ -1639,7 +1639,7 @@ button.drow:hover { background: var(--hover); }
     let matHtml = "";
     if (multiTeam) {
       const blocks = M.teams.map(tm => {
-        const tNames = topAgents.filter(a => a.team === tm).slice(0, 10).map(a => a.name);
+        const tNames = topAgents.filter(a => a.teams.has(tm)).slice(0, 10).map(a => a.name);
         return `<div style="flex:1 1 220px;min-width:0">${buildMatrix(tNames, tm)}</div>`;
       }).join("");
       matHtml = `<div style="display:flex;flex-wrap:wrap;gap:18px">${blocks}</div>`;
@@ -1807,7 +1807,7 @@ button.drow:hover { background: var(--hover); }
     const cachePct = cacheRate(st.inTok, st.cachedTok);
     const usdPct = M.totals.usd ? Math.round((st.usd / M.totals.usd) * 100) : 0;
 
-    $("#headMain").innerHTML = `${av(name, "s32", M.allAgentNames)}<h1>${esc(name)}</h1><span class="badge neu">${esc(st.model || st.harness)}</span>${M.teams.length > 1 ? `<span class="badge pub">team: ${esc(st.team)}</span>` : ""}`;
+    $("#headMain").innerHTML = `${av(name, "s32", M.allAgentNames)}<h1>${esc(name)}</h1><span class="badge neu">${esc(st.model || st.harness)}</span>${M.teams.length > 1 ? `<span class="badge pub">team: ${esc([...st.teams].join(" + "))}</span>` : ""}`;
     $("#headRight").innerHTML = `
       <div class="seg">
         <button class="${S.agentTab === "did" ? "on" : ""}" data-atab="did">Actions &amp; Comms</button>
@@ -1881,7 +1881,7 @@ button.drow:hover { background: var(--hover); }
       // Exact information environment delivered to this agent!
       const seenEvs = M.feedEvents.filter(ev => {
         if (["budget.charge", "sys.tick", "sys.heartbeat", "sys.turn.end", "sys.session", "sys.boot"].includes(ev.kind)) return false;
-        return agentCanSeeEvent(ev, name, st.team, M.allAgentSet, M.multiTeam);
+        return agentCanSeeEvent(ev, name, st.teams, M.allAgentSet, M.multiTeam);
       });
       const rows = seenEvs.map(ev => {
         const b = ev.body || {};

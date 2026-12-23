@@ -258,4 +258,6 @@ count = 2
 
 ## Custom communication topologies
 
-To build trees, rings, manager-only relays, or random gossip, override `route_event(self, ev, view)` in any Extension and return `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. See [Extensions](extensions.md) for all Extension hooks.
+Express who can see whom as [team memberships](kits.md#teams-are-the-structure): a ring is one team per neighboring pair, a tree is one team per manager and its reports. [`examples/kits/pipeline.py`](../examples/kits/pipeline.py) does it in one function.
+
+Use `route_event(self, ev, view)` to choose who hears or wakes for an event **within** a team, such as random gossip, by returning `RouteDirective(topics=("agent:a", "agent:b"), wake_agents=("b",))`. It decides delivery, not access. Teammates can still read the boards with `swarmory_read`, so do not report routing alone as a topology.

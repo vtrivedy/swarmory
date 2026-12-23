@@ -1,9 +1,12 @@
 """Strict TOML loaders for design, kits, limits, sandbox, and agent specs."""
 from dataclasses import asdict, dataclass
+import inspect
+import json
 import math
 from pathlib import Path
 import random
 import re
+import sys
 import tomllib
 from typing import Any
 
@@ -136,6 +139,79 @@ def has_git(config: dict[str, Any]) -> bool:
     return any(e["use"] == "git" for e in config.get("extension", ()))
 
 
+def unknown_kit(name: Any) -> str:
+    from swarmory.kits import KITS
+
+    known = sorted({*KITS, *(f.stem for f in KITS_DIR.glob("*.toml"))})
+    return f"design.kit: unknown kit {name!r}, expected {', '.join(known)} or ./file.py:function"
+
+
+def kit_call(kit: Any) -> tuple[str, dict[str, Any]] | None:
+    """Split a kit that is a function into its name and options. TOML presets return None."""
+    from swarmory.kits import KITS
+
+    options = dict(kit) if isinstance(kit, dict) else {"use": kit}
+    use = options.pop("use", None)
+    if isinstance(kit, dict) and type(use) is not str:
+        raise ConfigError("design.kit: a kit table needs `use`, the kit's name or ./file.py:function")
+    return (use, options) if isinstance(kit, dict) or (type(use) is str and (use in KITS or ":" in use)) else None
+
+
+def _plain(obj: Any) -> str:
+    """A kit in Python can name an extension by its class. The design keeps the file and name."""
+    from swarmory.extensions import BUILTIN_EXTENSIONS
+
+    if name := next((name for name, cls in BUILTIN_EXTENSIONS.items() if cls is obj), None):
+        return name
+    if isinstance(obj, type):
+        return f"{Path(sys.modules[obj.__module__].__file__).resolve()}:{obj.__name__}"
+    raise ConfigError(f"returned {obj!r}. Return dicts, lists, strings and numbers")
+
+
+def run_kit(design: dict[str, Any], base: Path | None = None) -> dict[str, Any]:
+    """Call a kit function once and return plain tables. The run, replay and fork never call it."""
+    if (call := kit_call(design.get("kit"))) is None:
+        return design
+    from swarmory.kits import KITS
+    from swarmory.registry import load_object
+
+    use, options = call
+    where = f"kit {use!r}"
+    if use not in KITS and ":" not in use:
+        preset = (KITS_DIR / f"{use}.toml").is_file()
+        raise ConfigError(f"design.kit: {use!r} is a preset, write kit = {json.dumps(use)}" if preset else unknown_kit(use))
+    try:
+        fn = KITS.get(use) or load_object(use, base)[0]
+    except (AttributeError, FileNotFoundError, ImportError) as exc:
+        raise ConfigError(f"design.kit: {exc}") from exc
+    if design.get("team"):
+        raise ConfigError(f"{where} makes the teams. Remove [[team]]")
+    agents: list[dict[str, Any]] = []
+    for i, agent in enumerate(design.get("agent") or ()):
+        count = agent.get("count", 1) if isinstance(agent, dict) else None
+        if type(count) is not int or count <= 0:
+            raise ConfigError(f"design.agent[{i}].count: expected positive int")
+        if placed := {"team", "teams"} & agent.keys():
+            raise ConfigError(f"design.agent[{i}].{min(placed)}: {where} places the agents")
+        name = agent.get("name")
+        agents += [{**{k: v for k, v in agent.items() if k != "count"}, **({"name": f"{name}-{n}"} if name and count > 1 else {})}
+                   for n in range(1, count + 1)]
+    try:
+        inspect.signature(fn).bind(agents, **options)
+    except TypeError as exc:
+        raise ConfigError(f"{where}: {exc}") from None
+    try:
+        made = json.loads(json.dumps(fn(agents, **options), default=_plain, allow_nan=False))
+    except ConfigError as exc:
+        raise ConfigError(f"{where}: {exc}") from None
+    _strict(made, {"kit", "team", "agent", "extension", "limits", "no_web"}, {"agent"}, where)
+    if kit_call(made.get("kit")):
+        raise ConfigError(f"{where} returned kit {made['kit']!r}. Import it from swarmory.kits and call it instead")
+    mine = {k: v for k, v in design.items() if k not in ("kit", "agent")}
+    return {**made, **mine, "extension": [*made.get("extension", ()), *mine.get("extension", ())],
+            "limits": {**made.get("limits", {}), **mine.get("limits", {})}}
+
+
 def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     exts = list(design.get("extension") or ())
     kits: list[str] = []
@@ -153,10 +229,10 @@ def expand_kits(design: dict[str, Any], kits_dir: Path | None = None) -> tuple[l
         kdir = KITS_DIR if kits_dir is None else Path(kits_dir)
         for kname in kits:
             if type(kname) is not str or not KIT_RE.match(kname):
-                raise ConfigError(f"design.kit: invalid kit name {kname!r}")
+                raise ConfigError(unknown_kit(kname))
             kfile = kdir / f"{kname}.toml"
             if not kfile.is_file():
-                raise ConfigError(f"design.kit: unknown kit {kname!r}")
+                raise ConfigError(unknown_kit(kname))
             kdata = tomllib.loads(kfile.read_text())
             _strict(kdata, {"extension", "limits", "no_web"}, {"extension"}, f"kit.{kname}")
             expanded.extend(kdata["extension"])
@@ -228,7 +304,7 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         _strict(
             a,
             {"name", "team", "count", "harness", "model", "provider", "role", "actions",
-             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access"},
+             "budget", "args", "cmd", "resume", "setup", "private_prompt", "resources", "git_access", "teams", "idle_start"},
             set(),
             p,
         )
@@ -244,6 +320,11 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
         tm = a.get("team", "default")
         if type(tm) is not str or tm not in teams:
             raise ConfigError(f"{p}.team: unknown team {tm!r}")
+        also = a.get("teams", [])
+        if not isinstance(also, list) or not all(isinstance(t, str) for t in also):
+            raise ConfigError(f"{p}.teams: expected a list of team names")
+        if odd := next((t for t in also if t not in teams), None):
+            raise ConfigError(f"{p}.teams: unknown team {odd!r}, expected {', '.join(teams)}")
         validate_budget(a.get("budget", {}))
         for field in ("actions", "cmd"):
             if field in a and (not isinstance(a[field], list) or not all(isinstance(v, str) for v in a[field])):
@@ -257,6 +338,8 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
                 resources = parse_resources(a["resources"])
             except ValueError as exc:
                 raise ConfigError(f"{p}.resources: {exc}") from exc
+        if type(a.get("idle_start", False)) is not bool:
+            raise ConfigError(f"{p}.idle_start: expected bool")
         if "git_access" in a:
             access = a["git_access"]
             if type(access) is not str or access not in GIT_ACCESS:
@@ -284,12 +367,25 @@ def expand_agents(design: dict[str, Any]) -> list[dict[str, Any]]:
                     agent[k] = a[k]
             if resources is not None:
                 agent["resources"] = dict(resources)
+            if also:
+                agent["teams"] = list(also)
+            if a.get("idle_start"):
+                agent["idle_start"] = True
             out.append(agent)
     return out
 
 
-def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dict[str, Any]:
-    data = tomllib.loads((src / "swarmory.toml" if src.is_dir() else src).read_text()) if isinstance(src, Path) else dict(src)
+def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None, *, kit: Any = None) -> dict[str, Any]:
+    """Load a swarmory.toml, or a design as JSON or a dict. `kit` replaces the design's own."""
+    base = None
+    if isinstance(src, Path):
+        src = src / "swarmory.toml" if src.is_dir() else src
+        data, base = (json if src.suffix == ".json" else tomllib).loads(src.read_text()), src.parent
+    else:
+        data = dict(src)
+    if kit is not None:
+        data, base = {**data, "kit": kit}, None
+    chosen, data = data.get("kit"), run_kit(data, base)
     allowed = {
         "tick", "team", "agent", "budget", "kit", "extension", "limits",
         "no_web", "record_deliveries", "rng_seed", "sandbox", "midturn_inbox", "prices",
@@ -342,8 +438,17 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
         branch = (git or {}).get("default_branch", "main") if t["name"] == "default" else t["name"]
         teams_out.append({"branch": branch, **t})
     agents = expand_agents({**data, "team": teams_out})
+    sync = next((entry for entry in exts if entry["use"] == "sync_workdir"), None)
+    if sync and (branch := sync.get("branch", "main")) not in {t["branch"] for t in teams_out}:
+        raise ConfigError(f"sync_workdir.branch: no team publishes to {branch!r}, so nothing would be exported")
+    homes = {a["team"] for a in agents}
+    for t in teams_out:
+        if t.get("budget") and t["name"] not in homes and any(t["name"] in a.get("teams", ()) for a in agents):
+            raise ConfigError(f"team {t['name']!r}: spend counts toward an agent's home team, and no agent lives here, so this budget would never bind")
     out = {k: v for k, v in data.items() if k not in ("agent", "team")}
     out["extension"] = exts
+    if chosen is not None:
+        out["kit"] = chosen
     if kit_defaults.get("disabled_extensions"):
         out["disabled_extensions"] = list(kit_defaults["disabled_extensions"])
     out["agents"] = agents
@@ -355,7 +460,7 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     return out
 
 
-def parse_agents_spec(agents: str, kit: str = "team", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
+def parse_agents_spec(agents: str, kit: str | dict[str, Any] = "team", *, seed: int | None = None, no_web: bool | None = None) -> dict[str, Any]:
     entries: list[tuple[str, str, int]] = []
     for raw in (x.strip() for x in agents.split(",") if x.strip()):
         spec, _, cnt_s = raw.partition("=")
@@ -370,15 +475,18 @@ def parse_agents_spec(agents: str, kit: str = "team", *, seed: int | None = None
         entries.append((harness, model, count))
     if not entries:
         raise ConfigError("agents spec requires at least one harness:model entry")
-    total = sum(count for _, _, count in entries)
-    names = iter(pick_agent_names(total, seed=seed))
-    agent_list = [
-        {"name": next(names), "team": "default", "harness": harness, "model": model}
-        for harness, model, count in entries
-        for _ in range(count)
-    ]
-    kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
-    kit_val: Any = kits[0] if len(kits) == 1 else kits
+    if kit_call(kit):  # The kit names and places them.
+        kit_val: Any = kit
+        agent_list = [{"harness": harness, "model": model, "count": count} for harness, model, count in entries]
+    else:
+        names = iter(pick_agent_names(sum(count for _, _, count in entries), seed=seed))
+        agent_list = [
+            {"name": next(names), "team": "default", "harness": harness, "model": model}
+            for harness, model, count in entries
+            for _ in range(count)
+        ]
+        kits = [k.strip() for k in str(kit).split(",") if k.strip()] or ["team"]
+        kit_val = kits[0] if len(kits) == 1 else kits
     spec_out: dict[str, Any] = {"tick": {"driver": "timer", "interval_seconds": 30}, "kit": kit_val, "agent": agent_list}
     if no_web is not None:
         spec_out["no_web"] = bool(no_web)

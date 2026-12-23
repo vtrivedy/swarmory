@@ -104,8 +104,7 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
             if self.allowed_gpus is not None and parsed["gpu"].upper() not in self.allowed_gpus:
                 return Refusal("gpu_not_allowed", f"GPU {parsed['gpu']!r} is not in allowed_gpus", 403)
 
-        agent_st = self._team(act.team).agents.get(act.by)
-        if (agent_st.resizes if agent_st is not None else 0) >= self.max_resizes_per_agent:
+        if sum(st.agents[act.by].resizes for st in self._teams.values() if act.by in st.agents) >= self.max_resizes_per_agent:
             return Refusal("too_many_resizes", f"agent {act.by!r} reached max resizes ({self.max_resizes_per_agent})", 429)
         return None
 
@@ -131,7 +130,7 @@ class ComputeExtension(TeamScopedExtension[_TeamCompute]):
             return
 
         agent_st = self._team(ev.team).agents.setdefault(ev.by, _AgentCompute())
-        agent_st.resources.update(parsed)
+        agent_st.resources = {**self._agent_resources.get(ev.by, {}), **parsed}
         agent_st.resizes += 1
         agent_st.history.append({
             "seq": ev.seq, "ts": ev.ts, "tick": ev.tick,

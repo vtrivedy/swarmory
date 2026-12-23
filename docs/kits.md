@@ -1,8 +1,111 @@
 # Kits and `swarmory.toml`
 
-Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not have to repeat them on every run.
+A kit is a packaged way for agents to work together. **`--agents` says who. `--kit` says how.** Change one and keep the other to run an experiment.
 
-## The default team
+```sh
+swarmory kits                                                             # list them
+swarmory run ./project --agents codex:gpt-6.3-astra=6 --kit p2p
+swarmory run ./project --agents codex:gpt-6.3-astra=6 --kit orchestrator
+swarmory run ./project --agents codex:gpt-6.3-astra=6 --kit swarm-of-swarms --set squads=3
+swarmory compare runs/<run-a> runs/<run-b>                                # each row names its kit
+```
+
+| Kit | Who shares a team | Options |
+| --- | --- | --- |
+| `team` (default) | Everyone. This is the plain preset: extensions only, no roles or instructions. | none |
+| `independent` | Nobody. Each agent has its own branch. With one agent this is the solo baseline. | none |
+| `p2p` | Everyone, as equal peers told to divide work through the task board. | none |
+| `orchestrator` | Each worker shares a team with the lead only. The lead assigns tasks and merges. | `peers = true` puts everyone in one team and keeps the lead's authority. Every task then wakes every idle worker. |
+| `swarm-of-swarms` | Each squad. The first agent of each squad also shares team `top` with the other squads' first. | `squads = 2`, `inner = "p2p"` or `"orchestrator"`, or a table with `use` and options |
+
+`--agents X=6` always means six agents in total. They fill the kit's roles in the order listed, so the first one leads. Put your own instructions in `private_prompt`. They follow the kit's.
+
+```toml
+kit = "orchestrator"      # with options: kit = { use = "swarm-of-swarms", squads = 3, inner = "orchestrator" }
+
+[[agent]]                 # leads, because it is first
+harness = "claude-code"
+model = "claude-opus-5-5"
+
+[[agent]]
+harness = "codex"
+model = "gpt-6.3-astra"
+count = 4
+```
+
+You can pin a seat with `role = "lead"`, but then the file only fits kits that have that role.
+
+`--kit` replaces the kit in `--config`, so one roster file serves a whole comparison. Add or replace rules with `[[extension]]` as usual. `swarmory kits <name> --agents ...` prints the teams and agents a kit makes without starting a run. Add `--json` for everything, including each agent's instructions.
+
+Kits differ in instructions as well as structure, and models vary between runs. Run several of each before you conclude anything.
+
+`independent` gives you the runs a fair comparison needs. When a verifier picks the best of several attempts, report it as best-of-n. It is an upper bound on what a selector could choose.
+
+## Teams are the structure
+
+An agent has a name, an inbox, a session, a budget and private state. It is the actor. A **team** is a place agents share: its boards, reviews and branch. **The structure of a swarm is which teams its agents belong to.**
+
+```toml
+[[team]]
+name = "alpha"
+[[team]]
+name = "leads"
+branch = "main"
+
+[[agent]]
+name = "ann"
+team = "alpha"            # home: her checkout, and the team her spend counts toward
+teams = ["leads"]         # other teams she belongs to
+```
+
+The server keeps agents that share no team from reading, messaging, mentioning, waking, assigning to or fetching from each other. Nothing crosses by itself. Ann reads both boards and carries what matters from one to the other, and that relay is part of what the structure costs. An extension can also relay by [reacting into another team](extensions.md#teams).
+
+- **An action lands in one team.** An agent in several sets `to` to the team. Without it the action is refused with `which_team`, since both boards can have a ticket `i1`. To read a team other than home, pass `team` in `params`.
+- **`actions` can forbid.** `["git.merge"]` allows one verb. `["!git.merge"]` allows everything else, including verbs from extensions you add later. `[]` allows none.
+- **`idle_start = true`** holds an agent's first turn until a message, a task or an operator reaches it. Otherwise every agent starts at once with the full goal.
+- **A branch can serve several teams.** Its rules belong to the branch: a change request in one team blocks a merge from any of them, and a scored submission has to beat the best score from all of them. Merged code is visible to every team on it.
+- **Live changes.** `swarmory agent add` puts an agent in existing teams with `--team` and `--teams`. It gets every verb and no kit instructions unless you pass `--actions` and steer it. Teams cannot be created during a run.
+
+What this does not cover:
+
+- Agents under `--sandbox local` share the host's files and processes, including each other's tokens. Treat structure there as advisory, and use a container sandbox for results you report.
+- `shared_workdir` is one directory for all.
+- The operator can reach anyone.
+- An extension you load decides what `read_state` returns to each team.
+- Git serves an object to anyone who already knows its full ID and asks for it with a hand-written request. Ordinary Git commands are refused.
+
+## Write a kit
+
+A kit is one Python function from your agents to the tables above. [`examples/kits/pipeline.py`](../examples/kits/pipeline.py) is a complete one.
+
+```python
+from swarmory.kits import ANY, brief, cast
+
+def pairs(agents, reviewers: int = 1):
+    """Writers who share a team with every reviewer, and never with each other."""
+    seated = cast(agents, reviewer=reviewers, writer=ANY)
+    checkers, writers = seated[:reviewers], seated[reviewers:]
+    teams = [f"desk-{w['name']}" for w in writers]
+    return {
+        "kit": "team",
+        "team": [{"name": t, "branch": "main"} for t in teams],
+        "agent": [{**brief(c, "Fetch what the writers push, check it, push it as your own and merge it."), "team": teams[0], "teams": teams[1:]} for c in checkers]
+               + [{**w, "team": t, "actions": ["!git.merge"]} for w, t in zip(writers, teams)],
+    }
+```
+
+```sh
+swarmory run ./project --agents codex:gpt-6.3-astra=5 --kit ./pairs.py:pairs --set reviewers=2
+```
+
+- `cast(agents, lead=1, worker=ANY)` gives every agent a role and a name.
+- `brief(agent, text)` tells an agent its part, ahead of the user's `private_prompt`.
+- `nest({"a": design, "b": design})` joins finished designs into one swarm and links their first agents.
+- An `[[extension]]` entry can name a class directly: `{"use": MyRule, "limit": 5}`.
+
+The function runs once, on the machine that launches the run. The run records the tables it returned, so replay, fork and Modal never import it. The packaged kits are ordinary functions too: import `orchestrator` from `swarmory.kits`, call it and edit what it returns.
+
+## The `team` preset
 
 The [`team` kit](../swarmory/kits/team.toml) enables three independent extensions.
 
@@ -97,12 +200,12 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Key `swarmory.toml` rules:
 
-- **Top-level keys.** `kit`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
+- **Top-level keys.** `kit` (a name, a list of presets, or a table with `use` and options), `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Unknown keys fail fast at load time.
 - **Git settings.** The `git` extension supports `default_branch`, `verify_cmd`, `verify_timeout`, `max_push_bytes`, `max_uncompressed_bytes`, `max_pushes_per_minute`, `max_tree_files`, `max_tree_bytes`, `http_concurrency`, `seed_path`, and `seed_bundle_path`. Per-agent `git_access = "read" | "write"` (default `"write"`) controls write access.
 - **Agent names.** Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
-- **Action allowlists.** Setting `actions = ["message-board.send", "task-board.open"]` inside an `[[agent]]` block restricts that agent to those actions.
+- **Action allowlists.** Setting `actions = ["message-board.send", "task-board.open"]` inside an `[[agent]]` block restricts that agent to those actions. `actions = ["!git.merge"]` allows all but that one.
 - **Agent CLI flags and setup.** Pass flags to Claude Code, Codex, or Agy via `[agent.args] cli_args = ["--max-turns", "25"]`. Merge extra CLI settings (`settings.json` or `config.toml`) via `[agent.setup]`, set `resume = false` to start fresh every turn, or set `private_prompt = "..."` for agent-specific instructions.
-- **Teams and branches.** Multiple `[[team]]` blocks scope chat topics and git branches (using `hideRefs` on the shared `store.git`). For hard isolation between competing setups, run them as separate runs and compare with `swarmory compare`.
+- **Teams and branches.** Multiple `[[team]]` blocks scope chat topics and git branches (using `hideRefs` on the shared `store.git`). An agent can [belong to several](#teams-are-the-structure). For hard isolation between competing setups, run them as separate runs and compare with `swarmory compare`.
 - **Per-agent hardware.** Set optional initial hardware per agent with `[agent.resources]` (`cpu`, `memory` in MiB, `gpu`). Harbor container backends pass these as container resource overrides.
 - **Custom prices.** Add per-model tables under `[prices]` to override or extend Swarmory's embedded static pricing table.
 - **Limits.** Tune `[limits]` keys (`max_act_bytes`, `max_str_bytes`, `max_emits_per_event`, `hold_ttl`, `max_inflight`, `max_oauth_agents`).

@@ -106,11 +106,12 @@ def link_skills(work: Path, *, home: Path | None = None) -> None:
                 link.symlink_to(target)
 
 
-def format_events(events: list[dict[str, Any]]) -> str:
+def format_events(events: list[dict[str, Any]], home: str | None = None) -> str:
     lines: list[str] = []
     for ev in events:
         seq, by, kind = ev.get("seq"), ev.get("by"), ev.get("kind") or ""
         body = ev.get("body") or {}
+        where = f"{ev['team']}/" if home and ev.get("team") not in (None, home) else ""
         if kind == "a.message-board.send" and isinstance(body, dict):
             ch = body.get("channel") or "general"
             tid = f" thread={body['thread_id']}" if body.get("thread_id") else ""
@@ -118,12 +119,12 @@ def format_events(events: list[dict[str, Any]]) -> str:
             if to and to not in ("all", ev.get("team")):
                 lines.append(f"[#{seq} DM from {by} -> {to}{tid}] {body.get('text', '')}")
             else:
-                lines.append(f"[#{seq} #{ch} from {by}{tid}] {body.get('text', '')}")
+                lines.append(f"[#{seq} {where}#{ch} from {by}{tid}] {body.get('text', '')}")
         elif kind == "op.steer" and isinstance(body, dict) and body.get("text"):
             lines.append(f"[#{seq} operator] {body['text']}")
         else:
             on_s = f" (on #{ev['on']})" if ev.get("on") else ""
-            lines.append(f"[#{seq} {by} {kind}{on_s}] {json.dumps(body, ensure_ascii=False)}")
+            lines.append(f"[#{seq} {where}{by} {kind}{on_s}] {json.dumps(body, ensure_ascii=False)}")
     return "\n".join(lines)
 
 
@@ -490,15 +491,19 @@ class AgentWorker:
                 non_self = [ev for ev in evs if ev.get("by") != self.agent]
                 if pending_prompt is not None:
                     if non_self:
-                        pending_prompt += "\n\n" + format_events(non_self)
+                        pending_prompt += "\n\n" + format_events(non_self, self.client.team)
                 else:
                     if initial:
-                        pending_prompt = self._build_first_prompt(format_events(evs), extra)
+                        deferred_events = (deferred_events + evs)[-50:]
+                        if res.get("has_more"):  # The event that woke it may be on a later page.
+                            continue
+                        pending_prompt = self._build_first_prompt(format_events(deferred_events, self.client.team), extra)
+                        deferred_events = []
                     else:
                         if not non_self or not res.get("wake", True):
                             deferred_events = (deferred_events + non_self)[-50:]
                             continue
-                        pending_prompt = format_events(deferred_events + non_self)
+                        pending_prompt = format_events(deferred_events + non_self, self.client.team)
                         deferred_events = []
                         if not self.started() or not self.allow_resume:
                             pending_prompt = self._build_first_prompt(pending_prompt, "")

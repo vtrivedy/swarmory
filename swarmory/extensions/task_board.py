@@ -119,7 +119,8 @@ class TaskBoard(TeamScopedExtension[_TeamIssues]):
             return
 
         st, body, by = self._team(ev.team), ev.body, ev.by
-        st.renew_agent(by, now)
+        for board in self._teams.values():
+            board.renew_agent(by, now)
         if kind == "a.task-board.open":
             iid = ev.result["id"]
             needs, tags = list(dict.fromkeys(body.get("needs") or ())), list(dict.fromkeys(body.get("tags") or ()))
