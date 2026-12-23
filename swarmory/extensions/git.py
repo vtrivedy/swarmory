@@ -694,12 +694,14 @@ class Git(TeamScopedExtension[_TeamGitState]):
             Route("/git/{path:path}", handle_git_http, methods=["GET", "POST"]),
         ]
 
+    def _hides_teams(self, sync_rt: Any) -> bool:
+        return len(sync_rt.teams) > 1 or len(self._team_branches) > 1
+
     def _hide_refs_args(self, sync_rt: Any, agent: str, team: str) -> list[str]:
         """Build `-c uploadpack.hideRefs=...` / `-c receive.hideRefs=...` flags to isolate multi-team refs."""
         team_br = self.team_branch(team)
-        multi_team = len(sync_rt.teams) > 1 or len(self._team_branches) > 1
         args: list[str] = []
-        if multi_team:
+        if self._hides_teams(sync_rt):
             teammates = sorted(a for a, info in sync_rt.agents.items() if info.get("team") == team)
             if team_br != self.default_branch:
                 args += ["-c", "uploadpack.hideRefs=HEAD"]
@@ -763,7 +765,8 @@ class Git(TeamScopedExtension[_TeamGitState]):
                 env["CONTENT_LENGTH"] = cl
             if ce := request.headers.get("content-encoding"):
                 env["HTTP_CONTENT_ENCODING"] = ce
-            if gp := request.headers.get("git-protocol"):
+            # Protocol v2 serves any object by its SHA, whatever hideRefs says.
+            if (gp := request.headers.get("git-protocol")) and not self._hides_teams(sync_rt):
                 env["HTTP_GIT_PROTOCOL"] = gp
 
             proc = await asyncio.create_subprocess_exec(

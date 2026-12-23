@@ -1634,3 +1634,33 @@ async def test_failed_merge_retry_discards_speculative_grade(tmp_path: Path, mon
             assert grade["reason"] == "merge_conflict" and grade["commit"] == candidate
             assert not grade["merged"] and not grade.get("tip")
             assert ("main", combined) not in verify.state_for("default").published_scores
+
+
+@pytest.mark.asyncio
+async def test_another_teams_commit_cannot_be_fetched_by_its_sha(tmp_path: Path):
+    """Protocol v2 answers a request for any object ID, whatever refs are hidden."""
+    git = Git(seed_path=make_seed(tmp_path, {"app.py": "v = 0\n"}))
+    cfg = load_design({"kit": "team", "team": [{"name": "red"}, {"name": "blue"}],
+                       "agent": [{"name": "ann", "team": "red"}, {"name": "al", "team": "red"}, {"name": "bo", "team": "blue"}]})
+    with open_rt(tmp_path / "run", cfg, [git, MessageBoard(), TaskBoard()]) as rt:
+        server, task, url = await _start_local_uvicorn(create_app(rt))
+        try:
+            sha = make_commit(git.store_path, git.seed_sha(), {"red.txt": b"secret\n"}, author="ann")
+            push_commit(rt, git, "ann", sha)
+            for version in ("0", "2"):
+                for who, allowed in (("al", True), ("bo", False)):
+                    repo = tmp_path / f"{who}-{version}"
+                    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                    remote = url.replace("://", f"://{who}:{rt.agent_token(who)}@") + "/git"
+                    got = await asyncio.to_thread(subprocess.run, ["git", "-C", str(repo), "-c", f"protocol.version={version}", "fetch", "-q", remote, sha],
+                                                  capture_output=True, text=True)
+                    assert (got.returncode == 0) == allowed, (who, version, got.stderr)
+        finally:
+            server.should_exit = True
+            await task
+
+
+def test_a_mention_at_the_end_of_a_sentence_reaches_its_agent(tmp_path: Path):
+    with open_rt(tmp_path / "r", base_cfg(["alice", "bob"]), [MessageBoard(), TaskBoard()]) as rt:
+        ev = rt.act("alice", act_bytes("message-board.send", "m", {"text": "The parser is ready, @bob."}))
+        assert rt.log.wake_targets([ev.seq])[ev.seq] == {"bob"}

@@ -8,7 +8,7 @@ from typing import Any
 from swarmory.core import Act, Event, Refusal, RouteDirective, RunView, TeamScopedExtension, agents_in_team, flag
 
 CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
-MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,63})")
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_-])?)")
 BROADCAST_MENTIONS = frozenset({"all", "channel", "here"})
 MAX_READ_LIMIT = 200
 
