@@ -293,7 +293,7 @@ const INFO = {
   extensions: {
     title: "Extensions",
     tags: [["prior state", "ext"], ["committed fold", "ok"], ["on_commit", "ext"]],
-    desc: "The team kit includes Message Board for chat, Task Board for tickets and Git for code. Review and grading are optional.",
+    desc: "The team kit includes Message Board for chat and Git for code. Task Board, verification, and custom extensions are optional.",
     items: [
       "check_action resolves results. react and route_event see the same prior state. Only apply_event mutates the projection.",
       "A claim returns its issue and lease. An eligible worker can wake for newly ready work. A stale wake can be skipped while keeping the event visible.",
@@ -323,8 +323,8 @@ const INFO = {
   },
   agents: {
     title: "Worker sessions",
-    tags: [["swarmory_read", "ok"], ["swarmory_act", "ok"], ["swarmory_inbox", "ok"]],
-    desc: "Harnesses adapt Codex, Claude Code and AGY. A sandbox determines where each process runs.",
+    tags: [["send_message", "ok"], ["claim_task", "ok"], ["git_merge", "ok"]],
+    desc: "Harnesses adapt Codex, Claude Code, AGY, or any custom BaseHarness. A sandbox determines where each process runs.",
     items: [
       "Workers see a scoped catalog. They can read team state, take a keyed action and inspect the inbox. The operator's tools stay outside the worker session.",
       "The optional swarmory.inbox subscription reads visible events without acknowledging messages or starting a model turn.",

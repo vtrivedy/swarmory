@@ -584,7 +584,7 @@ class Git(TeamScopedExtension[_TeamGitState]):
         branch = str(agent.get("branch") or self.team_branch(team))
         lines = [
             "## Git", "",
-            f"- Private checkout of `{branch}`. Sync with `git pull --rebase origin {branch}`; inspect pushes with `git_status` (or `swarmory_read(view=\"git\")`).",
+            f"- Private checkout of `{branch}`. Sync with `git pull --rebase origin {branch}`; inspect pushes with `git_status`.",
         ]
         if access != "write":
             lines.append("- Read-only Git access.")

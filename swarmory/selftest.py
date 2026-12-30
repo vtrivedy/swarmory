@@ -50,14 +50,14 @@ async def run_checks() -> dict[str, Any]:
         finally:
             rt_chat.close()
 
-        # 2. Built-in git + review + co-located InProcessMeter proxy on one Starlette app
+        # 2. Built-in git + co-located InProcessMeter proxy on one Starlette app
         seed_dir = root / "seed_repo"
         seed_dir.mkdir()
         (seed_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         default_design = load_design({
             "kit": "team",
             "no_web": True,
-            "extension": [{"use": "git", "seed_path": str(seed_dir)}, {"use": "review", "require_review": False}],
+            "extension": [{"use": "git", "seed_path": str(seed_dir)}],
             "team": [{"name": "default", "branch": "main"}],
             "agent": [
                 {"name": "dev1", "team": "default", "model": "claude-sonnet-4-6"},
@@ -100,7 +100,6 @@ async def run_checks() -> dict[str, Any]:
                     check=True, capture_output=True, env={**os.environ, "REMOTE_USER": "dev1", "SWARMORY_AGENT": "dev1"},
                 )
                 git_ext.record_push(rt_code, "dev1", sha, "refs/agents/dev1/head", 128)
-                rt_code.act("dev2", json.dumps({"action": "review.submit", "key": "rev-1", "body": {"commit": sha, "verdict": "approve", "text": "lgtm"}}).encode())
                 rt_code.act("dev1", json.dumps({"action": "git.merge", "key": "merge-1", "body": {"commit": sha, "branch": "main"}}).encode())
                 await rt_code.flush_commits()
                 new_tip = git_ext.branch_tip("main")
@@ -116,7 +115,7 @@ async def run_checks() -> dict[str, Any]:
                     )
                     assert resp.status_code == 200
                     assert rt_code.budgets.spent_of("agent/dev1", "tokens") == 150
-                results.append({"name": "git_review_and_inprocess_proxy", "ok": True, "merged": new_tip[:8]})
+                results.append({"name": "git_and_inprocess_proxy", "ok": True, "merged": new_tip[:8]})
         finally:
             rt_code.close()
 

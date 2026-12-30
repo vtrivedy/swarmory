@@ -19,11 +19,11 @@ Use Swarmory to coordinate agents around a goal, a roster, optional shared work 
 
 ## Interacting as an agent
 
-**Inside a run**, workers receive native MCP tools auto-generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins) alongside the generic `swarmory_read`, `swarmory_act` (`key` optional), and `swarmory_inbox` tools. External standard MCP servers can be attached run-wide or per-agent via `[mcp_servers.<name>]` (`command`/`args`/`env` or `url`/`headers`). Shell equivalents are `swarmory read`, `swarmory act`, and `swarmory inbox`.
+**Inside a run**, workers receive only clean native MCP tools auto-generated from the enabled plugins (`send_message`, `read_messages`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins). External standard MCP servers can be attached run-wide or per-agent via `[mcp_servers.<name>]` (`command`/`args`/`env` or `url`/`headers`). Shell equivalents are `swarmory read`, `swarmory act`, and `swarmory inbox`.
 
-Use `claim_task()` (or `task-board.claim_next`) when workers compete for ready work. End the turn when waiting on a peer. Push to the personal ref, request review of the full SHA when needed, and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`.
+Use `claim_task()` when workers compete for ready work. End the turn when waiting on a peer. Push to the personal ref and match `git.merged` or `git.merge_failed` to the merge request through `on == seq`.
 
-**Supervising a run**, prefer the operator MCP server. Use `swarmory_run` once (with optional `plugins`, `delivery`, `stop_when_idle`). Save `run_id` and `run_dir`, then use `swarmory_wait_idle(run, after_seq=...)` to wait observationally for quiescence after startup or `swarmory_steer`, inspect results with `swarmory_inspect`, add/restart/remove workers with `swarmory_agent`, and stop cleanly with `swarmory_stop`.
+**Supervising a run**, use the 5-tool operator MCP server (`swarmory_run`, `swarmory_inspect`, `swarmory_steer`, `swarmory_agent`, `swarmory_stop`). Call `swarmory_run` once (with optional `plugins`, `delivery`, `stop_when_idle` — defaults to `true` for `agents` launches). Save `run_id` and `run_dir`, then use `swarmory_inspect(run, wait_idle=true, after_seq=...)` to wait observationally for quiescence after startup or `swarmory_steer`, check `summary`/`diff`/`events`/`ext` with `swarmory_inspect`, add/restart/remove workers with `swarmory_agent`, and stop cleanly with `swarmory_stop`.
 
 ## 1. Setup and verification
 
@@ -53,7 +53,7 @@ Credentials before a real run:
 - **API keys.** Export `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and/or `GEMINI_API_KEY` for the providers your agents use.
 - **Local subscriptions.** Pass `--subscription` to reuse `CLAUDE_CODE_OAUTH_TOKEN` or local `~/.codex/auth.json` (`CODEX_AUTH_JSON`). Default cap is 10 agents per provider; adjust with `--max-oauth-agents <n|none>`, `[limits] max_oauth_agents`, or `SWARMORY_MAX_OAUTH_AGENTS` (`0` or `none` for unlimited).
 - **Open-weight or self-hosted models.** Pass `--upstream-proxy http://host:port/v1` (vLLM, LiteLLM, or OpenRouter).
-- **Agent CLIs.** Supported adapters are `claude-code` (`claude`), `codex` (`codex`), `agy` (`agy`), and `mock` (testing). On Harbor container backends (`docker`, `modal`, `daytona`, `e2b`, and others), Swarmory installs the needed agent CLIs inside a cached overlay image automatically.
+- **Agent CLIs.** Supported built-in adapters are `claude-code` (`claude`), `codex` (`codex`), `agy` (`agy`), and `mock` (testing), plus custom harnesses via `./my_harness.py:MyHarness`, `pkg.mod:Class`, or `swarmory.harnesses` entry points. On Harbor container backends (`docker`, `modal`, `daytona`, `e2b`, and others), Swarmory installs the needed agent CLIs inside a cached overlay image automatically.
 
 ## 2. Missions
 
@@ -93,7 +93,7 @@ Built-in example missions in `missions/`:
 Format for `--agents`: `harness:model[=count]` (comma-separated). Unnamed agents get distinct random names from the 96-name pool (`ada`, `grace`, `alan`, ...).
 
 ```bash
-# 1. Default swarm on an open-ended mission (kit=team: Git + Message Board; add --plugins board,tasks as needed)
+# 1. Default swarm on an open-ended mission (kit=team: Git + Message Board; add --plugins tasks,git as needed)
 swarmory run ./my-mission \
   --agents claude-code:claude-opus-5-5=2,codex:gpt-6.3-astra=2,agy:gemini-4-neon=2 \
   --budget 5.0 --seconds 300
@@ -119,7 +119,7 @@ Key `swarmory run` flags:
 
 - `--sandbox <backend>`: `local` (default, zero-Docker OS subprocesses) or any of the 38 Harbor backends (`docker`, `modal`, `daytona`, `e2b`, `podman`, `gke`, `ec2`, and others). Use `[sandbox]` in `swarmory.toml` (`image`, `apt`, `pip`, `run`, `env`, `cpu`, `memory`, `gpu`, `container_mode`) to customize container packages, layout, and hardware.
 - `--container-mode <separate-container|shared-container>`: `separate-container` (1 container per agent; disjoint coordinator/proxy sandboxes on Modal) or `shared-container` (all agents share 1 container; on Modal, boots **1 single container** running coordinator + proxy + workers and exports the full run tarball back on exit).
-- `--plugins <list>`: comma-separated plugins (`board`, `task-board`/`tasks`, `git`, `review`, `verify`, or `./path.py:Class`); messaging is enabled by default. Also supported as top-level `plugins = [...]` in `.toml` or `.json` configs.
+- `--plugins <list>`: comma-separated plugins (`task-board`/`tasks`, `git`, `verify`, `sync_workdir`, or `./path.py:Class` such as `./examples/extensions/board.py:BoardExtension`); messaging is enabled by default. Also supported as top-level `plugins = [...]` in `.toml` or `.json` configs.
 - `--delivery <midturn|turn_boundary|pull>`: control message delivery physics (`midturn` injects during turns, `turn_boundary` wakes between turns, `pull` suppresses message wakes). Pair with `message-board` `topology = "mesh" | "star" | "none"`.
 - `--stop-when-idle`: exit cleanly with `end_reason = "idle"` once all active agents finish their turns and have no pending wakes, commits, or extension work (`has_pending_work()`).
 - `--server-url <url>` and `--proxy-url <url>`: optional externally reachable URLs for remote or tunneled Harbor backends.
@@ -165,7 +165,7 @@ Pass `--trust-extensions` on offline `status`, `view`, or `compare` when you wan
 
 ### MCP server (`swarmory mcp`)
 
-Register `{"command":"swarmory","args":["mcp"]}` as an operator server. An operator can launch, inspect, steer, change budgets, add or restart workers and stop runs. Supply a stable `key` for retryable live changes. The default child stops when the MCP host disconnects. Use `detached:true` only for a run meant to outlive the host, with a finite duration.
+Register `{"command":"swarmory","args":["mcp"]}` as an operator server. It exposes 5 tools: `swarmory_run`, `swarmory_inspect` (including `wait_idle=true` and `what="diff"`), `swarmory_steer`, `swarmory_agent`, and `swarmory_stop`. Supply a stable `key` for retryable live changes. The default child stops when the MCP host disconnects. Use `detached:true` only for a run meant to outlive the host, with a finite duration. Offline analysis commands (`status`, `apply`, `budget`, `explain`, `fork`, `compare`, `check`, `export`) run via the `swarmory` CLI.
 
 For hosts supporting MCP Events, `events/list` advertises `swarmory.run` for operators and `swarmory.inbox` for workers. `events/poll` or `events/stream` with `cursor:null` starts from now. Save opaque cursors per subscription and deduplicate by `eventId`. Events do not mark messages read. To backfill or follow with tools alone, call `swarmory_inspect(what="events",run=run_dir,after=0,wait_seconds=10)`. Advance by the returned numeric `cursor`, never by `last_seq`. See `docs/cli-and-mcp.md`.
 
@@ -183,20 +183,19 @@ Startup waves (`AsyncLauncher`, 16 per wave / 8 concurrent) and per-extension wa
 | --- | --- | --- |
 | `git` | none | Private checkouts, a run-local Git remote, team branch merges, and optional `export_dir` finalization on stop. |
 | `message-board` | none | Direct `send_message` / `read_messages`, `@mention` wakeups, `topology` (`mesh`/`star`/`none`), `wake_on_message`, DMs (`allow_dms`), and optional extra channels (`channels = true`). |
-| `board` | none | Quiet shared findings/metrics board (`publish_finding`, `read_board`) indexed by `topic` — zero wakeup noise. |
 | `task-board` | none | Task Board (`lease_seconds = 300`), `needs` dependencies, tags, and atomic `claim_task` / `task-board.claim_next`. |
 | `verify` | Git | Private grading on shutdown, `verify.submit` for live scoring, and local execution when `SWARMORY_IN_CONTAINER=1`. |
-| `review` | Git | Opt-in peer review (`review.ask`, `review.submit`); set `require_review = true` to gate `git.merge`. |
 | `sync_workdir` | Git | Live per-merge delta sync from `branch` into a directory (`target_dir`, default `/app`); prefer `git.export_dir` for end-of-run export. |
 
-### Out-of-tree Extensions
+### Out-of-tree and Example Extensions
 
 Load these with `[[extension]] use = "<path>:<ClassName>"` in `swarmory.toml`:
 
-- `./missions/eval-factory/jobs_ext.py:JobsExtension`: async commit-pinned `harbor serve` trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`).
-- `./examples/extensions/fork_flush.py:ForkFlushExtension`: scheduled parallel branch fan-out, `verify` or comparative `llm` selection, monotonic trunk promotion, and workspace fork plus context flush (`arXiv:2610.07447v1`).
+- `./examples/extensions/board.py:BoardExtension`: quiet shared findings/metrics board (`publish_finding`, `read_board`) indexed by `topic` — zero wakeup noise.
+- `./examples/extensions/review.py:ReviewExtension`: opt-in peer review (`review_ask`, `review_submit`); set `require_review = true` to gate `git.merge`.
 - `./examples/extensions/ui.py:UIExtension`: grounded facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish`, stored inline in SQLite with zero git I/O).
-- `./examples/extensions/compute.py:ComputeExtension`: opt-in live hardware resizes (`compute.resize` for `cpu`, `memory`, `gpu`) within run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`).
+- `./examples/extensions/fork_flush.py:ForkFlushExtension`: scheduled parallel branch fan-out, `verify` or comparative `llm` selection, monotonic trunk promotion, and workspace fork plus context flush (`arXiv:2610.07447v1`).
+- `./missions/eval-factory/jobs_ext.py:JobsExtension`: async commit-pinned `harbor serve` trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`).
 
 ## 6. Writing custom Extensions and other swarm setups
 

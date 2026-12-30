@@ -10,8 +10,6 @@ Usage with Harbor CLI:
 from __future__ import annotations
 
 from dataclasses import asdict
-import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -244,7 +242,6 @@ class SwarmoryAgent(BaseAgent):
         self._no_web = _parse_bool(no_web, True)
         self._seconds = max(30, int(seconds))
         self._budget_override = _parse_budget_override(budget)
-        self._budget = None if self._budget_override is _UNSET else self._budget_override
         self._subscription = None if subscription is None else _parse_bool(subscription, False)
         self._record_llm = _parse_bool(record_llm, True)
         self._stop_when_idle = _parse_bool(stop_when_idle, False)
@@ -272,7 +269,14 @@ class SwarmoryAgent(BaseAgent):
 
     def _resolve_credentials(self) -> tuple[dict[str, str], bool]:
         """Forward only the selected roster's credentials, respecting explicit billing mode."""
-        providers = {get_harness(h).providers[0] for h in self._harnesses if h != "mock"}
+        base_dir = self._config_path.parent if self._config_path else None
+        providers = {
+            p
+            for h in self._harnesses
+            if h != "mock"
+            for p in get_harness(h, base_dir=base_dir).providers
+            if p != "mock"
+        }
         routes = [r for r in ROUTES if r.name in providers]
 
         def value(key: str) -> str:

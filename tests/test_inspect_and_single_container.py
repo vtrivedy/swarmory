@@ -14,7 +14,6 @@ import pytest
 from swarmory.cli import main as cli_main
 from swarmory.config import KITS_DIR, load_design
 from swarmory.core import Runtime
-from swarmory.extensions.board import BoardExtension
 from swarmory.extensions.git import Git
 from swarmory.extensions.message_board import MessageBoard
 from swarmory.extensions.task_board import TaskBoard
@@ -22,8 +21,12 @@ from swarmory.extensions.verify import VerifyExtension
 from swarmory.gitutil import build_tree, commit_tree, run_git
 from swarmory.mcp import SwarmoryMCPServer
 from swarmory.reader import fold_run_state, inspect_run
+from swarmory.registry import load_object
 from swarmory.sandboxes.harbor import _exportable_design_dict, run_single_container_swarm
 from swarmory.verifier import verify_commit
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BoardExtension, _ = load_object(str(REPO_ROOT / "examples" / "extensions" / "board.py") + ":BoardExtension")
 
 
 def _secrets() -> dict[str, str]:
@@ -86,17 +89,17 @@ def test_inspect_run_json_safe_llm_completeness_and_no_git_diff(tmp_path: Path, 
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["llm_calls"]["complete"] is True
 
-    # CLI `swarmory diff` & MCP `swarmory_diff` on a valid no-Git run exit cleanly; invalid path errors.
+    # CLI `swarmory diff` & MCP `swarmory_inspect(what='diff')` on a valid no-Git run exit cleanly; invalid path errors.
     assert cli_main(["diff", str(run_dir)]) == 0
     assert "no git repository" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         cli_main(["diff", str(tmp_path / "does-not-exist")])
     srv = SwarmoryMCPServer()
     try:
-        diff_res = srv.call_tool("swarmory_diff", {"run": str(run_dir)})
+        diff_res = srv.call_tool("swarmory_inspect", {"run": str(run_dir), "what": "diff"})
         assert diff_res["has_git"] is False and diff_res["diff"] == ""
         with pytest.raises(FileNotFoundError):
-            srv.call_tool("swarmory_diff", {"run": str(tmp_path / "does-not-exist")})
+            srv.call_tool("swarmory_inspect", {"run": str(tmp_path / "does-not-exist"), "what": "diff"})
     finally:
         srv.shutdown()
 
@@ -197,7 +200,7 @@ async def test_single_container_swarm_boots_exactly_one_container_and_exports(tm
             return _FakeEnv(**kw)
 
     design = load_design({
-        "plugins": ["board"],
+        "plugins": ["task-board"],
         "stop_when_idle": True,
         "agent": [{"name": "alice", "harness": "mock", "model": "mock"}],
     }, kits_dir=KITS_DIR)

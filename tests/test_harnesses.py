@@ -423,7 +423,6 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     channels, issues = (BUILTIN_EXTENSIONS[k]() for k in ("message-board", "task-board"))
     ws_git = Git()
     ui_ext, _ = load_extension({"use": f"{repo_root / 'examples' / 'extensions' / 'ui.py'}:UIExtension"})
-    compute, _ = load_extension({"use": f"{repo_root / 'examples' / 'extensions' / 'compute.py'}:ComputeExtension"})
     agent = {"name": "researcher-1", "team": "alpha", "model": "deepseek/deepseek-reasoner", "role": "analyst", "private_prompt": "Minimize variance quietly."}
 
     from swarmory.core import BaseExtension
@@ -433,20 +432,20 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
         actions = {"submit": {"value": ("float", 0.0, 1.0), "final": ("bool",)}}
 
     chat_guide = generate_guide(agent, extensions=[channels, issues, Score()], agents=[agent, {"name": "grace", "team": "alpha", "model": "gpt-5.4-mini"}])
-    assert all(x not in chat_guide for x in ("## Git", "git.merge", "refs/agents/", "## Review Interface", "## Hardware", "Team: `alpha`", "top-level `to`", "## Team Workflow"))
-    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "## Messaging", "DMs are disabled", "swarmory_read", "## Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
+    assert all(x not in chat_guide for x in ("## Git", "git.merge", "refs/agents/", "## Review Interface", "Team: `alpha`", "top-level `to`", "## Team Workflow"))
+    assert all(x in chat_guide for x in ("- Teammates: `grace` (gpt-5.4-mini)", "## Messaging", "DMs are disabled", "Swarmory MCP tools", "## Instructions", "Minimize variance quietly.", "float(0.0..1.0)"))
     dm_guide = generate_guide(agent, extensions=[BUILTIN_EXTENSIONS["message-board"](allow_dms=True)], agents=[agent, {"name": "grace", "team": "alpha"}])
     assert "top-level `to`" in dm_guide
 
     multi = generate_guide(
-        agent, extensions=[ws_git, channels, ui_ext, compute],
+        agent, extensions=[ws_git, channels, ui_ext],
         agents=[agent, {"name": "grace", "team": "alpha"}, {"name": "other-team-agent", "team": "beta"}],
     )
     assert "- Team: `alpha`" in multi and "other-team-agent" not in multi
-    assert all(x in multi for x in ("refs/agents/researcher-1/head", "`git.merge` commit?, branch?, message?", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui", "## Hardware", "compute.resize", "swarmory read compute"))
+    assert all(x in multi for x in ("refs/agents/researcher-1/head", "`git.merge` commit?, branch?, message?", "## Review Interface", "ui.fact", "ui.publish", "swarmory read ui"))
 
-    observer = generate_guide({**agent, "actions": ["ui.fact"]}, extensions=[ui_ext, compute])
-    assert "ui.fact" in observer and "ui.publish" not in observer and "compute.resize" not in observer
+    observer = generate_guide({**agent, "actions": ["ui.fact"]}, extensions=[ui_ext, issues])
+    assert "ui.fact" in observer and "ui.publish" not in observer and "task-board.open" not in observer
     ro_guide = generate_guide({**agent, "git_access": "read"}, extensions=[ws_git, channels])
     assert "Read-only Git access" in ro_guide and "git push origin" not in ro_guide and "git.merge" not in ro_guide
     scoped = generate_guide({**agent, "git_access": "read", "actions": ["message-board.send"]},
@@ -456,17 +455,17 @@ async def test_generate_guide_extensions_and_http(tmp_path: Path):
     sh_guide = generate_guide(agent, design={"sandbox": {"shared_workdir": True}}, extensions=[channels])
     assert "## Shared directory" in sh_guide and "git.merge" not in sh_guide
 
-    rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}]}, SECRETS, extensions=[channels, ui_ext, compute])
+    rt = Runtime(tmp_path / "guide-http", {"teams": [{"name": "default", "branch": "main"}], "agents": [{"name": "alice"}, {"name": "bob"}]}, SECRETS, extensions=[channels, ui_ext])
     app = create_app(rt)
     try:
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 ga = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('alice')}"})).text
                 gb = (await client.get("/guide", headers={"Authorization": f"Bearer {rt.agent_token('bob')}"})).text
-                assert "ui.publish" in ga and "ui.fact" in ga and "compute.resize" in ga
+                assert "ui.publish" in ga and "ui.fact" in ga
                 assert "git.merge" not in gb and "## Git" not in gb
                 schemas = (await client.get("/schemas", headers={"Authorization": f"Bearer {rt.agent_token('alice')}"})).json()
-                assert "message-board.send" in schemas and "ui.publish" in schemas and "compute.resize" in schemas
+                assert "message-board.send" in schemas and "ui.publish" in schemas
     finally:
         rt.close()
 

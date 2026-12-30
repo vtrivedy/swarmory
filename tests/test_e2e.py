@@ -80,8 +80,8 @@ def test_swarmory_check_cli(capsys: pytest.CaptureFixture[str]):
     assert cli_main(["check", "--json"]) == 0
     res = json.loads(capsys.readouterr().out)
     assert res["ok"] is True
-    assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_review_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
-    assert set(get_extensions_registry()) == {"board", "git", "message-board", "task-board", "verify", "review", "sync_workdir"}
+    assert [c["name"] for c in res["checks"]] == ["builtins_no_git", "git_and_inprocess_proxy", "custom_ext_schemas_and_replay"]
+    assert set(get_extensions_registry()) == {"git", "message-board", "task-board", "verify", "sync_workdir"}
     for name in ("claude-code", "codex", "agy", "mock"):
         assert get_harness(name).name == name
     for kind in ("local", "docker"):
@@ -102,7 +102,7 @@ async def test_schemas_endpoint_matches_registered_extensions(tmp_path: Path):
                 r = await c.get("/schemas", headers=_hdr(rt.agent_token("a1")))
                 assert r.status_code == 200
                 data = r.json()
-                assert {"message-board.send", "task-board.open", "git.merge", "review.submit", "verify.submit", "votes.cast"} <= set(data)
+                assert {"message-board.send", "task-board.open", "git.merge", "verify.submit", "votes.cast"} <= set(data)
                 assert data["votes.cast"]["choice"] == ["str", 32]
                 assert (await c.get("/schemas")).status_code == 403
 
@@ -176,7 +176,7 @@ async def test_agent_cli_stdlib_only(tmp_path: Path, capsys: pytest.CaptureFixtu
             mcp = SwarmoryMCPServer()
             assert (await asyncio.to_thread(mcp.call_tool, "swarmory_steer", {"run": str(live_dir), "text": "from mcp"}))["kind"] == "op.steer"
             assert (await asyncio.to_thread(mcp.call_tool, "swarmory_inspect", {"run": str(live_dir), "what": "ext", "ext": "async_ext", "params": {"item": "99"}})) == {"async": True, "item": "99", "agents": ["alice", "bob"]}
-            assert any(r["run_id"] == "agent-cli" for r in (await asyncio.to_thread(mcp.call_tool, "swarmory_runs", {"out": str(live_runs)}))["runs"])
+            assert (await asyncio.to_thread(mcp.call_tool, "swarmory_inspect", {"run": str(live_dir), "what": "summary"}))["run_id"] == "agent-cli"
             with closing(ViewerState(run_dir=live_dir)) as vs:
                 sm = await asyncio.to_thread(vs.summary, force=True)
                 evp = await asyncio.to_thread(vs.events_page, after=0, limit=50)
@@ -590,22 +590,18 @@ def test_mcp_stdio_end_to_end(tmp_path: Path):
         send({"jsonrpc": "2.0", "method": "ping"})
         tl = rpc("tools/list", lsp=True)
         assert tl["id"] == 2
-        assert {"swarmory_check", "swarmory_run", "swarmory_runs", "swarmory_status", "swarmory_inspect", "swarmory_explain", "swarmory_fork", "swarmory_compare"} <= {t["name"] for t in tl["result"]["tools"]}
+        assert {t["name"] for t in tl["result"]["tools"]} == {
+            "swarmory_run", "swarmory_inspect", "swarmory_steer", "swarmory_agent", "swarmory_stop",
+        }
 
-        err, rlist = call("swarmory_runs", {"out": str(runs_dir)})
-        assert not err and any(r["run_id"] == "mcp-run" for r in rlist["runs"])
-        err, st = call("swarmory_status", {"run": str(run_dir)})
-        assert not err and st["ended"] is True
         err, sm = call("swarmory_inspect", {"run": str(run_dir), "what": "summary"})
-        assert not err and sm["run_id"] == "mcp-run" and len(sm["agents"]) == 2
+        assert not err and sm["run_id"] == "mcp-run" and sm["ended"] is True and len(sm["agents"]) == 2
         err, br = call("swarmory_inspect", {"run": str(run_dir), "what": "brief"})
         assert not err and "Build MCP test" in br["text"]
-        err, exp_res = call("swarmory_explain", {"run": str(run_dir), "agent": "alice"})
-        assert not err and exp_res["agent"] == "alice"
-        err, fk = call("swarmory_fork", {"run": str(run_dir), "at_seq": 1, "out": str(tmp_path / "forks")})
-        assert not err and fk["at_seq"] == 1 and Path(fk["fork_dir"]).is_dir()
-        err, cmp_res = call("swarmory_compare", {"run_a": str(run_dir), "run_b": fk["fork_dir"]})
-        assert not err and len(cmp_res["runs"]) == 2
+        err, diff = call("swarmory_inspect", {"run": str(run_dir), "what": "diff"})
+        assert not err and diff["has_git"] is False
+        err, wi = call("swarmory_inspect", {"run": str(run_dir), "wait_idle": True, "timeout_seconds": 1.0})
+        assert not err and wi["state"] == "ended" and wi["ended"] is True
         err_u, unk = call("swarmory_does_not_exist")
         assert err_u and "unknown tool" in unk["detail"]
     finally:
@@ -883,19 +879,18 @@ async def test_regressions_shutdown_order_act_coercion_mcp_jsonl_and_view_workin
     mcp = SwarmoryMCPServer()
     snap = mcp.call_tool("swarmory_inspect", {"run": str(jsonl_run), "what": "ext", "ext": "message-board"})
     assert snap["channels"]["general"]["total_messages"] == 1
-    cmp_schema = next(t for t in TOOLS if t["name"] == "swarmory_compare")["inputSchema"]
-    assert "trust_extensions" in cmp_schema["properties"]
-    cmp_res = mcp.call_tool("swarmory_compare", {"run_a": str(jsonl_run), "run_b": str(jsonl_run), "trust_extensions": True})
+    from swarmory.tools import compare_runs
+    cmp_res = compare_runs([jsonl_run, jsonl_run], trust_extensions=True)
     assert len(cmp_res["runs"]) == 2 and cmp_res["runs"][0]["messages"] == 1
 
     # 4. Viewer active ring checks "working" state
     assert 'st.state === "working"' in VIEW_HTML_PATH.read_text(encoding="utf-8")
 
-    # 5. Run options validate --max-oauth-agents, and `read` help lists `review` (not `jobs`)
+    # 5. Run options validate --max-oauth-agents, and `read` help lists built-in `verify` (not `jobs`)
     with pytest.raises(ValueError, match="invalid --max-oauth-agents"):
         prepare_run_config(RunOptions.from_cli(build_parser().parse_args(["run", "--agents", "mock:mock=1", "--max-oauth-agents", "abc", "--out", str(tmp_path / "mo-err")])))
     read_help = build_parser()._subparsers._group_actions[0].choices["read"].format_help()
-    assert "review" in read_help and "jobs" not in read_help
+    assert "verify" in read_help and "jobs" not in read_help
 
     # 6. MCP swarmory_run schema supports budget="none", max_oauth_agents, strip_agent_docs, and auto-discovers <path>/swarmory.toml
     run_props = next(t for t in TOOLS if t["name"] == "swarmory_run")["inputSchema"]["properties"]

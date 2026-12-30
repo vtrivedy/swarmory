@@ -271,6 +271,18 @@ def read_terminal_state(run_dir: Path) -> dict[str, Any]:
             body = json.loads(row[1])
             return {"ended": True, "end_reason": body.get("reason"), "last_seq": last_seq}
         return {"ended": False, "end_reason": None, "last_seq": last_seq}
+    jsonl = run / "events.jsonl"
+    if jsonl.is_file():
+        last_seq, ended, reason = 0, False, None
+        with jsonl.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                if not raw.strip():
+                    continue
+                ev = json.loads(raw)
+                last_seq = max(last_seq, int(ev.get("seq") or 0))
+                if ev.get("kind") in ("sys.end", "sys.stopping", "op.stop"):
+                    ended, reason = True, (ev.get("body") or {}).get("reason")
+        return {"ended": ended, "end_reason": reason, "last_seq": last_seq}
     return {"ended": False, "end_reason": None, "last_seq": 0}
 
 
@@ -431,8 +443,12 @@ def inspect_run(run_dir: Path, *, trust_extensions: bool = False) -> dict[str, A
     for bsnap in _team_snapshots(sections.get("board")):
         if isinstance(bsnap.get("total"), int):
             board_total += int(bsnap["total"])
-        else:
-            board_total += len(bsnap.get("entries") or ())
+        elif isinstance(bsnap.get("entries"), list):
+            board_total += len(bsnap["entries"])
+        elif isinstance(bsnap.get("recent"), list):
+            pub = [r for r in bsnap["recent"] if r.get("kind") == "a.board.publish"]
+            board_total += int((bsnap.get("kinds") or {}).get("a.board.publish", len(pub)))
+            board_topics_set.update(str((r.get("body") or {}).get("topic")) for r in pub if (r.get("body") or {}).get("topic"))
         if isinstance(bsnap.get("latest"), dict):
             board_topics_set.update(str(k) for k in bsnap["latest"].keys())
 

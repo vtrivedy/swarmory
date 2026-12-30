@@ -259,21 +259,21 @@ model = "mock"
             "wait_ready_seconds": 10.0,
         })
         run_dir = started["run_dir"]
-        w1 = srv.call_tool("swarmory_wait_idle", {"run": run_dir, "timeout_seconds": 15.0})
+        w1 = srv.call_tool("swarmory_inspect", {"run": run_dir, "wait_idle": True, "timeout_seconds": 15.0})
         assert w1["state"] == "idle"
         assert w1["idle"] is True
         assert w1["ended"] is False
 
         # Steer wakes alice and returns seq; wait_idle(after_seq=seq) waits through turn 2.
         st_ev = srv.call_tool("swarmory_steer", {"run": run_dir, "text": "one more update", "to": "alice"})
-        w2 = srv.call_tool("swarmory_wait_idle", {"run": run_dir, "timeout_seconds": 15.0, "after_seq": st_ev["seq"]})
+        w2 = srv.call_tool("swarmory_inspect", {"run": run_dir, "wait_idle": True, "timeout_seconds": 15.0, "after_seq": st_ev["seq"]})
         assert w2["state"] == "idle"
         assert w2["last_seq"] >= st_ev["seq"]
         assert w2["status"]["agents"]["alice"]["turn"] >= 2
 
         # Stop and verify wait_idle observes ended.
         srv.call_tool("swarmory_stop", {"run": run_dir, "reason": "done"})
-        w3 = srv.call_tool("swarmory_wait_idle", {"run": run_dir, "timeout_seconds": 10.0})
+        w3 = srv.call_tool("swarmory_inspect", {"run": run_dir, "wait_idle": True, "timeout_seconds": 10.0})
         assert w3["state"] == "ended"
         assert w3["ended"] is True
     finally:

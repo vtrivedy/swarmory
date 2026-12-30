@@ -785,12 +785,37 @@ async def test_async_launcher_waves_liveness_ops_compute_resize_and_local_run(tm
         await launcher.stop_all()
         rt.close()
 
-    # Live compute.resize (out-of-tree extension with resources_for hook) restarts container with updated resources
+    # Live resource resize (custom extension with resources_for hook) restarts container with updated resources
+    from swarmory.core import BaseExtension
+
+    class _ResizeExt(BaseExtension):
+        name = "compute"
+        actions = {"compute.resize": {"cpu": ("opt", ("float", 0.5, 64.0)), "memory": ("opt", ("int", 256, 262144)), "gpu": ("opt", ("str", 32))}}
+
+        def __init__(self) -> None:
+            self._overrides: dict[str, dict[str, Any]] = {}
+
+        def apply_event(self, ev: Any) -> None:
+            if ev.kind == "a.compute.resize":
+                cur = dict(self._overrides.get(ev.by, {}))
+                for k in ("cpu", "memory", "gpu"):
+                    if k in ev.body and ev.body[k] is not None:
+                        if k == "gpu" and str(ev.body[k]).lower() == "none":
+                            cur["gpu"] = None
+                        else:
+                            cur[k] = ev.body[k]
+                self._overrides[ev.by] = cur
+
+        def resources_for(self, agent: str) -> dict[str, Any]:
+            return dict(self._overrides[agent]) if agent in self._overrides else {}
+
+        async def on_commit(self, events: Any, srt: Any) -> None:
+            for ev in events:
+                if ev.kind == "a.compute.resize":
+                    await srt.apply_op({"action": "restart", "agent": ev.by, "key": f"resize-{ev.seq}"})
+
     sb_res = _RecordingSandbox()
-    compute_ext, _ = load_extension({
-        "use": f"{Path(__file__).resolve().parents[1] / 'examples' / 'extensions' / 'compute.py'}:ComputeExtension",
-        "max_cpu": 16.0, "max_memory": 32768, "allow_gpu": True,
-    })
+    compute_ext = _ResizeExt()
     rt_res = Runtime(
         tmp_path / "resize-run",
         {

@@ -109,6 +109,9 @@ class BaseHarness:
     ) -> None:
         return None
 
+    def env(self, llm: Endpoint) -> dict[str, str]:
+        return {}
+
     def inbox(self, text: str) -> dict[str, Any]:
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
 

@@ -159,13 +159,13 @@ def generate_guide(
     if enabled_verbs and not only_simple_msg:
         lines += [
             "", "## Swarmory Tools", "",
-            "- Use Swarmory MCP: `swarmory_act(action, body, to?)`, `swarmory_read(view?)`, `swarmory_inbox()`.",
-            ("- Pull delivery: messages do not auto-wake you; check `read_messages()` or `swarmory_read()` for updates." if pull_mode else "- End your turn when waiting for a peer reply; incoming messages and events wake you."),
+            "- Use your Swarmory MCP tools directly (one tool per enabled action and read view).",
+            ("- Pull delivery: messages do not auto-wake you; check `read_messages()` for updates." if pull_mode else "- End your turn when waiting for a peer reply; incoming messages and events wake you."),
         ]
     elif not enabled_verbs and teammates:
         lines += [
             "", "## Swarmory Tools", "",
-            "- Read-only session: use `swarmory_read(view?)` and `swarmory_inbox()`.",
+            "- Read-only session: use your Swarmory read MCP tools to inspect shared state.",
         ]
 
     if ((design or {}).get("sandbox") or {}).get("shared_workdir"):

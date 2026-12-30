@@ -264,25 +264,25 @@ Run a multi-agent swarm inside **one single container** (Docker locally or 1 Mod
 # Watch a mixed swarm solve a Harbor / Terminal-Bench task in one Docker container
 swarmory run ./path/to/tb-task \
   --agents claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4 \
-  --plugins board,git --stop-when-idle \
+  --plugins tasks,git --stop-when-idle \
   --sandbox docker --container-mode shared-container \
   --budget 10 --seconds 1800
 
 # Run the same swarm in ONE single Modal container (downloads events.sqlite, traces/, llm_calls/, store.git)
 swarmory run ./path/to/tb-task \
   --agents claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4 \
-  --plugins board,git --stop-when-idle \
+  --plugins tasks,git --stop-when-idle \
   --sandbox modal --container-mode shared-container \
   --budget 10 --seconds 1800
 
-# Run batch Harbor / Terminal-Bench evaluations via Harbor CLI
+# Run batch Harbor / Terminal-Bench evaluations via Harbor CLI (compare count=1 vs swarm)
 harbor run -p ./path/to/tb-task \
   -a swarmory.harbor_agent:SwarmoryAgent \
   --ak agents="claude-code:claude-opus-5-5=1,codex:gpt-6.1-terra=4" \
-  --ak plugins="board,git" --ak stop_when_idle=true \
+  --ak plugins="tasks,git" --ak stop_when_idle=true \
   --ak budget=10 --ak seconds=900 --env modal
 
-# Inspect outcomes, messages, board entries, and llm_calls completeness
+# Inspect outcomes, messages, tasks, git, and llm_calls completeness
 swarmory inspect runs/<run-id> --json
 ```
 
@@ -298,7 +298,7 @@ delivery = "turn_boundary"    # compare: "midturn" | "turn_boundary" | "pull"
 stop_when_idle = true
 plugins = [
   { use = "message-board", topology = "star", hub = "lead" },  # compare: "mesh" | "star" | "none"
-  "board",
+  "./examples/extensions/board.py:BoardExtension",
   "git",
 ]
 

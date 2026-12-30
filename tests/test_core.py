@@ -499,7 +499,7 @@ def test_active_turn_working_state_and_extension_driven_guide(tmp_path: Path, op
 
     guide = generate_guide({"name": "ada", "team": "default"}, extensions=[MessageBoard(), PingExt()])
     assert "`message-board.create` name, about?, members?[]" in guide and "## Messaging" in guide
-    assert "`ping.say` text" in guide and "swarmory_act" in guide and "## Team Workflow" not in guide
+    assert "`ping.say` text" in guide and "Swarmory MCP tools" in guide and "## Team Workflow" not in guide
 
     # Timer ticks are suppressed when nothing needs them, and enabled for TaskBoard or explicit [tick] / ticks budget.
     rt_quiet = open_rt(tmp_path / "quiet", {"agents": [{"name": "a1"}]}, extensions=[MessageBoard(allow_dms=True, channels=False)])

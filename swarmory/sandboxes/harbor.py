@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
-from swarmory.harnesses import BUILTIN_HARNESSES, harness_install_commands
+from swarmory.harnesses import get_harness, harness_install_commands
 from .base import SandboxError, check_agent_env, filter_sandbox_env, parse_resources, validate_net
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,7 @@ CONTAINER_MODES = ("separate-container", "shared-container")
 _SEED_EXCLUDES = (".git", ".venv", "venv", "node_modules", "__pycache__", ".cache")
 _SEED_MAX_FILE_BYTES = 10 * 1024 * 1024
 _CONTAINER_PKG_FILES = ("__init__.py", "worker.py", "git_client.py", "client.py", "cli.py", "guide.py",
-                        "agent_mcp.py", "mcp_stdio.py", "mcp_events.py", "story_preview.py")
+                        "agent_mcp.py", "mcp_stdio.py", "mcp_events.py", "registry.py")
 _CONTAINER_PKG_DIRS = ("harnesses",)
 _STAGE_SKIP = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".git"})
 _SERVER_DIST_ROOTS = ("starlette", "uvicorn", "httpx")
@@ -313,11 +313,16 @@ def prepare_agent_env_dir(
 ) -> tuple[Path, str, Any, str | None]:
     """Build a content-addressed Harbor environment dir and EnvironmentConfig. Returns (env_dir, env_name, env_cfg, task_workdir)."""
     sb = dict(sandbox_cfg or {})
-    needed = tuple(sorted({
-        str(h)
-        for h in harnesses
-        if h and (cls := BUILTIN_HARNESSES.get(str(h))) is not None and (getattr(cls, "install_snippet", "") or "").strip()
-    }))
+    needed_set: set[str] = set()
+    for h in harnesses:
+        if not h:
+            continue
+        try:
+            if (getattr(get_harness(str(h)), "install_snippet", "") or "").strip():
+                needed_set.add(str(h))
+        except Exception:
+            continue
+    needed = tuple(sorted(needed_set))
     task_env_dir, base_cfg, task_workdir, agent_user = _load_env_source(task_dir)
     if task_env_dir is not None and (task_env_dir / "docker-compose.yaml").is_file():
         if task_workdir is None and (task_env_dir / "Dockerfile").is_file():
@@ -792,7 +797,6 @@ def _collect_container_credentials(
     env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Collect only the credentials required by the selected harnesses for single-container execution."""
-    from swarmory.harnesses import get_harness
     from swarmory.proxy.credentials import OAUTH_HARNESSES, ROUTES, resolve_codex_auth
 
     src = os.environ if env is None else env
@@ -805,7 +809,10 @@ def _collect_container_credentials(
     for hname in harnesses:
         if not hname or hname == "mock":
             continue
-        prov = get_harness(hname).providers[0]
+        h_provs = get_harness(hname).providers
+        if not h_provs or "mock" in h_provs:
+            continue
+        prov = h_provs[0]
         if prov in seen_providers:
             continue
         seen_providers.add(prov)

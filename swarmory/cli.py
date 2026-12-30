@@ -241,24 +241,31 @@ def _try_parse_json_list(raw: str) -> list[Any] | None:
     return parsed if isinstance(parsed, list) else None
 
 
-def _coerce_cli_val(raw: str, spec: tuple | list | dict | None = None) -> Any:
+def _coerce_cli_val(raw: Any, spec: tuple | list | dict | None = None) -> Any:
     if isinstance(spec, dict):
         t = spec.get("type")
         if isinstance(t, list):
             t = next((x for x in t if x != "null"), None)
-        if t == "string": return raw
-        if t == "integer": return int(raw)
-        if t == "number": return float(raw)
+        if t == "string": return raw if isinstance(raw, str) else str(raw)
+        if t == "integer":
+            if isinstance(raw, bool): raise ValueError(f"expected integer, got bool {raw!r}")
+            return raw if type(raw) is int else int(raw)
+        if t == "number":
+            if isinstance(raw, bool): raise ValueError(f"expected number, got bool {raw!r}")
+            return float(raw)
         if t == "boolean":
-            if (low := raw.strip().lower()) in ("true", "1", "yes"): return True
+            if isinstance(raw, bool): return raw
+            if (low := str(raw).strip().lower()) in ("true", "1", "yes"): return True
             if low in ("false", "0", "no"): return False
             raise ValueError(f"expected bool, got {raw!r}")
         if t == "array":
-            parsed_list = _try_parse_json_list(raw)
-            items = parsed_list if parsed_list is not None else [x.strip() for x in raw.split(",") if x.strip()]
+            items = raw if isinstance(raw, list) else (_try_parse_json_list(raw) if isinstance(raw, str) else None)
+            if items is None:
+                items = [x.strip() for x in str(raw).split(",") if x.strip()]
             item_spec = spec.get("items") if isinstance(spec.get("items"), dict) else None
-            return [_coerce_cli_val(str(x), item_spec) for x in items]
+            return [_coerce_cli_val(x, item_spec) for x in items]
         if t == "object":
+            if isinstance(raw, dict): return raw
             try:
                 parsed = json.loads(raw)
             except ValueError as exc:
@@ -269,21 +276,27 @@ def _coerce_cli_val(raw: str, spec: tuple | list | dict | None = None) -> Any:
     elif spec is not None:
         tag = spec[0]
         if tag == "opt": return _coerce_cli_val(raw, spec[1])
-        if tag in ("str", "enum", "agent"): return raw
-        if tag == "int": return int(raw)
-        if tag == "float": return float(raw)
+        if tag in ("str", "enum", "agent"): return raw if isinstance(raw, str) else str(raw)
+        if tag == "int":
+            if isinstance(raw, bool): raise ValueError(f"expected integer, got bool {raw!r}")
+            return raw if type(raw) is int else int(raw)
+        if tag == "float":
+            if isinstance(raw, bool): raise ValueError(f"expected number, got bool {raw!r}")
+            return float(raw)
         if tag == "bool":
-            if (low := raw.strip().lower()) in ("true", "1", "yes"): return True
+            if isinstance(raw, bool): return raw
+            if (low := str(raw).strip().lower()) in ("true", "1", "yes"): return True
             if low in ("false", "0", "no"): return False
             raise ValueError(f"expected bool, got {raw!r}")
         if tag == "list":
-            parsed_list = _try_parse_json_list(raw)
+            parsed_list = raw if isinstance(raw, list) else (_try_parse_json_list(str(raw)) if isinstance(raw, str) else None)
             if spec[1][0] == "record":
                 if parsed_list is None:
                     raise ValueError("expected a JSON array of objects")
                 return parsed_list
-            items = parsed_list if parsed_list is not None else [x.strip() for x in raw.split(",") if x.strip()]
-            return [_coerce_cli_val(str(x), spec[1]) for x in items]
+            items = parsed_list if parsed_list is not None else [x.strip() for x in str(raw).split(",") if x.strip()]
+            return [_coerce_cli_val(x, spec[1]) for x in items]
+    if not isinstance(raw, str): return raw
     if (low := raw.strip().lower()) in ("true", "false"): return low == "true"
     if raw.startswith(("[", "{")):
         try: return json.loads(raw)
@@ -329,8 +342,8 @@ def _parse_act_body(
                 for v in vals:
                     parsed_list = _try_parse_json_list(v)
                     if parsed_list is not None:
-                        items.extend(_coerce_cli_val(str(x), esp) for x in parsed_list)
-                    elif len(vals) == 1 and "," in v and is_list:
+                        items.extend(_coerce_cli_val(x, esp) for x in parsed_list)
+                    elif len(vals) == 1 and "," in v and is_list and not v.lstrip().startswith("{") and not (isinstance(esp, dict) and esp.get("type") == "object"):
                         items.extend(_coerce_cli_val(x.strip(), esp) for x in v.split(",") if x.strip())
                     else:
                         items.append(_coerce_cli_val(v, esp))
@@ -424,7 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--config", {"help": "Path to a swarmory.toml file"}),
         ("--agents", {"help": "Quick agent spec, e.g. 'claude-code:claude-sonnet-4-6=3,codex:gpt-5.4-mini=2'"}),
         ("--kit", {"default": "team", "help": "Topology kit preset when using --agents (default: 'team')"}),
-        ("--plugins", {"default": None, "help": "Comma-separated plugins when using --agents (e.g. 'board,task-board,git'); messaging is enabled by default"}),
+        ("--plugins", {"default": None, "help": "Comma-separated plugins when using --agents (e.g. 'task-board,git,./my_ext.py:MyExt'); messaging is enabled by default"}),
         ("--delivery", {"choices": ("midturn", "turn_boundary", "pull"), "default": None, "help": "Message delivery mode: midturn, turn_boundary, or pull"}),
         ("--no-web", {"action": "store_true", "help": "Strip provider-side web search, fetch, and hosted tools at the proxy"}),
         ("--budget", {"type": str, "default": None, "help": "USD spend cap (float, or 'none' for uncapped)"}),
@@ -437,7 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("--max-oauth-agents", {"default": None, "help": "Max agents allowed under --subscription (int, or 0/'none' for unlimited; default 10)"}),
         ("--upstream-proxy", {"help": "OpenAI-compatible upstream proxy URL (vLLM, LiteLLM, OpenRouter)"}),
         ("--record-llm", {"action": argparse.BooleanOptionalAction, "default": True, "help": "Record raw LLM request/response payloads to llm_calls/ (default: enabled; pass --no-record-llm to disable)"}),
-        ("--stop-when-idle", {"action": "store_true", "help": "Stop automatically once all active agents finish their turns and have no pending wakes"}),
+        ("--stop-when-idle", {"action": argparse.BooleanOptionalAction, "default": None, "help": "Stop automatically once all active agents finish their turns and have no pending wakes (pass --no-stop-when-idle to override config)"}),
         ("--strip-agent-docs", {"action": "store_true", "help": "Strip target repo AGENTS.md/CLAUDE.md/GEMINI.md from staged seed copy"}),
         ("--out", {"default": "runs", "help": "Parent directory for run output folders (default: runs)"}),
     ): pr.add_argument(f, **kw)
@@ -557,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.set_defaults(fn=_cmd_act, accept_extra=True)
 
     prd = sub.add_parser("read", help="Agent CLI: read extension state (GET /state/<ext> or /state/overview)")
-    prd.add_argument("ext", help="Extension name (task-board, message-board, review, git, verify, overview, or custom)")
+    prd.add_argument("ext", help="Extension name (task-board, message-board, git, verify, overview, or custom)")
     prd.set_defaults(fn=_cmd_read, accept_extra=True)
 
     pgc = sub.add_parser("git-credential", help="Agent CLI: git credential helper")

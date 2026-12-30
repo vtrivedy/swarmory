@@ -317,7 +317,7 @@ class VerifyExtension(TeamScopedExtension[_TeamVerifyState]):
     def guide_md(self, agent: dict[str, Any], view: RunView) -> str:
         if not view.can_act(agent["name"], "verify.submit"):
             return ""
-        return ("## Verification\n\n- Use `verify.submit` on a pushed commit. A better score proposes a merge. "
+        return ("## Verification\n\n- Use `verify_submit` (`verify.submit`) on a pushed commit. A better score proposes a merge. "
                 "Review and merge checks still apply. Check `verify.score` and `git.merged`.")
 
     def format_overview(self, state: dict[str, Any], view: RunView) -> str | None:

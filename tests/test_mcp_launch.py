@@ -23,7 +23,7 @@ def launch(proc, out, label, detached=False):
     req = {"id": 7, "jsonrpc": "2.0", "method": "tools/call", "params": {
         "name": "swarmory_run",
         "arguments": {"out": str(out), "goal": label, "agents": "mock:mock", "detached": detached,
-                      "seconds": 30, "wait_ready_seconds": 10},
+                      "stop_when_idle": False, "seconds": 30, "wait_ready_seconds": 10},
     }}
     proc.stdin.write(json.dumps(req) + "\n")
     proc.stdin.flush()
@@ -64,7 +64,7 @@ def test_detached_launch_can_be_observed_and_stopped_from_a_new_host(tmp_path):
     other = SwarmoryMCPServer()
     run = str(folder)
     try:
-        assert not other.call_tool("swarmory_status", {"run": run})["ended"]
+        assert not other.call_tool("swarmory_inspect", {"run": run, "what": "summary"})["ended"]
         steer = other.call_tool("swarmory_steer", {"run": run, "text": "Finish"})
         assert steer["kind"] == "op.steer"
     finally:
@@ -96,8 +96,8 @@ def test_invalid_mcp_arguments_and_launch_failures_are_actionable(tmp_path):
         for extra in ({"subscription": "false"}, {"no_web": 0}, {"detach": True}, {"out": ""}):
             assert call("swarmory_run", **{**launch, **extra})["isError"]
         # A mistyped option must never become permission to write or import code.
-        for name, extra in (("swarmory_apply", {"to": ".", "check_ony": True}),
-                            ("swarmory_status", {"trust_extensions": "false"})):
+        for name, extra in (("swarmory_inspect", {"wait_idel": True}),
+                            ("swarmory_inspect", {"trust_extensions": "false"})):
             result = call(name, run=str(tmp_path), **extra)
             assert result["isError"] and "argument" in result["structuredContent"]["detail"]
         assert not list(tmp_path.iterdir())
@@ -141,7 +141,7 @@ def test_cli_and_mcp_share_keys_and_respect_explicit_targets(tmp_path, monkeypat
             server.call_tool("swarmory_steer", {**steer, "text": "changed"})
         assert mismatch.value.status == 409
         budget = cli("budget", "run", "--tokens", "500", "--key", "cap")
-        assert server.call_tool("swarmory_budget", {"run": run, "tokens": 500, "key": "cap"}) == budget
+        assert cli("budget", "run", "--tokens", "500", "--key", "cap") == budget
         cli("agent", "remove", "reader", "--key", "done")
         assert server.call_tool("swarmory_steer", steer) == original
         disconnect(proc)

@@ -75,7 +75,7 @@ frozen = ["check", "try.sh"]
 
 When `live_feedback = true`:
 
-- Workers can submit `verify.submit` via `swarmory_act` or `swarmory act verify.submit [--commit <sha>] [--note "..."]`. The receipt pins the attempt ID, commit and target branch.
+- Workers can submit `verify.submit` via the native `verify_submit` MCP tool or `swarmory act verify.submit [--commit <sha>] [--note "..."]`. The receipt pins the attempt ID, commit and target branch.
 - `verify` checks optional `frozen` paths against `refs/seed`, grades the commit in a fresh no-network Harbor verifier container, and reads `rewards[metric]` from `/logs/verifier/reward.json`.
 - If the submission passes and improves the score under `better` and `min_improvement`, `verify` asks the Git extension to merge it. Git enforces the same peer approvals and branch checks as a direct merge. A changed merge tip must also pass grading. Follow `git.merged` or `git.merge_failed` for the result.
 - `verify.score` reports numeric scores and pass/fail state only. It never leaks `test.sh` or verifier stdout to agents.
@@ -94,7 +94,7 @@ Swarmory ships with three ready-to-run missions in `missions/`:
 | --- | --- | --- |
 | [`missions/build`](../missions/build) | Verified mission (Harbor task, private `live_feedback = false`) | Six Python utility functions in `environment/workspace/`, graded on `on_stop` by `tests/test.sh`. |
 | [`missions/golf`](../missions/golf) | Verified mission (Harbor task, `live_feedback = true`, `metric = "bytes"`, `better = "lower"`) | Code-golf optimization with `verify.submit` and beat-to-merge branch updates. |
-| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md`, `swarmory.toml`, `jobs_ext.py`) | Multi-agent evaluation engineering workflow using the out-of-tree `./jobs_ext.py:JobsExtension` and built-in `review`. |
+| [`missions/eval-factory`](../missions/eval-factory) | Open-ended mission (`instruction.md`, `swarmory.toml`, `jobs_ext.py`) | Multi-agent evaluation engineering workflow using `./jobs_ext.py:JobsExtension` and `examples/extensions/review.py:ReviewExtension`. |
 
 Run a verified Harbor mission (`verify` attaches automatically; add `--no-web` for closed-book benchmarks):
 

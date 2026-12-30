@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from swarmory.core.auth import AGENT_NAME_RE
-from swarmory.harnesses import BUILTIN_HARNESSES
+from swarmory.harnesses import get_harness
 from swarmory.proxy.credentials import OAUTH_HARNESSES, ROUTES, resolve_codex_auth, resolve_max_oauth_agents
 from swarmory.models import model_provider, strip_provider
 from swarmory.proxy.usage import load_pricing_catalog, lookup_price
@@ -245,14 +245,14 @@ def preflight(
         hname = agent.get("harness")
         if not hname:
             continue
-        h_cls = BUILTIN_HARNESSES.get(hname)
-        if h_cls is None:
-            raise PreflightError(f"agent {aname!r}: unknown harness {hname!r}")
-        h = h_cls() if isinstance(h_cls, type) else h_cls
+        try:
+            h = get_harness(hname)
+        except (KeyError, ValueError, FileNotFoundError, ImportError, AttributeError) as exc:
+            raise PreflightError(f"agent {aname!r}: unknown harness {hname!r} ({exc})") from None
 
         if check_cli and norm_kind == "local" and getattr(h, "cli", None) and not shutil.which(h.cli):
             raise PreflightError(f"agent {aname!r}: CLI {h.cli!r} not found on PATH")
-        if hname == "mock":
+        if hname == "mock" or not h.providers or "mock" in h.providers:
             continue
 
         model = agent.get("model") or ""

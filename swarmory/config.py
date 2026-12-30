@@ -503,6 +503,17 @@ def load_design(src: Path | dict[str, Any], kits_dir: Path | None = None) -> dic
     return out
 
 
+def _split_harness_model(spec: str) -> tuple[str, str]:
+    """Split `harness:model`, supporting custom `path.py:Class:model` / `pkg.mod:Class:model` specs."""
+    first, _, rest = spec.partition(":")
+    # Built-in harness names never contain `/` or `.`; custom specs use `<path_or_mod>:<Class>:<model>`.
+    if (first.endswith(".py") or "/" in first or "." in first) and ":" in rest:
+        cls_name, _, model = rest.partition(":")
+        if cls_name.isidentifier():
+            return f"{first.strip()}:{cls_name.strip()}", model.strip()
+    return first.strip(), rest.strip()
+
+
 def parse_agents_spec(
     agents: str,
     kit: str = "team",
@@ -516,7 +527,7 @@ def parse_agents_spec(
         spec, _, cnt_s = raw.partition("=")
         if ":" not in spec:
             raise ConfigError(f"agents entry {raw!r}: expected harness:model[=count]")
-        harness, model = (p.strip() for p in spec.split(":", 1))
+        harness, model = _split_harness_model(spec)
         if not harness or not model:
             raise ConfigError(f"agents entry {raw!r}: empty harness or model")
         count = int(cnt_s) if cnt_s else 1

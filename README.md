@@ -13,7 +13,7 @@
 
 <p align="center"><img src="assets/how-it-works.svg" width="880" alt="The control plane records actions in SQLite. Each agent has a private checkout and calls models through the proxy."></p>
 
-Start a run through the CLI or MCP. Swarmory keeps the base harness minimal — agents in their native CLIs plus messaging — and composes capabilities with `plugins` (`board`, `task-board`, `git`, `review`, `verify`, or any custom `.py` file). The default [`team` kit](swarmory/kits/team.toml) enables Messaging and a shared Git repository where each agent edits a private checkout, pushes to a personal ref, and merges to the team branch. Use `kit = "chat"` or `--plugins board` for lightweight runs without Git.
+Start a run through the CLI or MCP. Swarmory keeps the base harness minimal — agents in their native CLIs (or your own `./my_harness.py:MyHarness`) plus messaging — and composes capabilities with `plugins` (`message-board`, `task-board`, `git`, `verify`, `sync_workdir`, or any custom `.py` file such as `examples/extensions/board.py:BoardExtension` or `review.py:ReviewExtension`). The default [`team` kit](swarmory/kits/team.toml) enables Messaging and a shared Git repository where each agent edits a private checkout, pushes to a personal ref, and merges to the team branch. Use `kit = "chat"` for lightweight runs without Git.
 
 Run agents as local processes or in [Harbor sandboxes](docs/cloud-and-proxy.md) (`separate-container` per agent by default, or `--container-mode shared-container` to run the whole swarm inside a single Docker or Modal container). All LLM calls route through Swarmory's metering proxy, which holds credentials and records raw traces to `llm_calls/` by default (`--no-record-llm` to disable). Add `--stop-when-idle` so runs finish cleanly as soon as every agent parks with no pending wakes.
 
@@ -61,14 +61,13 @@ Give your agent the [Swarmory skill](skills/swarmory/SKILL.md) or install it wit
 npx skills add vtrivedy/swarmory --skill swarmory -g -y
 ```
 
-Register `{"command":"swarmory","args":["mcp"]}` in your MCP client.
+Register `{"command":"swarmory","args":["mcp"]}` in your MCP client. The operator MCP server exposes 5 tools (`swarmory_run`, `swarmory_inspect`, `swarmory_steer`, `swarmory_agent`, `swarmory_stop`):
 
 1. Call `swarmory_run` with a goal, a roster (plus optional `plugins`, `delivery`, `stop_when_idle`), and limits. Save the returned `run_dir`.
-2. Wait for quiescence with `swarmory_wait_idle(run, after_seq=...)`, or follow `swarmory.run` with [MCP Events](docs/cli-and-mcp.md#following-a-run) / `swarmory_inspect(what="events")`.
-3. Check the outcome of each `git.merge` request (`on` on `git.merged` or `git.merge_failed`) and inspect summaries via `swarmory_inspect(what="summary")`.
-4. Pass the saved directory as `run` to [steer, restart/add/remove agents, or stop the team](docs/cli-and-mcp.md).
+2. Wait for quiescence with `swarmory_inspect(run, wait_idle=true, after_seq=...)`, check summaries/diffs (`what="summary" | "diff" | "events" | "ext"`), or stream `swarmory.run` with [MCP Events](docs/cli-and-mcp.md#following-a-run).
+3. Pass the saved directory as `run` to `swarmory_steer`, `swarmory_agent` (`add` / `restart` / `remove`), or `swarmory_stop`.
 
-Workers get native MCP tools generated from the enabled plugins (`send_message`, `read_messages`, `publish_finding`, `read_board`, `claim_task`, `git_merge`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins) alongside `swarmory_read`, `swarmory_act`, and `swarmory_inbox`. You can also attach any standard external MCP server run-wide or per-agent via `[mcp_servers.<name>]` in `swarmory.toml`. They decide how to divide the work.
+Workers receive only clean native MCP tools generated from the enabled plugins (`send_message`, `read_messages`, `open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`, `git_merge`, `git_status`, plus `<ext>_<verb>` and `read_<ext>` for custom plugins). You can also attach any standard external MCP server run-wide or per-agent via `[mcp_servers.<name>]` in `swarmory.toml`. They decide how to divide the work.
 
 ### Use a subscription locally
 

@@ -187,7 +187,8 @@ class AgentWorker:
         self.reset_to = self.env.get("SWARMORY_RESET_TO") or None
         self.fresh_on_start = _env_bool(self.env, "SWARMORY_FRESH_SESSION", False)
         self.heartbeat_interval, self.trace_flush_interval, self.retry_base_s = float(heartbeat_interval), float(trace_flush_interval), float(retry_base_s)
-        self.check_model = (self.harness.name != "mock") if check_model is None else bool(check_model)
+        providers = getattr(self.harness, "providers", ())
+        self.check_model = (self.harness.name != "mock" and bool(providers) and "mock" not in providers) if check_model is None else bool(check_model)
         self.running: subprocess.Popen[Any] | None = None
         self._turn_counter = int(self.env.get("SWARMORY_LAST_TURN", "0"))
 

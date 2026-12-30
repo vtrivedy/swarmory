@@ -9,25 +9,12 @@ from swarmory.client import AgentClient
 from swarmory.mcp_events import Feed, integer
 from swarmory.mcp_stdio import MCPServer
 
-_BASE_TOOLS: list[dict[str, Any]] = [
-    {"name": "swarmory_read", "description": "Read shared state (overview, actions, or an extension name like message-board, git, task-board, board).",
-     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-         "view": {"type": "string", "default": "overview"}, "params": {"type": "object"},
-     }}},
-    {"name": "swarmory_act", "description": "Perform an action (e.g. message-board.send, git.merge, task-board.open). Pass optional top-level to for DMs.",
-     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"], "properties": {
-         "action": {"type": "string", "description": "Action name, e.g. message-board.send or git.merge."},
-         "key": {"type": "string", "description": "Optional idempotency key."},
-         "body": {"type": "object"}, "to": {"type": "string"}, "on": {"type": "integer"},
-     }}},
-    {"name": "swarmory_inbox", "description": "Read and acknowledge pending routed events (pass after to replay without acknowledging).",
-     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-         "after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-     }}},
-]
-
 _TOOL_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
 _ACTION_ALIASES: dict[str, str] = {
+    "message-board.create": "create_channel",
+    "message-board.invite": "invite_channel",
+    "message-board.join": "join_channel",
+    "message-board.leave": "leave_channel",
     "task-board.open": "open_task",
     "task-board.release": "release_task",
     "task-board.close": "close_task",
@@ -64,7 +51,7 @@ def _is_json_schema_action(fields: dict[str, Any]) -> bool:
     return fields.get("type") == "object" and isinstance(fields.get("properties"), dict)
 
 
-def _schema_for_action(verb: str, fields: dict[str, Any]) -> dict[str, Any]:
+def _schema_for_action(fields: dict[str, Any]) -> dict[str, Any]:
     if _is_json_schema_action(fields):
         props = {k: dict(v) if isinstance(v, dict) else v for k, v in fields["properties"].items()}
         if "key" not in props:
@@ -114,7 +101,6 @@ def _messaging_tools(*, with_channels: bool) -> list[dict[str, Any]]:
 
 class AgentMCPServer(MCPServer):
     event_name = "swarmory.inbox"
-    tools = list(_BASE_TOOLS)
 
     def __init__(self, client: AgentClient):
         super().__init__()
@@ -126,26 +112,27 @@ class AgentMCPServer(MCPServer):
     def _resolve_tools(self) -> list[dict[str, Any]]:
         if self._resolved_tools is not None:
             return self._resolved_tools
+        ok = True
         try:
             schemas = self.client.schemas()
         except Exception:
-            schemas = {}
+            schemas, ok = {}, False
         if not isinstance(schemas, dict):
             schemas = {}
         try:
             read_specs = self.client.read_tools()
         except Exception:
-            read_specs = []
+            read_specs, ok = [], False
         if not isinstance(read_specs, list):
             read_specs = []
 
         native: list[dict[str, Any]] = []
-        seen: set[str] = {t["name"] for t in _BASE_TOOLS}
+        seen: set[str] = set()
         direct_map: dict[str, tuple[str, bool]] = {}
         read_map: dict[str, str] = {}
 
         if "message-board.send" in schemas:
-            with_ch = "message-board.create" in schemas
+            with_ch = any(f"message-board.{v}" in schemas for v in ("create", "invite", "join", "leave"))
             for t in _messaging_tools(with_channels=with_ch):
                 native.append(t)
                 seen.add(t["name"])
@@ -190,8 +177,6 @@ class AgentMCPServer(MCPServer):
         for verb, fields in sorted(schemas.items()):
             if verb in skip or not isinstance(fields, dict):
                 continue
-            if verb.startswith("message-board."):
-                continue
             tool_name = _ACTION_ALIASES.get(verb) or _TOOL_NAME_RE.sub("_", verb).strip("_")
             if not tool_name or tool_name in seen:
                 continue
@@ -202,13 +187,14 @@ class AgentMCPServer(MCPServer):
             native.append({
                 "name": tool_name,
                 "description": desc,
-                "inputSchema": _schema_for_action(verb, fields),
+                "inputSchema": _schema_for_action(fields),
             })
 
         self._direct_map = direct_map
         self._read_map = read_map
-        self._resolved_tools = [*native, *_BASE_TOOLS]
-        return self._resolved_tools
+        if ok:
+            self._resolved_tools = native
+        return native
 
     @property
     def tools(self) -> list[dict[str, Any]]:  # type: ignore[override]
@@ -294,7 +280,8 @@ class AgentMCPServer(MCPServer):
                 body["channel"] = args["channel"]
             if args.get("thread_id"):
                 body["thread_id"] = args["thread_id"]
-            return self.client.act("message-board.send", body, key=f"msg-{uuid4().hex[:12]}", to=args.get("to"))
+            to = (str(args["to"]).strip() or None) if args.get("to") is not None else None
+            return self.client.act("message-board.send", body, key=f"msg-{uuid4().hex[:12]}", to=to)
         if name == "read_messages":
             return self._read_messages(args)
         if name == "claim_task":
@@ -320,26 +307,6 @@ class AgentMCPServer(MCPServer):
                 key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
                 body_out = {k: v for k, v in args.items() if k != "key"}
             return self.client.act(verb, body_out, key=key)
-        if name == "swarmory_inbox":
-            limit = integer(args.get("limit", 50), "limit", 1)
-            if limit > 500:
-                raise ValueError("limit cannot exceed 500")
-            if "after" in args:
-                return self.client.peek(integer(args["after"], "after"), limit)
-            return self.client.deliver(limit=limit, wait=0)
-        if name == "swarmory_read":
-            view = args.get("view", "overview")
-            if view == "actions":
-                return self.client.schemas()
-            return self.client.state(view, args.get("params"))
-        if name == "swarmory_act":
-            body_arg = args.get("body")
-            if body_arg is None:
-                body_arg = {}
-            if not isinstance(body_arg, dict):
-                raise ValueError("expected an object body")
-            key = (args.get("key") or "").strip() or f"act-{uuid4().hex[:12]}"
-            return self.client.act(args["action"], body_arg, key=key, to=args.get("to"), on=args.get("on"))
         raise ValueError(f"unknown tool: {name}")
 
     def feed(self, arguments: dict[str, Any]) -> Feed:

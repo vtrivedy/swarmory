@@ -13,7 +13,6 @@ from swarmory.extensions import (
     BUILTIN_EXTENSIONS,
     MessageBoard,
     TaskBoard,
-    ReviewExtension,
     SyncWorkdirExtension,
     VerifyExtension,
 )
@@ -28,7 +27,8 @@ from swarmory.extensions.git import Git
 REPO_ROOT = Path(__file__).resolve().parents[1]
 JOBS_EXT_SPEC = str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":JobsExtension"
 UI_EXT_SPEC = str(REPO_ROOT / "examples" / "extensions" / "ui.py") + ":UIExtension"
-COMPUTE_EXT_SPEC = str(REPO_ROOT / "examples" / "extensions" / "compute.py") + ":ComputeExtension"
+BOARD_EXT_SPEC = str(REPO_ROOT / "examples" / "extensions" / "board.py") + ":BoardExtension"
+REVIEW_EXT_SPEC = str(REPO_ROOT / "examples" / "extensions" / "review.py") + ":ReviewExtension"
 
 JobsExtension, _ = load_object(JOBS_EXT_SPEC)
 _run_local_cmd, _ = load_object(str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":_run_local_cmd")
@@ -36,7 +36,8 @@ build_harbor_job_config, _ = load_object(str(REPO_ROOT / "missions" / "eval-fact
 validate_harbor_task_dir, _ = load_object(str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":validate_harbor_task_dir")
 _build_harbor_serve_env, _ = load_object(str(REPO_ROOT / "missions" / "eval-factory" / "jobs_ext.py") + ":_build_harbor_serve_env")
 UIExtension, _ = load_object(UI_EXT_SPEC)
-ComputeExtension, _ = load_object(COMPUTE_EXT_SPEC)
+BoardExtension, _ = load_object(BOARD_EXT_SPEC)
+ReviewExtension, _ = load_object(REVIEW_EXT_SPEC)
 
 SECRETS = {"secret": "test-hmac-secret-ext", "op": "op-tok", "view": "view-tok", "proxy": "px-tok"}
 
@@ -97,7 +98,7 @@ def base_cfg(agents: list[str] | list[dict[str, Any]], **extra: Any) -> dict[str
 
 
 def test_builtin_extension_registry_is_lean():
-    assert set(BUILTIN_EXTENSIONS) == {"board", "message-board", "task-board", "git", "verify", "review", "sync_workdir"}
+    assert set(BUILTIN_EXTENSIONS) == {"message-board", "task-board", "git", "verify", "sync_workdir"}
 
 
 @pytest.mark.asyncio
@@ -258,7 +259,7 @@ async def test_code_kit_git_merge_conflict_review_and_guards(tmp_path: Path):
     seed_dir = make_seed(tmp_path, {"README.md": "hello\n", "shared.txt": "line1\nline2\n"})
     design = load_design({
         "kit": "team",
-        "extension": [{"use": "review", "require_review": False}],
+        "extension": [{"use": REVIEW_EXT_SPEC, "require_review": False}],
         "team": [{"name": "default", "branch": "main"}],
         "agent": [{"name": "alice"}, {"name": "bob"}, {"name": "reader", "git_access": "read"}],
     })
@@ -699,50 +700,6 @@ def test_ui_example_extension_inline_and_untrusted_fallback(tmp_path: Path):
     # trust_extensions=True loads the external UIExtension and folds rich state
     trusted = fold_run_state(run_dir, trust_extensions=True)["sections"]["ui"]
     assert len(trusted["_pages"]) == 3 and trusted["facts_count"] == 3 and trusted["attention_count"] == 2
-
-
-@pytest.mark.parametrize(("cfg_kw", "body", "expected_kind", "expected_status"), [
-    ({}, {}, "bad_schema", 400),
-    ({"max_cpu": 4.0}, {"cpu": 8.0}, "limit_exceeded", 403),
-    ({"max_memory": 4096}, {"memory": 8192}, "limit_exceeded", 403),
-    ({"allow_gpu": False}, {"gpu": "T4"}, "gpu_disabled", 403),
-    ({"allowed_gpus": ["T4", "L4"]}, {"gpu": "H100"}, "gpu_not_allowed", 403),
-])
-def test_compute_ceiling_refusals(tmp_path: Path, cfg_kw: dict[str, Any], body: dict[str, Any], expected_kind: str, expected_status: int):
-    with open_rt(tmp_path / "comp-ref", base_cfg(["alice"]), [ComputeExtension(**cfg_kw)]) as rt:
-        assert_refusal(rt, "alice", "compute.resize", "r1", body, expected_kind, status=expected_status)
-
-
-@pytest.mark.asyncio
-async def test_compute_example_passthrough_on_commit_and_replay(tmp_path: Path):
-    run_dir = tmp_path / "comp-run"
-    cfg = {"teams": [{"name": "ta", "branch": "ta"}, {"name": "tb", "branch": "tb"}], "agents": [{"name": "a1", "team": "ta"}, {"name": "b1", "team": "tb"}]}
-    ops_live: list[str] = []
-    comp1 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_agent=2)
-    with open_rt(run_dir, cfg, [comp1]) as rt1:
-        app1 = create_app(rt1, op_callback=lambda ev: ops_live.append(ev.kind))
-        async with app1.router.lifespan_context(app1):
-            rt1.act("a1", act_bytes("compute.resize", "r1", {"cpu": 8.0, "memory": 16384, "gpu": "L4", "reason": "train"}))
-            rt1.act("a1", act_bytes("compute.resize", "r2", {"gpu": "none"}))
-            assert_refusal(rt1, "a1", "compute.resize", "r3", {"cpu": 4.0}, "too_many_resizes", status=429)
-
-            rt1.act("b1", act_bytes("compute.resize", "rb1", {"cpu": 4.0, "gpu": "A10G"}))
-            await asyncio.sleep(0.05)
-            snap_a = comp1.read_state({}, rt1.view(viewer_agent="a1"))
-            assert snap_a["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384} and snap_a["agents"]["a1"]["resizes"] == 2 and "b1" not in snap_a["agents"]
-            with pytest.raises(PermissionError):
-                comp1.read_state({"team": "tb"}, rt1.view(viewer_agent="a1"))
-            assert ops_live.count("op.restart") == 3
-
-    ops_replay: list[str] = []
-    comp2 = ComputeExtension(max_cpu=16.0, max_memory=32768, allowed_gpus=["L4", "A10G"], max_resizes_per_agent=2)
-    with open_rt(run_dir, cfg, [comp2]) as rt2:
-        app2 = create_app(rt2, op_callback=lambda ev: ops_replay.append(ev.kind))
-        async with app2.router.lifespan_context(app2):
-            await asyncio.sleep(0.05)
-            assert ops_replay == []
-            assert comp2.read_state({}, rt2.view(viewer_agent="a1"))["agents"]["a1"]["resources"] == {"cpu": 8.0, "memory": 16384}
-            assert comp2.read_state({}, rt2.view(viewer_agent="b1"))["agents"]["b1"]["resources"] == {"cpu": 4.0, "gpu": "A10G"}
 
 
 def test_smoke_run_root_cause_fixes(tmp_path: Path, monkeypatch):
@@ -1357,7 +1314,7 @@ def test_team_extensions_can_be_selected_independently(tmp_path):
         assert "task-board.open" not in rt.action_schemas() and "git.merge" not in rt.action_schemas()
 
     cfg = load_design({"agent": [agent], "extension": [
-        {"use": "review", "require_review": True}, {"use": "git", "max_tree_files": 17}, {"use": "task-board"},
+        {"use": REVIEW_EXT_SPEC, "require_review": True}, {"use": "git", "max_tree_files": 17}, {"use": "task-board"},
     ]})
     exts, hashes = load_extensions(cfg["extension"])
     assert set(hashes) == {"git", "review", "task-board"}
@@ -1404,7 +1361,7 @@ def test_star_topology_pull_delivery_and_findings_board(tmp_path):
         "delivery": "pull",
         "extension": [
             {"use": "message-board", "allow_dms": True, "channels": False, "topology": "star", "hub": "lead"},
-            {"use": "board"},
+            {"use": BOARD_EXT_SPEC},
         ],
         "agent": [{"name": "lead"}, {"name": "w1"}, {"name": "w2"}],
     })
@@ -1532,7 +1489,7 @@ async def test_agent_mcp_false_filters_round_trip(tmp_path: Path):
             rt.act("alice", act_bytes("task-board.claim_next", "take", {}))
 
             async def read(**params):
-                return await asyncio.to_thread(client.call_tool, "swarmory_read", {"view": "task-board", "params": params})
+                return await asyncio.to_thread(client.call_tool, "list_tasks", params)
 
             assert (await read(ready_only=False, compact=False))["issues"][0]["body"] == "detail"
             assert (await read(ready_only=True))["issues"] == []

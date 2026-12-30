@@ -72,7 +72,7 @@ def test_push_is_multiplexed_quiet_resumable_and_cancellable(tmp_path):
         send("events/stream", "another", **{**sub, "arguments": {"run": str(tmp_path)}})
         assert recv()["params"]["_meta"][SUBSCRIPTION] == "another"
         send("notifications/cancelled", requestId="s")
-        send("tools/call", 3, name="swarmory_status", arguments={"run": str(tmp_path)}, _meta=meta)
+        send("tools/call", 3, name="swarmory_inspect", arguments={"run": str(tmp_path), "what": "summary"}, _meta=meta)
         assert recv()["result"]["structuredContent"]["tick"] == 1
         one = rt.op({"action": "steer", "key": "test", "text": "sync"})
         msg = recv()
@@ -180,10 +180,9 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
                 send("tools/call", 1, name=tool, arguments=kwargs)
                 return recv()["result"]
             send("tools/list", 0)
-            assert {t["name"] for t in recv()["result"]["tools"]} == {"claim_task", "list_tasks", "swarmory_act", "swarmory_read", "swarmory_inbox"}
+            assert {t["name"] for t in recv()["result"]["tools"]} == {"claim_task", "list_tasks"}
             assert call("swarmory_stop")["isError"]
-            assert set(call("swarmory_read", view="actions")["structuredContent"]) == {"task-board.claim_next"}
-            assert call("swarmory_act", action="task-board.open", key="nope", body={"title": "no"})["isError"]
+            assert call("open_task", title="no")["isError"]
             sub = {"name": "swarmory.inbox", "arguments": {}}
             send("events/poll", 2, **sub)
             cursor = recv()["result"]["cursor"]
@@ -193,21 +192,17 @@ def test_worker_mcp_uses_session_scoped_tools_and_independent_inbox(tmp_path):
             page = recv()["result"]
             assert [e["data"]["body"]["text"] for e in page["events"]] == ["visible"]
             assert not (tmp_path / "worker" / ".seen_cursor").exists()
-            assert "private" not in json.dumps(call("swarmory_inbox", after=0))
-            assert not (tmp_path / "worker" / ".seen_cursor").exists()
-            assert "visible" in json.dumps(call("swarmory_inbox"))
-            assert (tmp_path / "worker" / ".seen_cursor").exists()
             rt.act("bea", b'{"action":"task-board.open","key":"item","body":{"title":"Task"}}')
-            req = {"action": "task-board.claim_next", "key": "claim"}
-            result = call("swarmory_act", **req)["structuredContent"]
+            assert len(call("list_tasks")["structuredContent"]["issues"]) == 1
+            result = call("claim_task", key="claim")["structuredContent"]
             assert result["result"]["id"] == "i1"
-            assert result == call("swarmory_act", **req)["structuredContent"]
+            assert result == call("claim_task", key="claim")["structuredContent"]
             # key is optional: omitting key auto-generates a unique idempotency key.
             rt.act("bea", b'{"action":"task-board.open","key":"item2","body":{"title":"Task 2"}}')
-            auto_res = call("swarmory_act", action="task-board.claim_next")["structuredContent"]
+            auto_res = call("claim_task")["structuredContent"]
             assert auto_res["result"]["id"] == "i2"
             rt.op({"action": "restart", "agent": "ada", "key": "restart"})
-            assert call("swarmory_read")["isError"]
+            assert call("list_tasks")["isError"]
             send("events/poll", 4, **sub, cursor=page["cursor"])
             assert recv()["error"]["code"] == -32024
 
@@ -307,9 +302,11 @@ def test_supervisor_observes_a_worker_handoff_across_reconnect(tmp_path):
 
 def test_direct_messaging_mcp_tools_without_channels(tmp_path):
     import os
-    from swarmory.extensions import BoardExtension, MessageBoard, TaskBoard
+    from swarmory.extensions import MessageBoard, TaskBoard
+    from swarmory.registry import load_object
     from test_harnesses import _LiveServer
 
+    BoardExtension, _ = load_object(str(Path(__file__).resolve().parents[1] / "examples" / "extensions" / "board.py") + ":BoardExtension")
     cfg = {"agents": [{"name": "ada"}, {"name": "bea"}, {"name": "cam"}]}
     exts = [MessageBoard(allow_dms=True, channels=False), TaskBoard(), BoardExtension()]
     with _LiveServer(Runtime(tmp_path, cfg, SEC, exts)) as live:
@@ -516,18 +513,18 @@ if __name__ == "__main__":
 
     worker = AgentWorker()
     with pipe() as (send, recv):
-        def act(action, **body):
-            send("tools/call", action, name="swarmory_act", arguments={"action": action, "key": action, "body": body})
+        def act(tool, **args):
+            send("tools/call", tool, name=tool, arguments={"key": tool, **args})
             reply = recv()["result"]
             assert not reply["isError"], reply
             return reply["structuredContent"]
 
         def session(turn, prompt):
             if worker.agent == "ada" and "Hand off the parser" in prompt:
-                act("task-board.open", title="Parse a record")
+                act("open_task", title="Parse a record")
             if worker.agent == "bea" and "ada a.task-board.open]" in prompt:
-                issue = act("task-board.claim_next")["result"]
-                act("task-board.close", id=issue["id"])
+                issue = act("claim_task")["result"]
+                act("close_task", id=issue["id"])
             return 0, [], None, ""
 
         worker.run_session = session

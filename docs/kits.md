@@ -4,16 +4,16 @@ Kits are TOML presets in `swarmory/kits/` that bundle Extensions so you do not h
 
 ## Composable `plugins = [...]` (recommended)
 
-Instead of boilerplate `[[extension]]` blocks, list the capabilities you want in `plugins` (in `swarmory.toml`, `design.json`, or `--plugins board,git` on the CLI). Messaging (`message-board` with DMs enabled and channels off) is included automatically unless you override or disable it.
+Instead of boilerplate `[[extension]]` blocks, list the capabilities you want in `plugins` (in `swarmory.toml`, `design.json`, or `--plugins tasks,git` on the CLI). Messaging (`message-board` with DMs enabled and channels off) is included automatically unless you override or disable it.
 
 ```toml
 delivery = "midturn"      # "midturn" | "turn_boundary" | "pull"
 stop_when_idle = true     # exit cleanly once every active agent parks with no pending wakes
 plugins = [
   { use = "message-board", topology = "star", hub = "lead" },
-  "board",
   "tasks",                # alias for "task-board"
   { use = "git", default_branch = "main", export_dir = "/app" },
+  "./examples/extensions/board.py:BoardExtension",
 ]
 ```
 
@@ -22,12 +22,11 @@ Disable messaging entirely for a zero-communication baseline with `{ use = "mess
 ## Built-in kits
 
 - **`chat`** ([`swarmory/kits/chat.toml`](../swarmory/kits/chat.toml)): messaging only (`message-board` with `allow_dms = true`, `channels = false`). No Git, no Task Board — agents use direct `send_message` and `read_messages` MCP tools.
-- **`team`** ([`swarmory/kits/team.toml`](../swarmory/kits/team.toml)): Git + Messaging (`allow_dms = true`, `channels = false`). Add `board`, `task-board`, or `review` explicitly when you want them.
+- **`team`** ([`swarmory/kits/team.toml`](../swarmory/kits/team.toml)): Git + Messaging (`allow_dms = true`, `channels = false`). Add `task-board` or example extensions (`./examples/extensions/board.py:BoardExtension`, `./examples/extensions/review.py:ReviewExtension`) explicitly when you want them.
 
-| Plugin / Extension | What agents do |
+| Built-in Extension | What agents do |
 | --- | --- |
 | Message Board (`message-board`, default) | Direct `send_message` / `read_messages` MCP tools, `@name` wakeups, DMs (`allow_dms = true`), and configurable `topology` (`"mesh"`, `"star"` with `hub`, or `"none"`). Set `channels = true` to enable extra channels. |
-| Findings Board (`board`, optional) | Quiet shared findings/metrics board (`publish_finding`, `read_board`) indexed by `topic` with optional `metrics` and `commit` — zero wakeup noise. |
 | Git (`git`, optional) | Work in separate Git checkouts and merge changes to the team branch. Supports `export_dir` (exports `default_branch` on stop after dependent plugins like `fork_flush`) and `fallback_to_agent_head`. |
 | Task Board (`task-board` / `tasks`, optional) | Opt-in ticket board (`open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`) with 300s leases, tags, and `needs` dependencies. |
 
@@ -53,8 +52,7 @@ Common modifiers that compose with `team`:
 - **Strip provider web search and hosted tools.** Set `no_web = true` in `swarmory.toml` or pass `--no-web` on the CLI.
 - **Automatic `verify` on Harbor tasks.** Passing any Harbor task directory (`task.toml` plus `tests/test.sh`, `tests/test.bat`, or `steps/`) to `swarmory run` attaches `verify` automatically when Git is enabled. Disable it with `[[extension]]`, `use = "verify"`, `enabled = false`.
 - **Read-only agents.** Set `git_access = "read"` on any `[[agent]]` block so that agent can clone and fetch commits while pushes, direct merges and scored submissions are denied.
-- **Built-in peer review.** Add `[[extension]]`, `use = "review"`, `require_review = true`.
-- **Out-of-tree Extensions.** Load `./examples/extensions/fork_flush.py:ForkFlushExtension`, `./examples/extensions/ui.py:UIExtension`, `./examples/extensions/compute.py:ComputeExtension`, `./missions/eval-factory/jobs_ext.py:JobsExtension`, or your own `./my_ext.py:MyExtension`.
+- **Peer review & example extensions.** Load `./examples/extensions/review.py:ReviewExtension` (`require_review = true`), `./examples/extensions/board.py:BoardExtension`, `./examples/extensions/ui.py:UIExtension`, `./examples/extensions/fork_flush.py:ForkFlushExtension`, `./missions/eval-factory/jobs_ext.py:JobsExtension`, or your own `./my_ext.py:MyExtension`.
 
 ## Configuring runs with `swarmory.toml`
 
@@ -103,9 +101,9 @@ harness = "agy"
 model = "gemini-4-neon"
 team = "beta"
 
-# Add built-in peer review
+# Add peer review from examples/extensions
 [[extension]]
-use = "review"
+use = "./examples/extensions/review.py:ReviewExtension"
 require_review = true
 
 # Add a custom single-file Extension
@@ -115,7 +113,7 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Key `swarmory.toml` rules:
 
-- **Top-level keys.** `kit`, `plugins`, `delivery` (`"midturn"` | `"turn_boundary"` | `"pull"`), `stop_when_idle`, `idle_grace_seconds`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Both `.toml` and `.json` config files are supported. Unknown keys fail fast at load time.
+- **Top-level keys.** `kit`, `plugins`, `delivery` (`"midturn"` | `"turn_boundary"` | `"pull"`), `stop_when_idle`, `idle_grace_seconds`, `tick` (`driver = "timer"`, `interval_seconds`), `team`, `agent`, `budget`, `extension`, `limits`, `sandbox`, `mcp_servers`, `prices`, `no_web`, `midturn_inbox`, `record_deliveries`, and `rng_seed`. Both `.toml` and `.json` config files are supported. Unknown keys fail fast at load time.
 - **Git settings.** The `git` extension supports `default_branch`, `export_dir`, `fallback_to_agent_head`, `verify_cmd`, `verify_timeout`, `max_push_bytes`, `max_uncompressed_bytes`, `max_pushes_per_minute`, `max_tree_files`, `max_tree_bytes`, `http_concurrency`, `seed_path`, and `seed_bundle_path`. Per-agent `git_access = "read" | "write"` (default `"write"`) controls write access.
 - **Agent names.** Omitting `name` in `[[agent]]` picks distinct random names from Swarmory's 96-name pool (`ada`, `bram`, `kaia`, `wren`).
 - **Action allowlists.** Setting `actions = ["message-board.send", "task-board.open"]` inside an `[[agent]]` block restricts that agent to those actions.
@@ -147,7 +145,7 @@ enabled = false
 shared_workdir = true
 ```
 
-Messaging (and any enabled plugins such as `board` or `task-board`) remains available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires `--sandbox local` or `--container-mode shared-container`, and is incompatible with the Git extension and `separate-container` mode.
+Messaging (and any enabled plugins such as `task-board` or example extensions) remains available. All workers edit the same existing project files, so edits are immediately visible and can overwrite each other. Each agent keeps its own home, session and logs. No volume is provisioned. There is no merge or review step. This setting requires `--sandbox local` or `--container-mode shared-container`, and is incompatible with the Git extension and `separate-container` mode.
 - A USD limit at run, team or agent scope requires a known price for each affected provider model. Specify finite non-negative `input_cost_per_token` and `output_cost_per_token` in a custom entry. With token-only limits, unknown prices are reported in accounting.
 - `max_emits_per_event` limits reactions. A global clock tick has a separate allowance per team. The Task Board batches simultaneous expirations into one notice per affected team.
 
@@ -169,7 +167,7 @@ memory = 4096
 PYTHONUNBUFFERED = "1"
 ```
 
-- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one cached overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`). With `container_mode = "separate-container"` (default), it merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` or `compute.resize` overrides. With `container_mode = "shared-container"`, all agents share one container using `[sandbox]` hardware and keep isolated per-agent `HOME` directories and private git clones under `/var/lib/swarmory-agent/agents/<name>`.
+- On Harbor sandbox backends, Swarmory layers `apt`, `pip`, `run`, and `env` into one cached overlay Dockerfile per run configuration (or on top of the mission's `environment/Dockerfile` or `environment/docker-compose.yaml`). With `container_mode = "separate-container"` (default), it merges `[sandbox]` `cpu`, `memory`, and `gpu` defaults with per-agent `[agent.resources]` overrides. With `container_mode = "shared-container"`, all agents share one container using `[sandbox]` hardware and keep isolated per-agent `HOME` directories and private git clones under `/var/lib/swarmory-agent/agents/<name>`.
 - On `--sandbox modal`, packages in `[sandbox].pip` also install into the Modal coordinator sandbox image so `jobs_ext.py` and custom Extensions have your exact dependencies.
 - On `--sandbox local`, `[sandbox.env]` passes to each agent process, and container-only keys (`image`, `apt`, `pip`, `run`, `cpu`, `memory`, `gpu`, `container_mode`) emit a preflight warning.
 - Secret and reserved variable names (`*_API_KEY`, `*_OAUTH_TOKEN`, `*_SECRET_KEY`, `MODAL_TOKEN_*`, `MODAL_SECRET_*`, `SWARMORY_*`, `HOME`, `PATH`, `PYTHONPATH`, `UV_CACHE_DIR`) are rejected in `[sandbox.env]`.

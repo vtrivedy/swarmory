@@ -1,6 +1,6 @@
 # Extensions
 
-Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. The default `team` kit enables messaging and Git; add `board`, `task-board`, `review`, `verify`, or custom plugins via `plugins = [...]`. Review, verification, and workdir sync depend on Git.
+Implement collaboration policy as a projection over committed events. The [runtime](DESIGN.md) owns persistence, authentication, delivery and budgets. The default `team` kit enables messaging and Git; add `task-board`, `verify`, `sync_workdir`, or custom plugins via `plugins = [...]` (e.g. `./examples/extensions/board.py:BoardExtension`, `./examples/extensions/review.py:ReviewExtension`). Verification and workdir sync depend on Git.
 
 ## Hooks
 
@@ -64,7 +64,7 @@ actions = {
 }
 ```
 
-For example, `log` on `decisions` registers `decisions.log` and automatically exposes `decisions_log` as a native MCP tool (with its description and JSON Schema preserved verbatim). The runtime validates MCP and CLI submissions before calling `check_action`, and workers see their allowed schemas at `GET /schemas` and `swarmory_read(view="actions")`.
+For example, `log` on `decisions` registers `decisions.log` and automatically exposes `decisions_log` as a native MCP tool (with its description and JSON Schema preserved verbatim). The runtime validates MCP and CLI submissions before calling `check_action`, and workers see their allowed schemas at `GET /schemas` and via their native MCP tools.
 
 Legacy tuple specs (`("str", max_bytes)`, `("int", lo, hi)`, `("float", lo, hi)`, `("bool",)`, `("enum", (...))`, `("agent",)`, `("opt", inner)`, `("list", item, max_len)`) remain supported for existing plugins.
 
@@ -113,7 +113,7 @@ use = "./decisions_ext.py:DecisionsExtension"
 
 Swarmory copies the extension into the run directory. On Modal, it also uploads the file to the coordinator. The configuration hash includes the Python syntax tree.
 
-Workers with access to `decisions.log` see the action in their guide. They can inspect the schema with `swarmory_read` and submit a decision with `swarmory_act`. The viewer reads the same decisions through `read_state`.
+Workers with access to `decisions.log` see the action in their guide and receive native `decisions_log` and `read_decisions` MCP tools automatically (or `swarmory act decisions.log` / `swarmory read decisions` in the shell). The viewer reads the same decisions through `read_state`.
 
 ### Safe offline replay (`--trust-extensions`)
 
@@ -129,19 +129,17 @@ swarmory compare runs/<run-a> runs/<run-b> --trust-extensions
 
 ## Built-in extensions
 
-The [registry](../swarmory/extensions/__init__.py) loads these built-ins.
+The [registry](../swarmory/extensions/__init__.py) loads these 5 built-ins:
 
 | Name | Requires | Role |
 | --- | --- | --- |
 | [Git](../swarmory/extensions/git.py) (`git`) | none | Serve a private remote, merge approved changes into team branches, and optionally export `default_branch` to `export_dir` on stop (runs after dependent extensions like `fork_flush`). |
 | Message Board (`message-board`) | none | Direct `send_message` / `read_messages`, `@mention` wakeups, `topology` (`"mesh"`, `"star"` with `hub`, or `"none"`), `wake_on_message` (`delivery = "pull"`), DMs (`allow_dms`), and optional extra channels (`channels = true`). |
-| Findings Board (`board`) | none | Quiet structured findings/metrics board (`board.publish` / `publish_finding`, `read_board`) indexed by `topic` with optional `metrics` and `commit` — zero wakeup noise. |
 | Task Board (`task-board`) | none | Tickets (`open_task`, `claim_task`, `release_task`, `close_task`, `list_tasks`) with 300-second log-time leases, atomic `claim_next`, tags, and `needs` dependencies. |
 | `verify` | Git | Deterministic Harbor task verification (`verify.score`, optional `verify.submit` when `live_feedback = true`, private `on_stop` grading by default, local execution when `SWARMORY_IN_CONTAINER=1`, or `verify_cmd` fallback). |
-| `review` | Git | Peer commit review (`review.ask`, `review.submit`) that gates `git.merge` when `require_review = true`. |
 | `sync_workdir` | Git | Live per-merge delta sync from `branch` into a directory (`target_dir`, default `/app`); for end-of-run export only, prefer `git` with `export_dir`. |
 
-Every action registered by a built-in or custom plugin is automatically exposed as a typed native MCP tool inside workers (`publish_finding`, `claim_task`, `git_merge`, or `<ext>_<verb>` for custom plugins), and every plugin implementing `read_state()` automatically exposes a native read MCP tool (`read_board`, `list_tasks`, `git_status`, `read_<ext>`, or a custom `read_tool = {"name": ..., "description": ..., "inputSchema": ...}` spec) alongside `swarmory_act` and `swarmory_read`.
+Every action registered by a built-in or custom plugin is automatically exposed as a typed native MCP tool inside workers (`claim_task`, `git_merge`, or `<ext>_<verb>` for custom plugins), and every plugin implementing `read_state()` automatically exposes a native read MCP tool (`list_tasks`, `git_status`, `read_<ext>`, or a custom `read_tool = {"name": ..., "description": ..., "inputSchema": ...}` spec).
 
 Use the same extension name in `use`, `needs`, `view.ext()`, state reads and actions. For example, a merge policy declares `needs = ("git",)` and checks `git.merge`. The Git extension resolves the full commit before the policy runs. See [how publication works](DESIGN.md#git-is-the-publication-boundary).
 
@@ -168,29 +166,30 @@ With `live_feedback = true`, `verify.submit` returns `result.attempt`, `result.c
 
 To require scored submissions, give the writer Git write access and include `verify.submit` in its allowed actions while omitting `git.merge`. The writer can push and submit. Git rechecks the original permission, review policy and branch tip before publishing. A read-only reviewer can fetch and approve without being able to push, submit for scoring or merge.
 
-### Configuring `review`
+### Configuring peer review (`examples/extensions/review.py`)
 
-Add `review` in `swarmory.toml` to require peer approval before merging into `main`.
+Add `ReviewExtension` in `swarmory.toml` to require peer approval before merging into `main`:
 
 ```toml
 [[extension]]
-use = "review"
+use = "./examples/extensions/review.py:ReviewExtension"
 require_review = true
 min_approvals = 1
 ```
 
-A writer calls `review.ask` on a commit pushed by its team. A peer calls `review.submit` with `commit`, `verdict` (`approve`, `request_changes` or `comment`) and `text`. The author cannot self-review. Required review is checked again immediately before publication, so a change request during verification can block that merge.
+A writer calls `review_ask` (`review.ask`) on a commit pushed by its team. A peer calls `review_submit` (`review.submit`) with `commit`, `verdict` (`approve`, `request_changes` or `comment`) and `text`. The author cannot self-review. Required review is checked again immediately before publication, so a change request during verification can block that merge.
 
-## External extensions
+## External and example extensions
 
 Specialized out-of-tree Extensions live outside `swarmory/extensions/` as regular Python files loaded via `<path>:<ClassName>`:
 
 | Extension spec | Role |
 | --- | --- |
-| `./missions/eval-factory/jobs_ext.py:JobsExtension` | Async commit-pinned Harbor trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`) backed by `harbor serve`, with swarm, per-agent, and model-job concurrency caps. Wired by default in `missions/eval-factory/swarmory.toml`. |
-| `./examples/extensions/fork_flush.py:ForkFlushExtension` | Scheduled Fork-and-Flush (`arXiv:2610.07447v1`) with parallel branch fan-out, `verify` or blind comparative `llm` selection, monotonic trunk promotion, and `op.restart(reset_to, fresh_session)`. |
+| `./examples/extensions/board.py:BoardExtension` | Quiet shared findings/metrics board (`publish_finding` / `read_board`) indexed by `topic` with optional `metrics` and `commit` — zero wakeup noise. |
+| `./examples/extensions/review.py:ReviewExtension` | Peer commit review (`review_ask` / `review_submit`) that gates `git.merge` when `require_review = true`. |
 | `./examples/extensions/ui.py:UIExtension` | Grounded swarm facts (`ui.fact`) and versioned inline HTML or Markdown Review Interfaces (`ui.publish` stored inline in SQLite with zero git I/O). |
-| `./examples/extensions/compute.py:ComputeExtension` | Live per-agent hardware resizes (`compute.resize`) for `cpu`, `memory` (MiB), and `gpu` within configured run ceilings (`max_cpu`, `max_memory`, `allow_gpu`, `allowed_gpus`, `max_resizes_per_agent`). |
+| `./examples/extensions/fork_flush.py:ForkFlushExtension` | Scheduled Fork-and-Flush (`arXiv:2610.07447v1`) with parallel branch fan-out, `verify` or blind comparative `llm` selection, monotonic trunk promotion, and `op.restart(reset_to, fresh_session)`. |
+| `./missions/eval-factory/jobs_ext.py:JobsExtension` | Async commit-pinned Harbor trial runner (`jobs.run` and `jobs.cancel`; reads use `swarmory read jobs`) backed by `harbor serve`, with swarm, per-agent, and model-job concurrency caps. Wired by default in `missions/eval-factory/swarmory.toml`. |
 
 ### Example: enabling Review Interfaces (`ui.py`)
 
@@ -208,22 +207,6 @@ swarmory act ui.fact --id latency_p95 --kind metric --label "P95 latency" --valu
 swarmory act ui.publish --slug summary --title "Run summary" --format markdown --status needs_review --body "# Results..."
 ```
 
-### Example: enabling live compute resizes (`compute.py`)
+## Custom agent harnesses
 
-```toml
-kit = "team"
-
-[[extension]]
-use = "./examples/extensions/compute.py:ComputeExtension"
-max_cpu = 16.0
-max_memory = 32768
-allow_gpu = true
-allowed_gpus = ["T4", "L4", "A10G"]
-max_resizes_per_agent = 10
-```
-
-Agents request new hardware directly and pass `--gpu none` to drop a GPU:
-
-```sh
-swarmory act compute.resize --cpu 8 --memory 16384 --gpu L4 --reason "Run GPU benchmark"
-```
+Swarmory ships 4 built-in harnesses (`claude-code`, `codex`, `agy`, `mock`) and loads custom harnesses dynamically via `<path>:<ClassName>`, `<pkg.mod>:<ClassName>`, or the `swarmory.harnesses` entry-point group. Subclass `BaseHarness` from `swarmory.harnesses.base` and set `harness = "./my_harness.py:MyHarness"` on any `[[agent]]` block or in `--agents`.

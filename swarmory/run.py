@@ -30,7 +30,7 @@ class RunOptions:
     max_oauth_agents: int | str | None = None
     upstream_proxy: str | None = None
     record_llm: bool = True
-    stop_when_idle: bool = False
+    stop_when_idle: bool | None = None
     strip_agent_docs: bool = False
     out: str = "runs"
 
@@ -39,9 +39,11 @@ class RunOptions:
         return cls(**{f.name: getattr(args, f.name) for f in fields(cls)})
 
     def __post_init__(self) -> None:
-        for option in ("no_web", "record_llm", "stop_when_idle", "subscription", "strip_agent_docs"):
+        for option in ("no_web", "record_llm", "subscription", "strip_agent_docs"):
             if type(getattr(self, option)) is not bool:
                 raise ValueError(f"{option} must be a boolean")
+        if self.stop_when_idle is not None and type(self.stop_when_idle) is not bool:
+            raise ValueError("stop_when_idle must be a boolean")
         if not isinstance(self.out, str) or not self.out.strip():
             raise ValueError("out must be a directory path")
         if self.config and self.agents:
@@ -158,6 +160,8 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
 
     if args.config:
         cfg_p = Path(args.config).expanduser()
+        if cfg_p.is_dir():
+            cfg_p = cfg_p / "swarmory.toml"
         if args.delivery is not None:
             import tomllib
             raw_txt = cfg_p.read_text(encoding="utf-8")
@@ -179,8 +183,8 @@ def prepare_run_config(args: RunOptions, *, run_id: str | None = None) -> Prepar
         design["sandbox"] = {**(design.get("sandbox") or {}), "container_mode": cm}
     if args.no_web:
         design["no_web"] = True
-    if args.stop_when_idle:
-        design["stop_when_idle"] = True
+    if args.stop_when_idle is not None:
+        design["stop_when_idle"] = args.stop_when_idle
     if args.budget is not None:
         raw_b = str(args.budget).strip().lower()
         if raw_b in ("none", "null", "off", "uncapped", "unlimited"):
@@ -327,6 +331,16 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
     from swarmory.server import create_app
 
     cfg, run_dir, seed_path, task_dir, brief_text, staged_seed = prepare_run_config(args, run_id=run_id)
+    cfg_path = Path(args.config).expanduser().resolve() if args.config else None
+    ext_base = (cfg_path if cfg_path.is_dir() else cfg_path.parent) if cfg_path is not None else None
+    for agent in cfg.get("agents") or ():
+        hspec = str(agent.get("harness") or "")
+        if ":" in hspec:
+            mp, cn = hspec.rsplit(":", 1)
+            if mp.endswith(".py") or "/" in mp or mp.startswith("."):
+                hp = Path(mp).expanduser()
+                hp = (ext_base / hp).resolve() if (not hp.is_absolute() and ext_base is not None) else hp.resolve()
+                agent["harness"] = f"{hp}:{cn}"
     eff_seconds, boot_dir = int(cfg["seconds"]), None
     try:
         try:
@@ -351,7 +365,6 @@ async def run(args: RunOptions, *, run_id: str | None = None) -> int:
             if boot.get("bundle_path"): cfg["seed_bundle_path"] = str(boot["bundle_path"])
             elif boot.get("seed_path"): seed_path = Path(boot["seed_path"])
 
-        ext_base = Path(args.config).expanduser().resolve().parent if args.config else None
         exts, hashes = load_extensions(cfg["extension"], base_dir=ext_base)
         cfg["config_hash"] = compute_config_hash(_canonical_hash_design(cfg), hashes)
 
