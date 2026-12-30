@@ -79,13 +79,13 @@
   <text class="small" x="250" y="184" text-anchor="middle">Git</text>
 
   <rect class="part" x="324" y="136" width="142" height="56" rx="6"/>
-  <text class="title" x="395" y="153" text-anchor="middle">verify · review</text>
-  <text class="title" x="395" y="169" text-anchor="middle">sync_workdir</text>
-  <text class="small" x="395" y="184" text-anchor="middle">grade · gate · sync</text>
+  <text class="title" x="395" y="155" text-anchor="middle">verify</text>
+  <text class="title" x="395" y="171" text-anchor="middle">sync_workdir</text>
+  <text class="small" x="395" y="185" text-anchor="middle">grade · export</text>
 
   <rect class="ext" x="476" y="136" width="128" height="56" rx="6"/>
   <text class="title" x="540" y="155" text-anchor="middle">Custom Python</text>
-  <text class="small" x="540" y="171" text-anchor="middle">examples/extensions/</text>
+  <text class="small" x="540" y="171" text-anchor="middle">board · review · ui</text>
   <text class="small" x="540" y="184" text-anchor="middle">or ./my_ext.py</text>
 
   <!-- Model Proxy (local co-located or Modal split-secret sandbox) -->
@@ -112,8 +112,8 @@
 
   <!-- Vertical links: Server & Proxy <-> Agents -->
   <line class="line" x1="274" y1="215" x2="274" y2="292" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text class="small" x="282" y="250">MCP actions</text>
-  <text class="small" x="282" y="264">and inbox</text>
+  <text class="small" x="282" y="250">native MCP</text>
+  <text class="small" x="282" y="264">tools &amp; inbox</text>
 
   <line class="line" x1="484" y1="215" x2="484" y2="292" marker-start="url(#a)" marker-end="url(#a)"/>
   <text class="small" x="492" y="250">Git push</text>
@@ -145,7 +145,7 @@
 
   <rect class="box" x="638" y="334" width="138" height="76" rx="8"/>
   <text class="title" x="707" y="360" text-anchor="middle">sam</text>
-  <text class="small" x="707" y="378" text-anchor="middle">Codex</text>
+  <text class="small" x="707" y="378" text-anchor="middle">Custom .py harness</text>
   <text class="small" x="707" y="394" text-anchor="middle">own checkout</text>
 
   <text class="small" x="472" y="450" text-anchor="middle">A push shares a commit. A successful merge updates the team branch. Replay reads the recorded events.</text>
