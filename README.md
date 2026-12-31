@@ -1,8 +1,8 @@
 <div align="center">
   <img src="assets/logo.svg" width="110" alt="swarmory">
   <h1>swarmory</h1>
-  <p><b>An extensible multi-agent research harness built on Harbor.</b></p>
-  <p>Spawn configurable swarms from the CLI or as a 5-tool MCP server. Mix models and harnesses, customize coordination with Python extensions, and steer live or replay later.</p>
+  <p><b>An extensible multi-agent research harness</b></p>
+  <p>Spawn configurable swarms via MCP or CLI. Mix models and harnesses, customize coordination with Python extensions, and steer live or replay later.</p>
   <p>
     <a href="https://swarmory.dev"><img src="https://img.shields.io/badge/Website-swarmory.dev-0033CC?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website"></a>
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.12+">
